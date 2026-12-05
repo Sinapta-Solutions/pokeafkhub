@@ -32,13 +32,31 @@ const sameOrigin = origin => {
 const pointFor = (element, origin) => {
     sameOrigin(origin);
     if (!shown(element) || !enabled(element)) throw new Error("O controle esperado está indisponível.");
-    element.scrollIntoView({ block: "nearest", inline: "nearest" });
-    const bounds = element.getBoundingClientRect();
-    const x = (Math.max(0, bounds.left) + Math.min(innerWidth, bounds.right)) / 2;
-    const y = (Math.max(0, bounds.top) + Math.min(innerHeight, bounds.bottom)) / 2;
-    const point = document.elementFromPoint(x, y);
-    if (!element.contains(point)) throw new Error("Outro elemento está cobrindo o controle esperado.");
-    return { x, y, width: innerWidth, height: innerHeight };
+    for (const block of ["nearest", "center"]) {
+        element.scrollIntoView({ block, inline: "nearest", behavior: "instant" });
+        const bounds = element.getBoundingClientRect();
+        const left = Math.max(0, bounds.left);
+        const right = Math.min(innerWidth, bounds.right);
+        const top = Math.max(0, bounds.top);
+        const bottom = Math.min(innerHeight, bounds.bottom);
+        if (left >= right || top >= bottom) continue;
+
+        for (const dy of [0.5, 0.25, 0.75]) {
+            for (const dx of [0.5, 0.25, 0.75]) {
+                const x = left + (right - left) * dx;
+                const y = top + (bottom - top) * dy;
+                const hit = document.elementFromPoint(x, y);
+                if (!element.contains(hit)) continue;
+                const control = hit.closest('button,input,select,textarea,a[href],[role="button"],[role="tab"],[role="checkbox"]');
+                if (control && control !== element && element.contains(control)) continue;
+                return { x, y, width: innerWidth, height: innerHeight };
+            }
+        }
+    }
+    const name = label(element);
+    throw new Error(name
+        ? "Outro elemento está cobrindo “" + name.slice(0, 48) + "”."
+        : "Outro elemento está cobrindo o controle esperado.");
 };
 const click = (element, origin) => {
     pointFor(element, origin);
