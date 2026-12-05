@@ -167,7 +167,6 @@ button:disabled{opacity:.55;cursor:default}
 
 .ball .choices{max-height:min(160px,45vh);overflow:auto}
 .potion .choices{max-height:min(101px,33vh);overflow:auto}
-.alert{grid-column:1/-1;color:var(--quiet);font-size:var(--field-font);line-height:1.25;margin:0;overflow-wrap:anywhere}
 .section-tabs{display:flex;flex:1;min-width:0;isolation:isolate}
 .section-tab{
   --fill:var(--menu);flex:1 1 auto;min-width:0;min-height:38px;padding:0 3px;
@@ -535,7 +534,6 @@ button:disabled{opacity:.55;cursor:default}
             </div>
           </section>
           <footer class="actions">
-            <p class="alert" role="status" hidden></p>
             <div class="action-tip" data-tip="auto-tip"><button type="button" class="action auto cut-control" aria-pressed="false" aria-describedby="auto-tip">AUTO</button><span id="auto-tip" hidden></span></div>
             <div class="action-tip" data-tip="check-tip"><button type="button" class="action check cut-control" aria-describedby="check-tip" disabled>CHECAR</button><span id="check-tip" hidden></span></div>
           </footer>`;
@@ -593,12 +591,10 @@ button:disabled{opacity:.55;cursor:default}
         const shiny = sales.querySelector("[data-protect-shiny]");
         const tierButtons = [...sales.querySelectorAll("[data-protect-tier]")];
         const minimums = [...sales.querySelectorAll("[data-minimum]")];
-        const alert = drawer.querySelector(".alert");
         let state = null;
         let error = "";
         let connectionError = "";
         let lastFailure = "";
-        let showCheckResult = false;
         let pending = Promise.resolve();
         let timer = 0;
         let version = 0;
@@ -613,11 +609,6 @@ button:disabled{opacity:.55;cursor:default}
                 lastFailure = failure;
                 if (failure) showErrorToast(failure);
             }
-            const message = failure ? ""
-                : !state ? "Conectando ao Hub…"
-                : showCheckResult || state.paused || state.busy ? state.message : "";
-            alert.textContent = message;
-            alert.hidden = !message;
         }
 
         function syncActions() {
@@ -853,7 +844,6 @@ button:disabled{opacity:.55;cursor:default}
                 const field = sales.hidden ? "enabled" : "sales_enabled";
                 submit(current => ({action:"set",field,value:!current[field]}));
             } else if (button === check && !check.disabled) {
-                showCheckResult = true;
                 const action = sales.hidden ? "inspect" : "sale_preview";
                 handle.disabled = true;
                 void Promise.resolve(setOpen(false, false)).then(() => {

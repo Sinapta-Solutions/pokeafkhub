@@ -177,13 +177,88 @@ pub fn run(dir: &Path) -> Result<(), String> {
     }
 }
 
+struct StatusDetail {
+    viewport: gtk::ScrolledWindow,
+    label: gtk::Label,
+    repeat: gtk::Label,
+    animation: Cell<Option<gtk::TickCallbackId>>,
+}
+
+impl StatusDetail {
+    const GAP: i32 = 24;
+
+    fn new() -> Self {
+        let label = gtk::Label::builder().single_line_mode(true).build();
+        let repeat = gtk::Label::builder()
+            .single_line_mode(true)
+            .accessible_role(gtk::AccessibleRole::Presentation)
+            .visible(false)
+            .build();
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, Self::GAP);
+        line.add_css_class("hub-status-detail");
+        line.append(&label);
+        line.append(&repeat);
+
+        let viewport = gtk::ScrolledWindow::new();
+        viewport.set_policy(gtk::PolicyType::External, gtk::PolicyType::Never);
+        viewport.set_min_content_width(216);
+        viewport.set_kinetic_scrolling(false);
+        viewport.set_child(Some(&line));
+        Self {
+            viewport,
+            label,
+            repeat,
+            animation: Cell::new(None),
+        }
+    }
+
+    fn set_text(&self, message: &str) {
+        if self.label.text() == message {
+            return;
+        }
+        if let Some(animation) = self.animation.take() {
+            animation.remove();
+        }
+        self.viewport.hadjustment().set_value(0.0);
+        self.repeat.set_visible(false);
+        self.label.set_text(message);
+        self.repeat.set_text(message);
+        let label = self.label.clone();
+        let repeat = self.repeat.clone();
+        let start = Cell::new(None);
+        let animation = self.viewport.add_tick_callback(move |viewport, clock| {
+            let width = viewport.width();
+            if width == 0 {
+                return gtk::glib::ControlFlow::Continue;
+            }
+            let (_, text_width, _, _) = label.measure(gtk::Orientation::Horizontal, -1);
+            if text_width <= width || !viewport.settings().is_gtk_enable_animations() {
+                viewport.hadjustment().set_value(0.0);
+                repeat.set_visible(false);
+                return gtk::glib::ControlFlow::Break;
+            }
+            let now = clock.frame_time();
+            let first_frame = start.get().unwrap_or_else(|| {
+                start.set(Some(now));
+                repeat.set_visible(true);
+                now
+            });
+            let elapsed = (now - first_frame - 900_000).max(0) as f64 / 1_000_000.0;
+            let offset = (elapsed * 42.0) % f64::from(text_width + Self::GAP);
+            viewport.hadjustment().set_value(offset);
+            gtk::glib::ControlFlow::Continue
+        });
+        self.animation.set(Some(animation));
+    }
+}
+
 struct Toolbar {
     dir: PathBuf,
     account: Cell<u8>,
     extensions: gtk::Button,
     status: gtk::Box,
     status_state: gtk::Label,
-    status_detail: gtk::Label,
+    status_detail: StatusDetail,
     status_next: gtk::CenterBox,
     status_time: gtk::Label,
     error: gtk::Label,
@@ -209,7 +284,16 @@ impl Toolbar {
         } else {
             "disconnected"
         };
-        let message = status.message.trim();
+        let message = match status.message.trim() {
+            "Pronto para consultar" => "Aguardando ação",
+            "Confira o estoque antes de reativar." => "Use Checar antes de reativar",
+            "Extensão desconectada" => "Verifique a extensão do Chrome",
+            "Consultando estoque…" => "Verificando itens para compra…",
+            "Verificando reposição…" => "Revisando metas de compra…",
+            "Testando a compra de uma unidade…" => "Compra de teste: 1 unidade",
+            "Conferindo proteção e favoritos…" => "Verificando proteção de Pokémon…",
+            detail => detail,
+        };
         self.status.set_css_classes(&["hub-status", style]);
         self.status_state.set_text(state);
         self.status_detail.set_text(message);
@@ -597,15 +681,10 @@ fn build(app: &gtk::Application, dir: &Path) {
     let status_state = gtk::Label::new(None);
     status_state.add_css_class("hub-status-state");
     status_state.set_xalign(0.0);
-    let status_detail = gtk::Label::new(None);
-    status_detail.add_css_class("hub-status-detail");
-    status_detail.set_xalign(0.0);
-    status_detail.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    status_detail.set_width_chars(24);
-    status_detail.set_max_width_chars(28);
+    let status_detail = StatusDetail::new();
     let status_lines = gtk::Box::new(gtk::Orientation::Vertical, 1);
     status_lines.append(&status_state);
-    status_lines.append(&status_detail);
+    status_lines.append(&status_detail.viewport);
     let readout = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     readout.add_css_class("hub-status-readout");
     // Keep the marker outside the shared text column.
