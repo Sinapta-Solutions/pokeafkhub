@@ -1,0 +1,248 @@
+const normalize = text => (text || "").replace(/\s+/g, " ").trim();
+const digits = "[0-9]+(?:\\.[0-9]{3})*";
+const number = text => Number(text.replaceAll(".", ""));
+const int = value => Number.isSafeInteger(value) && value >= 0;
+const shown = element => element.getClientRects().length > 0
+    && getComputedStyle(element).visibility === "visible"
+    && !element.closest('[aria-hidden="true"]');
+const enabled = element => !element.matches(":disabled") && !element.closest('[aria-disabled="true"],[inert]');
+const label = element => {
+    const references = normalize(element.getAttribute("aria-labelledby"));
+    if (references) return normalize(references.split(" ").map(id => document.getElementById(id)?.innerText).join(" "));
+    return normalize(element.getAttribute("aria-label") || element.innerText || element.title);
+};
+const buttons = (name, root = document) => [...root.querySelectorAll('button,[role="button"],[role="tab"]')]
+    .filter(element => shown(element) && label(element).toUpperCase() === name.toUpperCase());
+const exactly = (matches, message) => {
+    if (matches.length !== 1) throw new Error(message);
+    return matches[0];
+};
+const until = async (predicate, message, milliseconds = 6000) => {
+    const deadline = performance.now() + milliseconds;
+    while (performance.now() < deadline) {
+        const result = predicate();
+        if (result) return result;
+        await new Promise(resolve => setTimeout(resolve, 120));
+    }
+    throw new Error(message);
+};
+const sameOrigin = origin => {
+    if (location.origin !== origin) throw new Error("O painel saiu do PokéAFK.");
+};
+const pointFor = (element, origin) => {
+    sameOrigin(origin);
+    if (!shown(element) || !enabled(element)) throw new Error("O controle esperado está indisponível.");
+    element.scrollIntoView({ block: "nearest", inline: "nearest" });
+    const bounds = element.getBoundingClientRect();
+    const x = (Math.max(0, bounds.left) + Math.min(innerWidth, bounds.right)) / 2;
+    const y = (Math.max(0, bounds.top) + Math.min(innerHeight, bounds.bottom)) / 2;
+    const point = document.elementFromPoint(x, y);
+    if (!element.contains(point)) throw new Error("Outro elemento está cobrindo o controle esperado.");
+    return { x, y, width: innerWidth, height: innerHeight };
+};
+const click = (element, origin) => {
+    pointFor(element, origin);
+    element.click();
+};
+const heading = () => [...document.querySelectorAll('h1,h2,h3,h4,h5,h6,[role="heading"]')]
+    .find(element => shown(element) && /^poké mart$/i.test(label(element)));
+const itemButtons = name => [...document.querySelectorAll('button,[role="button"]')]
+    .filter(element => shown(element) && label(element).startsWith(name + " ")
+        && new RegExp("\\btem\\s+" + digits + "\\b", "i").test(label(element)));
+const itemData = element => {
+    const text = normalize(element.innerText + " " + label(element));
+    const quantity = text.match(new RegExp("\\btem\\s+(" + digits + ")\\b", "i"));
+    const cost = text.match(new RegExp("₽\\s*(" + digits + ")"));
+    if (!quantity || !cost || !int(number(quantity[1])) || !int(number(cost[1]))) {
+        throw new Error("O preço ou o estoque do item não foi identificado.");
+    }
+    return {
+        stock: number(quantity[1]),
+        price: number(cost[1]),
+        available: enabled(element) && !/treinador\s+nv\./i.test(text),
+    };
+};
+const textElements = (selector, predicate) =>
+    [...document.querySelectorAll(selector)].filter(element => shown(element) && predicate(element));
+const returnToGame = () => {
+    const matches = ["VOLTAR À HUNT", "VOLTAR À PESCA"].flatMap(name => buttons(name));
+    if (matches.length !== 1 || !matches[0].title.startsWith("Voltar para ")) return null;
+    return { name: label(matches[0]), title: matches[0].title };
+};
+
+async function openMart(request) {
+    const opened = request.desktop === "wait" || !heading();
+    if (request.desktop === "wait") {
+        await until(heading, "O Poké Mart não abriu.");
+    } else if (opened) {
+        const market = exactly(buttons("Poke Market"), "Entre no jogo ou abra o Poké Mart para consultar o estoque.");
+        if (request.desktop === "locate") {
+            const resume = buttons("PARAR CAÇA").length === 1 ? "hunt"
+                : buttons("PARAR PESCA").length === 1 ? "fish" : null;
+            return { pointer: pointFor(market, request.origin), resume };
+        }
+        click(market, request.origin);
+        await until(heading, "O Poké Mart não abriu.");
+    }
+    if (!request.items.some(name => itemButtons(name).length > 0)) {
+        const tabs = buttons("COMPRAR");
+        if (tabs.length === 1 && tabs[0].getAttribute("aria-selected") !== "true") click(tabs[0], request.origin);
+    }
+    await until(() => request.items.every(name => itemButtons(name).length === 1),
+        "Os itens selecionados não apareceram na aba Comprar do Poké Mart.");
+    return {
+        opened,
+        return_to: opened ? returnToGame() : null,
+        stock: Object.fromEntries(request.items.map(name => [name, itemData(itemButtons(name)[0])])),
+    };
+}
+
+function checkedItem({ name, before, quantity, total }) {
+    if (!heading()) throw new Error("Abra o Poké Mart antes de repor.");
+    const item = exactly(itemButtons(name), "O item deixou de ser identificável.");
+    const actual = itemData(item);
+    if (actual.stock !== before || !actual.available || actual.price * quantity !== total) {
+        throw new Error("O estoque, o preço ou a disponibilidade mudou. Confira o item.");
+    }
+    return item;
+}
+
+const quantityLabel = name => "Quantidade de " + name;
+const quantitySlider = name => textElements('input[type="range"],[role="slider"]',
+    element => label(element) === quantityLabel(name))[0];
+const hasReceipt = ({ name, quantity }) => {
+    const expected = "Comprou " + quantity.toLocaleString("pt-BR") + "× " + name + ". Obrigado!";
+    return textElements('[role="status"],[role="alert"],div,p,span',
+        element => normalize(element.innerText) === expected).length > 0;
+};
+const receiptError = "Compra enviada. O recibo não apareceu. Confira o estoque antes de repetir.";
+
+async function preparePurchase(request) {
+    const { name, quantity, total } = request;
+    checkedItem(request);
+    const slider = await until(() => quantitySlider(name), "O limite da compra não apareceu.");
+    const max = Number(slider.getAttribute("aria-valuemax") || slider.getAttribute("max") || NaN);
+    if (!int(max) || max < quantity) throw new Error("O limite da loja é " + (int(max) ? max : "desconhecido") + ".");
+    const input = exactly(textElements('input:not([type="range"])', element => label(element) === quantityLabel(name)),
+        "O campo de quantidade não foi identificado.");
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, String(quantity));
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    if (normalize(input.value).replaceAll(".", "") !== String(quantity)) throw new Error("A loja ajustou a quantidade.");
+    const purchase = await until(() => {
+        const matches = buttons("COMPRAR ₽" + total.toLocaleString("pt-BR"));
+        return matches.length === 1 && enabled(matches[0]) && matches[0];
+    }, "O botão de compra não confirma o valor esperado.");
+    if (buttons("SIM, COMPRAR").length) throw new Error("Há outra confirmação de compra aberta.");
+    checkedItem(request);
+    return purchase;
+}
+
+async function confirmation(request) {
+    const { name, quantity, total } = request;
+    const next = await until(() => {
+        if (hasReceipt(request)) return "receipt";
+        const matches = buttons("SIM, COMPRAR");
+        return matches.length === 1 && matches[0];
+    }, receiptError);
+    if (next === "receipt") return null;
+    let summary;
+    for (let parent = next.parentElement, i = 0; parent && i < 5; parent = parent.parentElement, i++) {
+        summary = normalize(parent.innerText).match(new RegExp(
+            "Comprar\\s+(" + digits + ")×\\s+(.+?)\\s+por\\s+₽\\s*(" + digits + ")"));
+        if (summary) break;
+    }
+    if (!summary || number(summary[1]) !== quantity || summary[2] !== name || number(summary[3]) !== total) {
+        throw new Error("A confirmação da loja mostra outro item, quantidade ou valor.");
+    }
+    return next;
+}
+
+async function receivedStock(request) {
+    const { name, before, quantity } = request;
+    await until(() => hasReceipt(request), receiptError);
+    await until(() => {
+        const current = itemButtons(name);
+        return current.length === 1 && itemData(current[0]).stock === before + quantity;
+    }, "O recibo chegou, mas o estoque esperado não apareceu.");
+    return { stock: before + quantity };
+}
+
+async function buy(request) {
+    const { name, origin } = request;
+    switch (request.desktop) {
+        case "item": {
+            const item = checkedItem(request);
+            return quantitySlider(name) ? { advance: "cart" } : { pointer: pointFor(item, origin) };
+        }
+        case "cart":
+            return { pointer: pointFor(await preparePurchase(request), origin) };
+        case "confirm": {
+            const next = await confirmation(request);
+            return next ? { pointer: pointFor(next, origin) } : receivedStock(request);
+        }
+        case "receipt":
+            return receivedStock(request);
+    }
+    const item = checkedItem(request);
+    if (!quantitySlider(name)) click(item, origin);
+    click(await preparePurchase(request), origin);
+    const next = await confirmation(request);
+    if (next) click(next, origin);
+    return receivedStock(request);
+}
+
+async function leaveMart(request) {
+    const resumeLabel = request.resume === "fish" ? "VOLTAR À PESCA" : "VOLTAR À HUNT";
+    const resumeButtons = () => textElements('button,[role="button"]', button =>
+        label(button).toUpperCase() === resumeLabel || normalize(button.innerText).toUpperCase() === resumeLabel);
+    if (request.desktop === "verify") {
+        await until(() => !heading() && !resumeButtons().length, "O retorno à atividade não foi confirmado.");
+        return {};
+    }
+    const title = heading();
+    if (title && request.desktop !== "after_close") {
+        let close;
+        for (let region = title.parentElement, i = 0; region && i < 8; region = region.parentElement, i++) {
+            const matches = buttons("Fechar", region);
+            if (matches.length === 1) {
+                close = matches[0];
+                break;
+            }
+        }
+        if (!close) throw new Error("Feche o Poké Mart pelo próprio jogo.");
+        if (request.desktop === "locate") return { pointer: pointFor(close, request.origin) };
+        click(close, request.origin);
+        await until(() => !heading(), "A loja permaneceu aberta.");
+    }
+    if (request.desktop === "locate") return { advance: "after_close" };
+    if (request.desktop === "after_close") {
+        await until(() => !heading(), "A loja permaneceu aberta.");
+        if (!request.resume) return {};
+        const button = await until(() => {
+            const matches = resumeButtons();
+            return matches.length === 1 && enabled(matches[0]) && matches[0];
+        }, "O botão de retorno à atividade ficou indisponível.", 16000);
+        return { pointer: pointFor(button, request.origin) };
+    }
+    if (request.return_to) {
+        const buttonsForReturn = () => buttons(request.return_to.name)
+            .filter(button => button.title === request.return_to.title);
+        const back = await until(() => {
+            const matches = buttonsForReturn();
+            return matches.length === 1 && matches[0];
+        }, "O botão de retorno não reapareceu.");
+        click(back, request.origin);
+        await until(() => !buttonsForReturn().length && !heading(), "O retorno à atividade não foi confirmado.");
+    }
+    return {};
+}
+
+async function run(request) {
+    try {
+        sameOrigin(request.origin);
+        const action = { open: openMart, buy, leave: leaveMart }[request.action];
+        return JSON.stringify({ ok: await action(request) });
+    } catch (error) {
+        return JSON.stringify({ error: error.message });
+    }
+}

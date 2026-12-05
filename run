@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+project="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+build="${XDG_DATA_HOME:-$HOME/.local/share}/pokeafk-hub-build"
+state="${POKEAFK_HUB_STATE:-${XDG_DATA_HOME:-$HOME/.local/share}/pokeafk-hub}"
+engine=chrome
+if [[ "${1:-}" == "--webkit" ]]; then
+  engine=webkit
+  shift
+fi
+if [[ "${1:-}" == "--self-test" ]]; then
+  engine=webkit
+  state="$(mktemp -d "${TMPDIR:-/tmp}/pokeafk-hub-test.XXXXXXXX")"
+fi
+install -d -m 700 "$state"
+export POKEAFK_HUB_STATE="$state"
+
+exe="$project/target/debug/pokeafk-hub"
+if [[ "$engine" == webkit ]]; then
+  exe+="-webkit"
+fi
+if [[ ! -x "$exe" ]]; then
+  if [[ "$engine" == webkit ]]; then
+    printf 'Compile a versão WebKit com %s/build build --features webkit.\n' "$project" >&2
+  else
+    printf 'Compile o projeto com %s/build antes de abrir.\n' "$project" >&2
+  fi
+  exit 1
+fi
+
+if [[ "$engine" == chrome ]]; then
+  exec "$exe" "$@"
+fi
+
+if [[ -d /usr/lib/webkitgtk-6.0 && -e /usr/lib/libwebkitgtk-6.0.so.4 ]]; then
+  exec "$exe" "$@"
+fi
+lib="$build/webkit/usr/lib"
+if [[ ! -e "$lib/libwebkitgtk-6.0.so.4" ]]; then
+  printf 'Runtime WebKitGTK 6.0 indisponível em %s.\n' "$lib" >&2
+  exit 1
+fi
+
+# O pacote Arch espera os executáveis auxiliares neste caminho. A sobreposição
+# fica restrita ao processo e preserva o sandbox interno do WebKit.
+exec bwrap --ro-bind / / --bind /proc /proc --dev-bind /dev /dev \
+  --overlay-src /usr/lib --tmp-overlay /usr/lib \
+  --ro-bind "$lib/webkitgtk-6.0" /usr/lib/webkitgtk-6.0 \
+  --bind "$XDG_RUNTIME_DIR" "$XDG_RUNTIME_DIR" --bind "$state" "$state" \
+  --setenv LD_LIBRARY_PATH "$lib" -- "$exe" "$@"

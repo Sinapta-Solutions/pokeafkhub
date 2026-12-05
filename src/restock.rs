@@ -1,0 +1,124 @@
+use serde::{Deserialize, Serialize};
+use std::{fs, io, path::Path, time::Duration};
+
+pub const BALLS: [&str; 4] = ["Poké Ball", "Great Ball", "Super Ball", "Ultra Ball"];
+pub const POTIONS: [&str; 2] = ["Poção", "Superpoção"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preferences {
+    pub hours: u32,
+    pub ball_kind: u32,
+    pub ball_target: u32,
+    pub potion_kind: u32,
+    pub potion_target: u32,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            hours: 2,
+            ball_kind: 0,
+            ball_target: 0,
+            potion_kind: 0,
+            potion_target: 0,
+        }
+    }
+}
+
+impl Preferences {
+    pub fn read(path: &Path) -> Self {
+        let prefs: Self = fs::read(path)
+            .ok()
+            .and_then(|data| serde_json::from_slice(&data).ok())
+            .unwrap_or_default();
+        prefs.normalized()
+    }
+
+    pub fn normalized(mut self) -> Self {
+        self.hours = self.hours.clamp(1, 168);
+        self.ball_kind = self.ball_kind.min(BALLS.len() as u32 - 1);
+        self.potion_kind = self.potion_kind.min(POTIONS.len() as u32 - 1);
+        self.ball_target = self.ball_target.min(100_000);
+        self.potion_target = self.potion_target.min(100_000);
+        self
+    }
+
+    pub fn write(self, path: &Path) -> io::Result<()> {
+        let temporary = path.with_extension("new");
+        fs::write(&temporary, serde_json::to_vec_pretty(&self)?)?;
+        fs::rename(temporary, path)
+    }
+
+    pub fn interval(self) -> Duration {
+        Duration::from_secs(u64::from(self.hours) * 3600)
+    }
+
+    pub fn items(self) -> [(&'static str, u32); 2] {
+        [
+            (BALLS[self.ball_kind as usize], self.ball_target),
+            (POTIONS[self.potion_kind as usize], self.potion_target),
+        ]
+    }
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ItemStock {
+    pub stock: u32,
+    pub price: u32,
+    pub available: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Order {
+    pub quantity: u32,
+    pub total: u64,
+}
+
+pub fn order(target: u32, item: &ItemStock) -> Result<Option<Order>, &'static str> {
+    let quantity = target.saturating_sub(item.stock);
+    if quantity == 0 {
+        return Ok(None);
+    }
+    if !item.available || item.price == 0 {
+        return Err("Item indisponível no Poké Mart.");
+    }
+    Ok(Some(Order {
+        quantity,
+        total: u64::from(quantity) * u64::from(item.price),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fills_only_the_deficit() {
+        let item = ItemStock {
+            stock: 3200,
+            price: 60,
+            available: true,
+        };
+        assert_eq!(
+            order(4000, &item),
+            Ok(Some(Order {
+                quantity: 800,
+                total: 48_000
+            }))
+        );
+        assert_eq!(order(3200, &item), Ok(None));
+        assert_eq!(order(1000, &item), Ok(None));
+        assert_eq!(order(0, &item), Ok(None));
+    }
+
+    #[test]
+    fn unavailable_item_does_not_produce_order() {
+        let item = ItemStock {
+            stock: 3200,
+            price: 60,
+            available: false,
+        };
+        assert!(order(4000, &item).is_err());
+    }
+}

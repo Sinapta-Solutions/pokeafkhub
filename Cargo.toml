@@ -1,0 +1,29 @@
+[package]
+name = "pokeafk-hub"
+version = "0.1.0"
+edition = "2024"
+default-run = "pokeafk-hub"
+
+[[bin]]
+name = "pokeafk-hub"
+path = "src/chrome_grid.rs"
+
+[[bin]]
+name = "pokeafk-hub-webkit"
+path = "src/main.rs"
+required-features = ["webkit"]
+
+[features]
+default = ["toolbar"]
+toolbar = ["dep:gtk4", "dep:gtk4-layer-shell"]
+webkit = ["dep:gtk4", "dep:webkit6"]
+
+[dependencies]
+webkit6 = { version = "0.6.1", optional = true }
+gtk4 = { version = "0.11", features = ["v4_10"], optional = true }
+gtk4-layer-shell = { version = "0.9", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.dev]
+debug = 0

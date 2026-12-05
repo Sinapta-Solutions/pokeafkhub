@@ -1,0 +1,7 @@
+/target/
+/experimentos/
+/chrome-app/
+/automacao/
+/.env
+/.env.*
+*.log

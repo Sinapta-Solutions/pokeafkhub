@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+project="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+build="${XDG_DATA_HOME:-$HOME/.local/share}/pokeafk-hub-build"
+if [[ -x "$build/cargo/bin/cargo" ]]; then
+  export CARGO_HOME="$build/cargo" RUSTUP_HOME="$build/rustup"
+  export PATH="$CARGO_HOME/bin:$PATH"
+fi
+if ! pkg-config --exists webkitgtk-6.0; then
+  lib="$build/webkit/usr/lib"
+  export PKG_CONFIG_PATH="$lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+  export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-L native=$lib"
+fi
+cd "$project"
+if [[ "$#" == 0 ]]; then
+  set -- build
+fi
+exec cargo "$@"

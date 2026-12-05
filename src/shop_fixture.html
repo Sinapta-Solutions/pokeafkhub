@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="pt-BR">
+<meta charset="utf-8">
+<title>Loja local de teste</title>
+<style>
+  body { font: 1.1em system-ui; padding: 1rem; }
+  button, input { font: inherit; margin: .35rem; }
+  #items { display: grid; grid-template-columns: max-content max-content; }
+</style>
+<button id="market" aria-label="Poke Market">Abrir loja local</button>
+<section id="shop" hidden>
+  <h1>POKÉ MART</h1>
+  <button type="button" id="close">Fechar</button>
+  <button type="button" role="tab" aria-selected="true">COMPRAR</button>
+  <div id="items">
+    <button type="button" id="ball">Poké Ball tem 3.200 ₽50</button>
+    <button type="button" id="potion">Poção tem 620 ₽30</button>
+  </div>
+  <section id="order" hidden>
+    <input id="amount" type="text" aria-label="Quantidade de Poké Ball">
+    <input id="limit" type="range" max="5000" aria-label="Quantidade de Poké Ball">
+    <button id="buy">COMPRAR ₽0</button>
+    <section id="confirm" hidden><span id="quote"></span><button id="yes">SIM, COMPRAR</button></section>
+  </section>
+  <div id="receipt" role="status"></div>
+</section>
+<script>
+  const $ = id => document.getElementById(id);
+  const format = n => Number(n).toLocaleString("pt-BR");
+  let stock = 3200;
+  $("market").onclick = () => { $("shop").hidden = false; $("market").hidden = true; };
+  $("close").onclick = () => { $("shop").hidden = true; $("market").hidden = false; $("receipt").textContent = ""; };
+  $("ball").onclick = () => { $("order").hidden = false; };
+  $("amount").oninput = () => { $("buy").textContent = "COMPRAR ₽" + format($("amount").value * 50); };
+  $("buy").onclick = () => {
+    $("quote").textContent = "Comprar " + format($("amount").value) + "× Poké Ball por ₽" + format($("amount").value * 50);
+    $("confirm").hidden = false;
+  };
+  $("yes").onclick = () => {
+    stock += Number($("amount").value);
+    $("ball").textContent = "Poké Ball tem " + format(stock) + " ₽50";
+    $("receipt").textContent = "Comprou " + format($("amount").value) + "× Poké Ball. Obrigado!";
+    $("order").hidden = true;
+    $("confirm").hidden = true;
+  };
+</script>
+</html>

@@ -1,0 +1,144 @@
+--- a/include/backend/wayland.h
++++ b/include/backend/wayland.h
+@@ -101,6 +101,8 @@
+ 
+ 	struct wl_surface *surface;
+ 	bool own_surface;
++	struct wp_viewport *viewport;
++	int32_t surface_width, surface_height;
+ 	struct wl_callback *frame_callback;
+ 	struct xdg_surface *xdg_surface;
+ 	struct xdg_toplevel *xdg_toplevel;
+@@ -189,6 +191,9 @@
+ };
+ 
+ struct wlr_wl_backend *get_wl_backend_from_backend(struct wlr_backend *backend);
++void wl_output_surface_size(struct wlr_wl_output *output,
++	int32_t *width, int32_t *height);
++
+ struct wlr_wl_output *get_wl_output_from_surface(struct wlr_wl_backend *wl,
+ 	struct wl_surface *surface);
+ void update_wl_output_cursor(struct wlr_wl_output *output);
+--- a/backend/wayland/output.c
++++ b/backend/wayland/output.c
+@@ -1,4 +1,5 @@
+ #include <assert.h>
++#include <math.h>
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -46,6 +47,12 @@
+ 	assert(wlr_output_is_wl(wlr_output));
+ 	struct wlr_wl_output *output = wl_container_of(wlr_output, output, wlr_output);
+ 	return output;
++}
++
++void wl_output_surface_size(struct wlr_wl_output *output,
++		int32_t *width, int32_t *height) {
++	*width = output->surface_width > 0 ? output->surface_width : output->wlr_output.width;
++	*height = output->surface_height > 0 ? output->surface_height : output->wlr_output.height;
+ }
+ 
+ struct wlr_wl_output *get_wl_output_from_surface(struct wlr_wl_backend *wl,
+@@ -873,6 +880,14 @@
+ 			output->has_configure_serial = false;
+ 		}
+ 
++		if (buffer != NULL && output->viewport != NULL) {
++			float scale = state->committed & WLR_OUTPUT_STATE_SCALE
++				? state->scale : wlr_output->scale;
++			output->surface_width = fmaxf(1, state->buffer->width / scale);
++			output->surface_height = fmaxf(1, state->buffer->height / scale);
++			wp_viewport_set_destination(output->viewport,
++				output->surface_width, output->surface_height);
++		}
+ 		wl_surface_commit(output->surface);
+ 
+ 		if (wp_feedback != NULL) {
+@@ -988,6 +1003,9 @@
+ 	if (output->xdg_surface) {
+ 		xdg_surface_destroy(output->xdg_surface);
+ 	}
++	if (output->viewport) {
++		wp_viewport_destroy(output->viewport);
++	}
+ 	if (output->own_surface) {
+ 		wl_surface_destroy(output->surface);
+ 	}
+@@ -1038,12 +1056,15 @@
+ 
+ 	int32_t req_width = output->wlr_output.width;
+ 	int32_t req_height = output->wlr_output.height;
++	double scale = output->viewport == NULL ? 1 : output->wlr_output.scale;
++	// Express the negotiated scale in exact 1/120 units before rounding the mode.
++	scale = round(scale * 120) / 120;
+ 	if (output->requested_width > 0) {
+-		req_width = output->requested_width;
++		req_width = ceil(output->requested_width * scale);
+ 		output->requested_width = 0;
+ 	}
+ 	if (output->requested_height > 0) {
+-		req_height = output->requested_height;
++		req_height = ceil(output->requested_height * scale);
+ 		output->requested_height = 0;
+ 	}
+ 
+@@ -1174,6 +1195,9 @@
+ 	}
+ 
+ 	output->own_surface = true;
++	if (backend->viewporter != NULL) {
++		output->viewport = wp_viewporter_get_viewport(backend->viewporter, surface);
++	}
+ 
+ 	output->xdg_surface =
+ 		xdg_wm_base_get_xdg_surface(backend->xdg_wm_base, output->surface);
+--- a/backend/wayland/pointer.c
++++ b/backend/wayland/pointer.c
+@@ -88,12 +88,13 @@
+ 		return;
+ 	}
+ 
+-	struct wlr_output *wlr_output = &pointer->output->wlr_output;
++	int32_t width, height;
++	wl_output_surface_size(pointer->output, &width, &height);
+ 	struct wlr_pointer_motion_absolute_event event = {
+ 		.pointer = &pointer->wlr_pointer,
+ 		.time_msec = time,
+-		.x = wl_fixed_to_double(sx) / wlr_output->width,
+-		.y = wl_fixed_to_double(sy) / wlr_output->height,
++		.x = wl_fixed_to_double(sx) / width,
++		.y = wl_fixed_to_double(sy) / height,
+ 	};
+ 	wl_signal_emit_mutable(&pointer->wlr_pointer.events.motion_absolute, &event);
+ }
+--- a/backend/wayland/seat.c
++++ b/backend/wayland/seat.c
+@@ -121,8 +121,10 @@
+ 	 */
+ 	struct wlr_wl_output *output, *tmp;
+ 	wl_list_for_each_safe(output, tmp, &seat->backend->outputs, link) {
+-		*sx = wl_fixed_to_double(x) / output->wlr_output.width;
+-		*sy = wl_fixed_to_double(y) / output->wlr_output.height;
++		int32_t width, height;
++		wl_output_surface_size(output, &width, &height);
++		*sx = wl_fixed_to_double(x) / width;
++		*sy = wl_fixed_to_double(y) / height;
+ 		return; // Choose the first output in the list
+ 	}
+ 
+--- a/backend/wayland/tablet_v2.c
++++ b/backend/wayland/tablet_v2.c
+@@ -534,8 +534,10 @@
+ 	struct wlr_wl_output *output = tool->output;
+ 	assert(output);
+ 
+-	tool->x = wl_fixed_to_double(x) / output->wlr_output.width;
+-	tool->y = wl_fixed_to_double(y) / output->wlr_output.height;
++	int32_t width, height;
++	wl_output_surface_size(output, &width, &height);
++	tool->x = wl_fixed_to_double(x) / width;
++	tool->y = wl_fixed_to_double(y) / height;
+ }
+ 
+ static void handle_tablet_tool_pressure(void *data,

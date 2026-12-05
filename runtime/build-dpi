@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+base="${XDG_DATA_HOME:-$HOME/.local/share}/pokeafk-hub-build/sway/usr"
+test -x "$base/bin/sway"
+stage="$(mktemp -d "${TMPDIR:-/tmp}/pokeafk-build-dpi.XXXXXXXX")"
+trap 'rm -rf -- "$stage"' EXIT
+archive="$stage/wlroots-0.20.2.tar.gz"
+curl --fail --silent --show-error --location   https://gitlab.freedesktop.org/wlroots/wlroots/-/archive/0.20.2/wlroots-0.20.2.tar.gz   -o "$archive"
+printf '%s  %s\n' 972c7ac44b17828f4702bfae7cd8347346a3fb5b2c1076cfa2c3fcedac5ec343 "$archive" | sha256sum -c -
+tar -xzf "$archive" --strip-components=1 --no-same-owner -C "$stage"
+patch --fuzz=0 -d "$stage" -p1 < "$here/wlroots-0.20.2-dpi.patch"
+meson setup "$stage/build" "$stage" --buildtype=release --wrap-mode=nodownload   -Dexamples=false -Dbackends=drm,libinput,x11 -Dsession=enabled   -Dlibliftoff=disabled -Drenderers=gles2 -Dxwayland=enabled
+ninja -C "$stage/build"
+env LD_LIBRARY_PATH="$stage/build" ldd -r "$base/bin/sway" > "$stage/link.log"
+if rg 'not found|undefined symbol' "$stage/link.log"; then
+  exit 1
+fi
+install -d "$base/lib-hub-dpi"
+install -m 755 "$stage/build/libwlroots-0.20.so" "$base/lib-hub-dpi/.libwlroots-0.20.so.new"
+mv -T "$base/lib-hub-dpi/.libwlroots-0.20.so.new" "$base/lib-hub-dpi/libwlroots-0.20.so"

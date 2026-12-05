@@ -1,0 +1,422 @@
+"use strict";
+
+const GAME_ORIGIN = "https://pokeafk.io";
+const GAME_MATCH = "https://pokeafk.io/*";
+const NATIVE_HOST = "io.pokeafk.hub";
+const READY_TYPE = "pokeafk.hub.content.ready";
+const PING_TYPE = "pokeafk.hub.content.ping";
+const PONG_TYPE = "pokeafk.hub.content.pong";
+const REQUEST_TYPE = "pokeafk.hub.shop.request";
+const IDENTITY_TYPE = "pokeafk.hub.account.identity";
+const CONTENT_STATE_KEY = "__pokeafkHubContentState";
+const RECONNECT_BASE_MS = 250;
+const RECONNECT_MAX_MS = 15000;
+
+let nativePort = null;
+let reconnectTimer = null;
+let reconnectDelay = RECONNECT_BASE_MS;
+let activeRequestId = null;
+let identity = null;
+const seenRequestIds = new Set();
+const documentSessions = new Map();
+const injections = new Map();
+
+const isRecord = value => value !== null && typeof value === "object" && !Array.isArray(value);
+const hasExactKeys = (value, keys) => isRecord(value)
+    && Object.keys(value).sort().join("\u0000") === [...keys].sort().join("\u0000");
+const validId = id => Number.isSafeInteger(id) && id > 0;
+const validCharacter = value => value === null || (typeof value === "string"
+    && value.trim() === value
+    && value.length > 0
+    && [...value].length <= 80
+    && !/[\u0000-\u001f\u007f]/u.test(value));
+const validEmail = value => value === null || (typeof value === "string"
+    && value.length <= 254
+    && /^[^\s@]+@[^\s@]+\.[^\s@]+$/u.test(value));
+const validIdentity = value => hasExactKeys(value, ["character", "email"])
+    && validCharacter(value.character)
+    && validEmail(value.email)
+    && (value.character !== null || value.email === null);
+const isGameUrl = value => {
+    if (typeof value !== "string") return false;
+    try {
+        const url = new URL(value);
+        return url.origin === GAME_ORIGIN && !url.username && !url.password;
+    } catch {
+        return false;
+    }
+};
+const loadedGameTab = tab => tab
+    && Number.isInteger(tab.id)
+    && isGameUrl(tab.url)
+    && tab.status === "complete"
+    && !tab.pendingUrl;
+
+async function uniqueGameTab() {
+    const tabs = await chrome.tabs.query({ url: GAME_MATCH });
+    const matches = tabs.filter(tab => isGameUrl(tab.url));
+    if (matches.length !== 1 || !Number.isInteger(matches[0]?.id)) {
+        throw new Error(matches.length > 1
+            ? "Mantenha apenas uma aba do PokéAFK aberta."
+            : "Abra o PokéAFK em uma aba antes de usar a loja.");
+    }
+
+    const tab = await chrome.tabs.get(matches[0].id);
+    if (!loadedGameTab(tab)) throw new Error("A aba do PokéAFK ainda está carregando.");
+    const current = await chrome.tabs.query({ url: GAME_MATCH });
+    const currentMatches = current.filter(candidate => isGameUrl(candidate.url));
+    if (currentMatches.length !== 1 || currentMatches[0].id !== tab.id
+        || currentMatches[0].url !== tab.url) {
+        throw new Error("A aba do PokéAFK mudou durante o pedido.");
+    }
+    return tab;
+}
+
+function rememberDocument(tabId, token, href, documentId) {
+    if (identity?.tabId === tabId && (identity.token !== token || identity.href !== href)) {
+        clearIdentity(tabId);
+    }
+    documentSessions.set(tabId, {
+        token,
+        href,
+        documentId: typeof documentId === "string" ? documentId : null,
+    });
+}
+
+function sendIdentity(port, value) {
+    if (nativePort !== port) return;
+    try {
+        port.postMessage({
+            type: IDENTITY_TYPE,
+            character: value?.character ?? null,
+            email: value?.email ?? null,
+        });
+    } catch {
+        // onDisconnect owns reconnecting; identity is replayed on the next connection.
+    }
+}
+
+function updateIdentity(tabId, token, href, value) {
+    const next = { tabId, token, href, character: value.character, email: value.email };
+    if (identity?.tabId === next.tabId
+        && identity.token === next.token
+        && identity.href === next.href
+        && identity.character === next.character
+        && identity.email === next.email) return;
+    identity = next;
+    if (nativePort) sendIdentity(nativePort, identity);
+}
+
+function clearIdentity(tabId) {
+    if (!identity || (tabId !== undefined && identity.tabId !== tabId)) return;
+    identity = null;
+    if (nativePort) sendIdentity(nativePort, null);
+}
+
+async function pingContent(tab) {
+    const nonce = crypto.randomUUID();
+    try {
+        const reply = await chrome.tabs.sendMessage(tab.id, { type: PING_TYPE, nonce }, { frameId: 0 });
+        if (!hasExactKeys(reply, ["type", "nonce", "token", "href", "identity"])
+            || reply.type !== PONG_TYPE
+            || reply.nonce !== nonce
+            || typeof reply.token !== "string"
+            || reply.token.length === 0
+            || reply.href !== tab.url
+            || !isGameUrl(reply.href)
+            || !validIdentity(reply.identity)) return null;
+        return reply;
+    } catch {
+        return null;
+    }
+}
+
+async function prepareContent(tab) {
+    let current = await uniqueGameTab();
+    if (current.id !== tab.id || current.url !== tab.url) {
+        throw new Error("A aba do PokéAFK mudou antes de preparar a extensão.");
+    }
+
+    let ready = await pingContent(current);
+    if (!ready) {
+        const claimed = await chrome.scripting.executeScript({
+            target: { tabId: current.id, frameIds: [0] },
+            func: () => {
+                const key = "__pokeafkHubContentState";
+                if (globalThis[key]) return false;
+                globalThis[key] = "installing";
+                return true;
+            },
+        });
+        if (claimed[0]?.result !== true) {
+            throw new Error("O conteúdo da extensão já foi preparado para esta página.");
+        }
+
+        await chrome.scripting.executeScript({
+            target: { tabId: current.id, frameIds: [0] },
+            files: ["shop.js", "content.js"],
+        });
+        current = await uniqueGameTab();
+        if (current.id !== tab.id || current.url !== tab.url) {
+            throw new Error("A aba do PokéAFK mudou durante a preparação.");
+        }
+        ready = await pingContent(current);
+    }
+
+    if (!ready) throw new Error("A extensão não conseguiu preparar a página do PokéAFK.");
+    rememberDocument(current.id, ready.token, ready.href, current.documentId);
+    updateIdentity(current.id, ready.token, ready.href, ready.identity);
+    return { tab: current, session: documentSessions.get(current.id) };
+}
+
+function ensureContent(tab) {
+    const existing = injections.get(tab.id);
+    if (existing) return existing;
+    const preparation = prepareContent(tab).finally(() => injections.delete(tab.id));
+    injections.set(tab.id, preparation);
+    return preparation;
+}
+
+async function prepareExistingTab() {
+    try {
+        const tab = await uniqueGameTab();
+        await ensureContent(tab);
+    } catch {
+        // No target tab or an incomplete install leaves requests fail-closed until the page is ready.
+    }
+}
+
+async function registerReadyDocument(message, sender) {
+    const tabId = sender.tab.id;
+    try {
+        const tab = await uniqueGameTab();
+        if (tab.id !== tabId || tab.url !== message.href || sender.url !== message.href) {
+            documentSessions.delete(tabId);
+            clearIdentity(tabId);
+            return false;
+        }
+        rememberDocument(tabId, message.token, message.href, sender.documentId);
+        return true;
+    } catch {
+        documentSessions.delete(tabId);
+        clearIdentity(tabId);
+        return false;
+    }
+}
+
+async function acceptIdentity(message, sender) {
+    const tabId = sender.tab.id;
+    const session = documentSessions.get(tabId);
+    if (!session || session.token !== message.token || session.href !== message.href
+        || (session.documentId && sender.documentId !== session.documentId)) return false;
+    try {
+        const tab = await uniqueGameTab();
+        if (tab.id !== tabId || tab.url !== session.href
+            || documentSessions.get(tabId) !== session) return false;
+        updateIdentity(tabId, session.token, session.href, message);
+        return true;
+    } catch {
+        clearIdentity(tabId);
+        return false;
+    }
+}
+
+function post(port, frame) {
+    if (nativePort !== port) return;
+    try {
+        port.postMessage(frame);
+    } catch {
+        // onDisconnect owns reconnecting; this request is never replayed.
+    }
+}
+
+function replyError(port, id, message) {
+    post(port, { id, error: message });
+}
+
+function scheduleReconnect() {
+    if (reconnectTimer !== null) return;
+    const delay = reconnectDelay;
+    reconnectDelay = Math.min(reconnectDelay * 2, RECONNECT_MAX_MS);
+    reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        connectNative();
+    }, delay);
+}
+
+function connectNative() {
+    if (nativePort || reconnectTimer !== null) return;
+    try {
+        const port = chrome.runtime.connectNative(NATIVE_HOST);
+        nativePort = port;
+        seenRequestIds.clear();
+        port.onMessage.addListener(message => handleNativeMessage(port, message));
+        port.onDisconnect.addListener(() => {
+            if (nativePort !== port) return;
+            nativePort = null;
+            scheduleReconnect();
+        });
+        const session = identity && documentSessions.get(identity.tabId);
+        if (identity && session?.token === identity.token && session.href === identity.href) {
+            sendIdentity(port, identity);
+        } else {
+            clearIdentity();
+        }
+    } catch {
+        scheduleReconnect();
+    }
+}
+
+function validRequestEnvelope(message) {
+    return hasExactKeys(message, ["id", "request"])
+        && isRecord(message.request)
+        && ["open", "buy", "leave"].includes(message.request.action)
+        && message.request.origin === GAME_ORIGIN;
+}
+
+function validContentReply(reply, id) {
+    if (!isRecord(reply) || reply.id !== id) return null;
+    if (hasExactKeys(reply, ["id", "ok"])) return { id, ok: reply.ok };
+    if (hasExactKeys(reply, ["id", "error"]) && typeof reply.error === "string") {
+        return { id, error: reply.error };
+    }
+    return null;
+}
+
+async function sendToGame(id, request) {
+    let tab = await uniqueGameTab();
+    let session = documentSessions.get(tab.id);
+    if (!session || session.href !== tab.url) {
+        const prepared = await ensureContent(tab);
+        tab = prepared.tab;
+        session = prepared.session;
+    }
+
+    const current = await uniqueGameTab();
+    if (current.id !== tab.id || current.url !== session.href
+        || documentSessions.get(tab.id) !== session) {
+        throw new Error("A página do PokéAFK mudou antes do pedido.");
+    }
+    const target = session.documentId ? { documentId: session.documentId } : { frameId: 0 };
+    const reply = await chrome.tabs.sendMessage(tab.id, {
+        type: REQUEST_TYPE,
+        id,
+        documentToken: session.token,
+        request,
+    }, target);
+
+    if (documentSessions.get(tab.id) !== session) {
+        throw new Error("A página do PokéAFK mudou durante o pedido.");
+    }
+    const latest = await uniqueGameTab();
+    if (latest.id !== tab.id || latest.url !== session.href) {
+        throw new Error("A página do PokéAFK mudou durante o pedido.");
+    }
+    const result = validContentReply(reply, id);
+    if (!result) throw new Error("A página do jogo retornou uma resposta inválida.");
+    return result;
+}
+
+function handleNativeMessage(port, message) {
+    if (nativePort !== port) return;
+    reconnectDelay = RECONNECT_BASE_MS;
+    if (!isRecord(message) || !validId(message.id)) return;
+
+    const id = message.id;
+    if (seenRequestIds.has(id)) {
+        if (activeRequestId !== id) replyError(port, id, "ID de pedido duplicado.");
+        return;
+    }
+    seenRequestIds.add(id);
+
+    if (!validRequestEnvelope(message)) {
+        replyError(port, id, "Pedido da extensão desconhecido ou inválido.");
+        return;
+    }
+    if (activeRequestId !== null) {
+        replyError(port, id, "Já há um pedido da loja em andamento.");
+        return;
+    }
+
+    activeRequestId = id;
+    void sendToGame(id, message.request).then(result => {
+        post(port, result);
+    }).catch(error => {
+        replyError(port, id, error instanceof Error ? error.message : "Não foi possível enviar o pedido à loja.");
+    }).finally(() => {
+        if (activeRequestId === id) activeRequestId = null;
+    });
+}
+
+function isContentSender(sender) {
+    return sender.id === chrome.runtime.id
+        && sender.frameId === 0
+        && sender.tab
+        && Number.isInteger(sender.tab.id)
+        && isGameUrl(sender.url)
+        && (!sender.origin || sender.origin === GAME_ORIGIN);
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (!isRecord(message)) return false;
+    if (message.type === IDENTITY_TYPE) {
+        if (!isContentSender(sender)
+            || !hasExactKeys(message, ["type", "token", "href", "character", "email"])
+            || typeof message.token !== "string"
+            || message.token.length === 0
+            || message.href !== sender.url
+            || !validIdentity({ character: message.character, email: message.email })) {
+            sendResponse({ error: "Identidade da página não autorizada." });
+            return false;
+        }
+        void acceptIdentity(message, sender).then(accepted => {
+            sendResponse(accepted ? { ok: true } : { error: "A página do PokéAFK mudou." });
+        }).catch(() => {
+            sendResponse({ error: "Não foi possível validar a identidade da página." });
+        });
+        return true;
+    }
+    if (message.type !== READY_TYPE) return false;
+    if (!isContentSender(sender)
+        || !hasExactKeys(message, ["type", "token", "href"])
+        || typeof message.token !== "string"
+        || message.token.length === 0
+        || message.href !== sender.url) {
+        sendResponse({ error: "Página de conteúdo não autorizada." });
+        return false;
+    }
+
+    if (identity?.tabId === sender.tab.id
+        && (identity.token !== message.token || identity.href !== message.href)) clearIdentity(sender.tab.id);
+    connectNative();
+    void registerReadyDocument(message, sender).then(registered => {
+        sendResponse(registered ? { ok: true } : { error: "Não foi possível validar a página do PokéAFK." });
+    }).catch(() => {
+        sendResponse({ error: "Não foi possível validar a página do PokéAFK." });
+    });
+    return true;
+});
+
+chrome.runtime.onInstalled.addListener(() => {
+    connectNative();
+    void prepareExistingTab();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+    connectNative();
+    void prepareExistingTab();
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    if (changeInfo.status === "loading" || changeInfo.url) {
+        documentSessions.delete(tabId);
+        clearIdentity(tabId);
+    }
+    if (changeInfo.status === "complete") void prepareExistingTab();
+});
+
+chrome.tabs.onRemoved.addListener(tabId => {
+    documentSessions.delete(tabId);
+    injections.delete(tabId);
+    clearIdentity(tabId);
+});
