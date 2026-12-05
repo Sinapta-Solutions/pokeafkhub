@@ -9,6 +9,7 @@ pub const BALLS: [&str; 5] = [
     "AFK Ball",
 ];
 pub const POTIONS: [&str; 3] = ["Poção", "Superpoção", "Hiperpoção"];
+pub const REVIVER: &str = "Reviver";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -18,6 +19,7 @@ pub struct Preferences {
     pub ball_target: u32,
     pub potion_kind: u32,
     pub potion_target: u32,
+    pub revive_target: u32,
 }
 
 impl Default for Preferences {
@@ -28,6 +30,7 @@ impl Default for Preferences {
             ball_target: 0,
             potion_kind: 0,
             potion_target: 0,
+            revive_target: 0,
         }
     }
 }
@@ -47,6 +50,7 @@ impl Preferences {
         self.potion_kind = self.potion_kind.min(POTIONS.len() as u32 - 1);
         self.ball_target = self.ball_target.min(100_000);
         self.potion_target = self.potion_target.min(100_000);
+        self.revive_target = self.revive_target.min(100_000);
         self
     }
 
@@ -60,11 +64,13 @@ impl Preferences {
         Duration::from_secs(u64::from(self.hours) * 3600)
     }
 
-    pub fn items(self) -> [(&'static str, u32); 2] {
+    pub fn items(self) -> impl Iterator<Item = (&'static str, u32)> {
         [
             (BALLS[self.ball_kind as usize], self.ball_target),
             (POTIONS[self.potion_kind as usize], self.potion_target),
         ]
+        .into_iter()
+        .chain((self.revive_target > 0).then_some((REVIVER, self.revive_target)))
     }
 }
 
@@ -106,7 +112,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            old.normalized().items(),
+            old.normalized().items().collect::<Vec<_>>(),
             [("Ultra Ball", 450), ("Superpoção", 385)]
         );
         let updated = Preferences {
@@ -115,7 +121,7 @@ mod tests {
             ..old
         };
         assert_eq!(
-            updated.normalized().items(),
+            updated.normalized().items().collect::<Vec<_>>(),
             [("AFK Ball", 450), ("Hiperpoção", 385)]
         );
     }

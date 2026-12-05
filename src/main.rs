@@ -97,7 +97,6 @@ async fn consult_or_restock(
 ) -> Result<String, String> {
     let items: Vec<_> = prefs
         .items()
-        .into_iter()
         .filter(|(_, target)| !buy || *target > 0)
         .collect();
     if items.is_empty() {
@@ -210,6 +209,7 @@ struct Panel {
     balls: gtk::SpinButton,
     potion: gtk::DropDown,
     potions: gtk::SpinButton,
+    revives: gtk::SpinButton,
     hours: gtk::SpinButton,
     automatic: gtk::Switch,
     inspect: gtk::Button,
@@ -228,6 +228,7 @@ impl Panel {
             ball_target: self.balls.value_as_int() as u32,
             potion_kind: self.potion.selected(),
             potion_target: self.potions.value_as_int() as u32,
+            revive_target: self.revives.value_as_int() as u32,
         }
     }
 
@@ -305,7 +306,7 @@ impl Panel {
                 if !panel.busy.get() {
                     panel.status("Agendamento pausado.", false);
                 }
-            } else if panel.prefs().items().iter().all(|(_, target)| *target == 0) {
+            } else if panel.prefs().items().all(|(_, target)| target == 0) {
                 switch.set_active(false);
                 panel.status("Defina a meta de pelo menos um item.", true);
             } else {
@@ -317,7 +318,7 @@ impl Panel {
                 );
             }
         });
-        for control in [&self.balls, &self.potions, &self.hours] {
+        for control in [&self.balls, &self.potions, &self.revives, &self.hours] {
             let weak = Rc::downgrade(self);
             control.connect_value_changed(move |_| {
                 if let Some(panel) = weak.upgrade() {
@@ -416,6 +417,7 @@ fn panel(
         balls: spin(0., 100_000., 6, preferences.ball_target),
         potion: gtk::DropDown::from_strings(&POTIONS),
         potions: spin(0., 100_000., 6, preferences.potion_target),
+        revives: spin(0., 100_000., 6, preferences.revive_target),
         hours: spin(1., 168., 3, preferences.hours),
         automatic: gtk::Switch::new(),
         inspect: icon_button("view-list-symbolic", "Ver estoque", "Ver estoque na conta."),
@@ -449,6 +451,11 @@ fn panel(
         "Meta de poções. Use 0 para pular o item.",
     );
     describe(
+        &controls.revives,
+        "Meta de Reviver",
+        "Meta de Reviver. Use 0 para pular o item.",
+    );
+    describe(
         &controls.hours,
         "Intervalo em horas",
         "Intervalo em horas entre reposições.",
@@ -470,6 +477,8 @@ fn panel(
     header.append(&controls.balls);
     header.append(&controls.potion);
     header.append(&controls.potions);
+    header.append(&gtk::Label::new(Some("Reviver")));
+    header.append(&controls.revives);
     header.append(&controls.hours);
     header.append(&gtk::Label::new(Some("h")));
     header.append(&controls.automatic);
@@ -586,14 +595,14 @@ fn self_test(app: &gtk::Application, state: &Path, result: Rc<Cell<u8>>) {
         if event != webkit6::LoadEvent::Finished || started.replace(true) { return; }
         let (view, app, result) = (view.clone(), application.clone(), result.clone());
         glib::spawn_future_local(async move {
-            let prefs = Preferences { ball_target: 4000, potion_target: 500, ..Preferences::default() };
+            let prefs = Preferences { ball_target: 4000, potion_target: 621, revive_target: 201, ..Preferences::default() };
             let outcome = async {
                 let before = consult_or_restock(&view, FIXTURE, prefs, false).await?;
                 let bought = consult_or_restock(&view, FIXTURE, prefs, true).await?;
                 let again = consult_or_restock(&view, FIXTURE, prefs, true).await?;
-                if before == "Poké Ball: 3.200 · Poção: 620"
-                    && bought == "Poké Ball: +800 → 4.000 · Poção: 620"
-                    && again == "Poké Ball: 4.000 · Poção: 620"
+                if before == "Poké Ball: 3.200 · Poção: 620 · Reviver: 200"
+                    && bought == "Poké Ball: +800 → 4.000 · Poção: +1 → 621 · Reviver: +1 → 201"
+                    && again == "Poké Ball: 4.000 · Poção: 621 · Reviver: 201"
                 {
                     Ok(())
                 } else {
@@ -602,7 +611,7 @@ fn self_test(app: &gtk::Application, state: &Path, result: Rc<Cell<u8>>) {
             }.await;
             match outcome {
                 Ok(()) => {
-                    println!("PASS: consultou 3.200 bolas, comprou 800, confirmou 4.000 e preservou 620 poções. A segunda verificação não comprou.");
+                    println!("PASS: confirmou as metas de bolas, poções e Reviver. A segunda verificação não comprou.");
                     result.set(0);
                 }
                 Err(error) => eprintln!("FAIL: {error}"),

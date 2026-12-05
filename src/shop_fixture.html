@@ -15,6 +15,7 @@
   <div id="items">
     <button type="button" id="ball">Poké Ball tem 3.200 ₽50</button>
     <button type="button" id="potion">Poção tem 620 ₽30</button>
+    <button type="button" id="revive">Reviver tem 200 ₽2.500</button>
   </div>
   <section id="order" hidden>
     <input id="amount" type="text" aria-label="Quantidade de Poké Ball">
@@ -27,19 +28,28 @@
 <script>
   const $ = id => document.getElementById(id);
   const format = n => Number(n).toLocaleString("pt-BR");
-  let stock = 3200;
+  let active;
   $("market").onclick = () => { $("shop").hidden = false; $("market").hidden = true; };
   $("close").onclick = () => { $("shop").hidden = true; $("market").hidden = false; $("receipt").textContent = ""; };
-  $("ball").onclick = () => { $("order").hidden = false; };
-  $("amount").oninput = () => { $("buy").textContent = "COMPRAR ₽" + format($("amount").value * 50); };
+  for (const [id, name, stock, price] of [
+    ["ball", "Poké Ball", 3200, 50], ["potion", "Poção", 620, 30], ["revive", "Reviver", 200, 2500],
+  ]) {
+    const item = { id, name, stock, price };
+    $(id).onclick = () => {
+      active = item;
+      for (const control of [$("amount"), $("limit")]) control.setAttribute("aria-label", "Quantidade de " + name);
+      $("order").hidden = false;
+    };
+  }
+  $("amount").oninput = () => { $("buy").textContent = "COMPRAR ₽" + format($("amount").value * active.price); };
   $("buy").onclick = () => {
-    $("quote").textContent = "Comprar " + format($("amount").value) + "× Poké Ball por ₽" + format($("amount").value * 50);
+    $("quote").textContent = "Comprar " + format($("amount").value) + "× " + active.name + " por ₽" + format($("amount").value * active.price);
     $("confirm").hidden = false;
   };
   $("yes").onclick = () => {
-    stock += Number($("amount").value);
-    $("ball").textContent = "Poké Ball tem " + format(stock) + " ₽50";
-    $("receipt").textContent = "Comprou " + format($("amount").value) + "× Poké Ball. Obrigado!";
+    active.stock += Number($("amount").value);
+    $(active.id).textContent = active.name + " tem " + format(active.stock) + " ₽" + format(active.price);
+    $("receipt").textContent = "Comprou " + format($("amount").value) + "× " + active.name + ". Obrigado!";
     $("order").hidden = true;
     $("confirm").hidden = true;
   };

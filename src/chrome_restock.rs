@@ -1,4 +1,4 @@
-use crate::restock::{BALLS, ItemStock, POTIONS, Preferences, order};
+use crate::restock::{BALLS, ItemStock, POTIONS, Preferences, REVIVER, order};
 use crate::{APP_ID, HostWindow, Node, Runtime};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -100,6 +100,7 @@ fn test_file(dir: &Path, account: u8) -> PathBuf {
 pub enum TestItem {
     Ball,
     Potion,
+    Reviver,
 }
 
 impl TestItem {
@@ -107,6 +108,7 @@ impl TestItem {
         match self {
             Self::Ball => BALLS[0],
             Self::Potion => POTIONS[0],
+            Self::Reviver => REVIVER,
         }
     }
 
@@ -120,6 +122,7 @@ impl TestItem {
                 prefs.potion_kind = 0;
                 prefs.potion_target = target;
             }
+            Self::Reviver => prefs.revive_target = target,
         }
     }
 }
@@ -137,6 +140,7 @@ impl TestPurchase {
         let (kind, target) = match self.item {
             TestItem::Ball => (control.prefs.ball_kind, control.prefs.ball_target),
             TestItem::Potion => (control.prefs.potion_kind, control.prefs.potion_target),
+            TestItem::Reviver => (0, control.prefs.revive_target),
         };
         !control.enabled
             && kind == 0
@@ -233,6 +237,7 @@ enum DrawerField {
     BallTarget,
     PotionKind,
     PotionTarget,
+    ReviveTarget,
     Enabled,
 }
 
@@ -251,6 +256,7 @@ impl DrawerField {
             Self::BallTarget => control.prefs.ball_target = number(0, 100_000)?,
             Self::PotionKind => control.prefs.potion_kind = number(0, POTIONS.len() as u64 - 1)?,
             Self::PotionTarget => control.prefs.potion_target = number(0, 100_000)?,
+            Self::ReviveTarget => control.prefs.revive_target = number(0, 100_000)?,
             Self::Enabled => {
                 control.enabled = value.as_bool().ok_or("Estado de Auto inválido.")?;
             }
@@ -295,6 +301,7 @@ impl DrawerAsset {
                     ("potion.png", "potion"),
                     ("super-potion.png", "super-potion"),
                     ("hyper-potion.png", "hyper-potion"),
+                    ("revive.png", "revive"),
                     ("stopwatch.svg", "stopwatch"),
                 ] {
                     match read(file) {
@@ -746,11 +753,10 @@ fn run_cycle(
 ) -> Result<String, String> {
     let items: Vec<_> = prefs
         .items()
-        .into_iter()
         .filter(|(_, target)| !refill || *target > 0)
         .collect();
     if items.is_empty() {
-        return Err("Defina a meta de bolas ou poções.".into());
+        return Err("Defina a meta de pelo menos um item.".into());
     }
     let names: Vec<_> = items.iter().map(|(name, _)| *name).collect();
     let mart: Mart = serde_json::from_value(ask(json!({"action": "open", "items": names}))?)
@@ -929,6 +935,7 @@ fn serve_bridge(
             if let Some(test) = test {
                 prefs.ball_target = 0;
                 prefs.potion_target = 0;
+                prefs.revive_target = 0;
                 test.item.set_target(&mut prefs, test.stock + 1);
             }
             let mut spent = None;
@@ -1167,6 +1174,26 @@ mod tests {
     }
 
     #[test]
+    fn reviver_test_requires_a_one_unit_target_and_auto_off() {
+        let mut control = Control::default();
+        control.prefs.ball_target = 50;
+        control.prefs.potion_target = 100;
+        let test = TestPurchase {
+            item: TestItem::Reviver,
+            stock: 200,
+            max_total: 2500,
+            expires: UNIX_EPOCH.elapsed().unwrap().as_secs() + 30,
+        };
+        assert!(!test.allowed(control));
+        test.item.set_target(&mut control.prefs, 201);
+        assert!(test.allowed(control));
+        assert_eq!(control.prefs.ball_target, 50);
+        assert_eq!(control.prefs.potion_target, 100);
+        control.enabled = true;
+        assert!(!test.allowed(control));
+    }
+
+    #[test]
     fn checks_only_after_the_interval_and_pauses_on_failure() {
         let now = Instant::now();
         let mut control = Control::default();
@@ -1184,6 +1211,81 @@ mod tests {
             schedule.poll(due + control.prefs.interval(), control),
             Some(Job::Inspect)
         );
+    }
+
+    #[test]
+    fn scheduled_refill_replenishes_both_items_once_at_the_due_time() {
+        let now = Instant::now();
+        let mut control = Control::default();
+        let mut schedule = Schedule::new(control, false);
+        control.enabled = true;
+        control.prefs.ball_target = 2;
+        control.prefs.potion_target = 613;
+
+        assert_eq!(schedule.poll(now, control), None);
+        let due = now + control.prefs.interval();
+        assert_eq!(schedule.poll(due - Duration::from_secs(1), control), None);
+        assert_eq!(schedule.poll(due, control), Some(Job::Refill));
+
+        let mut purchases = Vec::new();
+        let result = run_cycle(
+            control.prefs,
+            true,
+            |request| match request["action"].as_str().unwrap() {
+                "open" => {
+                    assert_eq!(request["items"], json!(["Poké Ball", "Poção"]));
+                    Ok(json!({"opened": false, "stock": {
+                        "Poké Ball": {"stock": 1, "price": 5, "available": true},
+                        "Poção": {"stock": 612, "price": 30, "available": true}
+                    }}))
+                }
+                "buy" => {
+                    assert_eq!(request["quantity"], 1);
+                    let (total, stock) = match request["name"].as_str().unwrap() {
+                        "Poké Ball" => (5, 2),
+                        "Poção" => (30, 613),
+                        name => panic!("Compra inesperada: {name}"),
+                    };
+                    assert_eq!(request["total"], total);
+                    purchases.push(request["name"].clone());
+                    Ok(json!({"stock": stock}))
+                }
+                action => panic!("Ação inesperada: {action}"),
+            },
+            || true,
+        )
+        .unwrap();
+        assert_eq!(purchases, [json!("Poké Ball"), json!("Poção")]);
+        assert_eq!(result, "Poké Ball: +1 → 2 · Poção: +1 → 613");
+        schedule.finished(due, Job::Refill, false);
+        assert_eq!(schedule.poll(due + Duration::from_secs(1), control), None);
+    }
+
+    #[test]
+    fn scheduled_refill_accepts_reviver_as_the_only_target() {
+        let mut control = Control::default();
+        assert!(DrawerField::ReviveTarget.set(&mut control, json!(100_001)).is_err());
+        DrawerField::ReviveTarget.set(&mut control, json!(201)).unwrap();
+        let result = run_cycle(
+            control.prefs,
+            true,
+            |request| match request["action"].as_str().unwrap() {
+                "open" => {
+                    assert_eq!(request["items"], json!(["Reviver"]));
+                    Ok(json!({"opened": false, "stock": {
+                        "Reviver": {"stock": 200, "price": 2500, "available": true}
+                    }}))
+                }
+                "buy" => {
+                    assert_eq!(request, json!({"action": "buy", "name": "Reviver",
+                        "before": 200, "quantity": 1, "total": 2500}));
+                    Ok(json!({"stock": 201}))
+                }
+                action => panic!("Ação inesperada: {action}"),
+            },
+            || true,
+        );
+        assert_eq!(result.as_deref(), Ok("Reviver: +1 → 201"));
     }
 
     #[test]

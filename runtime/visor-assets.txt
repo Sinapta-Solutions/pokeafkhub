@@ -7,6 +7,7 @@
 9ca597203ff8feb04be198c04c4241c1d1e4c4f63b5811886ca01bbcb8ff841a potion.png https://pokeafk.io/v/40a6f3b4c3/assets/items/potion.png
 c08c77e65eaada93f4e103212e0da656352a0850103f0a627d9d66ec14064be5 super-potion.png https://pokeafk.io/v/40a6f3b4c3/assets/items/super-potion.png
 ba76a7d24a085d27333a98378c8c6549e2faa24d6642222ad045913de1a8f164 hyper-potion.png https://pokeafk.io/v/40a6f3b4c3/assets/items/hyper-potion.png
+fe1e7152f7a32d2984752460ea58231dbe0dd635010e41f763d74acd14e22d33 revive.png https://pokeafk.io/v/40a6f3b4c3/assets/items/revive.png
 1a9c6fd1f4eac7f875d7c53d9e9bf2db29591db6acd2a61599eaf7f574a9a4a0 stopwatch.svg https://raw.githubusercontent.com/tabler/tabler-icons/v3.41.0/icons/outline/stopwatch.svg
 # Tektur is distributed under the SIL Open Font License 1.1.
 a4c451e5336874811267c2a514efa09bca7bc8cabf32a310f0b44e111eacb933 fonts/tektur.ttf https://raw.githubusercontent.com/google/fonts/d9dc0b1277825f2708b522c5b37113ddfe319c1d/ofl/tektur/Tektur%5Bwdth%2Cwght%5D.ttf

@@ -92,6 +92,11 @@ button:disabled{opacity:.55;cursor:default}
 .field-label{grid-column:2;grid-row:1;text-align:center;font-size:10px;font-weight:650;color:var(--quiet);letter-spacing:.02em}
 .field .quantity{grid-column:2;grid-row:2}
 .field .picker{grid-column:1;grid-row:2}
+.fixed-item{
+  grid-column:1;grid-row:2;min-height:var(--field-height);padding:0 5px;
+  display:flex;align-items:center;gap:4px;font-size:var(--field-font);font-weight:600;
+  border:1px solid var(--edge);border-radius:5px 0 0 0;background:var(--raised);color:var(--ink)
+}
 .picker{position:relative;min-width:0;font-weight:600;font-size:var(--field-font,11px);z-index:0;transition:z-index 0s var(--picker-motion)}
 .picker[open]{z-index:4;transition-delay:0s}
 .picker::details-content{content-visibility:visible}
@@ -232,6 +237,10 @@ button:disabled{opacity:.55;cursor:default}
             </div>
             <div class="field"><span class="field-label">Poções</span>
               <input class="quantity" type="number" inputmode="numeric" data-field="potion_target" aria-label="Meta de poções" min="0" max="100000">
+            </div>
+            <div class="field"><span class="field-label">Meta</span>
+              <span class="fixed-item"><img class="sprite" data-sprite="revive" alt="" hidden>REVIVER</span>
+              <input class="quantity" type="number" inputmode="numeric" data-field="revive_target" aria-label="Meta de Reviver" min="0" max="100000">
             </div>
           </div>
           <div class="actions">

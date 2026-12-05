@@ -714,6 +714,7 @@ fn run() -> Result<(), String> {
     let test_item = match args.first().and_then(|mode| mode.to_str()) {
         Some("--testar-bola") => Some(chrome_restock::TestItem::Ball),
         Some("--testar-pocao") => Some(chrome_restock::TestItem::Potion),
+        Some("--testar-reviver") => Some(chrome_restock::TestItem::Reviver),
         _ => None,
     };
     if let [_, account, stock, total] = args.as_slice()
@@ -743,7 +744,7 @@ fn run() -> Result<(), String> {
         [] => false,
         [arg] if arg == "--background" => true,
         _ => {
-            return Err("Uso: pokeafk-hub [--background | --testar-bola CONTA ESTOQUE TETO | --testar-pocao CONTA ESTOQUE TETO]".into());
+            return Err("Uso: pokeafk-hub [--background | --testar-{bola,pocao,reviver} CONTA ESTOQUE TETO]".into());
         }
     };
     open(&dir, &profiles, background)

@@ -388,7 +388,7 @@ function isContentSender(sender) {
 function validDrawerRequest(request) {
     if (request?.action === "set") {
         return hasExactKeys(request, ["action", "field", "value"])
-            && ["hours", "ball_kind", "ball_target", "potion_kind", "potion_target", "enabled"].includes(request.field)
+            && ["hours", "ball_kind", "ball_target", "potion_kind", "potion_target", "revive_target", "enabled"].includes(request.field)
             && (request.field === "enabled" ? typeof request.value === "boolean" : Number.isSafeInteger(request.value));
     }
     if (request?.action === "asset") {
