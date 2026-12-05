@@ -1,7 +1,7 @@
 "use strict";
 
 const salesPhases = new Set([
-    "pc_locate", "protect", "pc_closed", "sell_tab", "pokemon_tab", "loot_tab",
+    "preview_close_mart", "pc_locate", "preview_pc_locate", "protect", "pc_closed", "sell_tab", "pokemon_tab", "loot_tab",
     "pokemon_preview", "pokemon_prepare", "pokemon_checked", "pokemon_preview_done",
     "pokemon_confirm", "pokemon_special", "pokemon_result", "loot_prepare", "loot_confirm", "loot_result",
 ]);
@@ -232,7 +232,20 @@ async function lootResult() {
 
 async function runSales(request) {
     switch (request.phase) {
+        case "preview_close_mart": {
+            if (!heading()) return { opened: false };
+            if (buttons("SIM, COMPRAR").length || saleElements(
+                '.mart-mw .mart-batch-confirm, .mart-mw .mart-special, .mart-mw [data-mart-batch="stop"], .mart-mw [data-loot-yes]'
+            ).length) {
+                throw new Error("Conclua a operação aberta na loja antes de checar.");
+            }
+            return { opened: true, ...await leaveMart({ origin: request.origin, desktop: "locate" }) };
+        }
+        case "preview_pc_locate":
         case "pc_locate": {
+            if (request.phase === "preview_pc_locate") {
+                await until(() => !heading(), "O Poké Mart não fechou antes de abrir o PC.");
+            }
             if (saleElements(".modal.open").length) throw new Error("Feche o painel aberto no jogo para conferir a proteção.");
             return { pointer: pointFor(exactly(buttons("PC"), "O botão PC não está disponível."), request.origin) };
         }

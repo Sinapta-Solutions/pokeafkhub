@@ -917,9 +917,21 @@ fn run_sales(
     preview: bool,
     mut ask: impl FnMut(Value) -> Result<Value, String>,
 ) -> Result<String, String> {
+    let keep_mart_open = if preview {
+        ask(json!({"action":"sale", "phase":"preview_close_mart"}))?["opened"]
+            .as_bool()
+            .ok_or("Não foi possível verificar se o Poké Mart estava aberto.")?
+    } else {
+        false
+    };
     let pokemon = preview || sales.pokemon;
     let protection = if pokemon {
-        ask(json!({"action":"sale", "phase":"pc_locate"}))?;
+        let phase = if keep_mart_open {
+            "preview_pc_locate"
+        } else {
+            "pc_locate"
+        };
+        ask(json!({"action":"sale", "phase":phase}))?;
         let result = ask(json!({"action":"sale", "phase":"protect", "settings":sales}))?;
         ask(json!({"action":"sale", "phase":"pc_closed"}))?;
         result["message"]
@@ -985,7 +997,7 @@ fn run_sales(
         };
         messages.push(message);
     }
-    if mart["opened"] == true {
+    if mart["opened"] == true && !keep_mart_open {
         ask(json!({"action":"leave", "return_to":mart["return_to"]}))?;
     }
     Ok(messages.join(" · "))
@@ -1224,6 +1236,7 @@ fn serve_bridge(
                         let required_click = matches!(
                             phase,
                             "pc_locate"
+                                | "preview_pc_locate"
                                 | "protect"
                                 | "sell_tab"
                                 | "pokemon_tab"
@@ -1233,8 +1246,11 @@ fn serve_bridge(
                                 | "pokemon_special"
                                 | "loot_confirm"
                         );
+                        let closing_mart = phase == "preview_close_mart";
                         let result = bridge.send(request)?;
-                        if required_click || (optional_click && result["count"].as_u64() != Some(0))
+                        if required_click
+                            || (optional_click && result["count"].as_u64() != Some(0))
+                            || (closing_mart && result["opened"] == true)
                         {
                             if !sales_unchanged() {
                                 return Err(
@@ -1753,31 +1769,40 @@ mod tests {
         };
         sales.minimum_iv[0] = Some(90);
         sales.minimum_iv[1] = Some(87);
-        let mut requests = Vec::new();
-        let result = run_sales(sales, true, |request| {
-            requests.push(request.clone());
-            match request["phase"].as_str() {
-                Some("pc_locate") => Ok(json!({})),
-                Some("pc_closed") => Ok(json!({})),
-                Some("sell_tab" | "pokemon_tab") => Ok(json!({})),
-                Some("protect") => Ok(json!({"message":"Abra T1 94% protegido"})),
-                Some("pokemon_preview") => Ok(json!({"count":12})),
-                Some("pokemon_checked" | "pokemon_preview_done") => Ok(json!({})),
-                None if request["action"] == "open" => {
-                    assert_eq!(request["items"], json!([]));
-                    Ok(json!({"opened":true,"return_to":null}))
+        for mart_was_open in [false, true] {
+            let mut requests = Vec::new();
+            let result = run_sales(sales, true, |request| {
+                requests.push(request.clone());
+                match request["phase"].as_str() {
+                    Some("preview_close_mart") => Ok(json!({"opened":mart_was_open})),
+                    Some("pc_locate" | "preview_pc_locate" | "pc_closed" | "sell_tab" | "pokemon_tab") => {
+                        Ok(json!({}))
+                    }
+                    Some("protect") => Ok(json!({"message":"Abra T1 94% protegido"})),
+                    Some("pokemon_preview") => Ok(json!({"count":12})),
+                    Some("pokemon_checked" | "pokemon_preview_done") => Ok(json!({})),
+                    None if request["action"] == "open" => {
+                        assert_eq!(request["items"], json!([]));
+                        Ok(json!({"opened":true,"return_to":null}))
+                    }
+                    None if request["action"] == "leave" && !mart_was_open => Ok(json!({})),
+                    _ => panic!("A prévia gerou uma ação inesperada: {request}"),
                 }
-                None if request["action"] == "leave" => Ok(json!({})),
-                _ => panic!("A prévia gerou uma ação inesperada: {request}"),
-            }
-        })
-        .unwrap();
-        assert_eq!(requests.len(), 10);
-        assert_eq!(
-            requests[1]["settings"]["minimum_iv"],
-            json!([90, 87, null, null, null])
-        );
-        assert_eq!(result, "Abra T1 94% protegido · 12 Pokémon elegíveis");
+            })
+            .unwrap();
+            assert_eq!(requests.len(), if mart_was_open { 10 } else { 11 });
+            assert_eq!(requests[0]["phase"], "preview_close_mart");
+            assert_eq!(
+                requests[1]["phase"],
+                if mart_was_open { "preview_pc_locate" } else { "pc_locate" },
+            );
+            assert_eq!(
+                requests[2]["settings"]["minimum_iv"],
+                json!([90, 87, null, null, null])
+            );
+            assert_eq!(requests[4]["action"], "open");
+            assert_eq!(result, "Abra T1 94% protegido · 12 Pokémon elegíveis");
+        }
     }
 
     #[test]
