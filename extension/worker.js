@@ -8,6 +8,7 @@ const PING_TYPE = "pokeafk.hub.content.ping";
 const PONG_TYPE = "pokeafk.hub.content.pong";
 const REQUEST_TYPE = "pokeafk.hub.shop.request";
 const IDENTITY_TYPE = "pokeafk.hub.account.identity";
+const CONTROL_TYPE = "pokeafk.hub.control";
 const CONTENT_STATE_KEY = "__pokeafkHubContentState";
 const RECONNECT_BASE_MS = 250;
 const RECONNECT_MAX_MS = 15000;
@@ -20,6 +21,7 @@ let identity = null;
 const seenRequestIds = new Set();
 const documentSessions = new Map();
 const injections = new Map();
+const pendingControls = new Map();
 
 const isRecord = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const hasExactKeys = (value, keys) => isRecord(value)
@@ -162,7 +164,7 @@ async function prepareContent(tab) {
 
         await chrome.scripting.executeScript({
             target: { tabId: current.id, frameIds: [0] },
-            files: ["shop.js", "content.js"],
+            files: ["shop.js", "vendor/transitions-ui-generation.js", "drawer.js", "content.js"],
         });
         current = await uniqueGameTab();
         if (current.id !== tab.id || current.url !== tab.url) {
@@ -262,6 +264,11 @@ function connectNative() {
         port.onDisconnect.addListener(() => {
             if (nativePort !== port) return;
             nativePort = null;
+            for (const pending of pendingControls.values()) {
+                clearTimeout(pending.timer);
+                pending.reject(new Error("O Hub foi desconectado."));
+            }
+            pendingControls.clear();
             scheduleReconnect();
         });
         const session = identity && documentSessions.get(identity.tabId);
@@ -328,6 +335,19 @@ async function sendToGame(id, request) {
 function handleNativeMessage(port, message) {
     if (nativePort !== port) return;
     reconnectDelay = RECONNECT_BASE_MS;
+    if (message?.type === CONTROL_TYPE) {
+        const pending = pendingControls.get(message.id);
+        if (!pending) return;
+        pendingControls.delete(message.id);
+        clearTimeout(pending.timer);
+        if (hasExactKeys(message, ["type", "id", "ok"])) {
+            pending.resolve(message.ok);
+        } else {
+            pending.reject(new Error(typeof message.error === "string"
+                ? message.error : "O Hub retornou uma resposta inválida."));
+        }
+        return;
+    }
     if (!isRecord(message) || !validId(message.id)) return;
 
     const id = message.id;
@@ -365,8 +385,63 @@ function isContentSender(sender) {
         && (!sender.origin || sender.origin === GAME_ORIGIN);
 }
 
+function validDrawerRequest(request) {
+    if (request?.action === "set") {
+        return hasExactKeys(request, ["action", "field", "value"])
+            && ["hours", "ball_kind", "ball_target", "potion_kind", "potion_target", "enabled"].includes(request.field)
+            && (request.field === "enabled" ? typeof request.value === "boolean" : Number.isSafeInteger(request.value));
+    }
+    if (request?.action === "asset") {
+        return hasExactKeys(request, ["action", "name"]) && ["images", "sans", "mono"].includes(request.name);
+    }
+    return hasExactKeys(request, ["action"]) && ["state", "inspect"].includes(request.action);
+}
+
+async function requestDrawer(message, sender) {
+    if (!isContentSender(sender) || !hasExactKeys(message, ["type", "token", "href", "request"])
+        || typeof message.token !== "string" || message.href !== sender.url
+        || !validDrawerRequest(message.request)) {
+        throw new Error("Pedido da gaveta não autorizado.");
+    }
+    const tab = await uniqueGameTab();
+    if (tab.id !== sender.tab.id || tab.url !== message.href) {
+        throw new Error("A página do PokéAFK mudou.");
+    }
+    const session = documentSessions.get(tab.id) ?? (await ensureContent(tab)).session;
+    if (!session || session.token !== message.token || session.href !== message.href
+        || (session.documentId && session.documentId !== sender.documentId)) {
+        throw new Error("A página do PokéAFK mudou.");
+    }
+    connectNative();
+    const port = nativePort;
+    if (!port) throw new Error("O Hub está desconectado.");
+    const id = crypto.randomUUID();
+    return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+            pendingControls.delete(id);
+            reject(new Error("O Hub não respondeu. Confira o estado antes de repetir."));
+        }, 7000);
+        pendingControls.set(id, { resolve, reject, timer });
+        try {
+            port.postMessage({ type: CONTROL_TYPE, id, request: message.request });
+        } catch (error) {
+            clearTimeout(timer);
+            pendingControls.delete(id);
+            reject(error);
+        }
+    });
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!isRecord(message)) return false;
+    if (message.type === CONTROL_TYPE) {
+        void requestDrawer(message, sender).then(ok => {
+            sendResponse({ ok });
+        }).catch(error => {
+            sendResponse({ error: error.message });
+        });
+        return true;
+    }
     if (message.type === IDENTITY_TYPE) {
         const fields = ["type", "token", "href", "character", "email"];
         if (!isContentSender(sender)

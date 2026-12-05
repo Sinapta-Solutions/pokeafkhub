@@ -17,6 +17,7 @@ pub const EXTENSION_ORIGIN: &str = "chrome-extension://nfhekdjmacjhgnpdjmafikiji
 const HOST: &str = "io.pokeafk.hub";
 const GAME: &str = "https://pokeafk.io";
 const IDENTITY_TYPE: &str = "pokeafk.hub.account.identity";
+const CONTROL_TYPE: &str = "pokeafk.hub.control";
 const MAX_FRAME: usize = 256 * 1024;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(35);
 
@@ -75,6 +76,16 @@ fn atomic_write(path: &Path, value: &impl Serialize) -> io::Result<()> {
 
 fn control_file(dir: &Path, account: u8) -> PathBuf {
     dir.join(format!("conta-{account}.json"))
+}
+
+fn lock_control(dir: &Path, account: u8) -> io::Result<fs::File> {
+    let lock = fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(format!("conta-{account}-controle.lock")))?;
+    lock.lock()?;
+    Ok(lock)
 }
 
 fn status_file(dir: &Path, account: u8) -> PathBuf {
@@ -154,6 +165,7 @@ pub fn queue_test_purchase(
         .map_err(|e| e.to_string())?;
     lock.try_lock()
         .map_err(|_| "Já há um pedido de teste em preparação.")?;
+    let _control_lock = lock_control(dir, account).map_err(|e| e.to_string())?;
     let status = load_status(dir, account);
     let mut control = load_control(dir, account);
     let path = test_file(dir, account);
@@ -202,6 +214,131 @@ pub fn save_control(dir: &Path, account: u8, control: Control) -> io::Result<()>
 
 pub fn load_status(dir: &Path, account: u8) -> Status {
     read(&status_file(dir, account))
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum DrawerRequest {
+    State {},
+    Set { field: DrawerField, value: Value },
+    Inspect {},
+    Asset { name: DrawerAsset },
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DrawerField {
+    Hours,
+    BallKind,
+    BallTarget,
+    PotionKind,
+    PotionTarget,
+    Enabled,
+}
+
+impl DrawerField {
+    fn set(self, control: &mut Control, value: Value) -> Result<(), &'static str> {
+        let number = |min, max| {
+            value
+                .as_u64()
+                .filter(|number| (min..=max).contains(number))
+                .map(|number| number as u32)
+                .ok_or("O valor informado está fora do intervalo permitido.")
+        };
+        match self {
+            Self::Hours => control.prefs.hours = number(1, 168)?,
+            Self::BallKind => control.prefs.ball_kind = number(0, BALLS.len() as u64 - 1)?,
+            Self::BallTarget => control.prefs.ball_target = number(0, 100_000)?,
+            Self::PotionKind => control.prefs.potion_kind = number(0, POTIONS.len() as u64 - 1)?,
+            Self::PotionTarget => control.prefs.potion_target = number(0, 100_000)?,
+            Self::Enabled => {
+                control.enabled = value.as_bool().ok_or("Estado de Auto inválido.")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DrawerAsset {
+    Images,
+    Sans,
+    Mono,
+}
+
+impl DrawerAsset {
+    fn read(self, root: &Path) -> io::Result<Value> {
+        // Keep each serialized byte array below the native messaging envelope limit.
+        const LIMIT: u64 = 200_000;
+        let read = |file| -> io::Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            fs::File::open(root.join(file))?
+                .take(LIMIT + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > LIMIT {
+                return Err(io::Error::other("Arquivo visual maior que o limite."));
+            }
+            Ok(bytes)
+        };
+        match self {
+            Self::Sans => Ok(json!(read("fonts/tektur.ttf")?)),
+            Self::Mono => Ok(json!(read("fonts/ibm-plex-mono.ttf")?)),
+            Self::Images => {
+                let mut entries = BTreeMap::new();
+                for (file, key) in [
+                    ("poke-ball.png", "poke-ball"),
+                    ("great-ball.png", "great-ball"),
+                    ("net-ball.png", "net-ball"),
+                    ("ultra-ball.png", "ultra-ball"),
+                    ("afk-ball.png", "afk-ball"),
+                    ("potion.png", "potion"),
+                    ("super-potion.png", "super-potion"),
+                    ("hyper-potion.png", "hyper-potion"),
+                    ("stopwatch.svg", "stopwatch"),
+                ] {
+                    match read(file) {
+                        Ok(bytes) => {
+                            entries.insert(key, bytes);
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok(json!(entries))
+            }
+        }
+    }
+}
+
+fn drawer_request(dir: &Path, account: u8, request: DrawerRequest) -> Result<Value, String> {
+    match request {
+        DrawerRequest::State {} => {}
+        DrawerRequest::Set { field, value } => {
+            let _lock = lock_control(dir, account).map_err(|error| error.to_string())?;
+            let mut control = load_control(dir, account);
+            field.set(&mut control, value)?;
+            save_control(dir, account, control).map_err(|error| error.to_string())?;
+        }
+        DrawerRequest::Inspect {} => {
+            let _lock = lock_control(dir, account).map_err(|error| error.to_string())?;
+            let mut control = load_control(dir, account);
+            control.inspect = control.inspect.saturating_add(1);
+            save_control(dir, account, control).map_err(|error| error.to_string())?;
+        }
+        DrawerRequest::Asset { name } => {
+            return name
+                .read(&dir.with_file_name("visor"))
+                .map_err(|_| "Recurso visual indisponível.".into());
+        }
+    }
+    let control = load_control(dir, account);
+    let status = load_status(dir, account);
+    Ok(json!({
+        "account": account, "prefs": control.prefs, "enabled": control.enabled,
+        "connected": status.connected, "busy": status.busy, "paused": status.paused,
+        "message": status.message, "next": status.next
+    }))
 }
 
 #[cfg(feature = "toolbar")]
@@ -494,6 +631,19 @@ fn read_frame(input: &mut impl Read) -> io::Result<Value> {
     Ok(serde_json::from_slice(&frame)?)
 }
 
+fn write_frame(output: &mut impl Write, value: &Value) -> io::Result<()> {
+    let mut frame = vec![0; 4];
+    serde_json::to_writer(&mut frame, value)?;
+    let length = frame.len() - 4;
+    if length > 1024 * 1024 {
+        return Err(io::Error::other("Resposta maior que o limite da extensão."));
+    }
+    frame[..4].copy_from_slice(&(length as u32).to_ne_bytes());
+    // One write holds the stdout lock across the frame, even if the reader is answering the drawer.
+    output.write_all(&frame)?;
+    output.flush()
+}
+
 struct Bridge<W> {
     output: W,
     replies: Receiver<Reply>,
@@ -505,12 +655,7 @@ impl<W: Write> Bridge<W> {
         self.sequence += 1;
         request["origin"] = json!(GAME);
         let id = self.sequence;
-        let frame = serde_json::to_vec(&json!({"id": id, "request": request}))
-            .map_err(|e| e.to_string())?;
-        self.output
-            .write_all(&(frame.len() as u32).to_ne_bytes())
-            .and_then(|()| self.output.write_all(&frame))
-            .and_then(|()| self.output.flush())
+        write_frame(&mut self.output, &json!({"id": id, "request": request}))
             .map_err(|_| "A extensão foi desconectada.".to_owned())?;
         let deadline = Instant::now() + REPLY_TIMEOUT;
         loop {
@@ -877,9 +1022,32 @@ pub fn native_main(origin: &str) -> Result<(), String> {
     let (send, replies) = mpsc::channel();
     let identity = Arc::new(Mutex::new(None));
     let reader_identity = Arc::clone(&identity);
+    let reader_dir = dir.clone();
     thread::spawn(move || {
         let mut input = io::stdin().lock();
         while let Ok(frame) = read_frame(&mut input) {
+            if frame["type"] == CONTROL_TYPE {
+                let Some(id) = frame["id"].as_str().filter(|id| {
+                    id.len() == 36 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+                }) else {
+                    continue;
+                };
+                let answer = if frame.as_object().is_some_and(|fields| fields.len() == 3) {
+                    serde_json::from_value(frame["request"].clone())
+                        .map_err(|_| "Pedido da gaveta inválido.".to_owned())
+                        .and_then(|request| drawer_request(&reader_dir, account, request))
+                } else {
+                    Err("Pedido da gaveta inválido.".into())
+                };
+                let response = match answer {
+                    Ok(value) => json!({"type": CONTROL_TYPE, "id": id, "ok": value}),
+                    Err(error) => json!({"type": CONTROL_TYPE, "id": id, "error": error}),
+                };
+                if write_frame(&mut io::stdout(), &response).is_err() {
+                    break;
+                }
+                continue;
+            }
             if frame["type"] == IDENTITY_TYPE {
                 if let Some(update) = AccountIdentity::from_frame(frame)
                     && let Ok(mut current) = reader_identity.lock()
@@ -900,7 +1068,7 @@ pub fn native_main(origin: &str) -> Result<(), String> {
         &dir,
         account,
         &mut Bridge {
-            output: io::stdout().lock(),
+            output: io::stdout(),
             replies,
             sequence: 0,
         },
@@ -911,6 +1079,31 @@ pub fn native_main(origin: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drawer_updates_only_the_selected_field_with_a_valid_value() {
+        let mut control = Control::default();
+        assert!(DrawerField::Hours.set(&mut control, json!(0)).is_err());
+        assert!(DrawerField::Enabled.set(&mut control, json!(1)).is_err());
+        assert!(
+            DrawerField::PotionKind
+                .set(&mut control, json!(POTIONS.len()))
+                .is_err()
+        );
+        assert_eq!(control, Control::default());
+        DrawerField::BallTarget
+            .set(&mut control, json!(100_000))
+            .unwrap();
+        assert_eq!(control.prefs.ball_target, 100_000);
+        assert_eq!(control.prefs.potion_target, 0);
+        assert!(!control.enabled);
+        assert!(
+            serde_json::from_value::<DrawerRequest>(json!({
+                "action": "inspect", "account": 2
+            }))
+            .is_err()
+        );
+    }
 
     #[test]
     fn identity_accepts_optional_portrait_only_for_a_named_character() {

@@ -9,6 +9,7 @@
     const PONG_TYPE = "pokeafk.hub.content.pong";
     const REQUEST_TYPE = "pokeafk.hub.shop.request";
     const IDENTITY_TYPE = "pokeafk.hub.account.identity";
+    const CONTROL_TYPE = "pokeafk.hub.control";
 
     if (globalThis[STATE_KEY] === "ready" || window.top !== window || location.origin !== ORIGIN) return;
 
@@ -16,6 +17,7 @@
     const documentHref = location.href;
     const documentToken = crypto.randomUUID();
     let handlingRequest = false;
+    let drawer = null;
     let lastIdentity = null;
     let publishingIdentity = false;
     let portrait = null;
@@ -194,6 +196,7 @@
         Promise.resolve().then(() => {
             if (!isCurrentDocument()) throw new Error("A página do jogo mudou.");
             if (typeof run !== "function") throw new Error("O adaptador da loja não está disponível.");
+            drawer?.suspend();
             return run(message.request);
         }).then(result => {
             const response = JSON.parse(result);
@@ -221,5 +224,17 @@
         if (!isRecord(reply) || reply.ok !== true) return;
         publishIdentity();
     }).catch(() => {});
+    if (typeof globalThis.mountHubDrawer === "function") {
+        drawer = globalThis.mountHubDrawer(async request => {
+            if (!isCurrentDocument()) throw new Error("A página do PokéAFK mudou.");
+            const response = await chrome.runtime.sendMessage({
+                type: CONTROL_TYPE, token: documentToken, href: documentHref, request,
+            });
+            if (!hasExactKeys(response, ["ok"])) {
+                throw new Error(response?.error || "O Hub não respondeu.");
+            }
+            return response.ok;
+        });
+    }
     publishIdentity();
 })();

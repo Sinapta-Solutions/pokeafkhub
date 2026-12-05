@@ -8,5 +8,8 @@
 c08c77e65eaada93f4e103212e0da656352a0850103f0a627d9d66ec14064be5 super-potion.png https://pokeafk.io/v/40a6f3b4c3/assets/items/super-potion.png
 ba76a7d24a085d27333a98378c8c6549e2faa24d6642222ad045913de1a8f164 hyper-potion.png https://pokeafk.io/v/40a6f3b4c3/assets/items/hyper-potion.png
 1a9c6fd1f4eac7f875d7c53d9e9bf2db29591db6acd2a61599eaf7f574a9a4a0 stopwatch.svg https://raw.githubusercontent.com/tabler/tabler-icons/v3.41.0/icons/outline/stopwatch.svg
-acad6de1fc93436f5c0f1f4137751ef04f1aea3063e7036535970ffcfbd79f72 fonts/space-grotesk.ttf https://raw.githubusercontent.com/google/fonts/main/ofl/spacegrotesk/SpaceGrotesk%5Bwght%5D.ttf
+# Tektur is distributed under the SIL Open Font License 1.1.
+a4c451e5336874811267c2a514efa09bca7bc8cabf32a310f0b44e111eacb933 fonts/tektur.ttf https://raw.githubusercontent.com/google/fonts/d9dc0b1277825f2708b522c5b37113ddfe319c1d/ofl/tektur/Tektur%5Bwdth%2Cwght%5D.ttf
+# UAV OSD Sans Mono by Nicholas Kruse (free for personal and commercial use).
+cdc111fe43093abaf2adb931dbca13ffa0c078be24c2cae894d01666a102f5d6 fonts/uav-osd-sans-mono.ttf https://files.fontsme.com/u/368/21368/file/UAV-OSD-Sans-Mono.ttf
 d3c38e55c78f5b0f28009fddba4834ec503278936a5986032424c9bd2d23aa46 fonts/ibm-plex-mono.ttf https://raw.githubusercontent.com/google/fonts/main/ofl/ibmplexmono/IBMPlexMono-SemiBold.ttf
