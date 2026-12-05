@@ -29,6 +29,33 @@ if [[ ! -x "$exe" ]]; then
 fi
 
 if [[ "$engine" == chrome ]]; then
+  if [[ "${1:-}" == "" || "${1:-}" == "--background" ]]; then
+    cache_visor() {
+      local cache="$state/visor" digest file url actual tmp
+      install -d -m 700 "$cache/fonts" || return 1
+      while read -r digest file url; do
+        [[ "$digest" != \#* ]] || continue
+        if [[ -f "$cache/$file" ]]; then
+          actual=$(sha256sum < "$cache/$file") || return 1
+          [[ "${actual%% *}" != "$digest" ]] || continue
+        fi
+        tmp=$(mktemp "$cache/.asset.XXXXXXXX") || return 1
+        if curl -fsSL --proto '=https' --max-time 5 --max-filesize 2000000 "$url" -o "$tmp" &&
+          actual=$(sha256sum < "$tmp") && [[ "${actual%% *}" == "$digest" ]]; then
+          mv -f -- "$tmp" "$cache/$file" || return 1
+        else
+          rm -f -- "$tmp"
+          return 1
+        fi
+      done < "$project/runtime/visor-assets.txt"
+      if [[ ! -f "$cache/fonts.conf" ]]; then
+        tmp=$(mktemp "$cache/.fonts.XXXXXXXX") || return 1
+        printf '%s\n' '<fontconfig><include>/etc/fonts/fonts.conf</include><dir prefix="relative">fonts</dir></fontconfig>' > "$tmp" &&
+          mv -f -- "$tmp" "$cache/fonts.conf"
+      fi
+    }
+    cache_visor || printf 'Parte dos recursos visuais do Visor está indisponível.\n' >&2
+  fi
   exec "$exe" "$@"
 fi
 

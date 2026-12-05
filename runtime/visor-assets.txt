@@ -1,0 +1,12 @@
+# SHA-256  local file  original source
+5aa8dbbae9e2af1f64b1a2ebf518720041a9115afad4ab77ada9c06b4afff658 poke-ball.png https://pokeafk.io/v/40a6f3b4c3/assets/items/poke-ball.png
+85e9468c5a39997d30f37d3cd600361b4c23db8b34ea89b08c7b14b4b8393704 great-ball.png https://pokeafk.io/v/40a6f3b4c3/assets/items/great-ball.png
+0a1d5f4c37985a366838399512065ddba52b2149fe88f4db62487adb6dfcb287 net-ball.png https://pokeafk.io/v/40a6f3b4c3/assets/items/net-ball.png
+13dbc9c05f22853f8d5f7f03f13d077f2770ebf62b205725191a044eb09a5085 ultra-ball.png https://pokeafk.io/v/40a6f3b4c3/assets/items/ultra-ball.png
+4ce107559fe61e9b525921e679c8225ecaa65c1861f67d95dd15080b058dd8bd afk-ball.png https://pokeafk.io/v/40a6f3b4c3/assets/items/afk-ball.png
+9ca597203ff8feb04be198c04c4241c1d1e4c4f63b5811886ca01bbcb8ff841a potion.png https://pokeafk.io/v/40a6f3b4c3/assets/items/potion.png
+c08c77e65eaada93f4e103212e0da656352a0850103f0a627d9d66ec14064be5 super-potion.png https://pokeafk.io/v/40a6f3b4c3/assets/items/super-potion.png
+ba76a7d24a085d27333a98378c8c6549e2faa24d6642222ad045913de1a8f164 hyper-potion.png https://pokeafk.io/v/40a6f3b4c3/assets/items/hyper-potion.png
+1a9c6fd1f4eac7f875d7c53d9e9bf2db29591db6acd2a61599eaf7f574a9a4a0 stopwatch.svg https://raw.githubusercontent.com/tabler/tabler-icons/v3.41.0/icons/outline/stopwatch.svg
+acad6de1fc93436f5c0f1f4137751ef04f1aea3063e7036535970ffcfbd79f72 fonts/space-grotesk.ttf https://raw.githubusercontent.com/google/fonts/main/ofl/spacegrotesk/SpaceGrotesk%5Bwght%5D.ttf
+d3c38e55c78f5b0f28009fddba4834ec503278936a5986032424c9bd2d23aa46 fonts/ibm-plex-mono.ttf https://raw.githubusercontent.com/google/fonts/main/ofl/ibmplexmono/IBMPlexMono-SemiBold.ttf

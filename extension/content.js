@@ -18,6 +18,7 @@
     let handlingRequest = false;
     let lastIdentity = null;
     let publishingIdentity = false;
+    let portrait = null;
 
     const isRecord = value => value !== null && typeof value === "object" && !Array.isArray(value);
     const hasExactKeys = (value, keys) => isRecord(value)
@@ -33,8 +34,51 @@
         const style = getComputedStyle(element);
         return style.visibility !== "hidden" && style.display !== "none" && style.opacity !== "0";
     };
+    const readPortrait = card => {
+        const sprite = card.querySelector(".hud-avatar .sprite.dressable, .hud-avatar .guest-portrait");
+        if (!sprite) return null;
+        const style = getComputedStyle(sprite);
+        const source = /^url\("(https:\/\/pokeafk\.io\/(?:v\/[a-f\d]+\/)?assets\/chars\/[\w/-]+\.png)"\)$/u
+            .exec(style.backgroundImage)?.[1];
+        if (!source) return null;
+
+        // The trainer HUD positions both portraits and sprite sheets in CSS pixels.
+        const pixels = /^(-?\d+(?:\.\d+)?)px$/u;
+        const geometry = [style.width, style.height, ...style.backgroundSize.split(" "),
+            ...style.backgroundPosition.split(" ")].map(value => Number(pixels.exec(value)?.[1]));
+        if (geometry.length !== 6 || !geometry.every(Number.isFinite)
+            || geometry.slice(0, 4).some(value => value <= 0)) return null;
+
+        const key = JSON.stringify([source, ...geometry]);
+        if (portrait?.key === key) return portrait.data;
+        const pending = { key, data: null };
+        portrait = pending;
+        const image = new Image();
+        image.src = source;
+        void image.decode().then(() => {
+            if (portrait !== pending || !isCurrentDocument()) return;
+            const [width, height, sheetWidth, sheetHeight, x, y] = geometry;
+            const canvas = document.createElement("canvas");
+            canvas.width = canvas.height = 32;
+            const context = canvas.getContext("2d");
+            const scale = 32 / Math.max(width, height);
+            const left = (32 - width * scale) / 2;
+            const top = (32 - height * scale) / 2;
+            context.imageSmoothingEnabled = false;
+            context.beginPath();
+            context.rect(left, top, width * scale, height * scale);
+            context.clip();
+            context.drawImage(image, left + x * scale, top + y * scale,
+                sheetWidth * scale, sheetHeight * scale);
+            pending.data = canvas.toDataURL("image/png").split(",")[1];
+            publishIdentity();
+        }).catch(() => {
+            // A missing sprite leaves the character name available.
+        });
+        return null;
+    };
     const readIdentity = () => {
-        const empty = { character: null, email: null };
+        const empty = { character: null, email: null, avatar: null };
         if (!isCurrentDocument()) return empty;
         const card = document.querySelector(".hud-player");
         const name = card?.querySelector(".hud-trainer-name");
@@ -44,7 +88,7 @@
         if (!character || character.length > 80 || /^(guest|convidado|invitado|invité|gast|ospite|游客)$/iu.test(character)) {
             return empty;
         }
-        return { character, email: null };
+        return { character, email: null, avatar: readPortrait(card) };
     };
     const publishIdentity = () => {
         if (!isCurrentDocument()) return;

@@ -554,8 +554,13 @@ fn serve(dir: &Path, data: &Path, parent_display: &Path, profiles: &Path) -> Res
         #[cfg(feature = "toolbar")]
         {
             let log = File::create(dir.join("barra.log")).map_err(|e| e.to_string())?;
+            let mut command = Command::new(env::current_exe().map_err(|e| e.to_string())?);
+            let fonts = automation.with_file_name("visor").join("fonts.conf");
+            if fonts.is_file() {
+                command.env("FONTCONFIG_FILE", fonts);
+            }
             toolbar = Some(
-                Command::new(env::current_exe().map_err(|e| e.to_string())?)
+                command
                     .arg("--toolbar")
                     .arg(&automation)
                     .env("WAYLAND_DISPLAY", &display)

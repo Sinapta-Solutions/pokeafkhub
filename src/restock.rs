@@ -1,8 +1,14 @@
 use serde::{Deserialize, Serialize};
 use std::{fs, io, path::Path, time::Duration};
 
-pub const BALLS: [&str; 4] = ["Poké Ball", "Great Ball", "Super Ball", "Ultra Ball"];
-pub const POTIONS: [&str; 2] = ["Poção", "Superpoção"];
+pub const BALLS: [&str; 5] = [
+    "Poké Ball",
+    "Great Ball",
+    "Super Ball",
+    "Ultra Ball",
+    "AFK Ball",
+];
+pub const POTIONS: [&str; 3] = ["Poção", "Superpoção", "Hiperpoção"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -92,6 +98,27 @@ pub fn order(target: u32, item: &ItemStock) -> Result<Option<Order>, &'static st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_selections_keep_their_meaning_when_new_items_are_added() {
+        let old: Preferences = serde_json::from_str(
+            r#"{"ball_kind":3,"ball_target":450,"potion_kind":1,"potion_target":385}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            old.normalized().items(),
+            [("Ultra Ball", 450), ("Superpoção", 385)]
+        );
+        let updated = Preferences {
+            ball_kind: 4,
+            potion_kind: 2,
+            ..old
+        };
+        assert_eq!(
+            updated.normalized().items(),
+            [("AFK Ball", 450), ("Hiperpoção", 385)]
+        );
+    }
 
     #[test]
     fn fills_only_the_deficit() {

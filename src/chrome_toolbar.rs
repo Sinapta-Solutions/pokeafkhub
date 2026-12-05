@@ -1,59 +1,108 @@
-use crate::chrome_restock::{Control, load_control, load_status, save_control};
+use crate::chrome_restock::{
+    Control, Status, load_control, load_status, save_control, valid_avatar,
+};
 use crate::restock::{BALLS, POTIONS};
 use gtk::cairo;
 use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     path::{Path, PathBuf},
     rc::Rc,
 };
 
 const SIDEBAR_WIDTH: i32 = 48;
+const BALL_SPRITES: [&str; BALLS.len()] = [
+    "poke-ball",
+    "great-ball",
+    "net-ball",
+    "ultra-ball",
+    "afk-ball",
+];
+const POTION_SPRITES: [&str; POTIONS.len()] = ["potion", "super-potion", "hyper-potion"];
 const NEVOA_CSS: &str = "
     .hub-toolbar, .hub-sidebar { background-color: #060511; color: #f1f0fa; }
     .hub-sidebar { border-right: 1px solid rgba(159, 146, 224, 0.11); }
     .hub-sidebar .current-page { background-color: rgba(97, 87, 145, 0.27); color: #e3dbff; border-radius: 4px; }
-    .hub-toolbar .hub-controls > spinbutton,
+    .hub-toolbar { font-family: 'Space Grotesk', sans-serif; }
+    .hub-controls { font-weight: 700; }
     .hub-toolbar .hub-controls > dropdown > button,
-    .hub-toolbar .hub-controls > button,
-    .hub-toolbar .hub-profile > button {
+    .hub-toolbar .hub-controls > button {
         background-image: none;
-        background-color: rgba(16, 13, 30, 0.93);
-        color: #f1f0fa;
-        border: 1px solid #62577e;
-        border-radius: 5px;
+        background-color: #161324;
+        color: #f7f3ff;
+        border: 1px solid #655b7e;
+        border-radius: 2px;
+        min-height: 28px;
+        padding: 0 8px;
         box-shadow: none;
     }
-    .hub-toolbar .hub-controls > spinbutton > text { padding: 0 6px; }
-    .hub-toolbar .hub-controls > spinbutton > button {
+    .visor-stepper {
+        background-color: #ded9ee;
+        border: 1px solid #f3eafd;
+        border-radius: 2px;
+        color: #151225;
+    }
+    .visor-stepper > spinbutton,
+    .visor-stepper > button {
         background-image: none;
-        background-color: transparent;
+        background: transparent;
+        color: #151225;
         border: 0;
-        border-left: 1px solid #3c3454;
         border-radius: 0;
         box-shadow: none;
-        color: #d8cdeb;
-        min-width: 22px;
+        min-height: 28px;
+        padding: 0;
+    }
+    .visor-stepper > spinbutton {
+        font-family: 'IBM Plex Mono', monospace;
+        font-weight: 600;
         padding: 0 3px;
     }
-    .hub-toolbar .hub-controls > spinbutton:focus-within,
+    .visor-stepper > button { min-width: 19px; }
+    .visor-stepper > button:first-child { border-right: 1px solid #a89bbf; }
+    .visor-stepper > button:last-child { border-left: 1px solid #a89bbf; }
+    .visor-stepper > button:hover { background-color: #c7bae3; }
+    .visor-stepper > spinbutton:focus-within {
+        outline: 1px solid #665776;
+        outline-offset: -2px;
+    }
+    .hub-controls > dropdown > button { padding: 0 5px; }
+    .hub-controls dropdown popover contents,
+    .hub-profile popover contents {
+        background-color: #171422;
+        color: #f7f3ff;
+        border: 1px solid #655b7e;
+        border-radius: 3px;
+        padding: 2px;
+    }
     .hub-toolbar .hub-controls > dropdown > button:hover,
-    .hub-toolbar .hub-controls > button:hover,
-    .hub-toolbar .hub-profile > button:hover {
+    .hub-toolbar .hub-controls > button:hover {
         border-color: #ac9cd9;
         background-color: #211937;
     }
-    .hub-toolbar .hub-controls > spinbutton > button:hover { background-color: #251c3e; }
-    .hub-toolbar .hub-controls > button:checked,
-    .hub-toolbar .hub-controls > .hub-check {
-        background-color: #34264f;
-        border-color: #8b77b7;
-        color: #f7edff;
+    .hub-toolbar .hub-controls > button:checked {
+        background-color: #232b20;
+        border-color: #d9f58b;
+        color: #e9ffa9;
     }
-    .hub-toolbar .hub-controls > .hub-check:hover { background-color: #463465; }
-    .hub-profile > button { padding: 0 8px; }
+    .hub-toolbar .hub-controls > .hub-check {
+        background-color: #d9f58b;
+        border-color: #d9f58b;
+        border-radius: 2px 6px 2px 2px;
+        color: #171b0c;
+    }
+    .hub-toolbar .hub-controls > .hub-check:hover { background-color: #eafbb7; }
+    .hub-toolbar .hub-profile > button {
+        background: transparent;
+        border-color: transparent;
+        box-shadow: none;
+        padding: 0 2px;
+    }
+    .hub-toolbar .hub-profile > button:hover { color: #d6c4ff; }
+    .hub-profile row:hover, .hub-profile row:selected { background-color: #312840; }
+    .hub-status { color: #c7bddc; }
 ";
 
 fn nevoa_texture(width: i32, height: i32) -> Result<cairo::ImageSurface, cairo::Error> {
@@ -266,14 +315,23 @@ impl Toolbar {
 
 struct AccountLabels {
     widget: gtk::Box,
+    avatar: gtk::Picture,
+    avatar_data: RefCell<Option<String>>,
     name: gtk::Label,
     email: gtk::Label,
 }
 
 impl AccountLabels {
     fn new(align: f32) -> Self {
-        let widget = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let widget = gtk::Box::new(gtk::Orientation::Horizontal, 3);
         widget.set_valign(gtk::Align::Center);
+        let avatar = gtk::Picture::new();
+        avatar.set_size_request(24, 24);
+        avatar.set_content_fit(gtk::ContentFit::Contain);
+        avatar.set_visible(false);
+        widget.append(&avatar);
+        let labels = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        labels.set_valign(gtk::Align::Center);
         let name = gtk::Label::new(None);
         let email = gtk::Label::new(None);
         email.add_css_class("caption");
@@ -282,16 +340,33 @@ impl AccountLabels {
             label.set_xalign(align);
             label.set_ellipsize(gtk::pango::EllipsizeMode::End);
             label.set_max_width_chars(24);
-            widget.append(label);
+            labels.append(label);
         }
+        widget.append(&labels);
         Self {
             widget,
+            avatar,
+            avatar_data: RefCell::new(None),
             name,
             email,
         }
     }
 
-    fn update(&self, account: u8, character: Option<&str>, email: Option<&str>) {
+    fn update(&self, account: u8, status: &Status) {
+        let character = status.character.as_deref();
+        let email = status.email.as_deref();
+        let portrait = status.avatar.as_deref().filter(|_| character.is_some());
+        if self.avatar_data.borrow().as_deref() != portrait {
+            let texture = portrait
+                .filter(|value| valid_avatar(value))
+                .and_then(|value| {
+                    let data = gtk::glib::base64_decode(value);
+                    gtk::gdk::Texture::from_bytes(&gtk::glib::Bytes::from(&data[..])).ok()
+                });
+            self.avatar.set_paintable(texture.as_ref());
+            self.avatar.set_visible(texture.is_some());
+            self.avatar_data.replace(portrait.map(str::to_owned));
+        }
         let fallback = format!("Painel {account}");
         let name = character.or(email).unwrap_or(&fallback);
         let email = email.filter(|email| *email != name);
@@ -328,10 +403,10 @@ impl AccountPicker {
         let options: Vec<_> = (1..=4)
             .map(|_| {
                 let option = AccountLabels::new(0.0);
-                option.widget.set_margin_start(10);
-                option.widget.set_margin_end(10);
-                option.widget.set_margin_top(6);
-                option.widget.set_margin_bottom(6);
+                option.widget.set_margin_start(6);
+                option.widget.set_margin_end(6);
+                option.widget.set_margin_top(3);
+                option.widget.set_margin_bottom(3);
                 list.append(&option.widget);
                 option
             })
@@ -366,11 +441,9 @@ impl AccountPicker {
         for (index, option) in self.options.iter().enumerate() {
             let account = index as u8 + 1;
             let status = load_status(&toolbar.dir, account);
-            let character = status.character.as_deref();
-            let email = status.email.as_deref();
-            option.update(account, character, email);
+            option.update(account, &status);
             if account == toolbar.account.get() {
-                self.current.update(account, character, email);
+                self.current.update(account, &status);
             }
         }
     }
@@ -458,16 +531,100 @@ fn build_sidebar(app: &gtk::Application, toolbar_row: &gtk::CenterBox) -> gtk::A
     window
 }
 
+fn item_menu(assets: &Path, names: &[&str], sprites: &[&str]) -> gtk::DropDown {
+    let textures: Vec<_> = sprites
+        .iter()
+        .map(|sprite| {
+            let size = if *sprite == "afk-ball" { 18 } else { 24 };
+            let sprite = assets.join(format!("{sprite}.png"));
+            gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(sprite, size, size, true)
+                .ok()
+                .map(|pixbuf| gtk::gdk::Texture::for_pixbuf(&pixbuf))
+        })
+        .collect();
+    let menu = gtk::DropDown::from_strings(names);
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_setup(|_, object| {
+        let item = object.downcast_ref::<gtk::ListItem>().unwrap();
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        let image = gtk::Picture::new();
+        image.set_size_request(24, 24);
+        image.set_content_fit(gtk::ContentFit::Contain);
+        row.append(&image);
+        row.append(&gtk::Label::new(None));
+        item.set_child(Some(&row));
+    });
+    factory.connect_bind(move |_, object| {
+        let item = object.downcast_ref::<gtk::ListItem>().unwrap();
+        let value = item.item().and_downcast::<gtk::StringObject>().unwrap();
+        let row = item.child().and_downcast::<gtk::Box>().unwrap();
+        let image = row.first_child().and_downcast::<gtk::Picture>().unwrap();
+        let label = row.last_child().and_downcast::<gtk::Label>().unwrap();
+        let texture = textures
+            .get(item.position() as usize)
+            .and_then(Option::as_ref);
+        image.set_paintable(texture);
+        image.set_visible(texture.is_some());
+        label.set_label(&value.string().to_uppercase());
+    });
+    menu.set_factory(Some(&factory));
+    menu
+}
+
+fn steppers(spin: &gtk::SpinButton) -> gtk::Box {
+    let group = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    group.add_css_class("visor-stepper");
+    spin.set_alignment(0.5);
+    // Keep the native numeric entry and wrap it with the two Visor arrows.
+    let mut child = spin.first_child();
+    while let Some(widget) = child {
+        child = widget.next_sibling();
+        if widget.is::<gtk::Button>() {
+            widget.set_visible(false);
+        }
+    }
+    let down = gtk::Button::from_icon_name("pan-start-symbolic");
+    let up = gtk::Button::from_icon_name("pan-end-symbolic");
+    for (button, direction, label) in [
+        (&down, gtk::SpinType::StepBackward, "Diminuir"),
+        (&up, gtk::SpinType::StepForward, "Aumentar"),
+    ] {
+        let spin = spin.clone();
+        button.set_tooltip_text(Some(label));
+        button.update_property(&[gtk::accessible::Property::Label(label)]);
+        button.connect_clicked(move |_| {
+            spin.update();
+            spin.spin(direction, 1.0);
+        });
+    }
+    group.append(&down);
+    group.append(spin);
+    group.append(&up);
+    group
+}
+
 fn build(app: &gtk::Application, dir: &Path) {
+    let assets = dir.with_file_name("visor");
     let clock = gtk::Image::from_icon_name("preferences-system-time-symbolic");
-    clock.set_pixel_size(20);
+    clock.set_pixel_size(24);
+    if let Ok(svg) = std::fs::read_to_string(assets.join("stopwatch.svg")) {
+        let loader = gtk::gdk_pixbuf::PixbufLoader::new();
+        loader.set_size(24, 24);
+        if loader
+            .write(svg.replace("currentColor", "#eeebf9").as_bytes())
+            .is_ok()
+            && loader.close().is_ok()
+        {
+            clock.set_from_pixbuf(loader.pixbuf().as_ref());
+        }
+    }
     clock.set_tooltip_text(Some("Intervalo entre verificações, em horas."));
     let hours = gtk::SpinButton::with_range(1.0, 168.0, 1.0);
     hours.set_digits(0);
     hours.set_width_chars(3);
     hours.update_property(&[gtk::accessible::Property::Label("Intervalo, em horas")]);
 
-    let ball_kind = gtk::DropDown::from_strings(&BALLS);
+    let ball_kind = item_menu(&assets, &BALLS, &BALL_SPRITES);
     ball_kind.set_tooltip_text(Some("Tipo de bola para manter em estoque"));
     ball_kind.set_size_request(112, -1);
     let ball_target = gtk::SpinButton::with_range(0.0, 100_000.0, 1.0);
@@ -476,7 +633,7 @@ fn build(app: &gtk::Application, dir: &Path) {
     ball_target.set_tooltip_text(Some("Quantidade alvo de bolas"));
     ball_target.update_property(&[gtk::accessible::Property::Label("Meta de bolas")]);
 
-    let potion_kind = gtk::DropDown::from_strings(&POTIONS);
+    let potion_kind = item_menu(&assets, &POTIONS, &POTION_SPRITES);
     potion_kind.set_tooltip_text(Some("Tipo de poção para manter em estoque"));
     potion_kind.set_size_request(104, -1);
     let potion_target = gtk::SpinButton::with_range(0.0, 100_000.0, 1.0);
@@ -485,9 +642,11 @@ fn build(app: &gtk::Application, dir: &Path) {
     potion_target.set_tooltip_text(Some("Quantidade alvo de poções"));
     potion_target.update_property(&[gtk::accessible::Property::Label("Meta de poções")]);
 
-    let enabled = gtk::ToggleButton::with_label("Auto");
-    enabled.set_tooltip_text(Some("Ativar ou pausar a automação desta conta"));
-    let inspect = gtk::Button::with_label("Checar");
+    let enabled = gtk::ToggleButton::with_label("AUTO");
+    enabled.set_tooltip_text(Some(
+        "Verifica o estoque no intervalo definido e compra o que faltar para atingir as metas.",
+    ));
+    let inspect = gtk::Button::with_label("CHECAR");
     inspect.add_css_class("hub-check");
     inspect.set_tooltip_text(Some("Verificar o estoque agora, sem comprar"));
     let extensions = gtk::Button::from_icon_name("application-x-addon-symbolic");
@@ -495,9 +654,10 @@ fn build(app: &gtk::Application, dir: &Path) {
     extensions.set_visible(false);
 
     let status = gtk::Label::new(None);
+    status.add_css_class("hub-status");
     status.set_halign(gtk::Align::Start);
     status.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    status.set_max_width_chars(50);
+    status.set_max_width_chars(38);
     let error = gtk::Label::new(None);
     error.set_halign(gtk::Align::Start);
     error.add_css_class("error");
@@ -520,28 +680,27 @@ fn build(app: &gtk::Application, dir: &Path) {
     });
     let profiles = AccountPicker::new(&toolbar);
 
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
     row.add_css_class("hub-controls");
     row.append(&clock);
-    row.append(&hours);
-    row.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+    row.append(&steppers(&hours));
     row.append(&ball_kind);
-    row.append(&ball_target);
-    row.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+    row.append(&steppers(&ball_target));
     row.append(&potion_kind);
-    row.append(&potion_target);
+    row.append(&steppers(&potion_target));
     row.append(&gtk::Separator::new(gtk::Orientation::Vertical));
     row.append(&enabled);
     row.append(&inspect);
     row.append(&extensions);
-    row.append(&gtk::Separator::new(gtk::Orientation::Vertical));
-    row.append(&status);
-    row.append(&error);
+    let feedback = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    feedback.append(&status);
+    feedback.append(&error);
     let bar = gtk::CenterBox::new();
     bar.set_margin_start(8);
     bar.set_margin_end(8);
     bar.set_margin_top(4);
     bar.set_margin_bottom(4);
+    bar.set_start_widget(Some(&feedback));
     bar.set_center_widget(Some(&row));
     bar.set_end_widget(Some(&profiles.button));
 

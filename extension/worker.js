@@ -33,10 +33,16 @@ const validCharacter = value => value === null || (typeof value === "string"
 const validEmail = value => value === null || (typeof value === "string"
     && value.length <= 254
     && /^[^\s@]+@[^\s@]+\.[^\s@]+$/u.test(value));
-const validIdentity = value => hasExactKeys(value, ["character", "email"])
+const validAvatar = value => value === null || (typeof value === "string"
+    && value.length <= 8192
+    && value.length % 4 === 0
+    && /^iVBORw0KGgoAAAANSUhEUgAAACAAAAAg[A-Za-z0-9+/]*={0,2}$/u.test(value));
+const validIdentity = value => (hasExactKeys(value, ["character", "email"])
+    || hasExactKeys(value, ["character", "email", "avatar"]))
     && validCharacter(value.character)
     && validEmail(value.email)
-    && (value.character !== null || value.email === null);
+    && validAvatar(value.avatar ?? null)
+    && (value.character !== null || (value.email === null && value.avatar == null));
 const isGameUrl = value => {
     if (typeof value !== "string") return false;
     try {
@@ -90,19 +96,21 @@ function sendIdentity(port, value) {
             type: IDENTITY_TYPE,
             character: value?.character ?? null,
             email: value?.email ?? null,
+            avatar: value?.avatar ?? null,
         });
     } catch {
         // onDisconnect owns reconnecting; identity is replayed on the next connection.
     }
 }
 
-function updateIdentity(tabId, token, href, value) {
-    const next = { tabId, token, href, character: value.character, email: value.email };
+function updateIdentity(tabId, token, href, { character, email, avatar = null }) {
+    const next = { tabId, token, href, character, email, avatar };
     if (identity?.tabId === next.tabId
         && identity.token === next.token
         && identity.href === next.href
         && identity.character === next.character
-        && identity.email === next.email) return;
+        && identity.email === next.email
+        && identity.avatar === next.avatar) return;
     identity = next;
     if (nativePort) sendIdentity(nativePort, identity);
 }
@@ -360,12 +368,13 @@ function isContentSender(sender) {
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!isRecord(message)) return false;
     if (message.type === IDENTITY_TYPE) {
+        const fields = ["type", "token", "href", "character", "email"];
         if (!isContentSender(sender)
-            || !hasExactKeys(message, ["type", "token", "href", "character", "email"])
+            || !(hasExactKeys(message, fields) || hasExactKeys(message, [...fields, "avatar"]))
             || typeof message.token !== "string"
             || message.token.length === 0
             || message.href !== sender.url
-            || !validIdentity({ character: message.character, email: message.email })) {
+            || !validIdentity({ character: message.character, email: message.email, avatar: message.avatar ?? null })) {
             sendResponse({ error: "Identidade da página não autorizada." });
             return false;
         }

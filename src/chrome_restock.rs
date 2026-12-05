@@ -38,6 +38,8 @@ pub struct Status {
     pub next: Option<u64>,
     pub character: Option<String>,
     pub email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub quotes: BTreeMap<String, ItemStock>,
 }
@@ -52,6 +54,7 @@ impl Default for Status {
             next: None,
             character: None,
             email: None,
+            avatar: None,
             quotes: BTreeMap::new(),
         }
     }
@@ -423,12 +426,29 @@ struct Reply {
 struct AccountIdentity {
     character: Option<String>,
     email: Option<String>,
+    avatar: Option<String>,
+}
+
+pub fn valid_avatar(value: &str) -> bool {
+    // The prefix includes the PNG signature, IHDR and the 32×32 dimensions.
+    const HEADER: &str = "iVBORw0KGgoAAAANSUhEUgAAACAAAAAg";
+    let body = value.trim_end_matches('=');
+    value.len() <= 8192
+        && value.len().is_multiple_of(4)
+        && value.len() - body.len() <= 2
+        && body.starts_with(HEADER)
+        && body
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
 }
 
 impl AccountIdentity {
     fn from_frame(frame: Value) -> Option<Self> {
         let fields = frame.as_object()?;
-        if fields.len() != 3 || !fields.contains_key("character") || !fields.contains_key("email") {
+        if fields.len() != 3 + usize::from(fields.contains_key("avatar"))
+            || !fields.contains_key("character")
+            || !fields.contains_key("email")
+        {
             return None;
         }
         let identity: Self = serde_json::from_value(frame).ok()?;
@@ -450,8 +470,12 @@ impl AccountIdentity {
             .character
             .as_deref()
             .is_none_or(|name| valid_text(name, 80))
-            && valid_email)
-            .then_some(identity)
+            && valid_email
+            && identity
+                .avatar
+                .as_deref()
+                .is_none_or(|avatar| identity.character.is_some() && valid_avatar(avatar)))
+        .then_some(identity)
     }
 }
 
@@ -724,6 +748,7 @@ fn serve_bridge(
         if let Some(next) = identity_update {
             status.character = next.character;
             status.email = next.email;
+            status.avatar = next.avatar;
             atomic_write(&path, &status).map_err(|e| e.to_string())?;
         }
         let control = load_control(dir, account);
@@ -819,6 +844,7 @@ fn serve_bridge(
             status.next = None;
             status.character = None;
             status.email = None;
+            status.avatar = None;
             if !status.paused {
                 status.message = "Extensão desconectada".into();
             }
@@ -885,6 +911,29 @@ pub fn native_main(origin: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identity_accepts_optional_portrait_only_for_a_named_character() {
+        let frame = |character, avatar| {
+            json!({
+                "type": IDENTITY_TYPE,
+                "character": character,
+                "email": null,
+                "avatar": avatar,
+            })
+        };
+        let portrait = "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0";
+        assert!(AccountIdentity::from_frame(frame(Some("Treinador"), Some(portrait))).is_some());
+        assert!(AccountIdentity::from_frame(frame(None, None)).is_some());
+        assert!(AccountIdentity::from_frame(frame(None, Some(portrait))).is_none());
+        assert!(AccountIdentity::from_frame(frame(Some("Treinador"), Some("img.png"))).is_none());
+        assert!(
+            AccountIdentity::from_frame(json!({
+                "type": IDENTITY_TYPE, "character": "Treinador", "email": null
+            }))
+            .is_some()
+        );
+    }
 
     #[test]
     fn test_purchase_requires_the_same_poke_ball_target_and_auto_off() {
