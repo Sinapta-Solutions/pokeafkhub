@@ -8,7 +8,6 @@
   --lime:#c9ff47;--lime-hover:#d9f58b;--ink:#eff0f2;--quiet:#b9bec8;--edge:#50545d;
   --menu:#202228;--raised:#2b2e34;--hover:#363a42;--stroke:#090a0c;
   --control-white:#ececee;--control-white-hover:#fff;--control-text:#18191c;
-  --cut-corner:polygon(0 0,calc(100% - 5px) 0,100% 5px,100% 100%,0 100%);
   --drawer-width:190px;--drawer-motion:160ms;--picker-motion:120ms;
   font:500 12px "Hub Tektur",system-ui,sans-serif!important;color:var(--ink)!important;color-scheme:dark
 }
@@ -17,6 +16,9 @@ button,input,summary{font:inherit}
 button,summary{cursor:pointer}
 button:disabled{opacity:.55;cursor:default}
 :focus-visible{outline:1px solid var(--lime);outline-offset:2px}
+.cut-control,.error-toast{
+  --cut-corner:polygon(0 0,calc(100% - var(--corner-size,5px)) 0,100% var(--corner-size,5px),100% 100%,0 100%)
+}
 .cut-control{
   position:relative;isolation:isolate;clip-path:var(--cut-corner);background:var(--stroke);border:0
 }
@@ -25,52 +27,37 @@ button:disabled{opacity:.55;cursor:default}
 }
 .cut-control:focus-visible{outline:0}
 .cut-control:focus-visible::before{box-shadow:inset 0 0 0 1px currentColor}
-.badge{
-  display:grid;place-items:center;min-height:var(--field-height);padding:3px 7px;
-  font-size:var(--field-font);font-weight:650;white-space:nowrap;clip-path:var(--cut-corner)
+.restock-surface{
+  --handle-size:26px;
+  position:absolute;inset:auto 0 0 auto;width:min(var(--drawer-width),100%);
+  height:min(100%,calc(324px + var(--handle-size)))
 }
-.restock-surface{position:absolute;inset:0 0 0 auto;width:min(var(--drawer-width),100%)}
+.restock-surface.left{inset:auto auto 0 0;--drawer-closed-x:-100%}
 .handle-track{
-  --handle-size:26px;--stripe-width:3px;--mirror:1;
-  /* Keep the outside stroke clear of the browser surface edge. */
-  position:absolute;z-index:3;inset:calc(50% - var(--handle-size) / 2) 2px 0 auto;
-  width:var(--handle-size);pointer-events:none
+  --handle-offset:0px;
+  position:absolute;z-index:3;inset:0 var(--handle-offset) auto auto;
+  width:var(--handle-size);height:var(--handle-size);pointer-events:none
 }
 .handle-track:has(+.drawer.open){
-  --mirror:-1;
-  right:max(0px,calc(100% - var(--handle-size)))
+  --handle-offset:max(0px,calc(100% - var(--handle-size) - 1px))
 }
-.handle-track::before,.handle-track::after{
-  content:"";position:absolute;inset:0 0 auto;height:var(--handle-size);transform:scaleX(var(--mirror))
-}
-.handle-track::before{
-  background:var(--stroke);
-  clip-path:polygon(5px 0,100% 0,100% 100%,0 100%,0 5px)
-}
-.handle-track::after{
-  background:var(--fill);
-  clip-path:polygon(6px 1px,calc(100% - 1px) 1px,calc(100% - 1px) calc(100% - 1px),
-    1px calc(100% - 1px),1px 6px)
-}
-.handle-stripe{
-  position:absolute;inset:calc(var(--handle-size) - 1px) 0 0 auto;width:calc(var(--stripe-width) + 2px);
-  background:var(--fill);border:solid var(--stroke);border-width:0 1px 1px
-}
-.handle-track:has(+.drawer.open) .handle-stripe{left:0;right:auto}
+.restock-surface.left .handle-track{left:var(--handle-offset);right:auto;transform:scaleX(-1)}
 .handle{
-  position:absolute;z-index:1;top:0;right:0;width:100%;height:var(--handle-size);padding:0;border:0;
+  width:100%;height:100%;padding:0;
   display:grid;place-items:center;pointer-events:auto
 }
-.handle,.handle::before{background:transparent}
 .handle-track:not(:has(+.drawer.open)) .handle{--cut-corner:polygon(5px 0,100% 0,100% 100%,0 100%,0 5px)}
 .handle-track:has(+.drawer.open) .handle-icon{rotate:180deg}
 .handle-icon{display:block;width:12px;height:12px}
 .drawer{
-  --field-height:22px;--field-font:10px;--quantity-width:49px;
-  position:absolute;z-index:2;inset:0;width:100%;display:flex;flex-direction:column;
+  --field-height:22px;--field-font:11px;--quantity-width:49px;
+  position:absolute;z-index:2;inset:var(--handle-size) 0 0;width:100%;display:flex;flex-direction:column;
   gap:5px;padding:5px;background:var(--menu);border-left:1px solid var(--edge);box-shadow:-7px 0 13px #0005;
-  visibility:hidden;translate:100% 0;pointer-events:none;overflow:hidden auto;
+  visibility:hidden;translate:var(--drawer-closed-x,100%) 0;pointer-events:none;overflow:hidden auto;
   transition:translate var(--drawer-motion) ease-out,visibility 0s var(--drawer-motion)
+}
+.restock-surface.left .drawer{
+  border-left:0;border-right:1px solid var(--edge);box-shadow:7px 0 13px #0005
 }
 .drawer.open{visibility:visible;translate:0 0;pointer-events:auto;transition-delay:0s}
 .drawer.building{transition:none}
@@ -81,15 +68,23 @@ button:disabled{opacity:.55;cursor:default}
 }
 @media (prefers-reduced-motion:reduce){:host{--drawer-motion:0ms;--picker-motion:0ms}}
 .drawer-head{
-  position:relative;display:flex;align-items:center;gap:4px;flex:none;margin:-5px -5px 0;padding:5px;
-  background:var(--raised);border-bottom:1px solid var(--edge)
+  position:relative;display:flex;align-items:center;gap:7px;flex:none;margin:-5px -5px 0;padding:0 7px 5px 0;
+  background:var(--raised)
 }
-.timing{display:flex;flex:none;align-items:center;gap:4px;margin-left:auto}
-.clock-hint{display:grid;place-items:center;width:19px;height:var(--field-height);cursor:help}
-.clock{display:block;width:16px;height:16px}
+.drawer-head::after{
+  content:"";position:absolute;inset:auto 0 0;height:5px;border-block:1px solid var(--stroke);
+  background:repeating-linear-gradient(135deg,#a9ba75 0 2px,#35402a 2px 5px)
+}
+.timing{
+  display:flex;flex:none;align-items:center;gap:1px;min-height:27px;padding:0 4px;
+  border:1px solid #c2c4ca;border-radius:2px;background:var(--control-white);color:var(--control-text)
+}
+.clock-hint{display:grid;place-items:center;width:22px;height:22px;font-size:22px;line-height:1;cursor:help}
+.clock{display:block;width:22px;height:22px}
 .fields{display:grid;gap:5px}
 .field{min-width:0;display:grid;grid-template-columns:minmax(0,1fr) var(--quantity-width);align-items:center;gap:2px 4px}
-.field-label{grid-column:2;grid-row:1;text-align:center;font-size:10px;font-weight:650;color:var(--quiet);letter-spacing:.02em}
+.field-label{grid-column:1;grid-row:1;font-size:var(--field-font);font-weight:650;color:var(--quiet);letter-spacing:.02em}
+.quantity-label{grid-column:2;text-align:center}
 .field .quantity{grid-column:2;grid-row:2}
 .field .picker{grid-column:1;grid-row:2}
 .fixed-item{
@@ -149,14 +144,14 @@ button:disabled{opacity:.55;cursor:default}
   background:var(--control-white-hover);border-color:#5e626b;outline:1px solid #c4c8d1;outline-offset:1px
 }
 .quantity::selection{background:#c9cdd6;color:var(--control-text)}
-.timing .quantity{width:var(--quantity-width)}
+.timing .quantity{width:calc(3ch + 2px);padding:0 2px 0 0;border:0;background:transparent;outline:0;text-align:right}
+.timing:focus-within{background:var(--control-white-hover);outline:1px solid #c4c8d1;outline-offset:1px}
 .actions{position:relative;display:grid;grid-template-columns:1fr 1fr;gap:4px;margin-top:auto}
 .action-tip{position:relative;min-width:0}
 .action{
   width:100%;min-height:var(--field-height);--fill:var(--raised);color:var(--ink);
   display:flex;align-items:center;justify-content:center;gap:4px;font-size:var(--field-font);font-weight:700;padding:0 6px
 }
-.badge{background:var(--lime);color:#171b0c}
 .handle,.check{color:#171b0c}
 .handle-track,.check{--fill:var(--lime)}
 .handle-track:has(>.handle:hover),.check:hover{--fill:var(--lime-hover)}
@@ -165,16 +160,113 @@ button:disabled{opacity:.55;cursor:default}
 .auto:hover{--fill:var(--control-white-hover);color:var(--control-text)}
 .auto:active{--fill:#cfd0d4;color:var(--control-text)}
 .tip{
-  display:none;position:absolute;z-index:6;bottom:calc(100% + 5px);left:0;width:max-content;max-width:min(222px,calc(200% + 5px));
-  padding:5px 7px;font-size:11px;line-height:1.3;color:var(--ink);background:var(--menu);border:1px solid var(--edge);border-radius:3px;pointer-events:none
+  position:absolute;z-index:6;width:max-content;overflow-wrap:anywhere;
+  padding:5px 7px;font-size:12px;line-height:1.3;color:var(--ink);background:var(--menu);
+  border:1px solid var(--edge);border-radius:3px;pointer-events:none
 }
-.action-tip:last-child .tip{left:auto;right:0}
-.timing .tip{top:calc(100% + 3px);right:5px;bottom:auto;left:auto;max-width:calc(100% - 10px)}
-.action-tip:hover>.tip,.action:focus-visible+.tip,.clock-hint:hover+.tip,.clock-hint:focus-visible+.tip{display:block}
 
 .ball .choices{max-height:min(160px,45vh);overflow:auto}
 .potion .choices{max-height:min(101px,33vh);overflow:auto}
-.alert{color:var(--quiet);font-size:10px;line-height:1.25;margin:0;overflow-wrap:anywhere}
+.alert{grid-column:1/-1;color:var(--quiet);font-size:var(--field-font);line-height:1.25;margin:0;overflow-wrap:anywhere}
+.section-tabs{display:flex;flex:1;min-width:0;isolation:isolate}
+.section-tab{
+  --fill:var(--menu);flex:1 1 auto;min-width:0;min-height:38px;padding:0 3px;
+  color:var(--quiet);font-size:12px;font-weight:650;letter-spacing:.02em;white-space:nowrap
+}
+.section-tab + .section-tab{margin-left:-2px}
+.section-tab:hover{--fill:var(--hover);color:var(--ink)}
+.section-tab[aria-selected=true]{--fill:var(--lime);color:#171b0c;z-index:1}
+.drawer-page{display:flex;flex:1;flex-direction:column;gap:5px}
+.sale-group{display:grid;gap:4px;font-size:var(--field-font)}
+.sale-group>header{margin-bottom:5px}
+.section-title{margin:5px 0 2px;color:var(--ink);font-size:15px;line-height:1.2;font-weight:680;letter-spacing:.06em;text-transform:uppercase}
+.section-heading{display:flex;align-items:center;justify-content:space-between;gap:4px}
+.drawer-side{
+  --corner-size:4px;--fill:var(--raised);display:grid;place-items:center;
+  flex:none;width:22px;height:22px;padding:0;color:var(--lime)
+}
+.drawer-side:hover{--fill:var(--hover)}
+.drawer-side svg{width:13px;height:13px}
+.section-note{margin:0 0 2px;color:var(--quiet);font-size:var(--field-font);line-height:1.3}
+.section-divider{
+  flex:none;height:6px;margin:3px 0;color:#a9ba75;
+  background:
+    linear-gradient(45deg,transparent 40%,currentColor 44% 56%,transparent 60%) left / 6px 6px repeat-x,
+    linear-gradient(-45deg,transparent 40%,currentColor 44% 56%,transparent 60%) left / 6px 6px repeat-x;
+  mask-image:repeating-linear-gradient(90deg,
+    #0008 0 6px,transparent 6px 12px,#000b 12px 18px,transparent 18px 24px,
+    #000 24px 30px,transparent 30px 36px,#000a 36px 42px,transparent 42px 48px)
+}
+.protection{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px}
+.protect-option{display:grid;align-content:start;gap:3px;min-width:0}
+.protect{gap:3px;padding:0 3px}
+.protect .sprite{width:11px;height:12px}
+.protect:hover{--fill:var(--hover)}
+.protect[data-protect-shiny]{
+  --selected-fill:radial-gradient(ellipse at 18% 0,#fffac1,transparent 58%),
+    linear-gradient(115deg,#ffe887 12%,#ffbc55 39%,#ffa6ae 76%,#f494df);
+  --selected-ink:#401c23;--sheen:#ffffffe0
+}
+.protect[data-protect-tier]{font-family:"Hub Mono",monospace}
+.protect[data-protect-tier="0"]{--selected-fill:linear-gradient(120deg,#fff8d6,#ffe07a 40%,#ffc53a 70%,#ffe9a0);--selected-ink:#6e3f00}
+.protect[data-protect-tier="1"]{--selected-fill:linear-gradient(135deg,#c8a3ff,#ae81e8 54%,#9d72d2);--selected-ink:#28143f;--sheen:#fff1}
+.protect[aria-pressed=true]{--fill:var(--selected-fill);color:var(--selected-ink)}
+.protect[aria-pressed=true]::after{
+  content:"";position:absolute;inset:1px;z-index:-1;pointer-events:none;clip-path:inherit;
+  background:linear-gradient(105deg,transparent 40%,var(--sheen,#fff7) 50%,transparent 60%) 0 0 / 250% 100%;
+  animation:protect-shine 4s ease-in-out infinite
+}
+.protect[data-protect-shiny][aria-pressed=true]::after{animation-duration:3s}
+@keyframes protect-shine{0%,15%{background-position:100% 0}55%,100%{background-position:0 0}}
+@media (prefers-reduced-motion:reduce){.protect[aria-pressed=true]::after{animation:none;background-position:50% 0}}
+.minimum{position:relative;display:flex;align-items:center}
+.minimum .quantity{padding-right:13px}
+.minimum.disabled{opacity:.55}
+.minimum span{position:absolute;right:calc(50% - 14px);color:var(--control-text);pointer-events:none}
+.sales-controls label{display:flex;align-items:center;gap:6px;min-height:17px;font-size:12px;cursor:pointer}
+.sales-controls input{
+  appearance:none;display:grid;place-items:center;flex:none;width:14px;height:14px;margin:0;
+  border:1px solid #858992;border-radius:1px;background:var(--raised);cursor:pointer
+}
+.sales-controls label:hover input{border-color:var(--lime)}
+.sales-controls input:checked{background:var(--lime);border-color:var(--lime);color:var(--stroke)}
+.sales-controls input:checked::before{
+  content:"";width:6px;height:3px;border:solid currentColor;border-width:0 0 2px 2px;transform:translateY(-1px) rotate(-45deg)
+}
+@media (forced-colors:active){
+  .sales-controls input{appearance:auto}
+  .sales-controls input:checked::before{content:none}
+}
+.toast-slot{
+  position:absolute;z-index:4;left:12px;bottom:12px;width:min(368px,calc(100% - 24px));overflow:clip
+}
+.restock-surface.left ~ .toast-slot{left:auto;right:12px}
+.error-toast{
+  --corner-size:12px;
+  position:relative;display:grid;grid-template-columns:34px minmax(0,1fr) 24px;align-items:center;gap:9px;
+  padding:9px 11px 12px;background:#ff43c5;color:var(--control-text);
+  clip-path:var(--cut-corner);pointer-events:auto;touch-action:none;cursor:grab
+}
+.error-toast[data-dragging]{cursor:grabbing}
+.toast-icon{justify-self:center;width:32px;height:32px}
+.toast-close{display:grid;place-items:center;width:24px;height:24px;padding:0;border:0;background:none;color:inherit}
+.toast-close:hover{background:color-mix(in srgb,currentColor 14%,transparent)}
+.toast-close:focus-visible{outline-color:currentColor;outline-offset:-2px}
+.toast-title{display:block;margin:0 0 2px;font-size:11px;font-weight:700;letter-spacing:.06em}
+.toast-detail{display:block;font-size:12px;line-height:1.35;overflow-wrap:anywhere}
+.toast-fuse{
+  position:absolute;inset:auto 12px 4px;height:5px;display:grid;
+  grid-template-columns:repeat(var(--segments),minmax(0,1fr));place-items:center;pointer-events:none
+}
+.toast-fuse>span{
+  width:min(6px,100%);height:100%;
+  background:
+    linear-gradient(45deg,transparent 38%,currentColor 44% 56%,transparent 62%),
+    linear-gradient(-45deg,transparent 38%,currentColor 44% 56%,transparent 62%)
+}
+.toast-fuse>span:nth-child(4n+1){opacity:.53}
+.toast-fuse>span:nth-child(4n+2){opacity:.73}
+.toast-fuse>span:nth-child(4n){opacity:.67}
 `;
 
     const items = {
@@ -188,6 +280,163 @@ button:disabled{opacity:.55;cursor:default}
         return node;
     };
     const uri = (bytes, mime) => `data:${mime};base64,${btoa(String.fromCharCode(...bytes))}`;
+
+    function mountTooltips(root, surface, drawer) {
+        const tooltip = element("div", "tip");
+        tooltip.hidden = true;
+        tooltip.setAttribute("aria-hidden", "true");
+        root.append(tooltip);
+        let hovered = null;
+        let focused = null;
+
+        function position() {
+            const trigger = hovered || focused;
+            const text = trigger?.dataset.tip
+                ? root.getElementById(trigger.dataset.tip)?.textContent
+                : trigger?.getAttribute("aria-label");
+            if (!text || root.host.hidden || trigger.closest("[hidden], [inert]")) {
+                tooltip.hidden = true;
+                return;
+            }
+            const gap = 6;
+            const frame = root.host.getBoundingClientRect();
+            const anchor = trigger.getBoundingClientRect();
+            const edge = drawer.inert ? anchor : surface.getBoundingClientRect();
+            const right = surface.classList.contains("left");
+            const room = (right ? frame.right - edge.right : edge.left - frame.left) - 2 * gap;
+            const beside = room >= 72;
+            tooltip.textContent = text;
+            tooltip.style.maxWidth = `${Math.min(222, beside ? room : Math.max(1, frame.width - 2 * gap))}px`;
+            tooltip.hidden = false;
+            const { width, height } = tooltip.getBoundingClientRect();
+            const x = right ? edge.right + gap : edge.left - width - gap;
+            const above = anchor.top - height - gap;
+            const y = beside ? anchor.top + (anchor.height - height) / 2
+                : above >= frame.top + gap ? above : anchor.bottom + gap;
+            tooltip.style.left = `${Math.max(gap, Math.min(x - frame.left, frame.width - width - gap))}px`;
+            tooltip.style.top = `${Math.max(gap, Math.min(y - frame.top, frame.height - height - gap))}px`;
+        }
+
+        for (const trigger of root.querySelectorAll("[data-tip]")) {
+            trigger.addEventListener("pointerenter", () => { hovered = trigger; position(); });
+            trigger.addEventListener("pointerleave", () => { hovered = null; position(); });
+            trigger.addEventListener("focusin", event => {
+                if (event.target.matches(":focus-visible")) { focused = trigger; position(); }
+            });
+            trigger.addEventListener("focusout", () => { focused = null; position(); });
+        }
+        drawer.addEventListener("scroll", position);
+        return position;
+    }
+
+    function mountErrorToast(root, reducedMotion) {
+        const slot = element("div", "toast-slot");
+        const segments = 28;
+        slot.hidden = true;
+        slot.innerHTML = `
+          <div class="toast-lift"><div class="error-toast">
+            <svg class="toast-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="M6 2h8l4 4v8l-4 4H6l-4-4V6zM10 5.5v6m0 2v2"/>
+            </svg>
+            <div role="alert"><strong class="toast-title">ERRO NO HUB</strong><span class="toast-detail"></span></div>
+            <button class="toast-close" type="button" aria-label="Fechar aviso">
+              <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path d="m2 2 8 8m0-8-8 8"/>
+              </svg>
+            </button>
+            <span class="toast-fuse" style="--segments:${segments}" aria-hidden="true">${"<span></span>".repeat(segments)}</span>
+          </div></div>`;
+        root.append(slot);
+        const lift = slot.firstElementChild;
+        const card = slot.querySelector(".error-toast");
+        const detail = slot.querySelector(".toast-detail");
+        const fuse = slot.querySelector(".toast-fuse");
+        const ease = "cubic-bezier(.23,1,.32,1)";
+        let motion;
+        let countdown;
+        let drag;
+
+        function move(open) {
+            const reduced = reducedMotion.matches;
+            const hidden = {opacity:0, transform:reduced ? "none" : "translateY(100%)"};
+            const visible = {opacity:1, transform:"none"};
+            const current = getComputedStyle(lift);
+            const frames = open ? [hidden, visible] : [{opacity:current.opacity, transform:current.transform}, hidden];
+            motion?.cancel();
+            motion = lift.animate(frames, {duration:reduced ? 120 : open ? 400 : 280, easing:ease, fill:"both"});
+            return motion;
+        }
+
+        function syncCountdown() {
+            if (!countdown || slot.inert) return;
+            if (drag || card.matches(":hover, :focus-within")) countdown.pause();
+            else if (countdown.playState === "paused") countdown.play();
+        }
+
+        function close() {
+            if (slot.hidden || slot.inert) return;
+            slot.inert = true;
+            countdown?.pause();
+            move(false).onfinish = () => {
+                slot.hidden = true;
+                countdown?.cancel();
+            };
+        }
+
+        card.addEventListener("pointerdown", event => {
+            if (event.button !== 0 || !event.isPrimary || event.target.closest("button")) return;
+            drag = {id:event.pointerId, y:event.clientY, time:event.timeStamp};
+            card.setPointerCapture(event.pointerId);
+            card.dataset.dragging = "";
+            syncCountdown();
+        });
+        card.addEventListener("pointermove", event => {
+            if (drag?.id !== event.pointerId || reducedMotion.matches) return;
+            card.style.translate = `0 ${Math.max(0, event.clientY - drag.y)}px`;
+        });
+        function endDrag(event) {
+            if (drag?.id !== event.pointerId) return;
+            const distance = Math.max(0, event.clientY - drag.y);
+            const velocity = distance / Math.max(1, event.timeStamp - drag.time);
+            drag = null;
+            delete card.dataset.dragging;
+            if (event.type === "pointerup" && (distance >= 40 || (distance >= 8 && velocity >= .11))) {
+                close();
+            } else {
+                if (distance && !reducedMotion.matches) {
+                    card.animate([{translate:`0 ${distance}px`},{translate:"0 0"}], {duration:250, easing:ease});
+                }
+                card.style.translate = "";
+                syncCountdown();
+            }
+        }
+        for (const event of ["pointerup","pointercancel"]) card.addEventListener(event, endDrag);
+        for (const event of ["pointerenter","pointerleave","focusin","focusout"]) {
+            card.addEventListener(event, () => queueMicrotask(syncCountdown));
+        }
+        card.addEventListener("keydown", event => {
+            if (event.key !== "Escape") return;
+            event.stopPropagation();
+            close();
+        });
+        slot.querySelector(".toast-close").addEventListener("click", close);
+
+        return message => {
+            countdown?.cancel();
+            if (drag && card.hasPointerCapture(drag.id)) card.releasePointerCapture(drag.id);
+            drag = null;
+            delete card.dataset.dragging;
+            card.style.translate = "";
+            slot.hidden = false;
+            slot.inert = false;
+            detail.textContent = message;
+            move(true);
+            countdown = fuse.animate([{clipPath:"inset(0 0% 0 0)"},{clipPath:"inset(0 100% 0 0)"}],
+                {duration:6000, easing:`steps(${segments}, end)`, fill:"forwards"});
+            countdown.onfinish = close;
+            syncCountdown();
+        };
+    }
 
     globalThis.mountHubDrawer = request => {
         // Live extension reloads can leave the old controls on the page.
@@ -208,46 +457,88 @@ button:disabled{opacity:.55;cursor:default}
         const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
         let build = null;
 
-        const badge = element("span", "badge");
-        badge.hidden = true;
         const handle = element("button", "handle cut-control");
         handle.innerHTML = `<svg class="handle-icon" viewBox="0 0 12 12" aria-hidden="true">
           <path d="M11 6H1m5-5L1 6l5 5" fill="none" stroke="currentColor" stroke-width="2"/>
         </svg>`;
         handle.type = "button";
-        handle.setAttribute("aria-label", "Abrir reposição");
+        handle.setAttribute("aria-label", "Abrir automações");
         handle.setAttribute("aria-expanded", "false");
-        handle.title = "Reposição";
+        handle.dataset.tip = "";
+        const sideSwitch = `<button type="button" class="drawer-side cut-control" aria-label="Mover gaveta para a esquerda" data-tip disabled>
+          <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+            <path d="M2 7h10M5 4 2 7l3 3m4-6 3 3-3 3"/>
+          </svg>
+        </button>`;
         const drawer = element("section", "drawer");
         drawer.id = "hub-restock";
-        drawer.setAttribute("aria-label", "Reposição da conta");
+        drawer.setAttribute("aria-label", "Automações da conta");
         drawer.inert = true;
         handle.setAttribute("aria-controls", drawer.id);
         drawer.innerHTML = `
-          <header class="drawer-head"><div class="timing">
-            <span class="clock-hint" tabindex="0" aria-label="Intervalo da reposição" aria-describedby="clock-tip">
+          <header class="drawer-head">
+            <nav class="section-tabs" role="tablist" aria-label="Automações">
+              <button type="button" class="section-tab cut-control" role="tab" id="tab-sell" aria-controls="page-sell" aria-selected="true">VENDAS</button>
+              <button type="button" class="section-tab cut-control" role="tab" id="tab-buy" aria-controls="page-buy" aria-selected="false" tabindex="-1">COMPRAS</button>
+            </nav>
+            <div class="timing">
+            <span class="clock-hint" data-tip="clock-tip" aria-hidden="true">
               <img class="clock" alt="" hidden><span class="clock-fallback" aria-hidden="true">◷</span>
             </span>
-            <span class="tip" role="tooltip" id="clock-tip">Intervalo entre verificações para reposições em horas.</span>
-            <input class="quantity" type="number" inputmode="numeric" data-field="hours" aria-label="Intervalo em horas" min="1" max="168">
+            <span id="clock-tip" hidden>Intervalo entre vendas automáticas, em horas.</span>
+            <input class="quantity" type="number" inputmode="numeric" data-field="sales_hours" data-tip="clock-tip" aria-label="Intervalo de vendas em horas" aria-describedby="clock-tip" min="1" max="168">
+            <input class="quantity" type="number" inputmode="numeric" data-field="hours" data-tip="clock-tip" aria-label="Intervalo de compras em horas" aria-describedby="clock-tip" min="1" max="168" hidden>
           </div></header>
+          <section class="drawer-page" id="page-buy" role="tabpanel" aria-labelledby="tab-buy" hidden>
+          <header>
+            <div class="section-heading"><h3 class="section-title">Reabastecer</h3>${sideSwitch}</div>
+            <p class="section-note">Defina as metas de estoque.</p>
+          </header>
           <div class="fields">
-            <div class="field"><span class="field-label">Bolas</span>
+            <div class="field"><span class="field-label">Bolas</span><span class="field-label quantity-label">qnt.</span>
               <input class="quantity" type="number" inputmode="numeric" data-field="ball_target" aria-label="Meta de bolas" min="0" max="100000">
             </div>
-            <div class="field"><span class="field-label">Poções</span>
+            <div class="field"><span class="field-label">Poções</span><span class="field-label quantity-label">qnt.</span>
               <input class="quantity" type="number" inputmode="numeric" data-field="potion_target" aria-label="Meta de poções" min="0" max="100000">
             </div>
-            <div class="field"><span class="field-label">Meta</span>
+            <div class="field"><span class="field-label">Meta</span><span class="field-label quantity-label">qnt.</span>
               <span class="fixed-item"><img class="sprite" data-sprite="revive" alt="" hidden>REVIVER</span>
               <input class="quantity" type="number" inputmode="numeric" data-field="revive_target" aria-label="Meta de Reviver" min="0" max="100000">
             </div>
           </div>
-          <div class="actions">
-            <div class="action-tip"><button type="button" class="action auto cut-control" aria-pressed="false" aria-describedby="auto-tip">AUTO</button><span id="auto-tip" class="tip" role="tooltip"></span></div>
-            <div class="action-tip"><button type="button" class="action check cut-control" aria-describedby="check-tip">CHECAR</button><span id="check-tip" class="tip" role="tooltip">Consultar o estoque agora, sem comprar.</span></div>
-          </div>
-          <p class="alert" role="status" hidden></p>`;
+          </section>
+          <section class="drawer-page" id="page-sell" role="tabpanel" aria-labelledby="tab-sell">
+            <div class="sale-group" role="group" aria-labelledby="protect-heading">
+              <header>
+                <div class="section-heading"><h3 class="section-title" id="protect-heading">Proteção</h3>${sideSwitch}</div>
+                <p class="section-note">Escolha quais Pokémon manter.</p>
+              </header>
+              <div class="protection">
+                <div class="protect-option">
+                  <button class="action protect cut-control" type="button" data-protect-shiny aria-label="Proteger Shiny" aria-pressed="false"><img class="sprite" data-sprite="shiny" alt="" hidden>Shiny</button>
+                </div>
+                ${[1, 2].map(tier => `
+                  <div class="protect-option">
+                    <button class="action protect cut-control" type="button" data-protect-tier="${tier - 1}" aria-label="Proteger T${tier}" aria-pressed="false">T${tier}</button>
+                    <label class="minimum disabled"><input class="quantity" type="number" inputmode="numeric" min="0" max="100" value="90" data-minimum="${tier - 1}" aria-label="IV mínimo T${tier}" disabled><span aria-hidden="true">%</span></label>
+                  </div>`).join("")}
+              </div>
+            </div>
+            <div class="section-divider" aria-hidden="true"></div>
+            <div class="sale-group sales-controls" role="group" aria-labelledby="sales-heading">
+              <header>
+                <h3 class="section-title" id="sales-heading">Vendas</h3>
+                <p class="section-note">Escolha o que vender.</p>
+              </header>
+              <label><input type="checkbox" data-sale="pokemon"> Vender Pokémon</label>
+              <label><input type="checkbox" data-sale="loot"> Vender loot</label>
+            </div>
+          </section>
+          <footer class="actions">
+            <p class="alert" role="status" hidden></p>
+            <div class="action-tip" data-tip="auto-tip"><button type="button" class="action auto cut-control" aria-pressed="false" aria-describedby="auto-tip">AUTO</button><span id="auto-tip" hidden></span></div>
+            <div class="action-tip" data-tip="check-tip"><button type="button" class="action check cut-control" aria-describedby="check-tip" disabled>CHECAR</button><span id="check-tip" hidden></span></div>
+          </footer>`;
         const pickers = {};
         for (const [index, [key, options]] of Object.entries(items).entries()) {
             const label = key === "ball_kind" ? "Tipo de bola" : "Tipo de poção";
@@ -280,46 +571,106 @@ button:disabled{opacity:.55;cursor:default}
             drawer.querySelectorAll(".field")[index].prepend(picker);
             pickers[key] = { picker, summary, selected, list, label };
         }
-        drawer.querySelector(".drawer-head").prepend(badge);
         const handleTrack = element("div", "handle-track");
-        handleTrack.append(element("span", "handle-stripe"), handle);
+        handleTrack.append(handle);
         const surface = element("div", "restock-surface");
         surface.append(handleTrack, drawer);
         root.append(surface);
+        const showErrorToast = mountErrorToast(root, reducedMotion);
+        const updateTooltip = mountTooltips(root, surface, drawer);
         document.documentElement.append(host);
 
         const auto = drawer.querySelector(".auto");
+        const autoTip = root.getElementById("auto-tip");
         const check = drawer.querySelector(".check");
+        const checkTip = root.getElementById("check-tip");
+        const tabs = [...drawer.querySelectorAll(".section-tab")];
+        const sideSwitches = [...drawer.querySelectorAll(".drawer-side")];
+        const sales = drawer.querySelector("#page-sell");
+        const clockTip = root.getElementById("clock-tip");
+        const salesHours = drawer.querySelector('[data-field="sales_hours"]');
+        const purchaseHours = drawer.querySelector('[data-field="hours"]');
+        const shiny = sales.querySelector("[data-protect-shiny]");
+        const tierButtons = [...sales.querySelectorAll("[data-protect-tier]")];
+        const minimums = [...sales.querySelectorAll("[data-minimum]")];
         const alert = drawer.querySelector(".alert");
         let state = null;
         let error = "";
-        let connectionError = "Conectando ao Hub…";
+        let connectionError = "";
+        let lastFailure = "";
         let showCheckResult = false;
         let pending = Promise.resolve();
         let timer = 0;
         let version = 0;
         let suspendedUntil = 0;
+        let reopenAfterCheck = false;
         let assetsRequested = false;
+        const fieldValue = field => field === "sales_hours" ? state.sales_hours : state.prefs[field];
 
         function feedback() {
-            const message = error || connectionError
-                || (state && (showCheckResult || state.paused || state.busy) ? state.message : "");
+            const failure = error || connectionError || (state?.failed ? state.message : "");
+            if (!host.hidden && failure !== lastFailure) {
+                lastFailure = failure;
+                if (failure) showErrorToast(failure);
+            }
+            const message = failure ? ""
+                : !state ? "Conectando ao Hub…"
+                : showCheckResult || state.paused || state.busy ? state.message : "";
             alert.textContent = message;
             alert.hidden = !message;
         }
 
+        function syncActions() {
+            const preview = !sales.hidden;
+            salesHours.hidden = !preview;
+            purchaseHours.hidden = preview;
+            const clockText = `Intervalo entre ${preview ? "vendas" : "compras"} automáticas, em horas.`;
+            if (clockTip.textContent !== clockText) clockTip.textContent = clockText;
+            check.disabled = !state?.connected || state.busy || (preview && !state.sales);
+            const text = preview
+                ? "Favorita os protegidos e confere o lote sem vender."
+                : "Consultar o estoque agora, sem comprar.";
+            if (checkTip.textContent !== text) checkTip.textContent = text;
+            const enabled = preview ? state?.sales_enabled : state?.enabled;
+            auto.disabled = typeof enabled !== "boolean";
+            auto.setAttribute("aria-pressed", String(enabled === true));
+            if (state) {
+                const hours = preview ? state.sales_hours : state.prefs.hours;
+                const timing = hours === 1 ? "a cada hora" : `a cada ${hours} horas`;
+                const tip = enabled
+                    ? `Ligado. O Hub ${preview ? "vende" : "compra"} ${timing}, ${preview ? "conforme marcado" : "até a meta de estoque"}.`
+                    : `Ligue para ${preview ? "vender" : "comprar"} ${timing}, ${preview ? "conforme marcado" : "até a meta de estoque"}.`;
+                if (autoTip.textContent !== tip) autoTip.textContent = tip;
+            }
+            updateTooltip();
+        }
+
         function display(next) {
             state = next;
-            badge.textContent = `Conta ${state.account}`;
-            badge.hidden = false;
-            const timing = state.prefs.hours === 1 ? "a cada hora" : `a cada ${state.prefs.hours} horas`;
-            auto.setAttribute("aria-pressed", String(state.enabled));
-            auto.nextElementSibling.textContent = state.enabled
-                ? `Auto ligado. Verifica ${timing} e compra o que falta até a meta.`
-                : `Ligue para verificar ${timing} e repor o estoque.`;
-            check.disabled = state.busy || !state.connected;
+            const left = state.drawer_left === true;
+            surface.classList.toggle("left", left);
+            const switchLabel = `Mover gaveta para a ${left ? "direita" : "esquerda"}`;
+            for (const button of sideSwitches) {
+                button.disabled = !state.connected;
+                button.setAttribute("aria-label", switchLabel);
+            }
+            syncActions();
+            if (state.sales) {
+                sales.querySelectorAll("input[data-sale]").forEach(input => {
+                    input.checked = state.sales[input.dataset.sale];
+                });
+                shiny.setAttribute("aria-pressed", String(state.sales.shiny));
+                tierButtons.forEach((button, tier) => {
+                    const input = minimums[tier];
+                    const iv = state.sales.minimum_iv[tier];
+                    button.setAttribute("aria-pressed", String(iv !== null));
+                    input.disabled = iv === null;
+                    input.parentElement.classList.toggle("disabled", input.disabled);
+                    if (iv !== null && root.activeElement !== input) input.value = iv;
+                });
+            }
             for (const input of drawer.querySelectorAll("input[data-field]")) {
-                if (root.activeElement !== input) input.value = state.prefs[input.dataset.field];
+                if (root.activeElement !== input) input.value = fieldValue(input.dataset.field);
             }
             for (const [field, { summary, selected, list, label }] of Object.entries(pickers)) {
                 const index = state.prefs[field];
@@ -348,7 +699,7 @@ button:disabled{opacity:.55;cursor:default}
                 if (images.stopwatch) {
                     const image = drawer.querySelector(".clock");
                     const svg = new TextDecoder().decode(Uint8Array.from(images.stopwatch));
-                    image.src = "data:image/svg+xml," + encodeURIComponent(svg.replaceAll("currentColor", "#eeebf9"));
+                    image.src = "data:image/svg+xml," + encodeURIComponent(svg.replaceAll("currentColor", "#18191c"));
                     image.hidden = false;
                     drawer.querySelector(".clock-fallback").hidden = true;
                 }
@@ -374,20 +725,29 @@ button:disabled{opacity:.55;cursor:default}
                 if (!next?.prefs || !Number.isInteger(next.account)) throw new Error("O Hub retornou um estado inválido.");
                 if (suspendedUntil && !next.busy && Date.now() >= suspendedUntil) suspendedUntil = 0;
                 connectionError = "";
-                display(next);
                 host.hidden = Boolean(suspendedUntil);
+                display(next);
                 if (!assetsRequested) loadAssets();
             } catch (failure) {
                 if (currentVersion !== version) return;
                 connectionError = failure.message;
+                if (suspendedUntil && Date.now() >= suspendedUntil) {
+                    suspendedUntil = 0;
+                    host.hidden = false;
+                }
                 feedback();
             }
-            if (currentVersion === version && (!state || !drawer.inert || suspendedUntil)) {
+            if (!suspendedUntil && reopenAfterCheck) {
+                reopenAfterCheck = false;
+                setOpen(true, false);
+            }
+            if (currentVersion === version && (!state || !drawer.inert || suspendedUntil || state.enabled || state.sales_enabled)) {
                 schedule(suspendedUntil ? 240 : 1000);
             }
         }
         function suspend() {
             version++;
+            if (!suspendedUntil) lastFailure = "";
             suspendedUntil = Date.now()+700;
             host.hidden = true;
             schedule(300);
@@ -397,13 +757,32 @@ button:disabled{opacity:.55;cursor:default}
                 version++;
                 error = "";
                 try {
-                    display(await request(payload));
+                    display(await request(typeof payload === "function" ? payload(state) : payload));
                 } catch (failure) {
                     error = failure.message;
+                    lastFailure = "";
                     feedback();
                 }
                 schedule(160);
             });
+        }
+
+        function updateSales(edit) {
+            submit(current => {
+                const settings = structuredClone(current.sales);
+                edit(settings);
+                return {action:"sales", settings};
+            });
+        }
+
+        function selectTab(selected) {
+            for (const tab of tabs) {
+                const active = tab === selected;
+                tab.setAttribute("aria-selected", String(active));
+                tab.tabIndex = active ? 0 : -1;
+                root.getElementById(tab.getAttribute("aria-controls")).hidden = !active;
+            }
+            syncActions();
         }
 
         function dismissPickers(except) {
@@ -419,8 +798,8 @@ button:disabled{opacity:.55;cursor:default}
             drawer.classList.toggle("building", animate);
             if (open || !animate) drawer.classList.toggle("open", open);
             handle.setAttribute("aria-expanded", String(open));
-            handle.setAttribute("aria-label", open ? "Recolher reposição" : "Abrir reposição");
-            handle.title = open ? "Recolher reposição" : "Reposição";
+            handle.setAttribute("aria-label", open ? "Recolher automações" : "Abrir automações");
+            updateTooltip();
             if (animate) {
                 if (build) build.reverse();
                 else build = generation.generate(surface, {
@@ -439,6 +818,7 @@ button:disabled{opacity:.55;cursor:default}
                 dismissPickers();
                 if (restoreFocus) handle.focus();
             }
+            return build?.finished;
         }
 
         const closeFromOutside = () => {
@@ -448,7 +828,10 @@ button:disabled{opacity:.55;cursor:default}
             if (event.isTrusted && !event.composedPath().includes(host)) closeFromOutside();
         }, true);
         window.addEventListener("blur", closeFromOutside);
-        window.addEventListener("resize", () => build?.cancel());
+        window.addEventListener("resize", () => {
+            build?.cancel();
+            updateTooltip();
+        });
         reducedMotion.addEventListener("change", () => build?.cancel());
 
         root.addEventListener("click", event => {
@@ -457,11 +840,28 @@ button:disabled{opacity:.55;cursor:default}
             dismissPickers(event.target.closest("details"));
             const button = event.target.closest("button");
             if (button === handle) setOpen(drawer.inert);
-            else if (button === auto && state) submit({action:"set",field:"enabled",value:!state.enabled});
-            else if (button === check && state?.connected && !state.busy) {
+            else if (tabs.includes(button)) selectTab(button);
+            else if (sideSwitches.includes(button) && !button.disabled) {
+                submit(current => ({action:"set",field:"drawer_left",value:current.drawer_left !== true}));
+            } else if (button === shiny && state?.sales) {
+                updateSales(settings => { settings.shiny = !settings.shiny; });
+            } else if (tierButtons.includes(button) && state?.sales) {
+                const tier = Number(button.dataset.protectTier);
+                const iv = minimums[tier].valueAsNumber;
+                updateSales(settings => { settings.minimum_iv[tier] = settings.minimum_iv[tier] === null ? iv : null; });
+            } else if (button === auto && !auto.disabled) {
+                const field = sales.hidden ? "enabled" : "sales_enabled";
+                submit(current => ({action:"set",field,value:!current[field]}));
+            } else if (button === check && !check.disabled) {
                 showCheckResult = true;
-                suspend();
-                submit({action:"inspect"});
+                const action = sales.hidden ? "inspect" : "sale_preview";
+                handle.disabled = true;
+                void Promise.resolve(setOpen(false, false)).then(() => {
+                    reopenAfterCheck = true;
+                    suspend();
+                    handle.disabled = false;
+                    submit({action});
+                });
             } else if (button?.matches(".choice") && state) {
                 const parent = button.closest("details");
                 parent.open = false;
@@ -471,12 +871,28 @@ button:disabled{opacity:.55;cursor:default}
         });
         root.addEventListener("change", event => {
             event.stopPropagation();
-            if (!event.isTrusted || !state || !event.target.matches("input.quantity")) return;
+            if (!event.isTrusted || !state) return;
             const input = event.target;
+            if (input.matches("input[data-sale]")) {
+                const { checked, dataset: { sale } } = input;
+                updateSales(settings => { settings[sale] = checked; });
+                return;
+            }
+            if (input.matches("input[data-minimum]")) {
+                const tier = Number(input.dataset.minimum);
+                if (input.value === "" || !input.checkValidity()) {
+                    input.value = state.sales.minimum_iv[tier] ?? 90;
+                } else {
+                    const iv = input.valueAsNumber;
+                    updateSales(settings => { settings.minimum_iv[tier] = iv; });
+                }
+                return;
+            }
+            if (!input.matches("input[data-field]")) return;
             const value = Math.max(Number(input.min),
                 Math.min(Number(input.max), Math.round(input.valueAsNumber)));
             if (!Number.isSafeInteger(value)) {
-                input.value = state.prefs[input.dataset.field];
+                input.value = fieldValue(input.dataset.field);
                 return;
             }
             input.value = value;
@@ -491,6 +907,11 @@ button:disabled{opacity:.55;cursor:default}
                     picker.querySelector("summary").focus();
                 } else setOpen(false);
                 event.preventDefault();
+            } else if (tabs.includes(event.target) && ["ArrowLeft","ArrowRight"].includes(event.key)) {
+                event.preventDefault();
+                const next = tabs.find(tab => tab !== event.target);
+                selectTab(next);
+                next.focus();
             } else if (picker && ["ArrowDown","ArrowUp"].includes(event.key)) {
                 event.preventDefault();
                 dismissPickers(picker);
@@ -508,6 +929,7 @@ button:disabled{opacity:.55;cursor:default}
         for (const type of ["pointerdown","pointerup","keyup","input","contextmenu"]) {
             root.addEventListener(type, event => event.stopPropagation());
         }
+        syncActions();
         void refresh();
         return { suspend };
     };

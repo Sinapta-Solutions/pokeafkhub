@@ -40,7 +40,32 @@ const TOOLBAR_CSS: &str = "
         box-shadow: none;
     }
     .hub-extensions:hover { background: #363a42; }
-    .hub-status { color: #b9bec8; }
+    .hub-status { color: @visor_accent; }
+    .hub-status.paused { color: #ff43c5; }
+    .hub-status.disconnected { color: #b9bec8; }
+    .hub-status-readout {
+        background: @visor_menu;
+        border: 1px solid @visor_stroke;
+        padding: 6px 8px;
+    }
+    .hub-status-marker {
+        background: currentColor;
+        min-width: 6px;
+        min-height: 6px;
+    }
+    .hub-status-state { font-size: 11px; }
+    .hub-status-detail { color: #eff0f2; font-size: 13px; }
+    .hub-status-next {
+        background-image: linear-gradient(225deg, transparent 0px, transparent 5px, #eff0f2 5px);
+        color: @visor_stroke;
+        min-width: 70px;
+    }
+    .hub-status-next-caption { font-size: 10px; }
+    .hub-status-next-time {
+        font-family: 'Quantico', monospace;
+        font-size: 21px;
+        font-weight: 700;
+    }
 
     .visor-select > button {
         background: @visor_raised;
@@ -60,6 +85,7 @@ const TOOLBAR_CSS: &str = "
         outline-offset: 2px;
     }
     .profile-identity { font-weight: 650; }
+    .profile-subtitle { font-weight: 400; }
     .profile-avatar {
         background: @visor_stroke;
         border: 1px solid @visor_accent;
@@ -78,9 +104,9 @@ const TOOLBAR_CSS: &str = "
     }
     .visor-select > button .profile-slot.numbered {
         min-width: 27px;
-        font-family: 'UAV OSD Sans Mono', monospace;
+        font-family: 'Quantico', monospace;
         font-size: 23px;
-        font-weight: 400;
+        font-weight: 700;
     }
     .visor-select > button:hover .profile-slot,
     .visor-select > button:checked .profile-slot { background: #fff; }
@@ -155,7 +181,11 @@ struct Toolbar {
     dir: PathBuf,
     account: Cell<u8>,
     extensions: gtk::Button,
-    status: gtk::Label,
+    status: gtk::Box,
+    status_state: gtk::Label,
+    status_detail: gtk::Label,
+    status_next: gtk::CenterBox,
+    status_time: gtk::Label,
     error: gtk::Label,
 }
 
@@ -172,20 +202,34 @@ impl Toolbar {
         } else {
             "Desconectado"
         };
+        let style = if status.paused {
+            "paused"
+        } else if status.connected {
+            "connected"
+        } else {
+            "disconnected"
+        };
+        let message = status.message.trim();
+        self.status.set_css_classes(&["hub-status", style]);
+        self.status_state.set_text(state);
+        self.status_detail.set_text(message);
+        let next = status
+            .next
+            .and_then(|time| i64::try_from(time).ok())
+            .and_then(|time| gtk::glib::DateTime::from_unix_local(time).ok())
+            .and_then(|time| time.format("%H:%M").ok());
+        self.status_next.set_visible(next.is_some());
+
         let mut summary = state.to_owned();
-        if !status.message.trim().is_empty() {
+        if !message.is_empty() {
             summary.push_str(" · ");
-            summary.push_str(status.message.trim());
+            summary.push_str(message);
         }
-        if let Some(next) = status.next.and_then(|time| i64::try_from(time).ok()) {
-            if let Ok(time) =
-                gtk::glib::DateTime::from_unix_local(next).and_then(|time| time.format("%H:%M"))
-            {
-                summary.push_str(" · Próx. ");
-                summary.push_str(time.as_str());
-            }
+        if let Some(time) = next {
+            self.status_time.set_text(time.as_str());
+            summary.push_str(" · Próx. ");
+            summary.push_str(time.as_str());
         }
-        self.status.set_text(&summary);
         self.status.set_tooltip_text(Some(&summary));
     }
 }
@@ -196,7 +240,7 @@ struct AccountLabels {
     portrait: gtk::Picture,
     avatar_data: RefCell<Option<String>>,
     name: gtk::Label,
-    email: gtk::Label,
+    subtitle: gtk::Label,
     slot: Option<gtk::Label>,
 }
 
@@ -226,11 +270,12 @@ impl AccountLabels {
         identity.set_valign(gtk::Align::Center);
         identity.set_hexpand(true);
         let name = gtk::Label::new(None);
-        let email = gtk::Label::new(None);
-        email.add_css_class("caption");
-        email.add_css_class("dim-label");
-        email.set_max_width_chars(24);
-        for label in [&name, &email] {
+        let subtitle = gtk::Label::new(None);
+        subtitle.add_css_class("caption");
+        subtitle.add_css_class("dim-label");
+        subtitle.add_css_class("profile-subtitle");
+        subtitle.set_max_width_chars(24);
+        for label in [&name, &subtitle] {
             label.set_xalign(0.0);
             label.set_ellipsize(gtk::pango::EllipsizeMode::End);
             identity.append(label);
@@ -249,7 +294,7 @@ impl AccountLabels {
             portrait,
             avatar_data: RefCell::new(None),
             name,
-            email,
+            subtitle,
             slot,
         }
     }
@@ -278,6 +323,8 @@ impl AccountLabels {
         let fallback_name = if self.slot.is_some() { "" } else { &slot_name };
         let name = player_name.unwrap_or(fallback_name);
         let email = email.filter(|email| *email != name);
+        let level = status.level.map(|level| format!("Nv. {level}"));
+        let subtitle = level.as_deref().or(email).unwrap_or_default();
         let slot_text = if player_name.is_some() {
             account.to_string()
         } else {
@@ -288,7 +335,7 @@ impl AccountLabels {
             .as_ref()
             .is_none_or(|label| label.text() == slot_text)
             && self.name.text() == name
-            && self.email.text() == email.unwrap_or_default()
+            && self.subtitle.text() == subtitle
         {
             return;
         }
@@ -302,12 +349,20 @@ impl AccountLabels {
         }
         self.name.set_visible(!name.is_empty());
         self.name.set_label(name);
-        self.email.set_label(email.unwrap_or_default());
-        self.email.set_visible(email.is_some());
+        if let Some(level) = status.level {
+            self.subtitle.set_markup(&format!("<b>Nv.</b> {level}"));
+        } else {
+            self.subtitle.set_label(subtitle);
+        }
+        self.subtitle.set_visible(!subtitle.is_empty());
         let mut tooltip = slot_name;
         if let Some(name) = player_name {
             tooltip.push('\n');
             tooltip.push_str(name);
+        }
+        if let Some(level) = &level {
+            tooltip.push('\n');
+            tooltip.push_str(level);
         }
         if let Some(email) = email {
             tooltip.push('\n');
@@ -535,11 +590,43 @@ fn build(app: &gtk::Application, dir: &Path) {
     extensions.set_tooltip_text(Some("Abrir extensões do Chrome"));
     extensions.set_visible(false);
 
-    let status = gtk::Label::new(None);
-    status.add_css_class("hub-status");
-    status.set_halign(gtk::Align::Start);
-    status.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    status.set_max_width_chars(38);
+    let marker = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    marker.add_css_class("hub-status-marker");
+    marker.set_valign(gtk::Align::Start);
+    marker.set_margin_top(4);
+    let status_state = gtk::Label::new(None);
+    status_state.add_css_class("hub-status-state");
+    status_state.set_xalign(0.0);
+    let status_detail = gtk::Label::new(None);
+    status_detail.add_css_class("hub-status-detail");
+    status_detail.set_xalign(0.0);
+    status_detail.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    status_detail.set_width_chars(24);
+    status_detail.set_max_width_chars(28);
+    let status_lines = gtk::Box::new(gtk::Orientation::Vertical, 1);
+    status_lines.append(&status_state);
+    status_lines.append(&status_detail);
+    let readout = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    readout.add_css_class("hub-status-readout");
+    // Keep the marker outside the shared text column.
+    readout.append(&marker);
+    readout.append(&status_lines);
+
+    let next_caption = gtk::Label::new(Some("Próximo"));
+    next_caption.add_css_class("hub-status-next-caption");
+    let status_time = gtk::Label::new(None);
+    status_time.add_css_class("hub-status-next-time");
+    let next_labels = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    next_labels.append(&next_caption);
+    next_labels.append(&status_time);
+    let status_next = gtk::CenterBox::new();
+    status_next.add_css_class("hub-status-next");
+    status_next.set_orientation(gtk::Orientation::Vertical);
+    status_next.set_center_widget(Some(&next_labels));
+    let status = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    status.append(&readout);
+    status.append(&status_next);
+
     let error = gtk::Label::new(None);
     error.set_halign(gtk::Align::Start);
     error.add_css_class("error");
@@ -551,6 +638,10 @@ fn build(app: &gtk::Application, dir: &Path) {
         account: Cell::new(1),
         extensions: extensions.clone(),
         status: status.clone(),
+        status_state,
+        status_detail,
+        status_next,
+        status_time,
         error: error.clone(),
     });
     let profiles = AccountPicker::new(&toolbar);

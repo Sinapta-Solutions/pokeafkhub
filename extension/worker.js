@@ -27,7 +27,7 @@ const isRecord = value => value !== null && typeof value === "object" && !Array.
 const hasExactKeys = (value, keys) => isRecord(value)
     && Object.keys(value).sort().join("\u0000") === [...keys].sort().join("\u0000");
 const validId = id => Number.isSafeInteger(id) && id > 0;
-const validCharacter = value => value === null || (typeof value === "string"
+const validHudText = value => value === null || (typeof value === "string"
     && value.trim() === value
     && value.length > 0
     && [...value].length <= 80
@@ -39,12 +39,14 @@ const validAvatar = value => value === null || (typeof value === "string"
     && value.length <= 8192
     && value.length % 4 === 0
     && /^iVBORw0KGgoAAAANSUhEUgAAACAAAAAg[A-Za-z0-9+/]*={0,2}$/u.test(value));
-const validIdentity = value => (hasExactKeys(value, ["character", "email"])
-    || hasExactKeys(value, ["character", "email", "avatar"]))
-    && validCharacter(value.character)
+const validIdentity = value => isRecord(value)
+    && Object.keys(value).every(key => ["character", "email", "avatar", "level"].includes(key))
+    && validHudText(value.character)
     && validEmail(value.email)
     && validAvatar(value.avatar ?? null)
-    && (value.character !== null || (value.email === null && value.avatar == null));
+    && (value.level == null || (Number.isInteger(value.level) && value.level > 0 && value.level <= 0xffffffff))
+    && (value.character !== null || (value.email === null && value.avatar == null
+        && value.level == null));
 const isGameUrl = value => {
     if (typeof value !== "string") return false;
     try {
@@ -99,20 +101,22 @@ function sendIdentity(port, value) {
             character: value?.character ?? null,
             email: value?.email ?? null,
             avatar: value?.avatar ?? null,
+            level: value?.level ?? null,
         });
     } catch {
         // onDisconnect owns reconnecting; identity is replayed on the next connection.
     }
 }
 
-function updateIdentity(tabId, token, href, { character, email, avatar = null }) {
-    const next = { tabId, token, href, character, email, avatar };
+function updateIdentity(tabId, token, href, { character, email, avatar = null, level = null }) {
+    const next = { tabId, token, href, character, email, avatar, level };
     if (identity?.tabId === next.tabId
         && identity.token === next.token
         && identity.href === next.href
         && identity.character === next.character
         && identity.email === next.email
-        && identity.avatar === next.avatar) return;
+        && identity.avatar === next.avatar
+        && identity.level === next.level) return;
     identity = next;
     if (nativePort) sendIdentity(nativePort, identity);
 }
@@ -164,7 +168,7 @@ async function prepareContent(tab) {
 
         await chrome.scripting.executeScript({
             target: { tabId: current.id, frameIds: [0] },
-            files: ["shop.js", "vendor/transitions-ui-generation.js", "drawer.js", "content.js"],
+            files: ["shop.js", "sales.js", "vendor/transitions-ui-generation.js", "drawer.js", "content.js"],
         });
         current = await uniqueGameTab();
         if (current.id !== tab.id || current.url !== tab.url) {
@@ -285,7 +289,7 @@ function connectNative() {
 function validRequestEnvelope(message) {
     return hasExactKeys(message, ["id", "request"])
         && isRecord(message.request)
-        && ["open", "buy", "leave"].includes(message.request.action)
+        && ["open", "buy", "leave", "sale"].includes(message.request.action)
         && message.request.origin === GAME_ORIGIN;
 }
 
@@ -386,15 +390,28 @@ function isContentSender(sender) {
 }
 
 function validDrawerRequest(request) {
+    if (request?.action === "sales") {
+        return hasExactKeys(request, ["action", "settings"]) && validSaleSettings(request.settings);
+    }
     if (request?.action === "set") {
+        const booleanField = ["enabled", "sales_enabled", "drawer_left"].includes(request.field);
         return hasExactKeys(request, ["action", "field", "value"])
-            && ["hours", "ball_kind", "ball_target", "potion_kind", "potion_target", "revive_target", "enabled"].includes(request.field)
-            && (request.field === "enabled" ? typeof request.value === "boolean" : Number.isSafeInteger(request.value));
+            && (booleanField ? typeof request.value === "boolean"
+                : ["hours", "sales_hours", "ball_kind", "ball_target", "potion_kind", "potion_target", "revive_target"].includes(request.field)
+                    && Number.isSafeInteger(request.value));
     }
     if (request?.action === "asset") {
         return hasExactKeys(request, ["action", "name"]) && ["images", "sans", "mono"].includes(request.name);
     }
-    return hasExactKeys(request, ["action"]) && ["state", "inspect"].includes(request.action);
+    return hasExactKeys(request, ["action"]) && ["state", "inspect", "sale_preview"].includes(request.action);
+}
+
+function validSaleSettings(settings) {
+    return hasExactKeys(settings, ["pokemon", "loot", "shiny", "minimum_iv"])
+        && [settings.pokemon, settings.loot, settings.shiny].every(value => typeof value === "boolean")
+        && Array.isArray(settings.minimum_iv) && settings.minimum_iv.length === 5
+        && settings.minimum_iv.every((value, index) => value === null
+            || (index < 2 && Number.isInteger(value) && value >= 0 && value <= 100));
 }
 
 async function requestDrawer(message, sender) {
@@ -443,13 +460,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return true;
     }
     if (message.type === IDENTITY_TYPE) {
-        const fields = ["type", "token", "href", "character", "email"];
+        const {type, token, href, ...profile} = message;
         if (!isContentSender(sender)
-            || !(hasExactKeys(message, fields) || hasExactKeys(message, [...fields, "avatar"]))
-            || typeof message.token !== "string"
-            || message.token.length === 0
-            || message.href !== sender.url
-            || !validIdentity({ character: message.character, email: message.email, avatar: message.avatar ?? null })) {
+            || typeof token !== "string"
+            || token.length === 0
+            || href !== sender.url
+            || !validIdentity(profile)) {
             sendResponse({ error: "Identidade da página não autorizada." });
             return false;
         }

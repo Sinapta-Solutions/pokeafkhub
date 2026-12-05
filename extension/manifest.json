@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "PokeAFK Hub",
-  "version": "0.2.23",
+  "version": "0.2.25",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAjYz8btbeFFSnl9XyJLJmTN0ZwZQh0Q65JvdNmHRJAB6oln9YcyHP2vQsJGns1bZ+i7Pr11xz1OTnzDueNjwPNSCRPyOd7iS/C9lQbWhQn40g418MT7qpXoZAuCnGryAkEqhpSnzT5pCzsRqZXE+wNymo15Y6yjsbbbesdh5n1LBAuYXbLamuJkjiUEXmK3csvctGGIKZCQjup0gq+Gq6oBHDilVX2ykeDnphdpMWy3ESeKXq+vHaKQmyBayEamDV57ij6UM2+wjuj1II8La498iJuc1+GIeiWG3wLc/aUy5FX+FXmzkANdawgCznbRb3sEkL+Yu0M8QkW6H4qRF1IwIDAQAB",
   "permissions": ["nativeMessaging", "scripting"],
   "host_permissions": ["https://pokeafk.io/*"],
@@ -11,7 +11,7 @@
   "content_scripts": [
     {
       "matches": ["https://pokeafk.io/*"],
-      "js": ["shop.js", "vendor/transitions-ui-generation.js", "drawer.js", "content.js"],
+      "js": ["shop.js", "sales.js", "vendor/transitions-ui-generation.js", "drawer.js", "content.js"],
       "run_at": "document_idle",
       "all_frames": false
     }

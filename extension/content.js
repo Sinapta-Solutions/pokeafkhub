@@ -80,7 +80,7 @@
         return null;
     };
     const readIdentity = () => {
-        const empty = { character: null, email: null, avatar: null };
+        const empty = { character: null, email: null, avatar: null, level: null };
         if (!isCurrentDocument()) return empty;
         const card = document.querySelector(".hud-player");
         const name = card?.querySelector(".hud-trainer-name");
@@ -90,7 +90,12 @@
         if (!character || character.length > 80 || /^(guest|convidado|invitado|invité|gast|ospite|游客)$/iu.test(character)) {
             return empty;
         }
-        return { character, email: null, avatar: readPortrait(card) };
+        const levelLabel = card.querySelector(".hud-trainer-level")?.textContent?.trim() ?? "";
+        const level = Number(/\d+$/u.exec(levelLabel)?.[0]);
+        return {
+            character, email: null, avatar: readPortrait(card),
+            level: Number.isInteger(level) && level > 0 && level <= 0xffffffff ? level : null,
+        };
     };
     const publishIdentity = () => {
         if (!isCurrentDocument()) return;
@@ -121,12 +126,14 @@
         && value.title.startsWith("Voltar para "));
     const validRequest = request => {
         if (!isRecord(request) || request.origin !== ORIGIN) return false;
+        if (request.action === "sale") {
+            return typeof validSalesRequest === "function" && validSalesRequest(request);
+        }
         if (request.action === "open") {
             const fields = ["action", "origin", "items"];
             const desktop = ["locate", "wait"].includes(request.desktop);
             return (hasExactKeys(request, fields) || (desktop && hasExactKeys(request, [...fields, "desktop"])))
                 && Array.isArray(request.items)
-                && request.items.length > 0
                 && request.items.every(item => typeof item === "string" && item.trim() === item && item.length > 0)
                 && new Set(request.items).size === request.items.length;
         }

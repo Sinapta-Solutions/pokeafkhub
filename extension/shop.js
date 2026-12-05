@@ -84,7 +84,7 @@ async function openMart(request) {
         click(market, request.origin);
         await until(heading, "O Poké Mart não abriu.");
     }
-    if (!request.items.some(name => itemButtons(name).length > 0)) {
+    if (request.items.length && !request.items.some(name => itemButtons(name).length > 0)) {
         const tabs = buttons("COMPRAR");
         if (tabs.length === 1 && tabs[0].getAttribute("aria-selected") !== "true") click(tabs[0], request.origin);
     }
@@ -240,6 +240,7 @@ async function leaveMart(request) {
 async function run(request) {
     try {
         sameOrigin(request.origin);
+        if (request.action === "sale") return JSON.stringify({ ok: await runSales(request) });
         const action = { open: openMart, buy, leave: leaveMart }[request.action];
         return JSON.stringify({ ok: await action(request) });
     } catch (error) {
