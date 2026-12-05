@@ -29,34 +29,34 @@ button:disabled{opacity:.55;cursor:default}
   display:grid;place-items:center;min-height:var(--field-height);padding:3px 7px;
   font-size:var(--field-font);font-weight:650;white-space:nowrap;clip-path:var(--cut-corner)
 }
+.restock-surface{position:absolute;inset:0 0 0 auto;width:min(var(--drawer-width),100%)}
 .handle-track{
   --handle-size:26px;--stripe-width:3px;--mirror:1;
   /* Keep the outside stroke clear of the browser surface edge. */
   position:absolute;z-index:3;inset:calc(50% - var(--handle-size) / 2) 2px 0 auto;
-  width:var(--handle-size);pointer-events:none;
-  transition:right var(--drawer-motion) ease-out
+  width:var(--handle-size);pointer-events:none
 }
 .handle-track:has(+.drawer.open){
   --mirror:-1;
-  right:max(0px,calc(min(var(--drawer-width),100%) - var(--handle-size)))
+  right:max(0px,calc(100% - var(--handle-size)))
 }
 .handle-track::before,.handle-track::after{
-  content:"";position:absolute;inset:0;transform:scaleX(var(--mirror))
+  content:"";position:absolute;inset:0 0 auto;height:var(--handle-size);transform:scaleX(var(--mirror))
 }
 .handle-track::before{
-  --stripe-start:calc(100% - var(--stripe-width) - 2px);
   background:var(--stroke);
-  clip-path:polygon(5px 0,100% 0,100% 100%,var(--stripe-start) 100%,
-    var(--stripe-start) var(--handle-size),0 var(--handle-size),0 5px)
+  clip-path:polygon(5px 0,100% 0,100% 100%,0 100%,0 5px)
 }
 .handle-track::after{
-  --stripe-start:calc(100% - var(--stripe-width) - 1px);
-  --button-bottom:calc(var(--handle-size) - 1px);
   background:var(--fill);
   clip-path:polygon(6px 1px,calc(100% - 1px) 1px,calc(100% - 1px) calc(100% - 1px),
-    var(--stripe-start) calc(100% - 1px),var(--stripe-start) var(--button-bottom),
-    1px var(--button-bottom),1px 6px)
+    1px calc(100% - 1px),1px 6px)
 }
+.handle-stripe{
+  position:absolute;inset:calc(var(--handle-size) - 1px) 0 0 auto;width:calc(var(--stripe-width) + 2px);
+  background:var(--fill);border:solid var(--stroke);border-width:0 1px 1px
+}
+.handle-track:has(+.drawer.open) .handle-stripe{left:0;right:auto}
 .handle{
   position:absolute;z-index:1;top:0;right:0;width:100%;height:var(--handle-size);padding:0;border:0;
   display:grid;place-items:center;pointer-events:auto
@@ -64,13 +64,10 @@ button:disabled{opacity:.55;cursor:default}
 .handle,.handle::before{background:transparent}
 .handle-track:not(:has(+.drawer.open)) .handle{--cut-corner:polygon(5px 0,100% 0,100% 100%,0 100%,0 5px)}
 .handle-track:has(+.drawer.open) .handle-icon{rotate:180deg}
-.handle-icon{display:grid;place-items:center}
-.handle-icon::before,.handle-icon::after{content:"";grid-area:1/1}
-.handle-icon::before{width:10px;height:2px;background:currentColor}
-.handle-icon::after{width:7px;height:7px;border-left:2px solid;border-bottom:2px solid;transform:translateX(-1px) rotate(45deg)}
+.handle-icon{display:block;width:12px;height:12px}
 .drawer{
   --field-height:22px;--field-font:10px;--quantity-width:49px;
-  position:absolute;z-index:2;inset:0 0 0 auto;width:min(var(--drawer-width),100%);display:flex;flex-direction:column;
+  position:absolute;z-index:2;inset:0;width:100%;display:flex;flex-direction:column;
   gap:5px;padding:5px;background:var(--menu);border-left:1px solid var(--edge);box-shadow:-7px 0 13px #0005;
   visibility:hidden;translate:100% 0;pointer-events:none;overflow:hidden auto;
   transition:translate var(--drawer-motion) ease-out,visibility 0s var(--drawer-motion)
@@ -125,13 +122,14 @@ button:disabled{opacity:.55;cursor:default}
 .picker[open] .choices{opacity:1;translate:0 0;visibility:visible;interactivity:auto;pointer-events:auto;transition-delay:0s}
 .choice{width:100%;min-height:22px;padding:3px;text-align:left;background:transparent;color:inherit;border:0;border-radius:0}
 .drawer .choice{min-height:20px;padding:2px 3px}
-.choice::before{
+.choice::before,.choice::after{
   content:"";width:1px;height:1px;flex:none;margin-inline-end:6px;visibility:hidden;
   box-shadow:0 -2px currentColor,3px -2px currentColor,
     1px -1px currentColor,4px -1px currentColor,2px 0 currentColor,5px 0 currentColor,
     1px 1px currentColor,4px 1px currentColor,0 2px currentColor,3px 2px currentColor
 }
-.choice[aria-selected=true]::before{visibility:visible}
+.choice::after{margin-inline-start:auto;transform:translateX(5px) scaleX(-1)}
+.choice[aria-selected=true]::before,.choice[aria-selected=true]::after{visibility:visible}
 .choice + .choice{border-top:1px solid var(--raised)}
 .choice:hover{background:var(--hover)}
 .choice[aria-selected=true]{background:var(--lime);color:#171c10}
@@ -208,9 +206,9 @@ button:disabled{opacity:.55;cursor:default}
         const badge = element("span", "badge");
         badge.hidden = true;
         const handle = element("button", "handle cut-control");
-        const handleIcon = element("span", "handle-icon");
-        handleIcon.setAttribute("aria-hidden", "true");
-        handle.append(handleIcon);
+        handle.innerHTML = `<svg class="handle-icon" viewBox="0 0 12 12" aria-hidden="true">
+          <path d="M11 6H1m5-5L1 6l5 5" fill="none" stroke="currentColor" stroke-width="2"/>
+        </svg>`;
         handle.type = "button";
         handle.setAttribute("aria-label", "Abrir reposição");
         handle.setAttribute("aria-expanded", "false");
@@ -275,8 +273,10 @@ button:disabled{opacity:.55;cursor:default}
         }
         drawer.querySelector(".drawer-head").prepend(badge);
         const handleTrack = element("div", "handle-track");
-        handleTrack.append(handle);
-        root.append(handleTrack, drawer);
+        handleTrack.append(element("span", "handle-stripe"), handle);
+        const surface = element("div", "restock-surface");
+        surface.append(handleTrack, drawer);
+        root.append(surface);
         document.documentElement.append(host);
 
         const auto = drawer.querySelector(".auto");
@@ -414,7 +414,7 @@ button:disabled{opacity:.55;cursor:default}
             handle.title = open ? "Recolher reposição" : "Reposição";
             if (animate) {
                 if (build) build.reverse();
-                else build = generation.generate(drawer, {
+                else build = generation.generate(surface, {
                     mode: "skeleton", duration: 800, reverse: !open,
                     onDone() {
                         build = null;
