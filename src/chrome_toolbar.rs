@@ -656,22 +656,92 @@ impl AccountPicker {
     }
 }
 
+fn brand_pixbuf(
+    bytes: &gtk::glib::Bytes,
+    (width, height): (i32, i32),
+) -> Result<gtk::gdk_pixbuf::Pixbuf, gtk::glib::Error> {
+    let input = gtk::gio::MemoryInputStream::from_bytes(bytes);
+    gtk::gdk_pixbuf::Pixbuf::from_stream_at_scale(
+        &input,
+        width,
+        height,
+        false,
+        gtk::gio::Cancellable::NONE,
+    )
+}
+
 fn brand_image(svg: &'static [u8]) -> gtk::Widget {
     let bytes = gtk::glib::Bytes::from_static(svg);
-    match gtk::gdk::Texture::from_bytes(&bytes) {
-        Ok(texture) => {
-            let picture = gtk::Picture::for_paintable(&texture);
-            picture.set_content_fit(gtk::ContentFit::ScaleDown);
-            picture.set_size_request(texture.width(), texture.height());
-            picture.set_valign(gtk::Align::Center);
-            picture.set_alternative_text(Some("PokéAFK Hub"));
-            picture.upcast()
-        }
+    let pixbuf = match brand_pixbuf(&bytes, (-1, -1)) {
+        Ok(pixbuf) => pixbuf,
         Err(error) => {
             eprintln!("Marca do PokéAFK Hub: {error}");
-            gtk::Label::new(Some("PokéAFK Hub")).upcast()
+            return gtk::Label::new(Some("PokéAFK Hub")).upcast();
         }
-    }
+    };
+    let (width, height) = (pixbuf.width(), pixbuf.height());
+    let image = gtk::DrawingArea::builder()
+        .content_width(width)
+        .content_height(height)
+        .halign(gtk::Align::Start)
+        .valign(gtk::Align::Center)
+        .accessible_role(gtk::AccessibleRole::Img)
+        .build();
+    image.update_property(&[gtk::accessible::Property::Label("PokéAFK Hub")]);
+
+    let raster = RefCell::new(((width, height), pixbuf));
+    image.set_draw_func(move |widget, context, _, _| {
+        let scale = widget
+            .native()
+            .and_then(|native| native.surface())
+            .map_or_else(
+                || f64::from(widget.scale_factor()),
+                |surface| {
+                    // GTK 4.10 exposes the integer factor. GTK 4.12 also exposes the exact scale.
+                    if surface.find_property("scale").is_some() {
+                        surface.property::<f64>("scale")
+                    } else {
+                        f64::from(surface.scale_factor())
+                    }
+                },
+            );
+        let pixels = (
+            (f64::from(width) * scale).ceil() as i32,
+            (f64::from(height) * scale).ceil() as i32,
+        );
+        let (size, pixbuf) = &mut *raster.borrow_mut();
+        if *size != pixels {
+            match brand_pixbuf(&bytes, pixels) {
+                Ok(rendered) => *pixbuf = rendered,
+                Err(error) => eprintln!("Escala da marca do PokéAFK Hub: {error}"),
+            }
+            *size = pixels;
+        }
+        context.scale(
+            f64::from(width) / f64::from(pixbuf.width()),
+            f64::from(height) / f64::from(pixbuf.height()),
+        );
+        context.set_source_pixbuf(pixbuf, 0.0, 0.0);
+        if let Err(error) = context.paint() {
+            eprintln!("Desenho da marca do PokéAFK Hub: {error}");
+        }
+    });
+    image.connect_realize(|image| {
+        if let Some(surface) = image.native().and_then(|native| native.surface()) {
+            let property = if surface.find_property("scale").is_some() {
+                "scale"
+            } else {
+                "scale-factor"
+            };
+            let image = image.downgrade();
+            surface.connect_notify_local(Some(property), move |_, _| {
+                if let Some(image) = image.upgrade() {
+                    image.queue_draw();
+                }
+            });
+        }
+    });
+    image.upcast()
 }
 
 fn fit_toolbar(bar: &gtk::CenterBox, brand: &gtk::Stack, monitor: &gtk::gdk::Monitor) {
@@ -1315,6 +1385,21 @@ mod tests {
         fs::write(&path, " ".repeat(17000) + &json.to_string())?;
         assert!(read_release_notes(&dir, &id).is_none());
         fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn renders_the_brand_at_the_requested_device_size() {
+        for (svg, size) in [
+            (
+                &include_bytes!("../runtime/brand/assinatura.svg")[..],
+                (260, 42),
+            ),
+            (&include_bytes!("../runtime/brand/orbita.svg")[..], (52, 52)),
+        ] {
+            let bytes = gtk::glib::Bytes::from_static(svg);
+            let image = brand_pixbuf(&bytes, size).unwrap();
+            assert_eq!((image.width(), image.height()), size);
+        }
     }
 
     #[test]
