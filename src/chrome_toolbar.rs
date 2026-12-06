@@ -676,7 +676,7 @@ fn brand_image(svg: &'static [u8]) -> gtk::Widget {
         Ok(pixbuf) => pixbuf,
         Err(error) => {
             eprintln!("Marca do PokéAFK Hub: {error}");
-            return gtk::Label::new(Some("PokéAFK Hub")).upcast();
+            return gtk::Label::new(Some("PokéHUB")).upcast();
         }
     };
     let (width, height) = (pixbuf.width(), pixbuf.height());
@@ -687,7 +687,7 @@ fn brand_image(svg: &'static [u8]) -> gtk::Widget {
         .valign(gtk::Align::Center)
         .accessible_role(gtk::AccessibleRole::Img)
         .build();
-    image.update_property(&[gtk::accessible::Property::Label("PokéAFK Hub")]);
+    image.update_property(&[gtk::accessible::Property::Label("PokéHUB")]);
 
     let raster = RefCell::new(((width, height), pixbuf));
     image.set_draw_func(move |widget, context, _, _| {
@@ -1392,7 +1392,7 @@ mod tests {
         for (svg, size) in [
             (
                 &include_bytes!("../runtime/brand/assinatura.svg")[..],
-                (260, 42),
+                (213, 42),
             ),
             (&include_bytes!("../runtime/brand/orbita.svg")[..], (52, 52)),
         ] {
