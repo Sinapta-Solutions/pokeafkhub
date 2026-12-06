@@ -15,4 +15,28 @@ cd "$project"
 if [[ "$#" == 0 ]]; then
   set -- build
 fi
-exec cargo "$@"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$project/target/local-hub}"
+if [[ "$1" != build && "$1" != b ]]; then
+  exec cargo "$@"
+fi
+
+# Keep Cargo's output and the installed executable in separate locations.
+report=$(mktemp)
+trap 'rm -f -- "$report"' EXIT
+install -d -- "$CARGO_TARGET_DIR"
+# Cargo releases its own lock before packaging starts.
+exec 9>"$CARGO_TARGET_DIR/.hub-package.lock"
+flock 9
+result=0
+cargo "$@" --message-format=json-render-diagnostics > "$report" || result=$?
+jq -r 'select(.reason == "compiler-message") | .message.rendered // empty' "$report" >&2
+if (( result != 0 )); then
+  exit "$result"
+fi
+
+exe=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "pokeafk-hub"
+  and .executable != null and (.profile.test | not) and (.features | index("toolbar"))) | .executable' "$report")
+if [[ -n "$exe" ]]; then
+  state="${POKEAFK_HUB_STATE:-${XDG_DATA_HOME:-$HOME/.local/share}/pokeafk-hub}"
+  "$exe" --stage-local "$state" "$project/extension"
+fi

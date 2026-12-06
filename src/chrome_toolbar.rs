@@ -1,11 +1,14 @@
 use crate::chrome_restock::{Status, load_status, valid_avatar};
+use crate::chrome_update;
 use gtk::{cairo, prelude::*};
 use gtk4 as gtk;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::{
     cell::{Cell, RefCell},
+    fs::File,
     path::{Path, PathBuf},
     rc::Rc,
+    time::Duration,
 };
 
 const TOOLBAR_SPACING: i32 = 48;
@@ -15,6 +18,23 @@ const TOOLBAR_CSS: &str = "
     @define-color visor_edge #50545d;
     @define-color visor_stroke #090a0c;
     @define-color visor_accent #c9ff47;
+
+    .hub-update {
+        background-color: @visor_menu;
+        color: #eff0f2;
+        border: 1px solid @visor_edge;
+        border-left: 3px solid @visor_accent;
+        padding: 12px 14px;
+    }
+    .hub-update button {
+        background: @visor_accent;
+        color: #18200a;
+        border-radius: 0;
+        font-weight: 700;
+        padding: 6px 12px;
+    }
+    .hub-update button:hover { background: #e0ff9c; }
+    .hub-update button:disabled { background: @visor_raised; color: #c3c8cf; }
 
     .hub-toolbar {
         background-color: @visor_raised;
@@ -159,13 +179,13 @@ fn toolbar_space([width, height]: [i32; 2]) -> i32 {
         as i32
 }
 
-pub fn run(dir: &Path) -> Result<(), String> {
+pub fn run(dir: &Path, mapped: Option<PathBuf>) -> Result<(), String> {
     let app = gtk::Application::new(
         Some("io.pokeafk.hub.toolbar"),
         gtk::gio::ApplicationFlags::NON_UNIQUE,
     );
     let dir = dir.to_path_buf();
-    app.connect_activate(move |app| build(app, &dir));
+    app.connect_activate(move |app| build(app, &dir, mapped.as_deref()));
     let exit_code = app.run_with_args::<&str>(&[]);
     if exit_code == gtk::glib::ExitCode::SUCCESS {
         Ok(())
@@ -667,7 +687,175 @@ fn show_grid_background(app: &gtk::Application) {
     window.present();
 }
 
-fn build(app: &gtk::Application, dir: &Path) {
+fn watch_update_input(dir: &Path, window: &gtk::ApplicationWindow) -> std::io::Result<()> {
+    let pointer = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("ponteiro.lock"))?;
+    let access = Rc::new(chrome_update::notice_access(dir)?);
+    let held = Rc::new(Cell::new(false));
+    let pending = Rc::new(Cell::new(false));
+    window.connect_realize({
+        let access = access.clone();
+        let held = held.clone();
+        let pending = pending.clone();
+        move |window| {
+            let Some(surface) = window.surface() else {
+                return;
+            };
+            surface.set_input_region(Some(&cairo::Region::create()));
+            let access = access.clone();
+            let held = held.clone();
+            let pending = pending.clone();
+            let clock = surface.frame_clock();
+            let surface = surface.downgrade();
+            clock.connect_after_paint(move |_| {
+                if pending.replace(false)
+                    && let Some(surface) = surface.upgrade()
+                {
+                    surface.display().sync();
+                    match access.unlock() {
+                        Ok(()) => held.set(false),
+                        Err(error) => eprintln!("Entrada do aviso: {error}"),
+                    }
+                }
+            });
+        }
+    });
+    let window = window.downgrade();
+    gtk::glib::timeout_add_local(Duration::from_millis(30), move || {
+        let Some(window) = window.upgrade() else {
+            return gtk::glib::ControlFlow::Break;
+        };
+        let result = (|| -> std::io::Result<()> {
+            if !window.is_mapped() {
+                if held.get() {
+                    if let Some(surface) = window.surface() {
+                        surface.set_input_region(Some(&cairo::Region::create()));
+                    }
+                    gtk::prelude::WidgetExt::display(&window).sync();
+                    access.unlock()?;
+                    held.set(false);
+                    pending.set(false);
+                }
+                return Ok(());
+            }
+            let Some(surface) = window.surface() else {
+                return Ok(());
+            };
+            let pointer_busy = match pointer.try_lock_shared() {
+                Ok(()) => {
+                    pointer.unlock()?;
+                    false
+                }
+                Err(std::fs::TryLockError::WouldBlock) => true,
+                Err(std::fs::TryLockError::Error(error)) => return Err(error),
+            };
+            if pointer_busy && held.get() && !pending.replace(true) {
+                surface.set_input_region(Some(&cairo::Region::create()));
+                surface.queue_render();
+            } else if !pointer_busy && !held.get() {
+                match access.try_lock_shared() {
+                    Ok(()) => {
+                        held.set(true);
+                        surface.set_input_region(None);
+                        surface.queue_render();
+                    }
+                    Err(std::fs::TryLockError::WouldBlock) => {}
+                    Err(std::fs::TryLockError::Error(error)) => return Err(error),
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            eprintln!("Entrada do aviso: {error}");
+        }
+        gtk::glib::ControlFlow::Continue
+    });
+    Ok(())
+}
+
+fn update_notice(app: &gtk::Application, dir: &Path, error: &gtk::Label) -> gtk::ApplicationWindow {
+    let window = gtk::ApplicationWindow::new(app);
+    window.set_decorated(false);
+    window.init_layer_shell();
+    window.set_namespace(Some("pokeafk-hub-update"));
+    window.set_layer(Layer::Overlay);
+    window.set_anchor(Edge::Bottom, true);
+    window.set_anchor(Edge::Right, true);
+    window.set_margin(Edge::Right, 16);
+    window.set_margin(Edge::Bottom, 16);
+    window.set_keyboard_mode(KeyboardMode::OnDemand);
+    window.add_css_class("hub-update");
+
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    let message = gtk::Label::new(Some("Atualização pronta"));
+    message.set_xalign(0.0);
+    let button = gtk::Button::with_label("Atualizar e reiniciar");
+    button.set_cursor_from_name(Some("pointer"));
+    content.append(&message);
+    content.append(&button);
+    window.set_child(Some(&content));
+
+    let id = Rc::new(RefCell::new(None::<String>));
+    let request_dir = dir.to_path_buf();
+    let selected = id.clone();
+    let feedback = error.clone();
+    let waiting = message.clone();
+    button.connect_clicked(move |button| {
+        if let Some(id) = selected.borrow().as_deref() {
+            match chrome_update::request(&request_dir, id) {
+                Ok(()) => {
+                    button.set_sensitive(false);
+                    waiting.set_text("Aguardando operações em andamento…");
+                }
+                Err(error) => {
+                    feedback.set_text("Falha ao solicitar a atualização.");
+                    feedback.set_tooltip_text(Some(&error.to_string()));
+                }
+            }
+        }
+    });
+
+    let dir = dir.to_path_buf();
+    let notice = window.downgrade();
+    let feedback = error.clone();
+    let mut last_error = None;
+    gtk::glib::timeout_add_local(Duration::from_millis(250), move || {
+        let Some(notice) = notice.upgrade() else {
+            return gtk::glib::ControlFlow::Break;
+        };
+        let offer = std::fs::read_to_string(dir.join(chrome_update::OFFER)).ok();
+        let requested = dir.join(chrome_update::REQUEST).exists();
+        let restarting = dir.join(chrome_update::RESTARTING).exists();
+        let error = std::fs::read_to_string(dir.join(chrome_update::ERROR)).ok();
+        if error != last_error {
+            if let Some(text) = error.as_deref() {
+                feedback.set_text(text);
+                feedback.set_tooltip_text(Some(text));
+            } else if last_error.as_deref() == Some(feedback.text().as_str()) {
+                feedback.set_text("");
+                feedback.set_tooltip_text(None);
+            }
+            last_error = error;
+        }
+        message.set_text(if restarting {
+            "Reiniciando o Hub…"
+        } else if requested {
+            "Aguardando operações em andamento…"
+        } else {
+            "Atualização pronta"
+        });
+        button.set_sensitive(!requested);
+        notice.set_visible(offer.is_some());
+        id.replace(offer);
+        gtk::glib::ControlFlow::Continue
+    });
+    window
+}
+
+fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
     let extensions = gtk::Button::from_icon_name("application-x-addon-symbolic");
     extensions.add_css_class("hub-extensions");
     extensions.set_cursor_from_name(Some("pointer"));
@@ -765,6 +953,13 @@ fn build(app: &gtk::Application, dir: &Path) {
     window.set_keyboard_mode(KeyboardMode::OnDemand);
     window.auto_exclusive_zone_enable();
 
+    if let Some(path) = mapped.map(Path::to_owned) {
+        window.connect_map(move |_| {
+            if let Err(error) = std::fs::write(&path, []) {
+                eprintln!("Não foi possível confirmar a abertura da barra: {error}");
+            }
+        });
+    }
     let display = gtk::prelude::WidgetExt::display(&window);
     let css = gtk::CssProvider::new();
     css.connect_parsing_error(|_, _, error| eprintln!("Estilo da barra do Hub: {error}"));
@@ -804,6 +999,13 @@ fn build(app: &gtk::Application, dir: &Path) {
     toolbar.refresh_status();
     show_grid_background(app);
     window.present();
+    let notice = update_notice(app, dir, &error);
+    if let Err(problem) = watch_update_input(dir, &notice) {
+        notice.close();
+        let message = format!("Falha ao preparar o aviso de atualização: {problem}");
+        error.set_text(&message);
+        error.set_tooltip_text(Some(&message));
+    }
     let refresh_toolbar = toolbar.clone();
     gtk::glib::timeout_add_seconds_local(2, move || {
         refresh_toolbar.refresh_status();

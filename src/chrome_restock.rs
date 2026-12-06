@@ -1,5 +1,5 @@
 use crate::restock::{BALLS, ItemStock, POTIONS, Preferences, REVIVER, order};
-use crate::{APP_ID, HostWindow, Node, Runtime};
+use crate::{APP_ID, HostWindow, Node, Runtime, chrome_update};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -216,6 +216,7 @@ pub fn queue_test_purchase(
     if !(1..=4).contains(&account) || stock >= 100_000 || max_total == 0 {
         return Err("Conta, estoque ou teto da compra de teste inválido.".into());
     }
+    let _admission = chrome_update::admit(dir).map_err(|e| e.to_string())?;
     let lock = fs::File::options()
         .write(true)
         .create(true)
@@ -390,6 +391,10 @@ impl DrawerAsset {
 }
 
 fn drawer_request(dir: &Path, account: u8, request: DrawerRequest) -> Result<Value, String> {
+    let _admission = match request {
+        DrawerRequest::State {} | DrawerRequest::Asset { .. } => None,
+        _ => Some(chrome_update::admit(dir).map_err(|e| e.to_string())?),
+    };
     match request {
         DrawerRequest::State {} => {}
         DrawerRequest::Set { field, value } => {
@@ -534,6 +539,14 @@ fn click_inside_hub(dir: &Path, account: u8, point: Value) -> Result<(), String>
         .open(dir.join("ponteiro.lock"))
         .map_err(|e| e.to_string())?;
     lock.lock().map_err(|e| e.to_string())?;
+    let notice = chrome_update::notice_access(dir).map_err(|e| e.to_string())?;
+    crate::wait_for("o aviso liberar o ponteiro", 3, || {
+        match notice.try_lock() {
+            Ok(()) => Ok(Some(())),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(error)) => Err(error.to_string()),
+        }
+    })?;
     let profile = dir
         .with_file_name("chrome-app")
         .join(format!("conta-{account}"));
@@ -588,16 +601,21 @@ fn cursor_inside_host(pid: u32) -> Option<(i32, i32)> {
     ((0..host.size[0]).contains(&x) && (0..host.size[1]).contains(&y)).then_some((x, y))
 }
 
-pub fn register_hosts(executable: &Path, profiles: &Path) -> Result<(), String> {
+pub fn register_hosts(
+    executable: &Path,
+    legacy: Option<&Path>,
+    profiles: &Path,
+) -> Result<(), String> {
     for account in 1..=4 {
         let profile = profiles.join(format!("conta-{account}"));
-        register_host(executable, profiles, &profile, account)?;
+        register_host(executable, legacy, profiles, &profile, account)?;
     }
     Ok(())
 }
 
 fn register_host(
     executable: &Path,
+    legacy: Option<&Path>,
     profiles: &Path,
     profile: &Path,
     account: u8,
@@ -610,31 +628,14 @@ fn register_host(
         .map_err(|e| e.to_string())?;
     let path = dir.join(format!("{HOST}.json"));
     let bootstrap = dir.join("pokeafk-hub");
-    let executable = crate::shell_arg(executable)?;
     let automation = crate::shell_arg(&profiles.with_file_name("automacao"))?;
-    let script = format!(
-        "#!/bin/sh\nPOKEAFK_HUB_ACCOUNT={account} POKEAFK_HUB_AUTOMATION_DIR={automation} exec {executable} \"$@\"\n"
-    );
-    match fs::read_to_string(&bootstrap) {
-        Ok(existing) if existing == script => (),
-        Ok(_) => {
-            return Err(format!(
-                "O Chrome já tem um inicializador diferente em {}.",
-                bootstrap.display()
-            ));
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let mut file = fs::File::options()
-                .write(true)
-                .create_new(true)
-                .mode(0o700)
-                .open(&bootstrap)
-                .map_err(|e| e.to_string())?;
-            file.write_all(script.as_bytes())
-                .map_err(|e| e.to_string())?;
-        }
-        Err(e) => return Err(e.to_string()),
-    }
+    let script_for = |executable: &Path| -> Result<String, String> {
+        let executable = crate::shell_arg(executable)?;
+        Ok(format!(
+            "#!/bin/sh\nPOKEAFK_HUB_ACCOUNT={account} POKEAFK_HUB_AUTOMATION_DIR={automation} exec {executable} \"$@\"\n"
+        ))
+    };
+    let script = script_for(executable)?;
     let manifest = json!({
         "name": HOST,
         "description": "Reposição por conta no PokéAFK Hub",
@@ -642,19 +643,54 @@ fn register_host(
         "path": bootstrap,
         "allowed_origins": [EXTENSION_ORIGIN]
     });
-    match fs::read(&path) {
+    let new_manifest = match fs::read(&path) {
         Ok(data) if serde_json::from_slice::<Value>(&data).ok().as_ref() == Some(&manifest) => {
+            false
+        }
+        Ok(_) => {
+            return Err(format!(
+                "O Chrome já tem outro registro em {}.",
+                path.display()
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Err(e) => return Err(e.to_string()),
+    };
+    let target = match fs::read_to_string(&bootstrap) {
+        Ok(existing) if existing == script => None,
+        Ok(existing)
+            if legacy.is_some_and(|path| script_for(path).is_ok_and(|old| old == existing)) =>
+        {
+            Some(dir.join(format!(".pokeafk-hub-{}", std::process::id())))
+        }
+        Ok(_) => {
+            return Err(format!(
+                "O Chrome já tem um inicializador diferente em {}.",
+                bootstrap.display()
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(bootstrap.clone()),
+        Err(e) => return Err(e.to_string()),
+    };
+    if let Some(target) = target {
+        let result = (|| -> io::Result<()> {
+            let mut file = fs::File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o700)
+                .open(&target)?;
+            file.write_all(script.as_bytes())?;
+            if target != bootstrap {
+                fs::rename(&target, &bootstrap)?;
+            }
             Ok(())
-        }
-        Ok(_) => Err(format!(
-            "O Chrome já tem outro registro em {}.",
-            path.display()
-        )),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            atomic_write(&path, &manifest).map_err(|e| e.to_string())
-        }
-        Err(e) => Err(e.to_string()),
+        })();
+        result.map_err(|e| e.to_string())?;
     }
+    if new_manifest {
+        atomic_write(&path, &manifest).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -1181,9 +1217,14 @@ fn serve_bridge(
         let control = load_control(dir, account);
         let due_before = schedule.next_due();
         let paused_before = schedule.paused;
-        let test = claim_test(dir, account).map_err(|e| e.to_string())?;
-        let scheduled = schedule.poll(Instant::now(), control);
-        let job = test.map(|_| Job::TestPurchase).or(scheduled);
+        let admission = chrome_update::try_job(dir).map_err(|e| e.to_string())?;
+        let (test, job) = if admission.is_some() {
+            let test = claim_test(dir, account).map_err(|e| e.to_string())?;
+            let scheduled = schedule.poll(Instant::now(), control);
+            (test, test.map(|_| Job::TestPurchase).or(scheduled))
+        } else {
+            (None, None)
+        };
         if due_before != schedule.next_due() || paused_before != schedule.paused {
             status.next = schedule.next_time();
             status.paused = schedule.paused;
@@ -1321,6 +1362,7 @@ fn serve_bridge(
             }
             atomic_write(&path, &status).map_err(|e| e.to_string())?;
         }
+        drop(admission);
         if let Err(RecvTimeoutError::Disconnected) =
             bridge.replies.recv_timeout(Duration::from_millis(400))
         {
@@ -1419,6 +1461,25 @@ pub fn native_main(origin: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migrates_only_the_expected_local_native_host() -> Result<(), String> {
+        let state =
+            env::temp_dir().join(format!("pokeafk-native-migration-{}", std::process::id()));
+        fs::create_dir(&state).map_err(|e| e.to_string())?;
+        let profiles = state.join("chrome-app");
+        let profile = profiles.join("conta-1");
+        let old = state.join("checkout/target/debug/pokeafk-hub");
+        let active = state.join("hub-update/active/pokeafk-hub");
+        let bootstrap = profile.join("NativeMessagingHosts/pokeafk-hub");
+        register_host(&old, None, &profiles, &profile, 1)?;
+        assert!(register_host(&active, None, &profiles, &profile, 1).is_err());
+        register_host(&active, Some(&old), &profiles, &profile, 1)?;
+        let script = fs::read_to_string(bootstrap).map_err(|e| e.to_string())?;
+        assert!(script.contains(active.to_str().unwrap()));
+        assert!(!script.contains(old.to_str().unwrap()));
+        fs::remove_dir_all(state).map_err(|e| e.to_string())
+    }
 
     #[test]
     fn drawer_updates_only_the_selected_field_with_a_valid_value() {

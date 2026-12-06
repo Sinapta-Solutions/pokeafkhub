@@ -17,6 +17,7 @@ required-features = ["webkit"]
 default = ["toolbar"]
 toolbar = ["dep:gtk4", "dep:gtk4-layer-shell"]
 webkit = ["dep:gtk4", "dep:webkit6"]
+dev-logs = []
 
 [dependencies]
 webkit6 = { version = "0.6.1", optional = true }

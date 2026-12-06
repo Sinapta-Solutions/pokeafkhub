@@ -15,9 +15,15 @@ fi
 install -d -m 700 "$state"
 export POKEAFK_HUB_STATE="$state"
 
-exe="$project/target/debug/pokeafk-hub"
+export POKEAFK_HUB_LEGACY_EXECUTABLE="$project/target/debug/pokeafk-hub"
+exe="$state/hub-update/active/pokeafk-hub"
 if [[ "$engine" == webkit ]]; then
-  exe+="-webkit"
+  exe="${CARGO_TARGET_DIR:-$project/target/local-hub}/debug/pokeafk-hub-webkit"
+  if [[ ! -x "$exe" ]]; then
+    exe="$POKEAFK_HUB_LEGACY_EXECUTABLE-webkit"
+  fi
+elif [[ ! -e "$state/hub-update/active" && ! -L "$state/hub-update/active" ]]; then
+  exe="$POKEAFK_HUB_LEGACY_EXECUTABLE"
 fi
 if [[ ! -x "$exe" ]]; then
   if [[ "$engine" == webkit ]]; then
