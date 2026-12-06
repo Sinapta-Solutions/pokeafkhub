@@ -426,11 +426,11 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join(REQUEST))?, "first");
         assert!(try_job(&dir)?.is_none());
         assert!(drained(&dir)?.is_none());
-        drop(running);
+        running.unlock()?;
         let exclusive = drained(&dir)?.unwrap();
         clear(&dir, REQUEST)?;
         assert!(try_job(&dir)?.is_none());
-        drop(exclusive);
+        exclusive.unlock()?;
         assert!(try_job(&dir)?.is_some());
         fs::remove_dir_all(dir)
     }

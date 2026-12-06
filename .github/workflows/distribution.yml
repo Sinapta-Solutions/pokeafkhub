@@ -41,7 +41,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libgtk-4-dev libgtk4-layer-shell-dev
-          pkg-config --modversion gtk4 gtk-layer-shell-0
+          pkg-config --modversion gtk4 gtk4-layer-shell-0
           rustup toolchain install stable --profile minimal
           rustc +stable --version
       - name: Testar os dois canais

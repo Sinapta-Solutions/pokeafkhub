@@ -25,6 +25,7 @@ fi
 
 assets=("$folder/pokeafk-hub-linux-x86_64.tar.gz" "$folder/update-notes.json")
 title=$(jq -er --arg tag "$tag" 'select(.version == $tag) | .title' "${assets[1]}")
+title="$title · $tag"
 if existing=$(gh release view "$tag" --repo "$repo" --json isDraft,isPrerelease,targetCommitish); then
   dev=false
   if [[ "$channel" == dev ]]; then dev=true; fi

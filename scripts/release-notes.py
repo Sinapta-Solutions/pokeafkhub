@@ -60,14 +60,14 @@ def main(tag, start, output):
         items.append({"title": title, "summary": summary})
     if not items:
         items.append({"title": "Nova compilação", "summary": "O pacote inclui a compilação validada do Hub."})
-    title = f"PokéAFK Hub {tag}" + (" · desenvolvimento" if tag.startswith("dev-") else "")
+    title = "Atualização de desenvolvimento" if tag.startswith("dev-") else "Atualização do PokéAFK Hub"
     items = items[:8]
     (output / "update-notes.json").write_text(
         json.dumps({"version": tag, "title": title, "items": items}, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
     (output / "release-notes.md").write_text(
-        f"## {title}\n\n" + "".join(f"- **{item['title']}** — {item['summary']}\n" for item in items),
+        f"## {title} · {tag}\n\n" + "".join(f"- **{item['title']}** — {item['summary']}\n" for item in items),
         encoding="utf-8",
     )
 
