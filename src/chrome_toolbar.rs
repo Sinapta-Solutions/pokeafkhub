@@ -29,6 +29,7 @@ const TOOLBAR_CSS: &str = "
         font-size: 22px;
         font-weight: 400;
     }
+    .hub-compact-brand .hub-nav .nav-tab { padding: 0 10px; }
     .hub-nav .nav-tab + .nav-tab { border-left: 1px solid #2e3137; }
     .hub-nav .current-page { background-color: #1d1f24; color: @visor_accent; }
     .hub-extensions {
@@ -601,10 +602,35 @@ impl AccountPicker {
     }
 }
 
-fn fit_toolbar(bar: &gtk::CenterBox, monitor: &gtk::gdk::Monitor) {
+fn brand_image(svg: &'static [u8]) -> gtk::Widget {
+    let bytes = gtk::glib::Bytes::from_static(svg);
+    match gtk::gdk::Texture::from_bytes(&bytes) {
+        Ok(texture) => {
+            let picture = gtk::Picture::for_paintable(&texture);
+            picture.set_content_fit(gtk::ContentFit::ScaleDown);
+            picture.set_size_request(texture.width(), texture.height());
+            picture.set_valign(gtk::Align::Center);
+            picture.set_alternative_text(Some("PokéAFK Hub"));
+            picture.upcast()
+        }
+        Err(error) => {
+            eprintln!("Marca do PokéAFK Hub: {error}");
+            gtk::Label::new(Some("PokéAFK Hub")).upcast()
+        }
+    }
+}
+
+fn fit_toolbar(bar: &gtk::CenterBox, brand: &gtk::Stack, monitor: &gtk::gdk::Monitor) {
     let viewport = monitor.geometry();
     let extra = toolbar_space([viewport.width(), viewport.height()]);
     bar.set_height_request(44 + extra);
+    bar.remove_css_class("hub-compact-brand");
+    brand.set_visible_child_name("assinatura");
+    let (minimum_width, _, _, _) = bar.measure(gtk::Orientation::Horizontal, -1);
+    if minimum_width > viewport.width() {
+        brand.set_visible_child_name("orbita");
+        bar.add_css_class("hub-compact-brand");
+    }
 }
 
 fn grid_texture() -> Result<cairo::SurfacePattern, cairo::Error> {
@@ -739,8 +765,19 @@ fn build(app: &gtk::Application, dir: &Path) {
         }
         row.append(&tab);
     }
+    let brand = gtk::Stack::builder().hhomogeneous(false).build();
+    brand.add_named(
+        &brand_image(include_bytes!("../runtime/brand/assinatura.svg")),
+        Some("assinatura"),
+    );
+    brand.add_named(
+        &brand_image(include_bytes!("../runtime/brand/orbita.svg")),
+        Some("orbita"),
+    );
+    brand.set_margin_end(6);
     let feedback = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     feedback.set_valign(gtk::Align::Center);
+    feedback.append(&brand);
     feedback.append(&status);
     feedback.append(&error);
     feedback.append(&extensions);
@@ -779,11 +816,12 @@ fn build(app: &gtk::Application, dir: &Path) {
         .item(0)
         .and_then(|item| item.downcast::<gtk::gdk::Monitor>().ok())
     {
-        fit_toolbar(&bar, &monitor);
+        fit_toolbar(&bar, &brand, &monitor);
         let bar = bar.downgrade();
+        let brand = brand.downgrade();
         monitor.connect_geometry_notify(move |monitor| {
-            if let Some(bar) = bar.upgrade() {
-                fit_toolbar(&bar, monitor);
+            if let (Some(bar), Some(brand)) = (bar.upgrade(), brand.upgrade()) {
+                fit_toolbar(&bar, &brand, monitor);
             }
         });
     }
