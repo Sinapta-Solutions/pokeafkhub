@@ -449,6 +449,11 @@ fn prepare(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
+    if !cfg!(test) && !compatible_host() {
+        return Err(io::Error::other(
+            "A distribuição Linux exige glibc 2.43 ou superior.",
+        ));
+    }
     let dev = CHANNEL == "dev";
     {
         let lock = publication_lock(&installation.root)?;
@@ -553,10 +558,6 @@ impl Checker {
         self.worker = thread::Builder::new()
             .name("github-updater".into())
             .spawn(move || {
-                if !compatible_host() {
-                    eprintln!("A distribuição Linux exige glibc 2.43 ou superior.");
-                    return;
-                }
                 if let Err(error) = prepare(&installation, &automation, &curl) {
                     eprintln!("Consulta de atualização pelo GitHub: {error}");
                 }
