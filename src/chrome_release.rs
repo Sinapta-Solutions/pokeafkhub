@@ -5,7 +5,7 @@ use super::{
 };
 use flate2::read::MultiGzDecoder;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::fs::{self, File, TryLockError};
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path};
@@ -441,11 +441,7 @@ fn prepare(
         .create(true)
         .truncate(false)
         .open(installation.root.join("remote.lock"))?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => return Ok(()),
-        Err(TryLockError::Error(error)) => return Err(error),
-    }
+    lock.lock()?;
     clear(automation, DOWNLOAD)?;
     let scratch = installation.root.join(".remote-download");
     match fs::remove_dir_all(&scratch) {
