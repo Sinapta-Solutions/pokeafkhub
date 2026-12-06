@@ -285,12 +285,14 @@ fn watch_output(
     let mut previous_error = None;
     let mut seen = None;
     let mut offered = None;
+    let mut releases = chrome_update::release::Checker::new();
     let cancel = dir.join(format!("cancel-{}", std::process::id()));
     while let Some(host) = host_window(pid)? {
         if cancel.exists() {
             break;
         }
         if let Some(installation) = installation {
+            releases.poll(installation, automation);
             let poll = (|| -> io::Result<Option<Restart>> {
                 use chrome_update::{ERROR, OFFER, REQUEST, RESTARTING, clear, publish};
                 if chrome_update::is_requested(automation)? {
@@ -320,7 +322,7 @@ fn watch_output(
                             _drained: drained,
                         }));
                     }
-                } else {
+                } else if let Some(_publication) = installation.try_publication()? {
                     let candidate = installation.candidate();
                     if candidate != seen {
                         clear(automation, OFFER)?;

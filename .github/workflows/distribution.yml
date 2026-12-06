@@ -1,0 +1,127 @@
+name: Hub Linux
+
+on:
+  pull_request:
+  push:
+    branches: ['**']
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Testar e empacotar
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      commit: ${{ steps.version.outputs.commit }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Identificar a versão
+        id: version
+        shell: bash
+        run: |
+          commit=$(git rev-parse HEAD)
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tag=$GITHUB_REF_NAME
+            [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+            git merge-base --is-ancestor "$commit" origin/main
+            channel=public
+          else
+            tag="dev-${GITHUB_RUN_NUMBER}-${commit:0:12}"
+            channel=dev
+          fi
+          printf 'tag=%s\ncommit=%s\nchannel=%s\n' "$tag" "$commit" "$channel" >> "$GITHUB_OUTPUT"
+      - name: Instalar dependências
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libgtk4-layer-shell-dev
+          pkg-config --modversion gtk4 gtk-layer-shell-0
+          rustup toolchain install stable --profile minimal
+          rustc +stable --version
+      - name: Testar os dois canais
+        run: |
+          cargo +stable test --locked
+          cargo +stable test --locked --features dev-logs
+      - name: Empacotar a versão validada
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          CHANNEL: ${{ steps.version.outputs.channel }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          features=()
+          if [[ "$CHANNEL" == dev ]]; then features=(--features dev-logs); fi
+          POKEAFK_HUB_RELEASE="$TAG" cargo +stable build --locked --release --bin pokeafk-hub "${features[@]}"
+          scripts/package-release target/release/pokeafk-hub "$TAG" "$CHANNEL" "$RUNNER_TEMP/release"
+          scripts/release-notes.py "$TAG" "$BASE" "$RUNNER_TEMP/release"
+          cat "$RUNNER_TEMP/release/release-notes.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Guardar pacote para publicação
+        if: github.repository == 'Sinapta-Solutions/pokeafkhub' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: linux-release
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          retention-days: 7
+
+  dev:
+    name: Publicar pré-release dev
+    if: github.repository == 'Sinapta-Solutions/pokeafkhub' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: release-${{ needs.check.outputs.tag }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: linux-release
+          path: ${{ runner.temp }}/release
+      - run: scripts/publish-release dev "$TAG" "$COMMIT" "$RUNNER_TEMP/release"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+          COMMIT: ${{ needs.check.outputs.commit }}
+
+  stable:
+    name: Publicar versão estável
+    if: github.repository == 'Sinapta-Solutions/pokeafkhub' && github.event_name == 'push' && github.ref_type == 'tag'
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: stable-release
+    concurrency:
+      group: release-${{ needs.check.outputs.tag }}
+    permissions:
+      contents: write
+    steps:
+      - name: Conferir habilitação da distribuição estável
+        env:
+          ENABLED: ${{ vars.POKEAFK_STABLE_RELEASE_ENABLED }}
+        run: |
+          if [[ "$ENABLED" != true ]]; then
+            echo 'Configure a aprovação do ambiente stable-release antes de habilitar a distribuição estável.' >&2
+            exit 1
+          fi
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: linux-release
+          path: ${{ runner.temp }}/release
+      - run: scripts/publish-release stable "$TAG" "$COMMIT" "$RUNNER_TEMP/release"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+          COMMIT: ${{ needs.check.outputs.commit }}

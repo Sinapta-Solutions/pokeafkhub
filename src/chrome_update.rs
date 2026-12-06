@@ -5,6 +5,9 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "chrome_release.rs"]
+pub mod release;
+
 pub const OFFER: &str = "update-offer";
 pub const REQUEST: &str = "update-request";
 pub const RESTARTING: &str = "update-restarting";
@@ -147,7 +150,11 @@ fn install_extension(root: &Path, id: &str) -> io::Result<()> {
 }
 
 fn bundle_id(dir: &Path) -> io::Result<String> {
-    let hash = sha256(dir, &[CHECKSUMS.into()])?;
+    hash_file(dir, CHECKSUMS)
+}
+
+fn hash_file(dir: &Path, file: &str) -> io::Result<String> {
+    let hash = sha256(dir, &[file.into()])?;
     let hash = std::str::from_utf8(&hash).map_err(io::Error::other)?;
     hash.split_whitespace()
         .next()
@@ -156,7 +163,7 @@ fn bundle_id(dir: &Path) -> io::Result<String> {
         .ok_or_else(|| io::Error::other("SHA-256 do pacote inválido."))
 }
 
-fn validate(dir: &Path, id: &str) -> io::Result<()> {
+fn validate(dir: &Path, id: &str) -> io::Result<Manifest> {
     if !valid_id(id)
         || !fs::symlink_metadata(dir)?.is_dir()
         || fs::symlink_metadata(dir.join(EXECUTABLE))?
@@ -178,7 +185,24 @@ fn validate(dir: &Path, id: &str) -> io::Result<()> {
             "O pacote não é compatível com esta edição do Hub.",
         ));
     }
-    Ok(())
+    Ok(manifest)
+}
+
+fn publication_lock(root: &Path) -> io::Result<File> {
+    File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join("publish.lock"))
+}
+
+fn store_package(root: &Path, temp: &Path, id: &str) -> io::Result<()> {
+    let package = root.join("packages").join(id);
+    match fs::rename(temp, &package) {
+        Ok(()) => Ok(()),
+        Err(_) if package.is_dir() => validate(&package, id).map(|_| ()),
+        Err(error) => Err(error),
+    }
 }
 
 fn replace_link(root: &Path, name: &str, id: &str) -> io::Result<()> {
@@ -204,11 +228,7 @@ pub fn stage(state: &Path, extension: &Path) -> Result<(), String> {
     let result = (|| -> io::Result<String> {
         let root = state.join("hub-update");
         crate::private_dir(&root.join("packages"))?;
-        let _publish = File::options()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(root.join("publish.lock"))?;
+        let _publish = publication_lock(&root)?;
         _publish.lock()?;
         let temp = root.join(format!(".package-{}", std::process::id()));
         fs::create_dir(&temp)?;
@@ -217,7 +237,9 @@ pub fn stage(state: &Path, extension: &Path) -> Result<(), String> {
             copy_extension(extension, &temp.join("extension"))?;
             let manifest = Manifest {
                 format: 1,
-                version: env!("CARGO_PKG_VERSION").into(),
+                version: option_env!("POKEAFK_HUB_RELEASE")
+                    .unwrap_or(env!("CARGO_PKG_VERSION"))
+                    .into(),
                 platform: platform(),
                 channel: CHANNEL.into(),
             };
@@ -225,12 +247,7 @@ pub fn stage(state: &Path, extension: &Path) -> Result<(), String> {
             fs::write(temp.join(CHECKSUMS), checksums(&temp)?)?;
             let id = bundle_id(&temp)?;
             validate(&temp, &id)?;
-            let package = root.join("packages").join(&id);
-            match fs::rename(&temp, &package) {
-                Ok(()) => {}
-                Err(_) if package.is_dir() => validate(&package, &id)?,
-                Err(error) => return Err(error),
-            }
+            store_package(&root, &temp, &id)?;
             // The first build creates the installation. Later builds only publish an offer.
             if !root.join("active").is_symlink() {
                 install_extension(&root, &id)?;
@@ -249,6 +266,7 @@ pub fn stage(state: &Path, extension: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone)]
 pub struct Installation {
     pub root: PathBuf,
     pub id: String,
@@ -282,10 +300,21 @@ impl Installation {
         if !valid_id(id) {
             return Err(io::Error::other("Identificador de pacote inválido."));
         }
-        validate(&self.root.join("packages").join(id), id)
+        validate(&self.root.join("packages").join(id), id).map(|_| ())
+    }
+
+    pub fn try_publication(&self) -> io::Result<Option<File>> {
+        let lock = publication_lock(&self.root)?;
+        match lock.try_lock() {
+            Ok(()) => Ok(Some(lock)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error),
+        }
     }
 
     pub fn activate(&self, id: &str) -> io::Result<()> {
+        let lock = publication_lock(&self.root)?;
+        lock.lock()?;
         self.verify(id)?;
         replace_link(&self.root, "previous", &self.id)?;
         install_extension(&self.root, id)?;
@@ -293,10 +322,13 @@ impl Installation {
     }
 
     pub fn commit(&self) -> io::Result<()> {
+        release::record_active(&self.root)?;
         fs::remove_file(self.root.join("previous"))
     }
 
     pub fn recover(&self) -> io::Result<Option<String>> {
+        let lock = publication_lock(&self.root)?;
+        lock.lock()?;
         let Some(previous) = link_id(&self.root, "previous") else {
             return Ok(None);
         };
@@ -307,7 +339,7 @@ impl Installation {
         }
         install_extension(&self.root, &previous)?;
         replace_link(&self.root, "active", &previous)?;
-        self.commit()?;
+        fs::remove_file(self.root.join("previous"))?;
         Ok(Some(previous))
     }
 }

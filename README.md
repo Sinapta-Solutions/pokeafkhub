@@ -19,11 +19,17 @@ Para habilitar os controles de estoque, carregue como extensão descompactada a 
 
 ## Atualizar no Linux
 
-Com o Hub aberto, rode `./build` em outro terminal, com a mesma pasta de estado e as opções da edição em uso. Quando o pacote estiver pronto, clique em **Atualizar e reiniciar**, no canto inferior direito. O Hub aguarda as operações já em andamento, fecha as quatro janelas e reabre usando o mesmo estado. Se a nova versão falhar ao abrir, o Hub restaura a anterior.
+O Hub consulta as [releases do GitHub](https://github.com/Sinapta-Solutions/pokeafkhub/releases) na abertura e a cada 15 minutos. Ele baixa e verifica a próxima versão da edição instalada em segundo plano. Passe o ponteiro ou navegue com o teclado até **Atualizar e reiniciar** para ler as notas. Ao clicar, o Hub aguarda as operações em andamento e reabre com os mesmos perfis. Se a nova versão falhar na abertura, o supervisor restaura a anterior.
 
-Quem estava usando diretamente a versão anterior a esse recurso precisa fechar o Hub e abrir com `./run` uma vez. Com `POKEAFK_HUB_STATE` personalizado, use o mesmo valor em `./build` e `./run`.
+Para instalar o primeiro cliente com download automático, use `./build` e `./run` a partir de um checkout que já inclua esta entrega. Use `./build build --features dev-logs` para a edição dev e preserve o `POKEAFK_HUB_STATE` da edição em uso. Com o supervisor da atualização local aberto, rode a build e clique em **Atualizar e reiniciar** para ativá-la. Se ainda abria o binário diretamente, feche-o e inicie com `./run` uma vez. A compilação local continua disponível.
 
-O pacote local reúne o executável e a extensão, um `bundle.json` com a versão, plataforma e edição, e o arquivo `SHA256SUMS`. O identificador do pacote é o SHA-256 de `SHA256SUMS`. O formato pode ser reutilizado na distribuição via GitHub. Nesta etapa, a fonte é a compilação local.
+O pacote distribuído é para Linux x86-64 com glibc 2.43 ou superior. Ele usa GTK4 4.10+, GTK4 Layer Shell 1.x, Sway e Chrome já instalados, além de `curl` e `sha256sum`. O `.tar.gz` reúne o binário, a extensão, `bundle.json` e `SHA256SUMS` no mesmo formato da atualização local. O GitHub fornece o SHA-256 do arquivo compactado e o Hub também verifica seu conteúdo antes de prepará-lo.
+
+### Publicar versões
+
+O GitHub Actions testa os dois canais. Cada push validado na `main` gera uma pré-release `dev-<número da execução>-<commit>`. Os pushes em branches de trabalho e pull requests validam sem publicar. Para registrar mudanças específicas nas notas em português, inclua `Nota-titulo:` e `Nota-resumo:` no fim da mensagem do commit em linhas separadas. A pipeline também resume as áreas alteradas.
+
+A publicação estável usa uma tag `vMAJOR.MINOR.PATCH` sobre um commit presente na `main`. Antes da primeira tag estável, configure revisores obrigatórios no ambiente `stable-release`, restrinja a criação de tags de versão a responsáveis pelo lançamento e habilite a variável de repositório `POKEAFK_STABLE_RELEASE_ENABLED` com valor `true`. O job de publicação aguarda a aprovação desse ambiente após os testes. O canal estável recebe apenas releases versionadas e uma primeira versão precisa ser maior que a versão local registrada.
 
 ## Testes
 

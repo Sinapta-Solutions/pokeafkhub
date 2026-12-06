@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+set -euo pipefail
+channel=${1:?Canal ausente}
+tag=${2:?Tag ausente}
+commit=${3:?Commit ausente}
+folder=${4:?Diretório do pacote ausente}
+repo=Sinapta-Solutions/pokeafkhub
+[[ "$GITHUB_REPOSITORY" == "$repo" && "$GITHUB_EVENT_NAME" == push ]]
+[[ "$commit" == "$(git rev-parse HEAD)" ]]
+flags=()
+if [[ "$channel" == dev ]]; then
+  [[ "$GITHUB_REF" == refs/heads/main && "$tag" == "dev-$GITHUB_RUN_NUMBER-${commit:0:12}" ]]
+  flags=(--prerelease --latest=false)
+else
+  [[ "$channel" == stable && "$GITHUB_REF" == "refs/tags/$tag" ]]
+  [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+  flags=(--verify-tag)
+fi
+refs=$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}")
+if [[ -n "$refs" ]]; then
+  [[ "$(tail -n 1 <<< "$refs" | cut -f 1)" == "$commit" ]]
+else
+  [[ "$channel" == dev ]]
+fi
+
+assets=("$folder/pokeafk-hub-linux-x86_64.tar.gz" "$folder/update-notes.json")
+title=$(jq -er --arg tag "$tag" 'select(.version == $tag) | .title' "${assets[1]}")
+if existing=$(gh release view "$tag" --repo "$repo" --json isDraft,isPrerelease,targetCommitish); then
+  dev=false
+  if [[ "$channel" == dev ]]; then dev=true; fi
+  jq -e --arg sha "$commit" --argjson dev "$dev" \
+    '.targetCommitish == $sha and .isPrerelease == $dev' <<< "$existing" >/dev/null
+  if ! jq -e .isDraft <<< "$existing" >/dev/null; then
+    exit 0
+  fi
+  gh release upload "$tag" --repo "$repo" --clobber "${assets[@]}"
+  gh release edit "$tag" --repo "$repo" --draft=false --title "$title" --notes-file "$folder/release-notes.md"
+else
+  gh release create "$tag" "${assets[@]}" --repo "$repo" --target "$commit" "${flags[@]}" \
+    --title "$title" --notes-file "$folder/release-notes.md"
+fi

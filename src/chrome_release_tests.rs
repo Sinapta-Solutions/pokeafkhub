@@ -1,0 +1,247 @@
+use super::*;
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const ASSET: &str = "pokeafk-hub-linux-x86_64.tar.gz";
+const DEV: bool = CHANNEL.as_bytes()[0] == b'd';
+
+struct Fixture {
+    root: std::path::PathBuf,
+    automation: std::path::PathBuf,
+    installation: Installation,
+}
+
+impl Fixture {
+    fn new() -> io::Result<Self> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "pokeafk-release-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let automation = root.join("automacao");
+        crate::private_dir(&automation)?;
+        let update = root.join("hub-update");
+        fs::create_dir_all(update.join("packages"))?;
+        let package = root.join("initial");
+        make_package(&package, "0.1.0", CHANNEL, &platform())?;
+        let id = bundle_id(&package)?;
+        store_package(&update, &package, &id)?;
+        replace_link(&update, "active", &id)?;
+        Ok(Self {
+            automation,
+            root,
+            installation: Installation { root: update, id },
+        })
+    }
+
+    fn release(&self, tag: &str, channel: &str, platform: &str, known: bool) -> io::Result<Value> {
+        let package = self.root.join("fixture");
+        if package.exists() {
+            fs::remove_dir_all(&package)?;
+        }
+        make_package(&package, tag, channel, platform)?;
+        let encoder = flate2::write::GzEncoder::new(
+            File::create(self.root.join(ASSET))?,
+            flate2::Compression::fast(),
+        );
+        let mut tar = tar::Builder::new(encoder);
+        for name in [EXECUTABLE, METADATA, CHECKSUMS] {
+            tar.append_path_with_name(package.join(name), name)?;
+        }
+        tar.append_dir_all("extension", package.join("extension"))?;
+        tar.into_inner()?.finish()?;
+        fs::write(
+            self.root.join(NOTES),
+            serde_json::to_vec(&json!({
+                "version":tag,
+                "title":"Atualização do Hub",
+                "items":[{"title":"Progresso", "summary":"Acompanhe o download na barra."}]
+            }))?,
+        )?;
+        let asset = |name| -> io::Result<Value> {
+            Ok(json!({
+                "name": name,
+                "browser_download_url": format!("https://github.com/{REPO}/releases/download/{tag}/{name}"),
+                "digest": format!("sha256:{}", hash_file(&self.root, name)?),
+                "size": known.then_some(self.root.join(name).metadata()?.len())
+            }))
+        };
+        Ok(json!({
+            "tag_name":tag, "draft":false, "prerelease":channel == "dev",
+            "assets":[asset(ASSET)?, asset(NOTES)?]
+        }))
+    }
+
+    fn run(&self, releases: Value, interrupted: bool) -> io::Result<()> {
+        fs::write(self.root.join("api"), serde_json::to_vec(&releases)?)?;
+        let transport = |url: &str, asset: bool| {
+            let file = if asset {
+                url.rsplit_once('/').unwrap().1
+            } else {
+                "api"
+            };
+            if file == NOTES {
+                let state: Value =
+                    serde_json::from_slice(&fs::read(self.automation.join(DOWNLOAD)).unwrap())
+                        .unwrap();
+                let expected = &releases[0]["assets"][0]["size"];
+                assert_eq!(&state["total_bytes"], expected);
+                assert_eq!(
+                    state["received_bytes"],
+                    self.root.join(ASSET).metadata().unwrap().len()
+                );
+                assert!(!self.automation.join(OFFER).exists());
+            }
+            if file == ASSET && interrupted {
+                let mut command = Command::new("/bin/sh");
+                command.args(["-c", "printf 'parte do pacote'; exit 18"]);
+                return command;
+            }
+            let mut command = Command::new("/usr/bin/cat");
+            command.arg(self.root.join(file));
+            command
+        };
+        let result = prepare(&self.installation, &self.automation, &transport);
+        assert!(!self.automation.join(DOWNLOAD).exists());
+        assert!(!self.installation.root.join(".remote-download").exists());
+        result
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn make_package(dir: &Path, tag: &str, channel: &str, platform: &str) -> io::Result<()> {
+    fs::create_dir_all(dir.join("extension"))?;
+    fs::write(dir.join("extension/worker.js"), "// fixture")?;
+    fs::write(
+        dir.join("extension/manifest.json"),
+        br#"{"manifest_version":3,"background":{"service_worker":"worker.js"},"content_scripts":[]}"#,
+    )?;
+    fs::write(dir.join(EXECUTABLE), "#!/bin/sh\nexit 1\n")?;
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(dir.join(EXECUTABLE), fs::Permissions::from_mode(0o700))?;
+    fs::write(
+        dir.join(METADATA),
+        serde_json::to_vec(&json!({
+            "format": 1, "version": tag, "channel": channel, "platform": platform
+        }))?,
+    )?;
+    fs::write(dir.join(CHECKSUMS), super::super::checksums(dir)?)
+}
+
+fn tag(sequence: u64) -> String {
+    if DEV {
+        format!("dev-{sequence}-0123456789ab")
+    } else {
+        format!("v0.{sequence}.0")
+    }
+}
+
+#[test]
+fn prepares_notes_and_keeps_the_active_package_until_apply() -> io::Result<()> {
+    for known in [true, false] {
+        let fixture = Fixture::new()?;
+        let tag = tag(20);
+        let release = fixture.release(&tag, CHANNEL, &platform(), known)?;
+        fs::write(fixture.automation.join(DOWNLOAD), "interrompido")?;
+        fixture.run(json!([release]), false)?;
+        let installation = &fixture.installation;
+        assert_eq!(
+            link_id(&installation.root, "active"),
+            Some(installation.id.clone())
+        );
+        let id = installation.candidate().expect("pacote pronto");
+        let notes: Notes = serde_json::from_slice(&fs::read(
+            fixture.automation.join(format!("update-notes-{id}.json")),
+        )?)?;
+        assert_eq!(notes.version, tag);
+        let profiles = fixture.root.join("chrome-app/conta-1");
+        fs::create_dir_all(&profiles)?;
+        fs::write(profiles.join("Preferences"), "perfil descartável")?;
+        fs::write(profiles.join("History"), "histórico descartável")?;
+        installation.activate(&id)?;
+        assert_eq!(
+            Command::new(installation.executable()).status()?.code(),
+            Some(1)
+        );
+        assert_eq!(installation.recover()?, Some(installation.id.clone()));
+        assert!(installation.candidate().is_none());
+        assert_eq!(
+            fs::read_to_string(profiles.join("Preferences"))?,
+            "perfil descartável"
+        );
+        assert_eq!(
+            fs::read_to_string(profiles.join("History"))?,
+            "histórico descartável"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn rejects_incomplete_tampered_or_incompatible_releases_and_preserves_offer() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let initial = fixture.release(&tag(10), CHANNEL, &platform(), true)?;
+    fixture.run(json!([initial]), false)?;
+    let offered = fixture.installation.candidate().expect("oferta anterior");
+    let good = fixture.release(&tag(20), CHANNEL, &platform(), true)?;
+    assert!(fixture.run(json!([good.clone()]), true).is_err());
+
+    let mut bad_origin = good.clone();
+    bad_origin["assets"][0]["browser_download_url"] = json!("https://example.invalid/package");
+    assert!(fixture.run(json!([bad_origin]), false).is_err());
+    let mut bad_size = good.clone();
+    bad_size["assets"][0]["size"] = json!(good["assets"][0]["size"].as_u64().unwrap() + 1);
+    assert!(fixture.run(json!([bad_size]), false).is_err());
+    let mut bad_digest = good;
+    bad_digest["assets"][0]["digest"] = json!(format!("sha256:{}", "0".repeat(64)));
+    assert!(fixture.run(json!([bad_digest]), false).is_err());
+
+    let incompatible = fixture.release(&tag(20), CHANNEL, "linux-aarch64", true)?;
+    assert!(fixture.run(json!([incompatible]), false).is_err());
+    let incompatible = fixture.release(&tag(20), "outro-canal", &platform(), true)?;
+    let mut incompatible = incompatible;
+    incompatible["prerelease"] = json!(DEV);
+    assert!(fixture.run(json!([incompatible]), false).is_err());
+
+    let old = fixture.release(&tag(9), CHANNEL, &platform(), true)?;
+    fixture.run(json!([old]), true)?;
+    assert_eq!(fixture.installation.candidate(), Some(offered));
+    Ok(())
+}
+
+#[test]
+fn filters_other_channels_and_sorts_version_numbers() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let own = fixture.release(&tag(10), CHANNEL, &platform(), true)?;
+    let mut other = own.clone();
+    other["tag_name"] = if DEV {
+        json!("v99.0.0")
+    } else {
+        json!("dev-999-0123456789ab")
+    };
+    other["prerelease"] = json!(!DEV);
+    let mut draft = own.clone();
+    draft["tag_name"] = json!(tag(900));
+    draft["draft"] = json!(true);
+    fixture.run(json!([other, draft]), true)?;
+    assert!(fixture.installation.candidate().is_none());
+    fixture.run(json!([own]), false)?;
+    let id = fixture.installation.candidate().unwrap();
+    fixture.installation.activate(&id)?;
+    fixture.installation.commit()?;
+    assert_eq!(
+        installed_release(&fixture.installation.root, DEV),
+        version(&tag(10), DEV)
+    );
+    assert!(version(&tag(10), DEV) > version(&tag(9), DEV));
+    assert!(!allowed_path(Path::new("extra"), false));
+    assert!(!allowed_path(Path::new("extension/../bundle.json"), false));
+    assert!(allowed_path(Path::new("extension/plugin/script.js"), false));
+    Ok(())
+}

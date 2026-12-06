@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+exe=${1:?Executável ausente}
+tag=${2:?Versão ausente}
+channel=${3:?Canal ausente}
+out=${4:?Diretório de saída ausente}
+[[ "$(uname -sm)" == 'Linux x86_64' ]]
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+install -d -- "$out"
+
+ldd "$exe" | tee "$tmp/ldd"
+if grep -q 'not found' "$tmp/ldd"; then
+  exit 1
+fi
+"$exe" --stage-local "$tmp/state" extension
+bundle="$tmp/state/hub-update/active"
+archive="$out/pokeafk-hub-linux-x86_64.tar.gz"
+tar --format=ustar --owner=0 --group=0 --numeric-owner -czf "$archive" -C "$bundle" \
+    pokeafk-hub bundle.json SHA256SUMS extension
+[[ $(wc -c < "$archive") -le $((64 * 1024 * 1024)) ]]
+
+mkdir "$tmp/smoke"
+tar -xzf "$archive" -C "$tmp/smoke"
+(
+  cd "$tmp/smoke"
+  sha256sum --strict -c SHA256SUMS
+  test -x pokeafk-hub
+  jq -e --arg tag "$tag" --arg channel "$channel" \
+    '. == {format: 1, version: $tag, channel: $channel, platform: "linux-x86_64"}' bundle.json
+)
