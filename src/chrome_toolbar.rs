@@ -3,9 +3,11 @@ use crate::chrome_update;
 use gtk::{cairo, prelude::*};
 use gtk4 as gtk;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use serde::{Deserialize, de::DeserializeOwned};
 use std::{
     cell::{Cell, RefCell},
     fs::File,
+    io::Read,
     path::{Path, PathBuf},
     rc::Rc,
     time::Duration,
@@ -19,6 +21,7 @@ const TOOLBAR_CSS: &str = "
     @define-color visor_stroke #090a0c;
     @define-color visor_accent #c9ff47;
 
+    .hub-update-window { background-color: transparent; }
     .hub-update {
         background-color: @visor_menu;
         color: #eff0f2;
@@ -35,6 +38,37 @@ const TOOLBAR_CSS: &str = "
     }
     .hub-update button:hover { background: #e0ff9c; }
     .hub-update button:disabled { background: @visor_raised; color: #c3c8cf; }
+    .hub-update button:focus-visible {
+        outline: 1px solid #eff0f2;
+        outline-offset: 2px;
+    }
+    .hub-update-progress trough, .hub-update-progress progress {
+        border: 0;
+        border-radius: 0;
+        min-height: 8px;
+        min-width: 0;
+    }
+    .hub-update-progress trough {
+        background: repeating-linear-gradient(to right, @visor_edge 0px, @visor_edge 10px,
+            @visor_menu 10px, @visor_menu 13px);
+    }
+    .hub-update-progress progress {
+        background: repeating-linear-gradient(to right, @visor_accent 0px, @visor_accent 10px,
+            @visor_menu 10px, @visor_menu 13px);
+    }
+    .hub-update-progress text { color: #d8dbe0; }
+    .hub-update-notes {
+        background-color: @visor_menu;
+        color: #eff0f2;
+        border: 1px solid @visor_edge;
+        border-top: 2px solid @visor_accent;
+        padding: 10px 12px;
+    }
+    .hub-update-notes-title { color: @visor_accent; font-weight: 700; }
+    .hub-update-notes-item { border-top: 1px solid @visor_edge; padding-top: 6px; }
+    .hub-update-notes-item-title { font-weight: 700; }
+    .hub-update-notes-summary { color: #d8dbe0; }
+
 
     .hub-toolbar {
         background-color: @visor_raised;
@@ -776,27 +810,188 @@ fn watch_update_input(dir: &Path, window: &gtk::ApplicationWindow) -> std::io::R
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct DownloadProgress {
+    received_bytes: u64,
+    total_bytes: Option<u64>,
+}
+
+impl DownloadProgress {
+    fn percent(&self) -> Option<u8> {
+        self.total_bytes.filter(|&total| total > 0).map(|total| {
+            (u128::from(self.received_bytes.min(total)) * 100 / u128::from(total)) as u8
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct ReleaseNotes {
+    version: String,
+    title: String,
+    items: Vec<ReleaseNote>,
+}
+
+#[derive(Deserialize)]
+struct ReleaseNote {
+    title: String,
+    summary: String,
+}
+
+fn read_update_json<T: DeserializeOwned>(path: &Path, limit: usize) -> Option<T> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > limit {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn release_text(text: &str, limit: usize) -> String {
+    let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = clean.chars().filter(|c| !c.is_control());
+    let mut text: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() {
+        text.push('…');
+    }
+    text
+}
+
+fn valid_offer_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn read_update_offer(dir: &Path) -> Option<String> {
+    let mut id = String::new();
+    File::open(dir.join(chrome_update::OFFER))
+        .ok()?
+        .take(65)
+        .read_to_string(&mut id)
+        .ok()?;
+    valid_offer_id(&id).then_some(id)
+}
+
+fn read_release_notes(dir: &Path, id: &str) -> Option<ReleaseNotes> {
+    if !valid_offer_id(id) {
+        return None;
+    }
+    let mut notes: ReleaseNotes =
+        read_update_json(&dir.join(format!("update-notes-{id}.json")), 16 * 1024)?;
+    notes.version = release_text(&notes.version, 24);
+    notes.title = release_text(&notes.title, 58);
+    notes.items.truncate(4);
+    notes.items.retain_mut(|item| {
+        item.title = release_text(&item.title, 48);
+        item.summary = release_text(&item.summary, 130);
+        !item.title.is_empty() && !item.summary.is_empty()
+    });
+    (!notes.version.is_empty() && !notes.title.is_empty() && !notes.items.is_empty())
+        .then_some(notes)
+}
+
+fn set_release_notes(panel: &gtk::Box, notes: Option<ReleaseNotes>) {
+    while let Some(child) = panel.first_child() {
+        panel.remove(&child);
+    }
+    let Some(notes) = notes else { return };
+    let label = |text: &str, style| {
+        let label = gtk::Label::builder()
+            .label(text)
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(38)
+            .build();
+        label.add_css_class(style);
+        label
+    };
+    panel.append(&label(
+        &format!("{} · {}", notes.title, notes.version),
+        "hub-update-notes-title",
+    ));
+    for item in notes.items {
+        let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        row.add_css_class("hub-update-notes-item");
+        row.append(&label(&item.title, "hub-update-notes-item-title"));
+        row.append(&label(&item.summary, "hub-update-notes-summary"));
+        panel.append(&row);
+    }
+}
+
 fn update_notice(app: &gtk::Application, dir: &Path, error: &gtk::Label) -> gtk::ApplicationWindow {
     let window = gtk::ApplicationWindow::new(app);
     window.set_decorated(false);
     window.init_layer_shell();
     window.set_namespace(Some("pokeafk-hub-update"));
+    window.add_css_class("hub-update-window");
     window.set_layer(Layer::Overlay);
     window.set_anchor(Edge::Bottom, true);
     window.set_anchor(Edge::Right, true);
     window.set_margin(Edge::Right, 16);
     window.set_margin(Edge::Bottom, 16);
     window.set_keyboard_mode(KeyboardMode::OnDemand);
-    window.add_css_class("hub-update");
+    let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    card.set_valign(gtk::Align::End);
+    let notes = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    notes.add_css_class("hub-update-notes");
+    notes.set_width_request(300);
+    notes.set_visible(false);
+    notes.set_halign(gtk::Align::End);
+    card.append(&notes);
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    content.add_css_class("hub-update");
+    content.set_halign(gtk::Align::End);
     let message = gtk::Label::new(Some("Atualização pronta"));
     message.set_xalign(0.0);
     let button = gtk::Button::with_label("Atualizar e reiniciar");
     button.set_cursor_from_name(Some("pointer"));
+    let progress = gtk::ProgressBar::new();
+    progress.add_css_class("hub-update-progress");
+    progress.set_width_request(180);
+    progress.set_pulse_step(0.13);
+    progress.set_visible(false);
     content.append(&message);
+    content.append(&progress);
     content.append(&button);
-    window.set_child(Some(&content));
+    card.append(&content);
+    window.set_child(Some(&card));
+
+    let hover = gtk::EventControllerMotion::new();
+    button.add_controller(hover.clone());
+    let sync_notes = Rc::new({
+        let button = button.downgrade();
+        let hover = hover.downgrade();
+        let notes = notes.clone();
+        move || {
+            if let (Some(button), Some(hover)) = (button.upgrade(), hover.upgrade()) {
+                notes.set_visible(
+                    notes.first_child().is_some()
+                        && button.is_visible()
+                        && button.is_sensitive()
+                        && (button.has_focus() || hover.contains_pointer()),
+                );
+            }
+        }
+    });
+    hover.connect_contains_pointer_notify({
+        let sync_notes = sync_notes.clone();
+        move |_| sync_notes()
+    });
+    button.connect_has_focus_notify({
+        let sync_notes = sync_notes.clone();
+        move |_| sync_notes()
+    });
+    button.connect_sensitive_notify({
+        let sync_notes = sync_notes.clone();
+        move |_| sync_notes()
+    });
 
     let id = Rc::new(RefCell::new(None::<String>));
     let request_dir = dir.to_path_buf();
@@ -826,7 +1021,19 @@ fn update_notice(app: &gtk::Application, dir: &Path, error: &gtk::Label) -> gtk:
         let Some(notice) = notice.upgrade() else {
             return gtk::glib::ControlFlow::Break;
         };
-        let offer = std::fs::read_to_string(dir.join(chrome_update::OFFER)).ok();
+        let offer = read_update_offer(&dir);
+        let download = if offer.is_none() {
+            read_update_json::<DownloadProgress>(&dir.join("update-download.json"), 512)
+        } else {
+            None
+        };
+        if *id.borrow() != offer {
+            set_release_notes(
+                &notes,
+                offer.as_deref().and_then(|id| read_release_notes(&dir, id)),
+            );
+            id.replace(offer.clone());
+        }
         let requested = dir.join(chrome_update::REQUEST).exists();
         let restarting = dir.join(chrome_update::RESTARTING).exists();
         let error = std::fs::read_to_string(dir.join(chrome_update::ERROR)).ok();
@@ -840,16 +1047,31 @@ fn update_notice(app: &gtk::Application, dir: &Path, error: &gtk::Label) -> gtk:
             }
             last_error = error;
         }
-        message.set_text(if restarting {
+        message.set_text(if offer.is_some() && restarting {
             "Reiniciando o Hub…"
-        } else if requested {
+        } else if offer.is_some() && requested {
             "Aguardando operações em andamento…"
+        } else if download.is_some() {
+            "Baixando atualização"
         } else {
             "Atualização pronta"
         });
-        button.set_sensitive(!requested);
-        notice.set_visible(offer.is_some());
-        id.replace(offer);
+        button.set_visible(offer.is_some());
+        button.set_sensitive(!requested && !restarting);
+        let downloading = download.is_some();
+        progress.set_visible(downloading);
+        if let Some(download) = download {
+            let percent = download.percent();
+            progress.set_show_text(percent.is_some());
+            if let Some(percent) = percent {
+                progress.set_text(Some(&format!("{percent}%")));
+                progress.set_fraction(f64::from(percent) / 100.0);
+            } else {
+                progress.pulse();
+            }
+        }
+        sync_notes();
+        notice.set_visible(offer.is_some() || downloading);
         gtk::glib::ControlFlow::Continue
     });
     window
@@ -1016,7 +1238,46 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
 
 #[cfg(test)]
 mod tests {
-    use super::toolbar_space;
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn download_reports_only_real_percentages() {
+        let progress = |received_bytes, total_bytes| DownloadProgress {
+            received_bytes,
+            total_bytes,
+        };
+        assert_eq!(progress(123, Some(1000)).percent(), Some(12));
+        assert_eq!(progress(124, Some(100)).percent(), Some(100));
+        assert_eq!(progress(u64::MAX - 1, Some(u64::MAX)).percent(), Some(99));
+        assert_eq!(progress(4, None).percent(), None);
+        assert_eq!(progress(0, Some(0)).percent(), None);
+    }
+
+    #[test]
+    fn notes_are_bounded_plain_text_for_the_offered_package() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("pokeafk-update-notes-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let id = "a".repeat(64);
+        let path = dir.join(format!("update-notes-{id}.json"));
+        let item =
+            serde_json::json!({ "title": "<b>Ação</b>\nseguinte", "summary": "á".repeat(160) });
+        let json = serde_json::json!({ "version": "v0.2.0", "title": "Atualização", "items": vec![item; 6] });
+        fs::write(&path, json.to_string())?;
+        let notes = read_release_notes(&dir, &id).unwrap();
+        assert_eq!(notes.items.len(), 4);
+        assert_eq!(notes.items[0].title, "<b>Ação</b> seguinte");
+        assert_eq!(notes.items[0].summary.chars().count(), 131);
+        assert!(read_release_notes(&dir, &"b".repeat(64)).is_none());
+        assert!(read_release_notes(&dir, "../dados").is_none());
+        fs::write(dir.join(chrome_update::OFFER), "../dados")?;
+        assert!(read_update_offer(&dir).is_none());
+        fs::write(dir.join(chrome_update::OFFER), &id)?;
+        assert_eq!(read_update_offer(&dir), Some(id.clone()));
+        fs::write(&path, " ".repeat(17000) + &json.to_string())?;
+        assert!(read_release_notes(&dir, &id).is_none());
+        fs::remove_dir_all(dir)
+    }
 
     #[test]
     fn reserves_space_for_the_top_toolbar() {
