@@ -1,0 +1,213 @@
+import contextlib
+import http.client
+import io
+import json
+import os
+from pathlib import Path
+import runpy
+import socket
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+
+intake = runpy.run_path(str(Path(__file__).parents[1] / "scripts/telemetry-intake.py"))
+LoopbackHTTPServer = intake["LoopbackHTTPServer"]
+IntakeHandler = intake["IntakeHandler"]
+EVENT = {"schema": 1, "code": "update_check_failed", "component": "updater", "stage": "check",
+         "build": "dev-42-0123456789ab", "platform": "linux-x86_64"}
+RAW = json.dumps(EVENT, separators=(",", ":"), sort_keys=True).encode()
+REPOSITORY = "example/private-queue"
+ACTOR = "fixture-intake"
+
+
+class Response(io.BytesIO):
+    status = 200
+
+
+class IntakeHTTPTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.database = Path(self.temp_dir.name) / "events.sqlite3"
+        self.environment = patch.dict(os.environ, {"POKEHUB_TELEMETRY_DB": str(self.database)})
+        self.environment.start()
+        self.server = LoopbackHTTPServer(("127.0.0.1", 0), IntakeHandler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.port = self.server.server_address[1]
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+        self.environment.stop()
+        self.temp_dir.cleanup()
+
+    def post(self, body, headers=None):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=2)
+        connection.putrequest("POST", "/v1/errors")
+        for name, value in headers or (("Content-Type", "application/json"),):
+            connection.putheader(name, value)
+        if not headers or not any(name.lower() == "content-length" for name, _ in headers):
+            connection.putheader("Content-Length", str(len(body)))
+        connection.endheaders(body)
+        response = connection.getresponse()
+        status = response.status
+        response.read()
+        connection.close()
+        return status
+
+    def test_loopback_rejects_invalid_and_duplicate_fields_and_persists_valid_events(self):
+        invalid = {**EVENT, "extra": True}
+        self.assertEqual(self.post(json.dumps(invalid).encode()), 400)
+        duplicate = RAW[:-1] + b',"schema":1}'
+        self.assertEqual(self.post(duplicate), 400)
+        self.assertEqual(self.post(RAW, [("Content-Type", "application/json"),
+                                         ("Content-Type", "application/json")]), 400)
+        self.assertEqual(self.post(RAW), 202)
+        self.assertEqual(self.post(RAW), 202)
+
+        with contextlib.closing(intake["open_database"](self.database)) as connection:
+            row = connection.execute("SELECT payload, occurrences, status FROM events").fetchone()
+        self.assertEqual(row, (RAW.decode(), 2, "pending"))
+
+    def test_loopback_read_timeout_closes_a_stalled_request(self):
+        with patch.dict(LoopbackHTTPServer.get_request.__globals__, {"HTTP_READ_TIMEOUT": 0.2}):
+            with socket.create_connection(("127.0.0.1", self.port), timeout=2) as client:
+                client.settimeout(2)
+                client.sendall(b"POST /v1/errors HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n")
+                response = client.recv(128)
+        self.assertIn(response, (b"",))
+
+
+class QueueDrainTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.database = Path(self.temp_dir.name) / "events.sqlite3"
+        self.assertEqual(intake["accept_raw"](self.database, RAW), 202)
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def row(self):
+        with contextlib.closing(intake["open_database"](self.database)) as connection:
+            return connection.execute("SELECT status, issue_number FROM events").fetchone()
+
+    def run_main(self, api, stderr):
+        environment = {
+            "POKEHUB_TELEMETRY_DB": str(self.database),
+            "POKEHUB_TELEMETRY_GITHUB_TOKEN": "fixture-token",
+            "POKEHUB_TELEMETRY_GITHUB_REPOSITORY": REPOSITORY,
+            "POKEHUB_TELEMETRY_GITHUB_ACTOR": ACTOR,
+        }
+        with patch.dict(os.environ, environment), patch.dict(
+                intake["main"].__globals__, {"GitHubAPI": lambda token: api, "API_BASE": "http://127.0.0.1:1"}), \
+                contextlib.redirect_stderr(stderr):
+            return intake["main"](["drain"])
+
+    def test_creates_one_issue_after_an_absence_check(self):
+        class API:
+            def __init__(self):
+                self.posts = 0
+
+            def validate_target(self, repository, actor):
+                self.assert_target(repository, actor)
+
+            def assert_target(self, repository, actor):
+                if (repository, actor) != (REPOSITORY, ACTOR):
+                    raise AssertionError("unexpected target")
+
+            def find_issue(self, *args):
+                return intake["RECONCILE_ABSENT"]
+
+            def create_issue(self, *args):
+                self.posts += 1
+                return 17
+
+        api = API()
+        self.assertEqual(intake["run_drain"](self.database, api, REPOSITORY, ACTOR), 1)
+        self.assertEqual((api.posts, self.row()), (1, ("created", 17)))
+
+    def test_outage_is_reported_and_reconciles_without_a_second_post(self):
+        second = {**EVENT, "build": "dev-43-0123456789ab"}
+        second_raw = json.dumps(second, separators=(",", ":"), sort_keys=True).encode()
+        self.assertEqual(intake["accept_raw"](self.database, second_raw), 202)
+        with contextlib.closing(intake["open_database"](self.database)) as connection:
+            connection.execute("UPDATE events SET last_attempt = 1 WHERE payload = ?", (second_raw.decode(),))
+
+        class API:
+            def __init__(self):
+                self.first_event_lookups = 0
+                self.posts = {}
+
+            def validate_target(self, repository, actor):
+                return None
+
+            def find_issue(self, repository, title, body, actor):
+                if "dev-42" not in body:
+                    return intake["RECONCILE_ABSENT"]
+                self.first_event_lookups += 1
+                if self.first_event_lookups == 1:
+                    return intake["RECONCILE_ABSENT"]
+                if self.first_event_lookups == 2:
+                    raise intake["APIUnavailable"]("offline")
+                return 23
+
+            def create_issue(self, repository, title, body, actor):
+                build = "dev-42" if "dev-42" in body else "dev-43"
+                self.posts[build] = self.posts.get(build, 0) + 1
+                if build == "dev-42":
+                    raise intake["APIAmbiguous"]("connection lost after POST")
+                return 29
+
+        api = API()
+        first_error = io.StringIO()
+        self.assertEqual(self.run_main(api, first_error), 1)
+        self.assertIn("GitHub", first_error.getvalue())
+        with contextlib.closing(intake["open_database"](self.database)) as connection:
+            rows = dict((payload, (status, number)) for payload, status, number in
+                        connection.execute("SELECT payload, status, issue_number FROM events"))
+        self.assertEqual(rows[RAW.decode()], ("ambiguous", None))
+        self.assertEqual(rows[second_raw.decode()], ("created", 29))
+
+        self.assertEqual(self.run_main(api, io.StringIO()), 0)
+        self.assertEqual(api.posts, {"dev-42": 1, "dev-43": 1})
+        with contextlib.closing(intake["open_database"](self.database)) as connection:
+            rows = dict((payload, (status, number)) for payload, status, number in
+                        connection.execute("SELECT payload, status, issue_number FROM events"))
+        self.assertEqual(rows[RAW.decode()], ("created", 23))
+
+    def test_rejected_issue_creation_is_reported_and_kept_pending(self):
+        class API:
+            def validate_target(self, repository, actor):
+                return None
+
+            def find_issue(self, *args):
+                return intake["RECONCILE_ABSENT"]
+
+            def create_issue(self, *args):
+                raise intake["APIRejected"]("HTTP 422")
+
+        error = io.StringIO()
+        self.assertEqual(self.run_main(API(), error), 1)
+        self.assertIn("rejected", error.getvalue())
+        self.assertEqual(self.row(), ("pending", None))
+
+    def test_public_app_repository_is_rejected_even_with_private_metadata(self):
+        metadata = {"private": True, "full_name": intake["PUBLIC_APP_REPOSITORY"]}
+        requests = []
+
+        def opener(request, timeout):
+            requests.append(request.full_url)
+            response = {"login": ACTOR} if request.full_url.endswith("/user") else metadata
+            return Response(json.dumps(response).encode())
+
+        api = intake["GitHubAPI"]("fixture-token", opener=opener)
+        with self.assertRaises(intake["APIUnavailable"]):
+            api.validate_target(intake["PUBLIC_APP_REPOSITORY"], ACTOR)
+        self.assertEqual(requests, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

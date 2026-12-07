@@ -27,9 +27,13 @@ O pacote distribuído é para Linux x86-64 com glibc 2.43 ou superior. Ele usa G
 
 ### Publicar versões
 
-O GitHub Actions testa os dois canais. Cada push validado na `main` gera uma pré-release `dev-<número da execução>-<commit>`. Os pushes em branches de trabalho e pull requests validam sem publicar. Para registrar mudanças específicas nas notas em português, inclua `Nota-titulo:` e `Nota-resumo:` no fim da mensagem do commit em linhas separadas. A pipeline também resume as áreas alteradas.
+O GitHub Actions testa os dois canais. A publicação dev exige push no ramo `dev` protegido e a variável `POKEAFK_DEV_RELEASE_ENABLED=true`. Ela gera uma pré-release `dev-<número da execução>-<commit>` após testar e empacotar o mesmo commit. Os pushes em branches de trabalho e os pull requests validam sem publicar. Para registrar mudanças específicas nas notas em português, inclua `Nota-titulo:` e `Nota-resumo:` no fim da mensagem do commit em linhas separadas. A pipeline também resume as áreas alteradas.
 
 A publicação estável usa uma tag `vMAJOR.MINOR.PATCH` sobre um commit presente na `main`. Antes da primeira tag estável, configure revisores obrigatórios no ambiente `stable-release`, restrinja a criação de tags de versão a responsáveis pelo lançamento e habilite a variável de repositório `POKEAFK_STABLE_RELEASE_ENABLED` com valor `true`. O job de publicação aguarda a aprovação desse ambiente após os testes. O canal estável recebe apenas releases versionadas e uma primeira versão precisa ser maior que a versão local registrada.
+
+## Envio opcional de erros
+
+Em uma instalação configurada para receber relatos, rode `./run --telemetria ativar` para autorizar o envio de falhas de consulta do atualizador. Use `./run --telemetria status` para consultar e `./run --telemetria desativar` para revogar. O envio começa desativado. O relato contém código, componente, etapa, versão do Hub e plataforma. [Configuração da fila e do receptor](automation/README.md).
 
 ## Testes
 

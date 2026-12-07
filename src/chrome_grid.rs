@@ -5,6 +5,7 @@ mod chrome_log;
 #[cfg(feature = "toolbar")]
 mod chrome_pages;
 mod chrome_restock;
+mod chrome_telemetry;
 #[cfg(feature = "toolbar")]
 mod chrome_summary;
 #[cfg(feature = "toolbar")]
@@ -1045,6 +1046,18 @@ fn run() -> Result<(), String> {
     {
         return chrome_toolbar::run(Path::new(automation), mapped.first().map(PathBuf::from));
     }
+    let data = env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+        .ok_or("Pasta de dados do usuário indisponível.")?;
+    let state = env::var_os("POKEAFK_HUB_STATE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data.join("pokeafk-hub"));
+    if let [mode, choice] = args.as_slice()
+        && mode == "--telemetria"
+    {
+        return chrome_telemetry::configure(&state, choice);
+    }
     let runtime = env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .ok_or("Sessão Linux sem XDG_RUNTIME_DIR.")?;
@@ -1054,10 +1067,6 @@ fn run() -> Result<(), String> {
     if !fs::metadata(&display).is_ok_and(|meta| meta.file_type().is_socket()) {
         return Err("Socket Wayland do desktop indisponível.".into());
     }
-    let data = env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
-        .ok_or("Pasta de dados do usuário indisponível.")?;
     let dir = runtime.join("pokeafk-hub");
     private_dir(&dir).map_err(|e| e.to_string())?;
     if let [mode, profiles] = args.as_slice()
@@ -1085,10 +1094,7 @@ fn run() -> Result<(), String> {
             }
         };
     }
-    let profiles = env::var_os("POKEAFK_HUB_STATE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| data.join("pokeafk-hub"))
-        .join("chrome-app");
+    let profiles = state.join("chrome-app");
     let profiles = std::path::absolute(profiles).map_err(|e| e.to_string())?;
     let test_item = match args.first().and_then(|mode| mode.to_str()) {
         Some("--testar-bola") => Some(chrome_restock::TestItem::Ball),
@@ -1123,7 +1129,7 @@ fn run() -> Result<(), String> {
         [] => false,
         [arg] if arg == "--background" => true,
         _ => {
-            return Err("Uso: pokeafk-hub [--background | --testar-{bola,pocao,reviver} CONTA ESTOQUE TETO]".into());
+            return Err("Uso: pokeafk-hub [--background | --telemetria {ativar,desativar,status} | --testar-{bola,pocao,reviver} CONTA ESTOQUE TETO]".into());
         }
     };
     open(&dir, &profiles, background)

@@ -299,3 +299,49 @@ fn filters_other_channels_and_sorts_version_numbers() -> io::Result<()> {
     assert!(allowed_path(Path::new("extension/plugin/script.js"), false));
     Ok(())
 }
+
+#[cfg(feature = "dev-logs")]
+#[test]
+fn downloads_higher_dev_version_from_later_page() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let current_page = fixture.release(&tag(10), "dev", &platform(), true)?;
+    let newer = fixture.release(&tag(20), "dev", &platform(), true)?;
+    let mut earlier_page = vec![current_page];
+    earlier_page.extend((0..49).map(|patch| {
+        json!({"tag_name":format!("v1.0.{patch}"),"draft":false,"prerelease":false,"assets":[]})
+    }));
+    fs::write(
+        fixture.root.join("page1"),
+        serde_json::to_vec(&earlier_page)?,
+    )?;
+    fs::write(fixture.root.join("page2"), serde_json::to_vec(&[newer])?)?;
+    let transport = |url: &str, asset: bool| {
+        let name = if asset {
+            url.rsplit_once('/').unwrap().1
+        } else if url.ends_with("&page=1") {
+            "page1"
+        } else {
+            "page2"
+        };
+        let mut command = Command::new("/usr/bin/cat");
+        command.arg(fixture.root.join(name));
+        command
+    };
+    let (_, selected) = candidate(&transport, true, ASSET)?.expect("release dev disponível");
+    assert_eq!(selected.tag_name, tag(20));
+    prepare(&fixture.installation, &fixture.automation, &transport)?;
+    let ready = fixture
+        .installation
+        .candidate()
+        .expect("pacote validado e disponível");
+    assert_eq!(
+        package_version(&fixture.installation.root, &ready, true),
+        version(&tag(20), true)
+    );
+    assert_eq!(
+        link_id(&fixture.installation.root, "active"),
+        Some(fixture.installation.id.clone())
+    );
+    assert!(!fixture.automation.join(REQUEST).exists());
+    Ok(())
+}
