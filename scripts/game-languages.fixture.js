@@ -279,6 +279,23 @@ const confirmInDocument = (documentToken, character) => new Promise(resolve => {
         at(await ok("buy", { ...order, desktop: "confirm" }), "[data-mart-buy-yes]").click();
         equal(await ok("buy", { ...order, desktop: "receipt" }), { stock: 13579 }, "receipt");
         equal(boughtCount, 1, "purchase count");
+        if (locale === "pt-BR") {
+            renderStock(order.before);
+            at(await ok("buy", { ...order, desktop: "item" }), "[data-mart-sel]").click();
+            const slider = $("[data-mart-bar]");
+            slider.max = "0";
+            equal(await ok("buy", { ...order, desktop: "cart" }), { quantity: 0 }, "zero balance has no cart click");
+            equal(boughtCount, 1, "zero balance did not buy");
+            slider.max = "3";
+            const cart = await ok("buy", { ...order, desktop: "cart" });
+            equal(cart.quantity, 3, "cart applies the live balance limit");
+            at(cart, "[data-mart-buy]").click();
+            expect((await ask("buy", { ...order, desktop: "confirm" })).error, "old quantity was accepted");
+            const partial = { ...order, quantity: 3, total: 6 };
+            at(await ok("buy", { ...partial, desktop: "confirm" }), "[data-mart-buy-yes]").click();
+            equal(await ok("buy", { ...partial, desktop: "receipt" }), { stock: 12348 }, "partial receipt");
+            equal(boughtCount, 2, "partial purchase count");
+        }
 
         const leave = { resume: "hunt", return_to: observed.return_to };
         at(await ok("leave", { ...leave, desktop: "locate" }), ".close").click();

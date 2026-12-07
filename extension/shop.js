@@ -463,14 +463,19 @@ const hasReceipt = ({ name, quantity }) => {
 const receiptError = "Compra enviada. O recibo não apareceu. Confira o estoque antes de repetir.";
 
 async function preparePurchase(request) {
-    const { name, quantity, total } = request;
-    checkedItem(request);
+    const { name } = request;
+    const price = itemData(checkedItem(request)).price;
     const slider = await until(() => quantitySlider(name), "O limite da compra não apareceu.");
     const max = Number(slider.getAttribute("aria-valuemax") || slider.getAttribute("max") || NaN);
-    if (!int(max) || max < quantity) throw new Error("O limite da loja é " + (int(max) ? max : "desconhecido") + ".");
+    if (!int(max)) throw new Error("O limite da loja é desconhecido.");
+    const quantity = Math.min(request.quantity, max);
+    const total = price * quantity;
+    const order = { ...request, quantity, total };
+    requireNoPendingMarket();
+    requireMarketIdle();
+    if (!quantity) return { order };
     const input = exactly(purchaseControls("data-mart-qty", name), "O campo de quantidade não foi identificado.");
     checkHubCharacter?.();
-    requireNoPendingMarket();
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, String(quantity));
     input.dispatchEvent(new Event("input", { bubbles: true }));
     if (uiInteger(input.value) !== quantity) throw new Error("A loja ajustou a quantidade.");
@@ -488,7 +493,7 @@ async function preparePurchase(request) {
         if (uiInteger(field.value) !== quantity) throw new Error("A loja ajustou a quantidade.");
         const button = cart();
         if (!button) throw new Error("O botão de compra não confirma o valor esperado.");
-        return { button, pointer: pointFor(button, request.origin) };
+        return { order, button, pointer: pointFor(button, request.origin) };
     });
 }
 
@@ -548,8 +553,8 @@ async function buy(request) {
             return item.button ? { pointer: item.pointer } : item;
         }
         case "cart": {
-            const { pointer } = await preparePurchase(request);
-            return { pointer };
+            const { order, pointer } = await preparePurchase(request);
+            return { pointer, quantity: order.quantity };
         }
         case "confirm": {
             const next = await confirmation(request);
@@ -561,10 +566,11 @@ async function buy(request) {
     const item = await reachableControl(origin, selectItem);
     if (item.button) click(item.button, origin);
     const cart = await preparePurchase(request);
+    if (!cart.order.quantity) return { stock: request.before, quantity: 0 };
     click(cart.button, origin);
-    const next = await confirmation(request);
+    const next = await confirmation(cart.order);
     if (next) click(next.button, origin);
-    return receivedStock(request);
+    return { ...await receivedStock(cart.order), quantity: cart.order.quantity };
 }
 
 const marketHasPending = () => textElements(

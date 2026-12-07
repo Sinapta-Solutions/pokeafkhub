@@ -35,6 +35,7 @@ struct Mart {
 #[derive(Deserialize)]
 struct Purchase {
     stock: u32,
+    quantity: u32,
 }
 
 #[derive(Deserialize)]
@@ -132,12 +133,19 @@ async fn consult_or_restock(
                     format!("{} · {error}", results.join(" · "))
                 }
             })?;
+            if result.quantity > plan.quantity || result.stock != stock.stock + result.quantity {
+                return Err(format!("{name}: o estoque após a compra não corresponde ao recibo."));
+            }
             stock.stock = result.stock;
-            results.push(format!(
-                "{name}: +{} → {}",
-                localized(plan.quantity),
-                localized(stock.stock)
-            ));
+            if result.quantity == 0 {
+                results.push(format!("{name}: {} (sem saldo)", localized(stock.stock)));
+            } else {
+                results.push(format!(
+                    "{name}: +{} → {}",
+                    localized(result.quantity),
+                    localized(stock.stock)
+                ));
+            }
         } else {
             results.push(format!("{name}: {}", localized(stock.stock)));
         }
