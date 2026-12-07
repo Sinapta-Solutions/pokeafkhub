@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 const AREA: i32 = 4;
 const CHROME: &str = "/usr/bin/google-chrome-stable";
 const APP_ID: &str = "chrome-pokeafk.io__-Default";
-const GAME: &str = "https://pokeafk.io/";
+const GAME: &str = "https://pokeafk.io/#play";
 const SWAY_CONFIG: &str = r#"
     swaybg_command -
     default_border none

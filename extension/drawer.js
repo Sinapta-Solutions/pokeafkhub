@@ -28,19 +28,19 @@ button:disabled{opacity:.55;cursor:default}
 .cut-control:focus-visible{outline:0}
 .cut-control:focus-visible::before{box-shadow:inset 0 0 0 1px currentColor}
 .restock-surface{
-  --handle-size:30px;
+  --handle-size:30px;--drawer-padding:6px;
   position:absolute;inset:0 0 0 auto;width:min(var(--drawer-width),100%)
 }
 .restock-surface.left{inset:0 auto 0 0;--drawer-closed-x:-100%}
 .handle-track{
-  --handle-offset:0px;
-  position:absolute;z-index:3;inset:0 var(--handle-offset) auto auto;
+  position:absolute;z-index:3;inset:auto 0 0 auto;
   width:var(--handle-size);height:var(--handle-size);pointer-events:none
 }
 .handle-track:has(+.drawer.open){
-  --handle-offset:max(0px,calc(100% - var(--handle-size) - 1px))
+  left:calc(var(--drawer-padding) + 1px);right:auto
 }
-.restock-surface.left .handle-track{left:var(--handle-offset);right:auto;transform:scaleX(-1)}
+.restock-surface.left .handle-track{left:0;right:auto;transform:scaleX(-1)}
+.restock-surface.left .handle-track:has(+.drawer.open){left:var(--drawer-padding)}
 .handle{
   width:100%;height:100%;padding:0;
   display:grid;place-items:center;pointer-events:auto
@@ -49,9 +49,9 @@ button:disabled{opacity:.55;cursor:default}
 .handle-track:has(+.drawer.open) .handle-icon{rotate:180deg}
 .handle-icon{display:block;width:14px;height:14px}
 .drawer{
-  --field-height:26px;--field-font:12px;--quantity-width:56px;--drawer-padding:6px;
+  --field-height:26px;--field-font:12px;--quantity-width:56px;
   position:absolute;z-index:2;inset:0;display:flex;flex-direction:column;
-  gap:6px;padding:calc(var(--handle-size) + var(--drawer-padding)) var(--drawer-padding) var(--drawer-padding);
+  gap:6px;padding:var(--drawer-padding) var(--drawer-padding) calc(var(--handle-size) + var(--drawer-padding));
   background:var(--menu);border-left:1px solid var(--edge);box-shadow:-7px 0 13px #0005;
   visibility:hidden;translate:var(--drawer-closed-x,100%) 0;pointer-events:none;overflow:hidden;
   transition:translate var(--drawer-motion) ease-out,visibility 0s var(--drawer-motion)
@@ -275,8 +275,8 @@ button:disabled{opacity:.55;cursor:default}
   content:"";width:6px;height:3px;border:solid currentColor;border-width:0 0 2px 2px;transform:translateY(-1px) rotate(-45deg)
 }
 @media(max-height:459px),(max-width:239px){
-  .restock-surface{--handle-size:26px}
-  .drawer{--field-height:22px;--field-font:11px;--quantity-width:49px;--drawer-padding:5px;gap:5px}
+  .restock-surface{--handle-size:26px;--drawer-padding:5px}
+  .drawer{--field-height:22px;--field-font:11px;--quantity-width:49px;gap:5px}
   .drawer-head{gap:6px;padding-right:6px}
   .section-tab{min-height:38px;padding-inline:3px;font-size:12px}
   .timing{min-height:27px;padding-inline:4px}
