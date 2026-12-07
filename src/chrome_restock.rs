@@ -1,5 +1,7 @@
 use crate::chrome_activity;
-use crate::chrome_dashboard::{self, OrderEntry, PokemonSale, Telemetry};
+use crate::chrome_dashboard::{
+    self, OrderEntry, PokemonSale, ReceiptDetails, ReceiptLine, Telemetry,
+};
 use crate::restock::{BALLS, ItemStock, POTIONS, Preferences, REVIVER, order};
 use crate::{APP_ID, HostWindow, Node, Runtime, chrome_update};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -30,25 +32,15 @@ fn activity(dir: &Path, account: u8, level: &str, event: &str, message: &str) {
     chrome_activity::emit(dir, Some(account), level, event, message);
 }
 
-fn save_order(dir: &Path, account: u8, entry: OrderEntry) {
-    if chrome_dashboard::record(dir, account, entry).is_err() {
-        activity(
-            dir,
-            account,
-            "erro",
-            "Resumo",
-            "Falha ao guardar a operação.",
-        );
-    }
-}
-
-fn save_sale(dir: &Path, account: u8, phase: &str, result: &Value) {
+fn save_sale(dir: &Path, account: u8, phase: &str, result: &Value) -> io::Result<()> {
     let (kind, rows) = match phase {
         "protect" => ("favorito", "favorites"),
         "pokemon_result" if result["pokemon"].is_array() => ("venda", "pokemon"),
         "pokemon_result" => ("venda", "tier_one"),
+        "pokemon_details" => ("venda", "pokemon"),
         "loot_result" => ("venda", ""),
-        _ => return,
+        "pc_collection" => ("", ""),
+        _ => return Ok(()),
     };
     let mut orders = Vec::new();
     if kind == "venda"
@@ -57,6 +49,27 @@ fn save_sale(dir: &Path, account: u8, phase: &str, result: &Value) {
             .and_then(|count| u32::try_from(count).ok())
             .filter(|count| *count > 0)
     {
+        let partial = result["partial"] == true;
+        let lines: Vec<ReceiptLine> = serde_json::from_value(result["lines"].clone())
+            .ok()
+            .filter(|lines: &Vec<ReceiptLine>| {
+                lines.len() <= if phase == "loot_result" { 512 } else { 6 }
+                    && lines.iter().all(|row| {
+                        row.quantity > 0
+                            && !row.name.is_empty()
+                            && row.name.len() <= 96
+                            && !row.name.chars().any(char::is_control)
+                    })
+                    && {
+                        let sum: u64 = lines.iter().map(|row| u64::from(row.quantity)).sum();
+                        if phase == "loot_result" {
+                            sum == u64::from(quantity)
+                        } else {
+                            sum <= u64::from(quantity)
+                        }
+                    }
+            })
+            .unwrap_or_default();
         orders.push(OrderEntry {
             ts: 0,
             kind: kind.into(),
@@ -71,6 +84,11 @@ fn save_sale(dir: &Path, account: u8, phase: &str, result: &Value) {
             iv: None,
             minimum_iv: None,
             pokemon: None,
+            receipt: (partial || !lines.is_empty()).then_some(ReceiptDetails {
+                partial,
+                lines,
+                ..Default::default()
+            }),
         });
     }
     let bounded_text = |value: &Value, max| {
@@ -89,12 +107,16 @@ fn save_sale(dir: &Path, account: u8, phase: &str, result: &Value) {
             let Some(iv) = entry["iv"].as_u64().filter(|iv| *iv <= 100) else {
                 continue;
             };
-            let pokemon = if rows == "pokemon" {
+            let pokemon = if rows == "pokemon" || (rows == "favorites" && !entry["tier"].is_null())
+            {
                 let Some(tier) = entry["tier"].as_u64().filter(|tier| (1..=5).contains(tier))
                 else {
                     continue;
                 };
-                let Some(shiny) = entry["shiny"].as_bool() else {
+                let Some(shiny) = entry["shiny"]
+                    .as_bool()
+                    .or((rows == "favorites").then_some(false))
+                else {
                     continue;
                 };
                 Some(PokemonSale {
@@ -106,6 +128,10 @@ fn save_sale(dir: &Path, account: u8, phase: &str, result: &Value) {
                         .filter(|path| chrome_dashboard::sprite_path(path))
                         .map(str::to_owned),
                     price: entry["price"].as_u64(),
+                    level: entry["level"]
+                        .as_u64()
+                        .and_then(|level| u32::try_from(level).ok())
+                        .filter(|level| *level > 0),
                 })
             } else {
                 None
@@ -122,23 +148,47 @@ fn save_sale(dir: &Path, account: u8, phase: &str, result: &Value) {
                     .filter(|iv| *iv <= 100)
                     .map(|iv| iv as u8),
                 pokemon,
+                receipt: None,
             });
         }
     }
-    if chrome_dashboard::record_orders(dir, account, orders).is_err() {
-        activity(dir, account, "erro", "Resumo", "Falha ao guardar a venda.");
-    }
-    if let Ok(counts) = serde_json::from_value::<[u64; 2]>(result["in_pc"].clone())
-        && chrome_dashboard::record_collection(dir, account, counts).is_err()
+    if phase == "pc_collection"
+        && let Ok(counts) =
+            serde_json::from_value::<[u32; 2]>(result["sold_without_details"].clone())
     {
-        activity(
-            dir,
-            account,
-            "erro",
-            "Resumo",
-            "Falha ao guardar a coleção.",
-        );
+        for (index, quantity) in counts
+            .into_iter()
+            .enumerate()
+            .filter(|(_, count)| *count > 0)
+        {
+            let tier = index as u8 + 1;
+            orders.push(OrderEntry {
+                ts: 0,
+                kind: "venda_tier".into(),
+                name: format!("T{tier}"),
+                quantity,
+                amount: None,
+                iv: None,
+                minimum_iv: None,
+                pokemon: Some(PokemonSale {
+                    tier,
+                    shiny: false,
+                    nature: None,
+                    sprite: None,
+                    price: None,
+                    level: None,
+                }),
+                receipt: None,
+            });
+        }
     }
+    let history = chrome_dashboard::record_orders(dir, account, orders);
+    let collection = serde_json::from_value::<[u64; 2]>(result["in_pc"].clone())
+        .ok()
+        .map_or(Ok(()), |counts| {
+            chrome_dashboard::record_collection(dir, account, counts)
+        });
+    history.and(collection)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1741,6 +1791,10 @@ fn run_cycle(
                     iv: None,
                     minimum_iv: None,
                     pokemon: None,
+                    receipt: Some(ReceiptDetails {
+                        stock_after: Some(received.stock),
+                        ..Default::default()
+                    }),
                 });
                 results.push(format!(
                     "{name}: +{} → {} (meta {}, ₽{total})",
@@ -1783,31 +1837,18 @@ fn run_sales(
     let mut suspended = false;
     let mut pc_pending = false;
     let result = (|| {
-        let pokemon = preview || sales.pokemon;
-        let protection = if pokemon {
+        let mut messages = Vec::new();
+        if preview || sales.pokemon {
             ask(json!({"action":"sale", "phase":"close_mart"}))?;
             suspended = true;
             ask(json!({"action":"sale", "phase":"pc_locate"}))?;
             pc_pending = true;
             let result = ask(json!({"action":"sale", "phase":"protect", "settings":sales}))?;
-            ask(json!({"action":"sale", "phase":"pc_closed"}))?;
-            pc_pending = false;
-            let reopened = ask(json!({"action":"reopen", "items":[]}))?;
-            suspended = false;
-            if reopened["return_to"] != mart["return_to"] {
-                return Err("O retorno original do Poké Mart mudou.".into());
-            }
-            result["message"]
+            let protection = result["message"]
                 .as_str()
                 .ok_or("A proteção não foi confirmada.")?
-                .to_owned()
-        } else {
-            String::new()
-        };
-        ask(json!({"action":"sale", "phase":"sell_tab"}))?;
-        let mut messages = Vec::new();
-        if pokemon {
-            ask(json!({"action":"sale", "phase":"pokemon_tab"}))?;
+                .to_owned();
+            messages.push(protection);
             let phase = if preview {
                 "pokemon_preview"
             } else {
@@ -1817,14 +1858,7 @@ fn run_sales(
             let count = selected["count"]
                 .as_u64()
                 .ok_or("A seleção de Pokémon não foi confirmada.")?;
-            messages.push(protection);
-            if count > 0 {
-                ask(json!({"action":"sale", "phase":"pokemon_checked"}))?;
-            }
             if preview || count == 0 {
-                if count > 0 {
-                    ask(json!({"action":"sale", "phase":"pokemon_preview_done"}))?;
-                }
                 messages.push(format!("{count} Pokémon elegíveis"));
             } else {
                 ask(json!({"action":"sale", "phase":"pokemon_confirm"}))?;
@@ -1833,6 +1867,12 @@ fn run_sales(
                     ask(json!({"action":"sale", "phase":"pokemon_special"}))?;
                     result = ask(json!({"action":"sale", "phase":"pokemon_result"}))?;
                 }
+                if result["partial"] == true {
+                    return Err(format!(
+                        "Venda parcial de Pokémon · {} vendidos por ₽{} · confira o PC antes de repetir.",
+                        result["quantity"], result["amount"]
+                    ));
+                }
                 messages.push(
                     result["message"]
                         .as_str()
@@ -1840,9 +1880,23 @@ fn run_sales(
                         .to_owned(),
                 );
                 unconfirmed.set(false);
+                if ask(json!({"action":"sale", "phase":"pc_collection"})).is_err() {
+                    messages.push("O PC não confirmou a contagem após a venda".into());
+                }
             }
+            ask(json!({"action":"sale", "phase":"pc_cleanup"}))?;
+            ask(json!({"action":"sale", "phase":"pc_closed"}))?;
+            pc_pending = false;
         }
         if !preview && sales.loot {
+            if suspended {
+                let reopened = ask(json!({"action":"reopen", "items":[]}))?;
+                if reopened["return_to"] != mart["return_to"] {
+                    return Err("O retorno original do Poké Mart mudou.".into());
+                }
+                suspended = false;
+            }
+            ask(json!({"action":"sale", "phase":"sell_tab"}))?;
             ask(json!({"action":"sale", "phase":"loot_tab"}))?;
             let offer = ask(json!({"action":"sale", "phase":"loot_prepare"}))?;
             let count = offer["count"]
@@ -2038,6 +2092,8 @@ fn screen_failure(request: &Value, error: &str) -> Option<(&'static str, &'stati
 #[cfg(feature = "dev-logs")]
 fn automation_failure(message: &str) -> &'static str {
     const PUBLIC_REASONS: &[&str] = &[
+        "Falha ao gravar no Resumo. Confira o resultado no jogo.",
+        "Venda parcial de Pokémon",
         "A extensão foi desconectada.",
         "O painel não respondeu. Confira o resultado no jogo antes de repetir.",
         "O Resumo está cobrindo os controles do jogo.",
@@ -2059,6 +2115,17 @@ fn automation_failure(message: &str) -> &'static str {
         "Defina a meta de pelo menos um item.",
         "O Poké Mart não mostrou o saldo disponível.",
         "A proteção não foi confirmada.",
+        "O PC não confirmou os filtros de proteção.",
+        "A caixa, a equipe ou os favoritos mudaram durante a venda.",
+        "A seleção do PC não corresponde ao lote esperado.",
+        "O PC não confirmou o início da seleção.",
+        "A contagem de Marcar filtrados difere do lote esperado.",
+        "O PC não confirmou a quantidade selecionada por Marcar filtrados.",
+        "O PC não confirmou o fim da seleção.",
+        "O PC não confirmou a quantidade e o valor da venda.",
+        "O PC não confirmou toda a venda. Confira o resultado antes de repetir.",
+        "O jogo não confirmou todos os favoritos.",
+        "Já há uma seleção ou confirmação aberta no PC.",
         "O PC repetiu uma página.",
         "A caixa do PC mudou durante a leitura.",
         "A cobertura da caixa do PC mudou durante a paginação.",
@@ -2230,6 +2297,7 @@ fn serve_bridge(
             );
             let mut visit = MarketVisit::default();
             let unconfirmed = Cell::new(false);
+            let history_error = Cell::new(false);
             let mut current_routine = None;
             let can_buy = || {
                 let Ok(controls) = read_controls(dir) else {
@@ -2289,25 +2357,82 @@ fn serve_bridge(
                                         "A configuração de vendas mudou durante o ciclo.".into()
                                     );
                                 }
-                                let optional_click = matches!(
-                                    phase,
-                                    "pokemon_preview" | "pokemon_prepare" | "loot_prepare"
-                                );
+                                let optional_click =
+                                    matches!(phase, "pokemon_prepare" | "loot_prepare");
                                 let required_click = matches!(
                                     phase,
                                     "close_mart"
                                         | "pc_locate"
-                                        | "protect"
                                         | "sell_tab"
-                                        | "pokemon_tab"
                                         | "loot_tab"
-                                        | "pokemon_checked"
                                         | "pokemon_confirm"
                                         | "pokemon_special"
                                         | "loot_confirm"
                                 );
-                                let result = bridge.send(request.clone())?;
-                                save_sale(dir, account, phase, &result);
+                                let mut result = bridge.send(request.clone())?;
+                                if matches!(
+                                    phase,
+                                    "protect"
+                                        | "pc_collection"
+                                        | "pokemon_preview"
+                                        | "pokemon_prepare"
+                                ) {
+                                    for _ in 0..6_000 {
+                                        let progress = match phase {
+                                            "protect"
+                                                if result["favorites"].is_array()
+                                                    && !result["message"].is_string() =>
+                                            {
+                                                Some("protect")
+                                            }
+                                            "pc_collection" if result["pokemon"].is_array() => {
+                                                Some("pokemon_details")
+                                            }
+                                            _ => None,
+                                        };
+                                        let pointer = result.get("pc_click").cloned();
+                                        if progress.is_none() && pointer.is_none() {
+                                            break;
+                                        }
+                                        if !result
+                                            .as_object()
+                                            .is_some_and(|fields| fields.len() == 1)
+                                        {
+                                            return Err(
+                                                "A etapa do PC retornou controles ambíguos.".into(),
+                                            );
+                                        }
+                                        if let Some(progress) = progress {
+                                            if save_sale(dir, account, progress, &result).is_err() {
+                                                history_error.set(true);
+                                            }
+                                        } else if let Some(pointer) = pointer {
+                                            click_inside_hub(dir, account, pointer, || {
+                                                bridge.require_identity()?;
+                                                if !sales_unchanged() {
+                                                    return Err("A configuração de vendas mudou durante o ciclo.".into());
+                                                }
+                                                Ok(())
+                                            })?;
+                                        }
+                                        result = bridge
+                                            .send(json!({"action":"sale", "phase":"pc_step"}))?;
+                                    }
+                                    if result.get("pc_click").is_some()
+                                        || (phase == "protect"
+                                            && result["favorites"].is_array()
+                                            && !result["message"].is_string())
+                                        || (phase == "pc_collection"
+                                            && result.get("pokemon").is_some())
+                                    {
+                                        return Err(
+                                            "O PC não concluiu o roteiro de proteção.".into()
+                                        );
+                                    }
+                                }
+                                if save_sale(dir, account, phase, &result).is_err() {
+                                    history_error.set(true);
+                                }
                                 if required_click
                                     || (optional_click && result["count"].as_u64() != Some(0))
                                     || (phase == "pc_cleanup" && result.get("pointer").is_some())
@@ -2393,6 +2518,20 @@ fn serve_bridge(
                                 &unconfirmed,
                                 request,
                             )?;
+                            if quoting && let Some(stock) = result.get("stock") {
+                                status.quotes = serde_json::from_value(stock.clone())
+                                    .map_err(|_| "A cotação do estoque não pôde ser validada.")?;
+                                if chrome_dashboard::record_market(
+                                    dir,
+                                    account,
+                                    result["balance"].as_u64(),
+                                    &status.quotes,
+                                )
+                                .is_err()
+                                {
+                                    history_error.set(true);
+                                }
+                            }
                             if quoting && control.review == Some(Review::Purchase) {
                                 // Locate checks for an open confirmation without clicking it.
                                 let ready = bridge
@@ -2402,10 +2541,6 @@ fn serve_bridge(
                                     return Err("O Poké Mart ainda não está disponível.".into());
                                 }
                             }
-                            if quoting && let Some(stock) = result.get("stock") {
-                                status.quotes = serde_json::from_value(stock.clone())
-                                    .map_err(|_| "A cotação do estoque não pôde ser validada.")?;
-                            }
                             if quoted.is_some() {
                                 spent = quoted;
                             }
@@ -2414,7 +2549,9 @@ fn serve_bridge(
                         &can_buy,
                         |entry| {
                             unconfirmed.set(false);
-                            save_order(dir, account, entry);
+                            if chrome_dashboard::record(dir, account, entry).is_err() {
+                                history_error.set(true);
+                            }
                             #[cfg(feature = "dev-logs")]
                             {
                                 bought_items = true;
@@ -2434,7 +2571,16 @@ fn serve_bridge(
                             Ok(())
                         })?;
                     }
-                    perform(stage)
+                    let result = perform(stage);
+                    if history_error.get() {
+                        let reason = "Falha ao gravar no Resumo. Confira o resultado no jogo.";
+                        activity(dir, account, "erro", "Resumo", reason);
+                        return Err(format!(
+                            "{} · {reason}",
+                            result.unwrap_or_else(|error| error)
+                        ));
+                    }
+                    result
                 })
             };
             if job == Job::TestPurchase && spent.is_none() && answer.is_ok() {
@@ -3182,8 +3328,8 @@ mod tests {
                 .unwrap();
             actions.push(action.to_owned());
             match action {
-                "close_mart" | "pc_locate" | "pc_closed" | "sell_tab" | "pokemon_tab"
-                | "pokemon_checked" | "pokemon_confirm" | "loot_tab" | "loot_confirm" => {
+                "close_mart" | "pc_locate" | "pc_closed" | "pc_cleanup" | "pc_collection" | "sell_tab"
+                | "pokemon_confirm" | "loot_tab" | "loot_confirm" => {
                     Ok(json!({}))
                 }
                 "protect" => {
@@ -3220,14 +3366,14 @@ mod tests {
                 "close_mart",
                 "pc_locate",
                 "protect",
+                "pokemon_prepare",
+                "pokemon_confirm",
+                "pokemon_result",
+                "pc_collection",
+                "pc_cleanup",
                 "pc_closed",
                 "reopen",
                 "sell_tab",
-                "pokemon_tab",
-                "pokemon_prepare",
-                "pokemon_checked",
-                "pokemon_confirm",
-                "pokemon_result",
                 "loot_tab",
                 "loot_prepare",
                 "loot_confirm",
@@ -3295,12 +3441,11 @@ mod tests {
             let result = run_sales(sales, true, &Cell::new(false), |request| {
                 requests.push(request.clone());
                 match request["phase"].as_str() {
-                    Some("close_mart" | "pc_locate" | "pc_closed" | "sell_tab" | "pokemon_tab") => {
+                    Some("close_mart" | "pc_locate" | "pc_closed" | "pc_cleanup" | "pc_collection") => {
                         Ok(json!({}))
                     }
                     Some("protect") => Ok(json!({"message":"Abra T1 94% protegido"})),
                     Some("pokemon_preview") => Ok(json!({"count":12})),
-                    Some("pokemon_checked" | "pokemon_preview_done") => Ok(json!({})),
                     None if request["action"] == "open" => {
                         assert_eq!(request["items"], json!([]));
                         Ok(json!({"opened":!mart_was_open,"return_to":null}))
@@ -3313,7 +3458,7 @@ mod tests {
                 }
             })
             .unwrap();
-            assert_eq!(requests.len(), if mart_was_open { 11 } else { 12 });
+            assert_eq!(requests.len(), 8);
             assert_eq!(requests[0]["action"], "open");
             assert_eq!(requests[1]["phase"], "close_mart");
             assert_eq!(requests[2]["phase"], "pc_locate");
@@ -3321,7 +3466,8 @@ mod tests {
                 requests[3]["settings"]["minimum_iv"],
                 json!([90, 87, null, null, null])
             );
-            assert_eq!(requests[5]["action"], "reopen");
+            assert_eq!(requests[4]["phase"], "pokemon_preview");
+            assert_eq!(requests[7]["action"], if mart_was_open { "reopen" } else { "leave" });
             assert_eq!(result, "Abra T1 94% protegido · 12 Pokémon elegíveis");
         }
     }
@@ -3580,6 +3726,43 @@ mod tests {
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].quantity, 3);
         assert_eq!(recorded[0].amount, Some(30));
+        assert_eq!(recorded[0].receipt.as_ref().unwrap().stock_after, Some(3));
         assert!(left);
+    }
+
+    #[test]
+    fn saves_a_partial_receipt_and_keeps_the_sale_under_review() {
+        let dir = std::env::temp_dir().join(format!("pokehub-partial-sale-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let unconfirmed = Cell::new(false);
+        let sales = Sales {
+            pokemon: true,
+            loot: true,
+            ..Sales::default()
+        };
+        let error = run_sales(sales, false, &unconfirmed, |request| {
+            let phase = request["phase"].as_str().unwrap_or_default();
+            let result = match phase {
+                "" if request["action"] == "open" => json!({"opened":true}),
+                "close_mart" | "pc_locate" => json!({}),
+                "protect" => json!({"message":"Sem favoritos novos", "in_pc":[1, 0]}),
+                "pokemon_prepare" => json!({"count":2}),
+                "pokemon_confirm" => {
+                    unconfirmed.set(true);
+                    json!({})
+                }
+                "pokemon_result" => json!({"message":"1 Pokémon vendido", "quantity":1, "amount":40, "partial":true}),
+                _ => panic!("O Hub prosseguiu após venda parcial: {request}"),
+            };
+            save_sale(&dir, 1, phase, &result).unwrap();
+            Ok(result)
+        }).unwrap_err();
+        assert!(error.contains("Venda parcial de Pokémon"));
+        assert!(unconfirmed.get());
+        let history = chrome_dashboard::read(&dir, 1).unwrap().orders;
+        assert_eq!(history.len(), 1);
+        assert_eq!((history[0].quantity, history[0].amount), (1, Some(40)));
+        assert!(history[0].receipt.as_ref().unwrap().partial);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

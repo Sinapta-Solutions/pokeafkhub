@@ -217,6 +217,16 @@ async function observeScreen(check, failure, milliseconds = 1800) {
     }
 }
 
+function observeStableScreen(check, failure, pause) {
+    let readySince = null;
+    return observeScreen(() => {
+        const result = check();
+        const now = performance.now();
+        readySince = result ? (readySince ?? now) : null;
+        return readySince !== null && now - readySince >= pause && result;
+    }, failure, 6000);
+}
+
 async function dismissGameNotices(origin) {
     const controls = () => textElements(noticeClose, enabled);
     if (!controls().length) return;
@@ -478,13 +488,16 @@ async function preparePurchase(request) {
     checkHubCharacter?.();
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, String(quantity));
     input.dispatchEvent(new Event("input", { bubbles: true }));
-    if (uiInteger(input.value) !== quantity) throw new Error("A loja ajustou a quantidade.");
     const cart = () => {
         const matches = purchaseControls("data-mart-buy", name);
-        return matches.length === 1 && enabled(matches[0])
+        const fields = purchaseControls("data-mart-qty", name);
+        const range = quantitySlider(name);
+        return fields.length === 1 && uiInteger(fields[0].value) === quantity
+            && range && Number(range.value) === quantity && Number(range.max) >= quantity
+            && matches.length === 1 && enabled(matches[0])
             && priceAtEnd(matches[0].textContent)?.amount === total && matches[0];
     };
-    await until(cart, "O botão de compra não confirma o valor esperado.");
+    await observeStableScreen(cart, "O botão de compra não confirma o valor esperado.", 240);
     return reachableControl(request.origin, () => {
         requireNoPendingMarket();
         requireMarketIdle();
@@ -661,7 +674,7 @@ async function run(request) {
         sameOrigin(request.origin);
         if (request.action === "open" && !["stock", "wait"].includes(request.desktop)
             || request.action === "buy" && request.desktop !== "receipt"
-            || request.action === "sale" && !["pokemon_result", "loot_result", "pc_closed", "pokemon_preview_done"].includes(request.phase)
+            || request.action === "sale" && !["pokemon_result", "loot_result", "pc_closed"].includes(request.phase)
             || request.action === "leave" && request.desktop !== "verify") {
             await dismissGameNotices(request.origin);
         }

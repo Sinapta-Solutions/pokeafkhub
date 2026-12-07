@@ -1358,6 +1358,9 @@ impl SoldPanel {
                 };
                 entry.append(&Self::record_cell(&self.widths, index, &display));
             }
+            if let Some(level) = pokemon.and_then(|pokemon| pokemon.level) {
+                entry.set_tooltip_text(Some(&format!("Nível {level}")));
+            }
             self.records.append(&entry);
         }
     }
@@ -1392,6 +1395,7 @@ impl Collection {
             left.append(&protection_badge(tier, true, None));
             if percent {
                 values[2].set_css_classes(&["resumo-minor"]);
+                values[2].set_ellipsize(gtk::pango::EllipsizeMode::End);
                 left.append(&values[2]);
             }
             card.append(&left);
@@ -1406,8 +1410,9 @@ impl Collection {
             values
         };
         let [seen, caught, _] = make_stat("resumo-stat-shiny", 0, ["Vistos", "Capturados"], false);
-        let t1 = make_stat("resumo-stat-t1", 1, ["No PC", "Vendidos"], true);
-        let t2 = make_stat("resumo-stat-t2", 2, ["No PC", "Vendidos"], true);
+        let columns = ["No PC", "Vendidos"];
+        let t1 = make_stat("resumo-stat-t1", 1, columns, true);
+        let t2 = make_stat("resumo-stat-t2", 2, columns, true);
         root.append(&cards);
         Self {
             root,
@@ -1430,18 +1435,48 @@ impl Collection {
             let tier = index as u8 + 1;
             let sold: u64 = orders
                 .iter()
-                .filter(|order| order.sold_tier() == Some(tier))
+                .filter(|order| {
+                    order.sold_tier() == Some(tier)
+                        || (order.kind == "venda_tier"
+                            && order.pokemon.as_ref().is_some_and(|entry| entry.tier == tier))
+                })
                 .map(|order| u64::from(order.quantity))
                 .sum();
             let in_pc = data.in_pc.map(|counts| counts[index]);
             fields[0].set_text(&in_pc.map_or_else(|| "—".into(), |stock| stock.to_string()));
             fields[1].set_text(&sold.to_string());
+            let favorites: Vec<_> = orders
+                .iter()
+                .filter(|order| {
+                    order.kind == "favorito"
+                        && order.pokemon.as_ref().map_or(1, |entry| entry.tier) == tier
+                })
+                .collect();
+            let favorite_count: u64 = favorites.iter().map(|order| u64::from(order.quantity)).sum();
+            let caption = if favorite_count == 1 { "favoritado" } else { "favoritados" };
             let share = in_pc.and_then(|stock| {
                 let total = u128::from(stock) + u128::from(sold);
                 (total != 0).then(|| (u128::from(sold) * 100 + total / 2) / total)
             });
-            fields[2]
-                .set_text(&share.map_or_else(|| "—".into(), |share| format!("{share}% vendidos")));
+            let share_label = share.map_or_else(|| "—".into(), |share| format!("{share}%"));
+            fields[2].set_text(&format!("{share_label} · {favorite_count} fav."));
+            let sold_label = share.map_or_else(
+                || "Percentual de vendidos indisponível".into(),
+                |share| format!("{share}% vendidos"),
+            );
+            let caption = format!("{sold_label} · {favorite_count} {caption}");
+            fields[2].update_property(&[gtk::accessible::Property::Label(&caption)]);
+            let mut details = vec![caption];
+            details.extend(favorites.iter().take(10).map(|order| {
+                order.iv.map_or_else(
+                    || order.name.clone(),
+                    |iv| format!("{} · {iv}% IV", order.name),
+                )
+            }));
+            let details = details.join("\n");
+            if fields[2].tooltip_text().as_deref() != Some(details.as_str()) {
+                fields[2].set_tooltip_text(Some(&details));
+            }
         }
     }
 }
@@ -1571,6 +1606,34 @@ impl Ledger {
             let name = label(&item_name, "resumo-ledger-name");
             name.set_hexpand(true);
             clipped(&name);
+            if let Some(receipt) = &entry.receipt {
+                let mut details = Vec::new();
+                if receipt.partial {
+                    details.push("Venda parcial confirmada".to_owned());
+                }
+                if let Some(stock) = receipt.stock_after {
+                    details.push(format!("Estoque após a compra  {stock}"));
+                }
+                for line in receipt.lines.iter().take(10) {
+                    let mut text = format!("{} ×{}", line.name, line.quantity);
+                    if let Some(level) = line.level {
+                        text.push_str(&format!(" · Nv. {level}"));
+                    }
+                    if let Some(price) = line.price {
+                        text.push_str(&format!(" · {}", money(i128::from(price))));
+                    }
+                    details.push(text);
+                }
+                if receipt.lines.len() > 10 {
+                    details.push(format!(
+                        "Mais {} tipos registrados",
+                        receipt.lines.len() - 10
+                    ));
+                }
+                if !details.is_empty() {
+                    item.set_tooltip_text(Some(&details.join("\n")));
+                }
+            }
             item.append(&name);
             let amount = entry.amount.map(|amount| {
                 if amount == 0 {
@@ -2361,6 +2424,7 @@ mod tests {
             nature: Some("Calma".into()),
             sprite: None,
             price: Some(1_025),
+            level: None,
         });
         assert!(SoldPanel::accepts(&legacy, 0));
         assert!(SoldPanel::accepts(&legacy, 0b00001));
@@ -2487,7 +2551,9 @@ mod tests {
                         nature: Some("Calma".into()),
                         sprite: species_sprite(name),
                         price: Some(15_400 + u64::from(index) * 1400),
+                        level: None,
                     }),
+                    receipt: None,
                 });
             }
         }
@@ -2500,6 +2566,7 @@ mod tests {
             iv: None,
             minimum_iv: None,
             pokemon: None,
+            receipt: None,
         });
         for (name, kind, quantity, amount) in [
             ("Loot", "venda", 12, 35_000),
@@ -2523,6 +2590,7 @@ mod tests {
                 iv: None,
                 minimum_iv: None,
                 pokemon: None,
+                receipt: None,
             });
         }
         orders.reverse();

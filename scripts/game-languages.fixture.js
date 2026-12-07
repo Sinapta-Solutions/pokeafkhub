@@ -17,13 +17,29 @@ const expect = (condition, detail) => {
 };
 const equal = (actual, expected, detail) => expect(
     JSON.stringify(actual) === JSON.stringify(expected), detail + ": " + JSON.stringify(actual));
-const ask = async (action, params = {}) => JSON.parse(await run({ action, origin: location.origin, ...params }));
-const ok = async (action, params) => {
-    const reply = await ask(action, params);
+const ask = async (action, params = {}, progress = () => {}) => {
+    const invoke = args => run({ action, origin: location.origin, ...args }).then(JSON.parse);
+    let reply = await invoke(params);
+    while (reply.ok?.pc_click || reply.ok?.favorites || (params.phase === "pc_collection" && reply.ok?.pokemon)) {
+        if (reply.ok.pc_click) {
+            const { x, y } = reply.ok.pc_click;
+            const button = document.elementFromPoint(x, y)?.closest("button");
+            expect(button, "missing PC pointer target");
+            button.click();
+        } else {
+            progress(reply.ok);
+            if (reply.ok.message) return reply; // Older Hub returns favorites in the final reply.
+        }
+        reply = await invoke({ phase: "pc_step" });
+    }
+    return reply;
+};
+const ok = async (action, params, progress) => {
+    const reply = await ask(action, params, progress);
     expect(!reply.error, action + " " + JSON.stringify(params) + ": " + reply.error);
     return reply.ok;
 };
-const sale = (phase, params) => ok("sale", { phase, ...params });
+const sale = (phase, params, progress) => ok("sale", { phase, ...params }, progress);
 const at = (reply, selector) => {
     const element = $(selector);
     const hit = document.elementFromPoint(reply.pointer.x, reply.pointer.y);
@@ -32,7 +48,7 @@ const at = (reply, selector) => {
 };
 
 let item, group, money, current, activity, finishText, boughtCount, soldCount, restoreCount;
-let box, modal, banner, hud;
+let box, modal, banner, hud, deferCartSlider = false;
 function showAnnouncements(coverScreen = false) {
     const position = coverScreen ? "inset:0;z-index:9999" : "right:0;bottom:0";
     root.insertAdjacentHTML("beforeend", `<aside class="social-toasts" style="position:fixed;right:0;top:0">
@@ -80,30 +96,129 @@ function openModal(html, mart = false) {
     modal.innerHTML = `<div class="sheet ${mart ? "mart-dock" : ""}"><button class="close">×</button>${html}</div>`;
     modal.querySelector(".close").onclick = close;
 }
-const renderPc = () => {
-    const percent = current[0] === "zh-CN" ? "％" : "%";
-    openModal(`<section data-pc-zone="party"><span class="t5-count">０/６</span></section>
-      <section data-pc-zone="box"><span class="t5-count">${group(box.length)}</span>
-      ${box.map(([id, name, tier, iv, classes = ""]) => `<button class="t5-mon t${tier} ${classes}" data-pc="${id}" aria-pressed="false">
-        <span class="pcx-top"><strong>${name}</strong></span>
-        <span class="pcx-iv" title="Localized tooltip"><span class="pcx-tier">一级</span><b>${group(iv)}${percent}</b></span>
-      </button>`).join("")}</section>
-      <button data-pc-select aria-pressed="false">✓</button><button data-pcs="fav">★</button>`);
-    const select = $("[data-pc-select]");
-    const selecting = () => select.getAttribute("aria-pressed") === "true";
-    select.onclick = () => select.setAttribute("aria-pressed", String(!selecting()));
-    for (const card of modal.querySelectorAll("[data-pc]")) {
-        card.onclick = () => {
-            if (selecting()) card.setAttribute("aria-pressed", "true");
-        };
+function renderPc(mode = "normal") {
+    const mons = box.map(([id, name, tier, iv, classes = "", rawIv = iv]) => ({
+        id, name, tier, iv, rawIv, shiny: classes.includes("shiny"), favorite: classes.includes("fav"),
+    }));
+    const team = {id:"team", name:"Inicial", tier:1, iv:100, shiny:false, favorite:true};
+    const selected = new Set();
+    let filters = {}, expanded = false, selecting = false, page = 0, quote = null, receipt = "";
+    const moves = [];
+    let marks = 0, closedAt = performance.now(), selectedAt = 0;
+    const matches = () => mons.filter(mon => (!filters.tier || mon.tier === filters.tier)
+        && (!filters.iv || mon.rawIv >= filters.iv) && (!filters.shiny || mon.shiny)
+        && (!filters.fav || mon.favorite));
+    const eligible = () => mons.filter(mon => selected.has(mon.id) && !mon.favorite && !mon.shiny);
+    const value = count => 50 * count;
+    const button = (attrs, label, on = true) => '<button ' + attrs + (on ? '' : ' disabled') + '>' + label + '</button>';
+    function select(filter, values) {
+        return '<select aria-hidden="true" hidden data-pc-' + filter + '>' + values.map(n => '<option value="' + n + '"'
+            + (Number(n) === (filters[filter] ?? 0) ? ' selected' : '') + '>' + n + '</option>').join('') + '</select>';
     }
-    $('[data-pcs="fav"]').onclick = () => {
-        for (const card of modal.querySelectorAll('[data-pc][aria-pressed="true"]')) {
-            card.classList.add("fav");
-            card.setAttribute("aria-pressed", "false");
+    const show = () => {
+        const results = matches();
+        const pageRows = results.slice(page * 40, (page + 1) * 40);
+        const activeCount = Object.values(filters).filter(Boolean).length;
+        const card = mon => '<button class="t5-mon t' + mon.tier + (mon.favorite ? ' fav' : '') +
+            (mon.shiny ? ' shiny' : '') + '" data-pc="' + mon.id + '" aria-pressed="' + selected.has(mon.id) +
+            '"><span class="pcx-top"><strong>' + mon.name + '</strong></span><span class="pcx-iv"><b>' +
+            group(mon.iv) + '%</b></span><span class="pcx-lv">Nv. 5</span><span class="pcx-nat">Calma</span></button>';
+        const filterPanel = expanded ? '<div id="pc-filters">' + select('tier', ['',1,2,3,4,5]) +
+            select('iv', ['',50,60,70,80,90,100]) + ['shiny','fav'].map(key => button(
+                'data-pc-' + key + ' aria-pressed="' + Boolean(filters[key]) + '"', key)).join('') +
+            (activeCount ? button('data-pc-clear','Limpar filtros') : '') +
+            button('data-pc-filters-done','Ver ' + group(results.length) + ' Pokémon') + '</div>' : '';
+        const specials = quote?.sold.filter(mon => mon.tier === 1) ?? [];
+        const quotePanel = !quote ? '' : '<section class="pcx-sale"><section class="mart-batch-confirm' +
+            (quote.warned ? ' mart-special' : '') + '">' + (quote.warned ?
+                '<strong>Atenção: ' + specials.length + ' Pokémon especiais nesta venda</strong><ul>' +
+                specials.slice(0,8).map(mon => '<li><span></span>' + mon.name + ' · Nv. 5 · IV ' +
+                    (mode === "wrong-iv" ? 100 : mon.iv) + '%<b>' + money(50) + '</b></li>').join('') +
+                (specials.length > 8 ? '<li class="mart-more-li">e mais ' + (specials.length - 8) + '</li>' : '') +
+                '</ul>' + button('data-mart-batch="all-in"','Vender todos') :
+                '<strong>Vender ' + group(quote.sold.length) + ' Pokémon por ' + money(value(quote.sold.length) + (mode === "wrong-quote" ? 1 : 0)) +
+                '?</strong><p><span>Até 1 hora.</span>' + (specials.length ? '<span>Inclui ' + specials.length + ' especiais (IV Tier 1).</span>' : '') +
+                '</p><ul>' + quote.sold.slice(0, 6).map(mon =>
+                    '<li>' + mon.name + ' · Nv. 5<b>' + money(50) + '</b></li>').join('') +
+                '</ul>' + button('data-mart-batch="yes"','Confirmar venda')) + '</section></section>';
+        const sellable = eligible().length;
+        const selection = selecting && !quote ? '<div class="pcx-selbar"><span class="pcx-count"><b>' + group(selected.size) +
+            '</b></span>' + button('data-pcs="found"', 'Marcar filtrados (' + results.filter(mon => !selected.has(mon.id)).length + ')') +
+            button('data-pcs="fav"', 'Favoritar') + button('data-pcs="sell"', sellable ?
+                'Vender no Market (' + group(sellable) + ') por ' + money(value(sellable)) : 'Vender no Market', !!sellable) + '</div>' : '';
+        openModal('<section class="t5-pc"><section data-pc-zone="party"><span class="t5-count">1/6</span>' + card(team) +
+            '</section><section data-pc-zone="box"><span class="t5-count">' + group(mons.length) +
+            '</span><div class="pcx-sum-c fav"><b>' + group(1 + mons.filter(mon => mon.favorite).length) + '</b></div>' +
+            button('data-pc-filters aria-expanded="' + expanded + '"', 'Filtros' + (activeCount ? '<b class="t5-pc-fn">' + activeCount + '</b>' : '')) +
+            filterPanel + Object.keys(filters).filter(key => filters[key])
+                .map(key => '<button data-pc-rmf="' + key + '"></button>').join('') + pageRows.map(card).join('') +
+            (results.length > 40 ? button('data-pc-page="1"', 'Próxima', (page + 1) * 40 < results.length) : '') +
+            '</section>' + button('data-pc-select aria-pressed="' + selecting + '"', 'Selecionar') + selection + quotePanel +
+            (receipt ? '<p class="pcx-sale-note"><span>' + receipt + '</span></p>' : '') + '</section>');
+        for (const key of ["tier", "iv"]) {
+            const field = $("[data-pc-" + key + "]");
+            if (field) field.onchange = () => {
+                if (mode === "later-protection-fails" && key === "iv") return;
+                filters[key] = Number(field.value);
+                page = 0;
+                show();
+            };
         }
+        const bind = (selector, callback) => {
+            const target = $(selector);
+            if (target) target.onclick = () => { callback(); show(); };
+        };
+        $("[data-pc-filters]").onclick = () => {
+            expanded = !expanded;
+            if (mode === "slow-selection") setTimeout(show, 180);
+            else show();
+        };
+        bind("[data-pc-clear]", () => { filters = {}; page = 0; });
+        bind("[data-pc-filters-done]", () => { expanded = false; closedAt = performance.now(); });
+        for (const key of ["fav", "shiny"]) {
+            bind("[data-pc-" + key + "]", () => { filters[key] = !filters[key]; page = 0; });
+        }
+        $("[data-pc-select]").onclick = () => {
+            if (mode === "slow-selection" && performance.now() - closedAt < 1700) return;
+            selecting = !selecting;
+            selected.clear();
+            const renderSelection = () => { selectedAt = performance.now(); show(); };
+            if (mode === "slow-selection" && selecting) setTimeout(renderSelection, 2300);
+            else renderSelection();
+        };
+        bind('[data-pcs="fav"]', () => {
+            for (const mon of mons) if (selected.has(mon.id) && mode !== "stars-fail") mon.favorite = true;
+        });
+        const mark = $('[data-pcs="found"]');
+        if (mark) mark.onclick = () => {
+            if (mode === "slow-selection" && performance.now() - selectedAt < 800) return;
+            marks++;
+            for (const mon of mode === "short-selection" ? results.slice(1) : results) selected.add(mon.id);
+            // The client can retain the previous modal DOM until its pending repaint runs.
+            if (mode === "deferred-selection" || mode === "slow-selection") setTimeout(show, 240);
+            else show();
+        };
+        bind('[data-pc-page="1"]', () => { moves.push({...filters}); page++; });
+        bind('[data-pcs="sell"]', () => { quote = {sold: eligible(), warned: false}; });
+        for (const mon of pageRows) {
+            bind('[data-pc="' + mon.id + '"]', () => { selected.has(mon.id) ? selected.delete(mon.id) : selected.add(mon.id); });
+        }
+        const sell = () => {
+            const sold = mode === "partial-sale" ? quote.sold.slice(0, 1) : quote.sold;
+            for (const mon of sold) mons.splice(mons.indexOf(mon), 1);
+            receipt = "Vendeu " + group(sold.length) + " Pokémon por " + money(value(sold.length)) + ".";
+            soldCount++;
+            quote = null;
+        };
+        bind('[data-mart-batch="yes"]', () => { if (specials.length) quote.warned = true; else sell(); });
+        bind('[data-mart-batch="all-in"]', sell);
     };
-};
+    show();
+    return { moves, mons, marks: () => marks };
+}
+
+
+
 function renderMart(tab, pane = "") {
     openModal(`<div class="mart-mw">
        <div class="mart-head"><span class="mw-money" title="Localized"><span>${money(123456)}</span></span></div>
@@ -119,11 +234,14 @@ function renderStock(stock) {
        <span class="mart-item-x"><b>${item}</b></span><span class="mart-item-tags"><span class="mw-sub">${current[0] === "zh-CN" ? "持有" : "· "}${group(stock)}</span></span>
        <span class="mart-price">${money(2)}</span></button><div class="controls"></div></article>`;
     $("[data-mart-sel]").onclick = () => {
-        $(".controls").innerHTML = `<input type="range" data-mart-bar="potion" max="2000"><input data-mart-qty="potion">
+        $(".controls").innerHTML = `<input type="range" data-mart-bar="potion" min="0" max="2000" value="1"><input data-mart-qty="potion" value="1">
           <button data-mart-buy="potion">B</button>`;
         $("[data-mart-qty]").oninput = event => {
             const count = Number(event.target.value);
             const button = $("[data-mart-buy]");
+            const slider = $("[data-mart-bar]");
+            if (deferCartSlider) setTimeout(() => { slider.value = String(count); }, 450);
+            else slider.value = String(count);
             button.textContent = current[3] + " " + money(count * 2);
             button.onclick = () => {
                 $(".controls").insertAdjacentHTML("beforeend", `<div class="mart-buy-confirm"><p>${current[3]} ${group(count)}× ${item} ${current[4]} <b>${money(count * 2)}</b>?</p>
@@ -137,33 +255,6 @@ function renderStock(stock) {
         };
     };
 }
-function renderPokemon(id = "demo") {
-    renderMart("mons", `<button data-mart-batch="all">${current[2]}（1）</button>
-      <button data-mart-batch="ask">?</button><button data-mart-batch="clear">C</button>
-      <div class="mart-mons"><article class="mart-mon"><input type="checkbox" data-mart-select="${id}">
-      <button data-mart-mon="${id}">S ${money(12345)}</button></article></div>`);
-    $("[data-mart-batch=all]").onclick = () => { $("[data-mart-select]").checked = true; };
-    $("[data-mart-batch=clear]").onclick = () => { $("[data-mart-select]").checked = false; };
-    $("[data-mart-batch=ask]").onclick = () => {
-        $(".mart-pane").insertAdjacentHTML("beforeend", `<section class="mart-batch-confirm"><strong>P 1 Pokémon ${money(12345)}?</strong>
-          <button data-mart-batch="yes">Y</button></section>`);
-        $("[data-mart-batch=yes]").onclick = () => {
-            const complete = () => {
-                soldCount++;
-                $(".mart-batch-confirm").remove();
-                $(".mart-mons").innerHTML = "<p>∅</p>";
-            };
-            if (current[0] === "de") {
-                const dialog = $(".mart-batch-confirm");
-                dialog.classList.add("mart-special");
-                dialog.innerHTML = '<button data-mart-batch="all-in">Ja</button>';
-                $("[data-mart-batch=all-in]").onclick = complete;
-            } else {
-                complete();
-            }
-        };
-    };
-}
 function renderLoot(count) {
     renderMart("sell", `<div class="mart-batches"><section class="mart-batch">
       <header class="mart-batch-h"><span class="mw-sub">${group(count)} · loot</span><button data-loot="loot">L</button></header>
@@ -171,6 +262,8 @@ function renderLoot(count) {
     $("[data-loot=loot]").onclick = () => {
         $(".mart-batch").insertAdjacentHTML("beforeend", `<div class="mart-confirm"><p>L ${group(count)} · loot <b>${money(24690)}</b>?</p>
           <button data-loot-yes>Y</button></div>`);
+        $(".mart-confirm button").insertAdjacentHTML("beforebegin",
+            `<p class="mw-sub">Pó de Estrela ×${group(count - 1)}, Pepita ×${group(1)}</p>`);
         $("[data-loot-yes]").onclick = () => { soldCount++; renderLoot(0); };
     };
 }
@@ -287,8 +380,11 @@ const confirmInDocument = (documentToken, character) => new Promise(resolve => {
             equal(await ok("buy", { ...order, desktop: "cart" }), { quantity: 0 }, "zero balance has no cart click");
             equal(boughtCount, 1, "zero balance did not buy");
             slider.max = "3";
+            deferCartSlider = true;
             const cart = await ok("buy", { ...order, desktop: "cart" });
+            deferCartSlider = false;
             equal(cart.quantity, 3, "cart applies the live balance limit");
+            equal(slider.value, "3", "cart waited for the slider and the quote to agree");
             at(cart, "[data-mart-buy]").click();
             expect((await ask("buy", { ...order, desktop: "confirm" })).error, "old quantity was accepted");
             const partial = { ...order, quantity: 3, total: 6 };
@@ -328,48 +424,138 @@ const confirmInDocument = (documentToken, character) => new Promise(resolve => {
         await ok("open", { desktop: "wait" });
         at(await sale("close_mart"), ".close").click();
         at(await sale("pc_locate"), "[data-act=pc]");
-        renderPc();
-        const protectedPc = await sale("protect", { settings: {
+        if (locale === "pt-BR") {
+            const originalBox = box;
+            box = [
+                ["watch", "Shiny", 2, 5, "shiny"],
+                ["perfect", "Perfeito", 1, 100],
+                ["existing", "Favorito", 5, 50, "fav"],
+                ...Array.from({length: 2277}, (_, i) => ["bulk" + i, "Comum",
+                    i < 120 ? 1 : 5, i < 100 ? 90 : i < 120 ? 89 : 50, "", i === 0 ? 89.6 : undefined]),
+            ];
+            const exactThreshold = { settings: {
+                pokemon: true, loot: true, shiny: true, minimum_iv: [90, null, null, null, null],
+            } };
+            const large = renderPc("slow-selection");
+            await sale("protect", exactThreshold);
+            equal(await sale("pokemon_preview"), {count: 2177}, "large box at native T1 90% with slow selection");
+            equal(large.mons.filter(mon => mon.favorite).length, 103, "all protected groups kept");
+            expect(large.mons.find(mon => mon.id === "bulk0").favorite, "visible IV 90 escaped the tier protection");
+            equal(large.marks(), 3, "native bulk marking for shiny, perfect IV and the final lot");
+            equal(large.moves, Array.from({length: 6}, () => ({tier: 1})),
+                "pagination stayed inside the narrow Tier 1 filter");
+            at(await sale("pc_cleanup"), ".close").click();
+            await sale("pc_closed");
+
+            box = [["eligible", "Comum", 5, 50], ["eligible2", "Comum", 5, 50]];
+            const short = renderPc("short-selection");
+            await sale("protect", exactThreshold);
+            const rejected = await ask("sale", {phase: "pokemon_prepare"});
+            expect(rejected.error?.includes("Marcar filtrados"), "incomplete native selection authorized a sale");
+            equal([short.marks(), soldCount], [1, 0], "incomplete selection was neither repeated nor sold");
+            at(await sale("pc_cleanup"), ".close").click();
+            await sale("pc_closed");
+            box = originalBox;
+        }
+        const protectSettings = { settings: {
             pokemon: true, loot: true, shiny: false, minimum_iv: [95, 94, null, null, null],
-        } });
-        const favorites = [...modal.querySelectorAll("[data-pc].fav")].map(card => card.dataset.pc);
-        equal(favorites, ["safe", "shiny", "t1-perfect", "t4-perfect", "t1-minimum", "t2-minimum"],
-            "favorites for " + locale);
-        equal(protectedPc.in_pc, [3, 2], "covered box for " + locale);
-        at(protectedPc, ".close").click();
+        } };
+        const favorites = ["safe", "shiny", "t1-perfect", "t4-perfect", "t1-minimum", "t2-minimum"].sort();
+        if (locale === "pt-BR") {
+            renderPc("stars-fail");
+            expect((await ask("sale", { phase: "protect", ...protectSettings })).error.includes("favoritos"),
+                "missing stars must stop before selling");
+            expect((await ask("sale", { phase: "pokemon_prepare" })).error.includes("proteção"),
+                "unprotected box must never authorize a sale");
+            const afterStar = [];
+            const changed = renderPc("later-protection-fails");
+            const failed = await ask("sale", { phase: "protect", ...protectSettings },
+                checkpoint => afterStar.push(...checkpoint.favorites));
+            expect(failed.error?.includes("filtros"), "later filter did not fail");
+            expect(changed.mons.find(mon => mon.id === "shiny").favorite, "Shiny was not favorited");
+            equal(afterStar.map(({name, tier, shiny}) => [name, tier, shiny]),
+                [["Shiny", 3, true]], "history survived a failure after confirmation");
+            box.push(...Array.from({length: 2272}, (_, i) => i < 9
+                ? ["special" + i, "T1 elegível", 1, 94] : ["common" + i, "Comum", 5, 50]));
+        }
+        const preview = renderPc();
+        const historyFavorites = [];
+        const protection = await sale("protect", protectSettings, ({favorites}) => historyFavorites.push(...favorites));
+        equal(preview.mons.filter(mon => mon.favorite).map(mon => mon.id).sort(), favorites, "protected Pokémon");
+        expect(protection.message.startsWith("6 protegidos"), "favorite count");
+        equal(protection.in_pc, [locale === "pt-BR" ? 13 : 4, 2], "tier totals before sale");
+        equal(historyFavorites.map(({tier}) => tier), [3, 1, 4, 1, 2],
+            "favorite history includes mandatory protection and tier thresholds");
+        expect(historyFavorites.every(row => row.level === 5 && row.nature === "Calma"), "favorite card metadata");
+        const sellable = box.length - favorites.length;
+        equal(await sale("pokemon_preview"), {count: sellable}, "read-only sale preview");
+        equal(soldCount, 0, "preview caused a sale");
+        at(await sale("pc_cleanup"), ".close").click();
         await sale("pc_closed");
+
+        const pc = renderPc(locale === "pt-BR" ? "wrong-iv" : "normal");
+        await sale("protect", protectSettings);
+        const saleAnnouncements = locale === "pt-BR" ? showAnnouncements(true) : null;
+        const prepared = await sale("pokemon_prepare");
+        saleAnnouncements?.();
+        equal(prepared.count, sellable, "full game selection excluding favorites");
+        at(prepared, '[data-pcs="sell"]').click();
+        const sellQuote = $(".mart-batch-confirm strong");
+        const saleText = sellQuote.textContent;
+        sellQuote.textContent = saleText.normalize("NFKC").replace(/\d/, digit => (Number(digit) + 1) % 10);
+        expect((await ask("sale", { phase: "pokemon_confirm" })).error?.includes("quantidade e o valor"),
+            "wrong Pokémon quote accepted");
+        sellQuote.textContent = saleText;
+        at(await sale("pokemon_confirm"), '[data-mart-batch="yes"]').click();
+        equal(await sale("pokemon_result"), { special: true }, "special sale prompts again");
+        if (locale === "pt-BR") {
+            expect((await ask("sale", { phase: "pokemon_special" })).error?.includes("proteção"),
+                "protected special was accepted");
+            for (const item of modal.querySelectorAll(".mart-special li:not(.mart-more-li)")) {
+                item.innerHTML = item.innerHTML.replace("IV 100%", "IV 94%");
+            }
+            const remainder = $(".mart-special .mart-more-li");
+            const original = remainder.textContent;
+            remainder.textContent = "e mais 40";
+            expect((await ask("sale", { phase: "pokemon_special" })).error?.includes("quantidade e o valor"),
+                "mismatched remainder accepted");
+            remainder.textContent = original;
+        }
+        at(await sale("pokemon_special"), '[data-mart-batch="all-in"]').click();
+        const pokemon = await sale("pokemon_result");
+        equal([pokemon.quantity, pokemon.amount], [sellable, sellable * 50], "PC receipt totals");
+        const t1 = {name:"Évoli", iv:94, tier:1, shiny:false, level:5, nature:"Calma", price:50};
+        equal(pokemon.pokemon, locale === "pt-BR"
+            ? [t1, ...Array.from({length: 7}, () => ({...t1, name:"T1 elegível"}))]
+            : [t1], "T1 record uses the card nature and confirmation price");
+        equal(pokemon.lines[0], {name:"Évoli", quantity:1, level:5, price:50}, "regular sale quote lines");
+        const extra = [];
+        equal(await sale("pc_collection", {}, ({pokemon}) => extra.push(...pokemon)), {
+            in_pc: [3, 1], sold_without_details: [0, 1],
+        }, "confirmed sale refreshes both tier totals and counts rows outside the detail list");
+        equal(extra.length, locale === "pt-BR" ? 2 : 0, "T1 omitted by the quote come from the verified roster");
+        expect(extra.every(row => row.name === "T1 elegível" && row.iv === 94 && !("price" in row)),
+            "no invented individual price");
+        equal(pc.mons.map(mon => mon.id).sort(), favorites, "only the protected Pokémon remain");
+        equal([preview.moves.length, pc.moves.length], [0, 0], "no unfiltered PC pagination even with 57 pages");
+        at(await sale("pc_cleanup"), ".close").click();
+        await sale("pc_closed");
+        if (locale === "pt-BR") {
+            box = [["one", "Comum", 5, 50], ["two", "Comum", 5, 50]];
+            const partial = renderPc("partial-sale");
+            await sale("protect", protectSettings);
+            at(await sale("pokemon_prepare"), '[data-pcs="sell"]').click();
+            at(await sale("pokemon_confirm"), '[data-mart-batch="yes"]').click();
+            equal(await sale("pokemon_result"),
+                {message:"1 Pokémon vendidos", quantity:1, amount:50, partial:true}, "confirmed partial sale receipt");
+            equal(partial.mons.length, 1, "partial sale left a Pokémon unsold");
+            at(await sale("pc_cleanup"), ".close").click();
+            await sale("pc_closed");
+        }
         at(await ok("open", { desktop: "locate" }), "[data-act=shop]").click();
         equal((await ok("open", { desktop: "wait" })).return_to, { name: "hunt", title: "Route A" },
             "return target still present after PC");
 
-        for (const id of favorites) {
-            renderPokemon(id);
-            expect((await ask("sale", { phase: "pokemon_preview" })).error?.includes("protegido"),
-                "protected row was eligible: " + id);
-        }
-        renderPokemon();
-        at(await sale("pokemon_preview"), "[data-mart-batch=all]").click();
-        at(await sale("pokemon_checked"), "[data-mart-batch=clear]").click();
-        await sale("pokemon_preview_done");
-        equal(soldCount, 0, "preview caused a sale");
-        const saleAnnouncements = locale === "pt-BR" ? showAnnouncements(true) : null;
-        at(await sale("pokemon_prepare"), "[data-mart-batch=all]").click();
-        saleAnnouncements?.();
-        at(await sale("pokemon_checked"), "[data-mart-batch=ask]").click();
-        const sellQuote = $(".mart-batch-confirm strong");
-        const saleText = sellQuote.textContent;
-        sellQuote.textContent = saleText.replace(" 1 ", " 2 ");
-        expect((await ask("sale", { phase: "pokemon_confirm" })).error, "wrong Pokémon quantity accepted");
-        sellQuote.textContent = saleText;
-        at(await sale("pokemon_confirm"), "[data-mart-batch=yes]").click();
-        if (locale === "de") {
-            equal(await sale("pokemon_result"), { special: true }, "special sale prompts again");
-            at(await sale("pokemon_special"), "[data-mart-batch=all-in]").click();
-        }
-        const pokemon = await sale("pokemon_result");
-        equal([pokemon.quantity, pokemon.amount, pokemon.pokemon[0].price, pokemon.in_pc], [1, 12345, 12345, [2, 2]],
-            "Pokémon receipt / summary figures");
-        equal([pokemon.pokemon[0].tier, pokemon.pokemon[0].iv], [1, 94], "eligible tier and IV for " + locale);
 
         renderLoot(12345);
         at(await sale("loot_prepare"), "[data-loot=loot]").click();
@@ -380,7 +566,8 @@ const confirmInDocument = (documentToken, character) => new Promise(resolve => {
         lootQuote.textContent = lootText;
         at(await sale("loot_confirm"), "[data-loot-yes]").click();
         const loot = await sale("loot_result");
-        equal([loot.quantity, loot.amount, soldCount], [12345, 24690, 2], "loot receipt");
+        equal([loot.quantity, loot.amount, soldCount], [12345, 24690, locale === "pt-BR" ? 3 : 2], "loot receipt");
+        equal(loot.lines, [{name:"Pó de Estrela", quantity:12344}, {name:"Pepita", quantity:1}], "loot breakdown");
         output.textContent += locale + " PASS\n";
     }
 

@@ -1,21 +1,19 @@
 #[cfg(feature = "dev-logs")]
 use crate::chrome_log::ActivityPanel;
 use crate::chrome_pages;
-use crate::chrome_restock::{Status, load_status, valid_avatar};
+use crate::chrome_restock::{Status, load_control, load_status, valid_avatar};
 use crate::chrome_update::{self, DOWNLOAD, DownloadProgress, MAX_NOTES, ReleaseNotes};
 use gtk::{cairo, prelude::*};
 use gtk4 as gtk;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use serde::de::DeserializeOwned;
-#[cfg(feature = "dev-logs")]
-use std::time::SystemTime;
 use std::{
     cell::{Cell, RefCell},
     fs::{File, OpenOptions},
     io::Read,
     path::{Path, PathBuf},
     rc::Rc,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const TOOLBAR_SPACING: i32 = 48;
@@ -106,19 +104,27 @@ const TOOLBAR_CSS: &str = "
     }
     .hub-nav button.nav-tab:hover { background: #363a42; }
     .hub-nav button.nav-tab:focus-visible { outline: 1px solid @visor_accent; }
-    .hub-compact-brand .hub-nav .nav-tab { padding: 0 10px; }
     .hub-nav .nav-tab + .nav-tab { border-left: 1px solid #2e3137; }
     .hub-nav .current-page { background-color: #1d1f24; color: @visor_accent; }
     .hub-nav button.current-page { background-color: #1d1f24; }
-    .hub-extensions {
-        background: @visor_raised;
-        color: #eff0f2;
-        border: 1px solid @visor_stroke;
-        padding: 0 8px;
-        min-height: 34px;
+    .hub-toolbar button.hub-dev-tool {
+        background: #24262b;
+        color: #dbe1df;
+        border: 1px solid #60666c;
+        border-radius: 0;
+        min-width: 32px;
+        min-height: 32px;
+        padding: 0;
         box-shadow: none;
     }
-    .hub-extensions:hover { background: #363a42; }
+    .hub-toolbar button.hub-dev-tool:focus-visible { outline: 1px solid @visor_accent; }
+    .hub-toolbar button.hub-dev-tool:hover,
+    .hub-toolbar button.hub-dev-tool:checked {
+        background: #2d3428;
+        border-color: #839568;
+        color: @visor_accent;
+    }
+
     .hub-log-button {
         background: #202228;
         color: #eff0f2;
@@ -137,32 +143,20 @@ const TOOLBAR_CSS: &str = "
     .hub-page-frame { padding: 24px 28px; }
     .hub-page-title { color: #eff0f2; font-size: 30px; font-weight: 700; }
     .hub-page-note { color: #c4c9d1; font-size: 14px; }
-    .hub-status { color: @visor_accent; }
-    .hub-status.paused { color: #ff43c5; }
-    .hub-status.disconnected { color: #b9bec8; }
-    .hub-status-readout {
-        background: @visor_menu;
-        border: 1px solid @visor_stroke;
-        padding: 6px 8px;
-    }
-    .hub-status-marker {
-        background: currentColor;
-        min-width: 6px;
-        min-height: 6px;
-    }
-    .hub-status-state { font-size: 11px; }
-    .hub-status-detail { color: #eff0f2; font-size: 13px; }
-    .hub-status-next {
-        background-image: linear-gradient(225deg, transparent 0px, transparent 5px, #eff0f2 5px);
-        color: @visor_stroke;
-        min-width: 70px;
-    }
-    .hub-status-next-caption { font-size: 10px; }
-    .hub-status-next-time {
-        font-family: 'Quantico', monospace;
-        font-size: 21px;
-        font-weight: 700;
-    }
+    .hub-schedule-icon { background: #384434; color: #e6efda; }
+    .hub-schedule-icon.sale { background: #49384f; color: #e9daee; }
+    .hub-schedule-label { font-size: 11px; font-weight: 650; color: #c6cbd0; }
+    .hub-schedule-time { font-family: 'Quantico', monospace; font-size: 22px; font-weight: 700; }
+    .hub-schedule-unit { font-size: 11px; font-weight: 650; }
+    .hub-schedule-time.waiting { font-family: 'Tektur', sans-serif; font-size: 13px; }
+    .profile-connection { font-size: 9px; font-weight: 500; color: #e2ecd5; }
+    .profile-connection.disconnected { color: #f4b6d8; }
+    .profile-connection-mark { background: #bacc97; min-width: 5px; min-height: 5px; }
+    .disconnected .profile-connection-mark { background: #f4b6d8; }
+    .hub-chrome-stacked .hub-nav { border-top: 1px solid #393c42; }
+    .hub-chrome-stacked .hub-nav .nav-tab { font-size: 16px; padding: 0 12px; }
+    .hub-chrome-narrow .hub-nav .nav-tab { font-size: 12px; padding: 0 3px; min-width: 0; }
+    .hub-chrome-narrow button.hub-dev-tool { min-width: 28px; min-height: 28px; }
 
     .visor-select > button {
         background: @visor_raised;
@@ -183,13 +177,15 @@ const TOOLBAR_CSS: &str = "
     }
     .profile-identity { font-weight: 650; }
     .profile-subtitle { font-weight: 400; }
+    .visor-select > button .profile-identity > label { font-size: 11px; }
+    .visor-select > button .profile-identity > .profile-subtitle { font-size: 10px; }
     .profile-avatar {
         background: @visor_stroke;
         border: 1px solid @visor_accent;
         border-radius: 100px;
         color: @visor_accent;
     }
-    .visor-select > button .profile-avatar-frame { margin: 6px 0 6px 6px; }
+    .visor-select > button .profile-avatar-frame { margin: 5px 0 5px 5px; }
     .visor-select > button .profile-slot {
         background: #ececee;
         color: #18191c;
@@ -200,11 +196,13 @@ const TOOLBAR_CSS: &str = "
         font-weight: 700;
     }
     .visor-select > button .profile-slot.numbered {
-        min-width: 27px;
+        min-width: 18px;
+        padding: 0 7px;
         font-family: 'Quantico', monospace;
-        font-size: 23px;
+        font-size: 17px;
         font-weight: 700;
     }
+    .hub-chrome-narrow .visor-select > button .profile-slot { padding: 0 6px; }
     .visor-select > button:hover .profile-slot,
     .visor-select > button:checked .profile-slot { background: #fff; }
     .visor-select > popover,
@@ -275,145 +273,144 @@ pub fn run(dir: &Path, mapped: Option<PathBuf>) -> Result<(), String> {
     }
 }
 
-struct StatusDetail {
-    viewport: gtk::ScrolledWindow,
-    label: gtk::Label,
-    repeat: gtk::Label,
-    animation: Cell<Option<gtk::TickCallbackId>>,
+fn toolbar_glyph(size: i32, draw: impl Fn(&cairo::Context) + 'static) -> gtk::DrawingArea {
+    let icon = gtk::DrawingArea::builder()
+        .content_width(size)
+        .content_height(size)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
+    icon.set_draw_func(move |icon, cr, width, height| {
+        let color = icon.color();
+        cr.set_source_rgb(color.red().into(), color.green().into(), color.blue().into());
+        cr.translate(f64::from(width - 16) / 2.0, f64::from(height - 16) / 2.0);
+        cr.set_line_width(1.25);
+        cr.set_line_cap(cairo::LineCap::Round);
+        cr.set_line_join(cairo::LineJoin::Round);
+        draw(cr);
+        let _ = cr.stroke();
+    });
+    icon
 }
 
-impl StatusDetail {
-    const GAP: i32 = 24;
-    const WIDTH: i32 = 216;
+struct ScheduleReadout {
+    row: gtk::Box,
+    time: gtk::Label,
+    unit: gtk::Label,
+}
 
-    fn new() -> Self {
-        let label = gtk::Label::builder().single_line_mode(true).build();
-        let repeat = gtk::Label::builder()
-            .single_line_mode(true)
-            .accessible_role(gtk::AccessibleRole::Presentation)
-            .visible(false)
-            .build();
-        let line = gtk::Box::new(gtk::Orientation::Horizontal, Self::GAP);
-        line.add_css_class("hub-status-detail");
-        line.append(&label);
-        line.append(&repeat);
-
-        let viewport = gtk::ScrolledWindow::new();
-        viewport.set_policy(gtk::PolicyType::External, gtk::PolicyType::Never);
-        viewport.set_min_content_width(Self::WIDTH);
-        viewport.set_kinetic_scrolling(false);
-        viewport.set_child(Some(&line));
-        Self {
-            viewport,
-            label,
-            repeat,
-            animation: Cell::new(None),
+impl ScheduleReadout {
+    fn new(is_sale: bool) -> Self {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 7);
+        row.set_valign(gtk::Align::Center);
+        row.set_visible(false);
+        let icon = toolbar_glyph(33, move |cr| {
+            if is_sale {
+                cr.move_to(2.0, 8.0);
+                cr.line_to(8.0, 2.0);
+                cr.line_to(13.0, 2.0);
+                cr.line_to(13.0, 7.0);
+                cr.line_to(7.0, 13.0);
+                cr.close_path();
+                cr.new_sub_path();
+                cr.arc(10.6, 4.5, 0.6, 0.0, std::f64::consts::TAU);
+            } else {
+                cr.move_to(2.0, 4.0);
+                cr.line_to(4.0, 4.0);
+                cr.line_to(5.5, 10.0);
+                cr.line_to(12.0, 10.0);
+                cr.line_to(13.5, 6.0);
+                cr.line_to(5.0, 6.0);
+                for x in [6.5, 10.5] {
+                    cr.move_to(x, 13.0);
+                    cr.rel_line_to(0.1, 0.0);
+                }
+                cr.move_to(9.0, 1.0);
+                cr.line_to(9.0, 4.0);
+                cr.move_to(7.5, 2.6);
+                cr.line_to(9.0, 4.0);
+                cr.line_to(10.5, 2.6);
+            }
+        });
+        icon.add_css_class("hub-schedule-icon");
+        if is_sale {
+            icon.add_css_class("sale");
         }
+        row.append(&icon);
+        let readout = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let title = gtk::Label::new(Some(if is_sale { "Venda" } else { "Compra" }));
+        title.add_css_class("hub-schedule-label");
+        title.set_xalign(0.0);
+        readout.append(&title);
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+        let time = gtk::Label::new(None);
+        time.add_css_class("hub-schedule-time");
+        let unit = gtk::Label::new(Some("min"));
+        unit.add_css_class("hub-schedule-unit");
+        for label in [&time, &unit] {
+            label.set_valign(gtk::Align::Baseline);
+            line.append(label);
+        }
+        readout.append(&line);
+        row.append(&readout);
+        Self { row, time, unit }
     }
 
-    fn set_text(&self, message: &str) {
-        if self.label.text() == message {
+    fn update(&self, enabled: bool, paused: bool, due: Option<u64>, now: u64) {
+        self.row.set_visible(enabled);
+        if !enabled {
             return;
         }
-        if let Some(animation) = self.animation.take() {
-            animation.remove();
+        let (text, minutes) = schedule_time(paused, due, now);
+        self.time.set_text(&text);
+        self.unit.set_visible(minutes);
+        if paused || due.is_none_or(|due| due <= now) {
+            self.time.add_css_class("waiting");
+        } else {
+            self.time.remove_css_class("waiting");
         }
-        self.viewport.hadjustment().set_value(0.0);
-        self.repeat.set_visible(false);
-        self.label.set_text(message);
-        self.repeat.set_text(message);
-        let label = self.label.clone();
-        let repeat = self.repeat.clone();
-        let start = Cell::new(None);
-        let animation = self.viewport.add_tick_callback(move |viewport, clock| {
-            let width = viewport.width();
-            if width == 0 {
-                return gtk::glib::ControlFlow::Continue;
-            }
-            let (_, text_width, _, _) = label.measure(gtk::Orientation::Horizontal, -1);
-            if text_width <= width || !viewport.settings().is_gtk_enable_animations() {
-                viewport.hadjustment().set_value(0.0);
-                repeat.set_visible(false);
-                return gtk::glib::ControlFlow::Break;
-            }
-            let now = clock.frame_time();
-            let first_frame = start.get().unwrap_or_else(|| {
-                start.set(Some(now));
-                repeat.set_visible(true);
-                now
-            });
-            let elapsed = (now - first_frame - 900_000).max(0) as f64 / 1_000_000.0;
-            let offset = (elapsed * 42.0) % f64::from(text_width + Self::GAP);
-            viewport.hadjustment().set_value(offset);
-            gtk::glib::ControlFlow::Continue
-        });
-        self.animation.set(Some(animation));
+    }
+}
+
+fn schedule_time(paused: bool, due: Option<u64>, now: u64) -> (String, bool) {
+    if paused {
+        return ("Pausada".into(), false);
+    }
+    match due.map(|due| due.saturating_sub(now)) {
+        None => ("Sem horário".into(), false),
+        Some(0) => ("Agora".into(), false),
+        Some(seconds) if seconds < 3600 => (seconds.div_ceil(60).to_string(), true),
+        Some(seconds) => (format!("{}h{:02}", seconds / 3600, seconds / 60 % 60), false),
     }
 }
 
 struct Toolbar {
     dir: PathBuf,
     account: Rc<Cell<u8>>,
-    status: gtk::Box,
-    status_state: gtk::Label,
-    status_detail: StatusDetail,
-    status_time: gtk::Label,
+    agenda: gtk::Box,
+    purchase: ScheduleReadout,
+    sale: ScheduleReadout,
     error: gtk::Label,
 }
 
 impl Toolbar {
-    fn refresh_status(&self) {
-        let status = load_status(&self.dir, self.account.get());
-        let state = if status.paused {
-            "Pausado"
-        } else if status.busy {
-            "Verificando estoque"
-        } else if status.connected {
-            "Conectado"
+    fn refresh_schedules(&self, status: &Status) {
+        let (purchase, sale) = if status.connected {
+            match load_control(&self.dir, self.account.get(), status) {
+                Ok(control) => (control.enabled, control.runs_sales()),
+                Err(_) => (status.purchase_next.is_some(), status.sale_next.is_some()),
+            }
         } else {
-            "Desconectado"
+            (false, false)
         };
-        let style = if status.paused {
-            "paused"
-        } else if status.connected {
-            "connected"
-        } else {
-            "disconnected"
-        };
-        let message = match status.message.trim() {
-            "Pronto para consultar" => "Aguardando ação",
-            "Confira o estoque antes de reativar." => "Use Checar antes de reativar",
-            "Extensão desconectada" => "Verifique a extensão do Chrome",
-            "Consultando estoque…" => "Verificando itens para compra…",
-            "Verificando reposição…" => "Revisando metas de compra…",
-            "Testando a compra de uma unidade…" => "Compra de teste: 1 unidade",
-            "Conferindo proteção e favoritos…" => "Verificando proteção de Pokémon…",
-            detail => detail,
-        };
-        self.status.set_css_classes(&["hub-status", style]);
-        self.status_state.set_text(state);
-        self.status_detail.set_text(message);
-        let next = [status.next, status.purchase_next, status.sale_next]
-            .into_iter()
-            .flatten()
-            .min()
-            .and_then(|time| i64::try_from(time).ok())
-            .and_then(|time| gtk::glib::DateTime::from_unix_local(time).ok())
-            .and_then(|time| time.format("%H:%M").ok());
-        self.status_time.set_text(next.as_deref().unwrap_or("—"));
-
-        let mut summary = state.to_owned();
-        if !message.is_empty() {
-            summary.push_str(" · ");
-            summary.push_str(message);
-        }
-        if let Some(time) = next {
-            summary.push_str(" · Próx. ");
-            summary.push_str(time.as_str());
-        } else {
-            summary.push_str(" · Sem rodada agendada");
-        }
-        self.status.set_tooltip_text(Some(&summary));
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.purchase.update(purchase, status.paused, status.purchase_next, now);
+        self.sale.update(sale, status.paused, status.sale_next, now);
+        self.agenda.set_visible(purchase || sale);
     }
 }
 
@@ -424,6 +421,7 @@ struct AccountLabels {
     avatar_data: RefCell<Option<String>>,
     name: gtk::Label,
     subtitle: gtk::Label,
+    connection: Option<(gtk::Box, gtk::Label)>,
     slot: Option<gtk::Label>,
 }
 
@@ -435,7 +433,8 @@ impl AccountLabels {
         frame.set_halign(gtk::Align::Start);
         frame.set_valign(gtk::Align::Center);
         let square = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        square.set_size_request(32, 32);
+        let avatar_size = if show_slot { 24 } else { 32 };
+        square.set_size_request(avatar_size, avatar_size);
         frame.set_child(Some(&square));
         let avatar = gtk::Stack::new();
         avatar.add_css_class("profile-avatar");
@@ -465,6 +464,19 @@ impl AccountLabels {
         }
         widget.append(&identity);
 
+        let connection = show_slot.then(|| {
+            name.set_max_width_chars(15);
+            let line = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            line.add_css_class("profile-connection");
+            let marker = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            marker.add_css_class("profile-connection-mark");
+            marker.set_valign(gtk::Align::Center);
+            line.append(&marker);
+            let text = gtk::Label::new(None);
+            line.append(&text);
+            identity.append(&line);
+            (line, text)
+        });
         let slot = show_slot.then(|| {
             let slot = gtk::Label::new(None);
             slot.add_css_class("profile-slot");
@@ -478,6 +490,7 @@ impl AccountLabels {
             avatar_data: RefCell::new(None),
             name,
             subtitle,
+            connection,
             slot,
         }
     }
@@ -513,16 +526,7 @@ impl AccountLabels {
         } else {
             slot_name.clone()
         };
-        if self
-            .slot
-            .as_ref()
-            .is_none_or(|label| label.text() == slot_text)
-            && self.name.text() == name
-            && self.subtitle.text() == subtitle
-        {
-            return;
-        }
-        if let Some(label) = &self.slot {
+        if let Some(label) = self.slot.as_ref().filter(|label| label.text() != slot_text) {
             label.set_label(&slot_text);
             if player_name.is_some() {
                 label.add_css_class("numbered");
@@ -530,14 +534,18 @@ impl AccountLabels {
                 label.remove_css_class("numbered");
             }
         }
-        self.name.set_visible(!name.is_empty());
-        self.name.set_label(name);
-        if let Some(level) = status.level {
-            self.subtitle.set_markup(&format!("<b>Nv.</b> {level}"));
-        } else {
-            self.subtitle.set_label(subtitle);
+        if self.name.text() != name || self.name.is_visible() == name.is_empty() {
+            self.name.set_visible(!name.is_empty());
+            self.name.set_label(name);
         }
-        self.subtitle.set_visible(!subtitle.is_empty());
+        if self.subtitle.text() != subtitle || self.subtitle.is_visible() == subtitle.is_empty() {
+            if let Some(level) = status.level {
+                self.subtitle.set_markup(&format!("<b>Nv.</b> {level}"));
+            } else {
+                self.subtitle.set_label(subtitle);
+            }
+            self.subtitle.set_visible(!subtitle.is_empty());
+        }
         let mut tooltip = slot_name;
         if let Some(name) = player_name {
             tooltip.push('\n');
@@ -550,6 +558,24 @@ impl AccountLabels {
         if let Some(email) = email {
             tooltip.push('\n');
             tooltip.push_str(email);
+        }
+        if let Some((line, text)) = &self.connection {
+            let connection = if status.connected { "Conectado" } else { "Desconectado" };
+            text.set_text(connection);
+            if status.connected {
+                line.remove_css_class("disconnected");
+            } else {
+                line.add_css_class("disconnected");
+            }
+            tooltip.push('\n');
+            tooltip.push_str(connection);
+            if status.paused {
+                tooltip.push_str(" · Pausado");
+            }
+            if !status.message.trim().is_empty() {
+                tooltip.push('\n');
+                tooltip.push_str(status.message.trim());
+            }
         }
         self.widget.set_tooltip_text(Some(&tooltip));
     }
@@ -680,7 +706,6 @@ impl AccountPicker {
                 && let Some(picker) = picker_ref.upgrade()
             {
                 toolbar.account.set(row.index() as u8 + 1);
-                toolbar.refresh_status();
                 picker.refresh(&toolbar);
                 revealer.set_reveal_child(false);
             }
@@ -695,6 +720,7 @@ impl AccountPicker {
             option.update(account, &status);
             if account == toolbar.account.get() {
                 self.current.update(account, &status);
+                toolbar.refresh_schedules(&status);
             }
         }
     }
@@ -789,24 +815,50 @@ fn brand_image(svg: &'static [u8]) -> gtk::Widget {
 }
 
 fn fit_toolbar(
+    layout: &gtk::Box,
     bar: &gtk::CenterBox,
+    row: &gtk::Box,
     brand: &gtk::Stack,
-    detail: &gtk::ScrolledWindow,
+    agenda: &gtk::Box,
+    feedback: &gtk::Box,
     monitor: &gtk::gdk::Monitor,
 ) {
     let viewport = monitor.geometry();
-    let extra = toolbar_space([viewport.width(), viewport.height()]);
-    bar.set_height_request(44 + extra);
-    bar.remove_css_class("hub-compact-brand");
+    let stacked = viewport.width() <= 1180;
+    let narrow = viewport.width() <= 690;
+    for (class, active) in [("hub-chrome-stacked", stacked), ("hub-chrome-narrow", narrow)] {
+        if active {
+            layout.add_css_class(class);
+        } else {
+            layout.remove_css_class(class);
+        }
+    }
+    if stacked && bar.center_widget().is_some() {
+        bar.set_center_widget(None::<&gtk::Widget>);
+        layout.insert_child_after(row, Some(bar));
+    } else if !stacked && row.parent().as_ref() == Some(layout.upcast_ref()) {
+        layout.remove(row);
+        bar.set_center_widget(Some(row));
+    }
+    if narrow && agenda.parent().as_ref() == Some(feedback.upcast_ref()) {
+        feedback.remove(agenda);
+        layout.append(agenda);
+    } else if !narrow && agenda.parent().as_ref() == Some(layout.upcast_ref()) {
+        layout.remove(agenda);
+        feedback.insert_child_after(agenda, Some(brand));
+    }
+    row.set_height_request(if stacked { 35 } else { -1 });
+    feedback.set_margin_end(if stacked { 0 } else { 14 });
+    bar.set_height_request(if narrow {
+        49
+    } else if stacked {
+        60
+    } else {
+        44 + toolbar_space([viewport.width(), viewport.height()])
+    });
     brand.set_visible_child_name("assinatura");
-    detail.set_min_content_width(StatusDetail::WIDTH);
-    let (minimum_width, _, _, _) = bar.measure(gtk::Orientation::Horizontal, -1);
-    if minimum_width > viewport.width() {
+    if bar.measure(gtk::Orientation::Horizontal, -1).0 + 16 > viewport.width() {
         brand.set_visible_child_name("orbita");
-        bar.add_css_class("hub-compact-brand");
-        let (compact_width, _, _, _) = bar.measure(gtk::Orientation::Horizontal, -1);
-        let overflow = (compact_width - viewport.width()).max(0);
-        detail.set_min_content_width((StatusDetail::WIDTH - overflow).max(72));
     }
 }
 
@@ -918,13 +970,19 @@ impl DevLog {
         window.set_child(Some(&panel.root));
 
         let button = gtk::ToggleButton::new();
-        button.add_css_class("hub-log-button");
+        button.add_css_class("hub-dev-tool");
         button.set_cursor_from_name(Some("pointer"));
         button.set_tooltip_text(Some("Abrir log de atividade"));
-        let label = gtk::Box::new(gtk::Orientation::Horizontal, 7);
-        label.append(&gtk::Image::from_icon_name("document-open-recent-symbolic"));
-        label.append(&gtk::Label::new(Some("Log")));
-        button.set_child(Some(&label));
+        button.update_property(&[gtk::accessible::Property::Label("Abrir log de atividade")]);
+        button.set_valign(gtk::Align::Center);
+        button.set_child(Some(&toolbar_glyph(16, |cr| {
+            cr.rectangle(2.0, 3.0, 12.0, 10.0);
+            cr.move_to(5.0, 6.0);
+            cr.line_to(7.0, 8.0);
+            cr.line_to(5.0, 10.0);
+            cr.move_to(9.0, 10.0);
+            cr.line_to(11.0, 10.0);
+        })));
 
         let log = Self {
             window,
@@ -1385,51 +1443,29 @@ fn update_notice(dir: &Path, error: &gtk::Label) -> gtk::Box {
 }
 
 fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
-    let marker = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    marker.add_css_class("hub-status-marker");
-    marker.set_valign(gtk::Align::Start);
-    marker.set_margin_top(4);
-    let status_state = gtk::Label::new(None);
-    status_state.add_css_class("hub-status-state");
-    status_state.set_xalign(0.0);
-    let status_detail = StatusDetail::new();
-    let status_lines = gtk::Box::new(gtk::Orientation::Vertical, 1);
-    status_lines.append(&status_state);
-    status_lines.append(&status_detail.viewport);
-    let readout = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    readout.add_css_class("hub-status-readout");
-    // Keep the marker outside the shared text column.
-    readout.append(&marker);
-    readout.append(&status_lines);
-
-    let next_caption = gtk::Label::new(Some("Próximo"));
-    next_caption.add_css_class("hub-status-next-caption");
-    let status_time = gtk::Label::new(None);
-    status_time.add_css_class("hub-status-next-time");
-    let next_labels = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    next_labels.append(&next_caption);
-    next_labels.append(&status_time);
-    let status_next = gtk::CenterBox::new();
-    status_next.add_css_class("hub-status-next");
-    status_next.set_orientation(gtk::Orientation::Vertical);
-    status_next.set_center_widget(Some(&next_labels));
-    let status = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    status.append(&readout);
-    status.append(&status_next);
+    let agenda = gtk::Box::new(gtk::Orientation::Horizontal, 17);
+    agenda.set_valign(gtk::Align::Center);
+    agenda.set_margin_top(5);
+    agenda.set_margin_bottom(5);
+    let purchase = ScheduleReadout::new(false);
+    let sale = ScheduleReadout::new(true);
+    agenda.append(&purchase.row);
+    agenda.append(&sale.row);
 
     let error = gtk::Label::new(None);
     error.set_halign(gtk::Align::Start);
     error.add_css_class("error");
     error.set_ellipsize(gtk::pango::EllipsizeMode::End);
     error.set_max_width_chars(28);
+    error.set_visible(false);
+    error.connect_label_notify(|label| label.set_visible(!label.text().is_empty()));
 
     let toolbar = Rc::new(Toolbar {
         dir: dir.to_path_buf(),
         account: Rc::new(Cell::new(1)),
-        status: status.clone(),
-        status_state,
-        status_detail,
-        status_time,
+        agenda: agenda.clone(),
+        purchase,
+        sale,
         error: error.clone(),
     });
     let profiles = AccountPicker::new(&toolbar);
@@ -1499,8 +1535,7 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
             let profiles = profiles.clone();
             Rc::new(move |account| {
                 toolbar.account.set(account);
-                toolbar.refresh_status();
-                profiles.refresh(&toolbar);
+              profiles.refresh(&toolbar);
             })
         },
         {
@@ -1553,28 +1588,43 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
         Some("orbita"),
     );
     brand.set_margin_end(6);
-    let feedback = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let feedback = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     feedback.set_valign(gtk::Align::Center);
     feedback.append(&brand);
-    feedback.append(&status);
+    feedback.append(&agenda);
     feedback.append(&error);
-    let controls = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let controls = gtk::Box::new(gtk::Orientation::Horizontal, 5);
     controls.set_valign(gtk::Align::Center);
     #[cfg(feature = "dev-logs")]
     {
-        let extensions = gtk::Button::from_icon_name("application-x-addon-symbolic");
-        extensions.add_css_class("hub-extensions");
+        let extensions = gtk::Button::new();
+        extensions.set_valign(gtk::Align::Center);
+        extensions.set_child(Some(&toolbar_glyph(16, |cr| {
+            cr.move_to(6.0, 3.0);
+            cr.line_to(3.0, 3.0);
+            cr.line_to(3.0, 6.4);
+            cr.curve_to(5.0, 5.6, 6.2, 8.4, 3.0, 9.0);
+            cr.line_to(3.0, 13.0);
+            cr.line_to(7.0, 13.0);
+            cr.curve_to(6.0, 10.6, 9.7, 9.8, 10.2, 13.0);
+            cr.line_to(13.0, 13.0);
+            cr.line_to(13.0, 9.5);
+            cr.curve_to(15.4, 9.8, 15.4, 6.5, 13.0, 6.6);
+            cr.line_to(13.0, 3.0);
+            cr.line_to(9.0, 3.0);
+            cr.curve_to(9.7, 0.6, 6.5, 0.6, 6.0, 3.0);
+            cr.close_path();
+        })));
+        extensions.add_css_class("hub-dev-tool");
         extensions.set_cursor_from_name(Some("pointer"));
         extensions.set_tooltip_text(Some("Abrir extensões do Chrome"));
         extensions.update_property(&[gtk::accessible::Property::Label("Abrir extensões do Chrome")]);
         connect_extension_settings(&extensions);
-        controls.append(&extensions);
         controls.append(&log.button);
+        controls.append(&extensions);
     }
     controls.append(&profiles.button);
     let bar = gtk::CenterBox::new();
-    bar.set_margin_start(8);
-    bar.set_margin_end(8);
     bar.set_start_widget(Some(&feedback));
     bar.set_center_widget(Some(&row));
     bar.set_end_widget(Some(&controls));
@@ -1586,10 +1636,14 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
     window.add_css_class("hub-toolbar");
     // Reserve uma área única para a navegação e a faixa de atualização.
     let chrome = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let layout = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    layout.set_margin_start(8);
+    layout.set_margin_end(8);
+    layout.append(&bar);
     let navigation = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::External)
         .vscrollbar_policy(gtk::PolicyType::Never)
-        .child(&bar)
+        .child(&layout)
         .build();
     chrome.append(&navigation);
     window.set_child(Some(&chrome));
@@ -1626,26 +1680,33 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
         .item(0)
         .and_then(|item| item.downcast::<gtk::gdk::Monitor>().ok())
     {
-        let detail = &toolbar.status_detail.viewport;
         chrome.set_width_request(monitor.geometry().width());
-        fit_toolbar(&bar, &brand, detail, &monitor);
+        fit_toolbar(&layout, &bar, &row, &brand, &agenda, &feedback, &monitor);
         #[cfg(feature = "dev-logs")]
         log.window
             .set_default_size((monitor.geometry().width() / 2).max(1), -1);
         #[cfg(feature = "dev-logs")]
         let weak_log = log.window.downgrade();
+        let layout = layout.downgrade();
         let bar = bar.downgrade();
+        let row = row.downgrade();
         let brand = brand.downgrade();
-        let detail = detail.downgrade();
+        let agenda = agenda.downgrade();
+        let feedback = feedback.downgrade();
         let chrome = chrome.downgrade();
         monitor.connect_geometry_notify(move |monitor| {
             if let Some(chrome) = chrome.upgrade() {
                 chrome.set_width_request(monitor.geometry().width());
             }
-            if let (Some(bar), Some(brand), Some(detail)) =
-                (bar.upgrade(), brand.upgrade(), detail.upgrade())
-            {
-                fit_toolbar(&bar, &brand, &detail, monitor);
+            if let (Some(layout), Some(bar), Some(row), Some(brand), Some(agenda), Some(feedback)) = (
+                layout.upgrade(),
+                bar.upgrade(),
+                row.upgrade(),
+                brand.upgrade(),
+                agenda.upgrade(),
+                feedback.upgrade(),
+            ) {
+                fit_toolbar(&layout, &bar, &row, &brand, &agenda, &feedback, monitor);
             }
             #[cfg(feature = "dev-logs")]
             if let Some(log) = weak_log.upgrade() {
@@ -1654,7 +1715,6 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
         });
     }
 
-    toolbar.refresh_status();
     show_grid_background(app);
     window.present();
     let input_windows = vec![
@@ -1688,8 +1748,7 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
     #[cfg(feature = "dev-logs")]
     let activity_dir = dir.to_path_buf();
     gtk::glib::timeout_add_seconds_local(2, move || {
-        toolbar.refresh_status();
-        profiles.refresh(&toolbar);
+          profiles.refresh(&toolbar);
         #[cfg(feature = "dev-logs")]
         log.refresh_if_changed(&activity_dir);
         gtk::glib::ControlFlow::Continue
@@ -1700,6 +1759,16 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn schedule_counts_down_without_using_the_time_of_day() {
+        let now = 100;
+        assert_eq!(schedule_time(false, Some(1121), now), ("18".into(), true));
+        assert_eq!(schedule_time(false, Some(5500), now), ("1h30".into(), false));
+        assert_eq!(schedule_time(false, Some(99), now), ("Agora".into(), false));
+        assert_eq!(schedule_time(false, None, now), ("Sem horário".into(), false));
+        assert_eq!(schedule_time(true, Some(600), now), ("Pausada".into(), false));
+    }
 
     #[test]
     fn download_reports_only_real_percentages() {
