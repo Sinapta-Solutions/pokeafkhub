@@ -17,8 +17,8 @@
     if (globalThis[STATE_KEY] === "ready" || window.top !== window || location.origin !== ORIGIN) return;
 
     globalThis[STATE_KEY] = "ready";
-    const documentHref = location.href;
-    const documentToken = crypto.randomUUID();
+    let documentHref = location.href;
+    let documentToken = crypto.randomUUID();
     let handlingRequest = false;
     let drawer = null;
     let lastIdentity = null;
@@ -31,9 +31,18 @@
     const hasExactKeys = (value, keys) => isRecord(value)
         && Object.keys(value).sort().join("\u0000") === [...keys].sort().join("\u0000");
     const validId = id => Number.isSafeInteger(id) && id > 0;
-    const isCurrentDocument = () => window.top === window
-        && location.origin === ORIGIN
-        && location.href === documentHref;
+    const isCurrentDocument = () => {
+        if (window.top !== window || location.origin !== ORIGIN) return false;
+        if (location.href !== documentHref) {
+            // History navigation keeps this script in the same document.
+            documentHref = location.href;
+            documentToken = crypto.randomUUID();
+            lastIdentity = null;
+            lastSummary = null;
+            announcePage();
+        }
+        return true;
+    };
     const isWorker = sender => sender.id === chrome.runtime.id
         && sender.url === WORKER_URL;
     const isVisible = element => {
@@ -84,23 +93,26 @@
         });
         return null;
     };
-    const readCharacter = (card = document.querySelector(".hud-player")) => {
+    const trainerCard = () => {
+        const cards = [...document.querySelectorAll(".hud-player")].filter(isVisible);
+        return cards.length === 1 ? cards[0] : null;
+    };
+    const readCharacter = (card = trainerCard()) => {
         if (!isCurrentDocument()) return null;
-        const name = card?.querySelector(".hud-trainer-name");
-        if (!isVisible(card) || !isVisible(name)) return null;
+        const names = [...(card?.querySelectorAll('button.hud-trainer-name[data-act="trainer"]') ?? [])].filter(isVisible);
+        if (names.length !== 1) return null;
 
-        const character = name.textContent?.replace(/\s+/g, " ").trim();
+        const character = normalize(names[0].textContent);
         if (!character || character.length > 80 || /^(guest|convidado|invitado|invité|gast|ospite|游客)$/iu.test(character)) {
             return null;
         }
         return character;
     };
     const readIdentity = () => {
-        const card = document.querySelector(".hud-player");
+        const card = trainerCard();
         const character = readCharacter(card);
         if (!character) return { character: null, email: null, avatar: null, level: null };
-        const levelLabel = card.querySelector(".hud-trainer-level")?.textContent?.trim() ?? "";
-        const level = Number(/\d+$/u.exec(levelLabel)?.[0]);
+        const level = onlyUiInteger(card.querySelector(".hud-trainer-level")?.textContent);
         return {
             character, email: null, avatar: readPortrait(card),
             level: Number.isInteger(level) && level > 0 && level <= 0xffffffff ? level : null,
@@ -112,18 +124,18 @@
         const serialized = JSON.stringify(identity);
         if (serialized === lastIdentity || publishingIdentity) return;
         publishingIdentity = true;
+        const token = documentToken;
         let retry = false;
         chrome.runtime.sendMessage({
             type: IDENTITY_TYPE,
-            token: documentToken,
+            token,
             href: documentHref,
             ...identity,
         }).then(reply => {
             const current = JSON.stringify(readIdentity());
-            if (isRecord(reply) && reply.ok === true && isCurrentDocument() && current === serialized) {
-                lastIdentity = serialized;
-            }
-            retry = isRecord(reply) && reply.ok === true && isCurrentDocument() && current !== serialized;
+            const accepted = isRecord(reply) && reply.ok === true && isCurrentDocument();
+            if (accepted && token === documentToken && current === serialized) lastIdentity = serialized;
+            retry = token !== documentToken || (accepted && current !== serialized);
         }).catch(() => {}).finally(() => {
             publishingIdentity = false;
             if (retry) publishIdentity();
@@ -132,7 +144,7 @@
     const publishSummary = () => {
         if (!isCurrentDocument()) return;
         const text = element => normalize(element?.innerText || element?.textContent).slice(0, 300);
-        const effects = [...document.querySelectorAll(".mc-mults .mc-mult")].filter(isVisible).slice(0, 5).map(item => ({
+        const effects = [...document.querySelectorAll(".mc-mults > .mc-mult")].filter(isVisible).map(item => ({
             label: text(item.querySelector("small")),
             value: text(item.querySelector("b")),
             source: text(item.querySelector(".mc-mult-sum")),
@@ -142,50 +154,45 @@
             description: text(item.querySelector(".mc-boost-x p")),
             time: text(item.querySelector(".mc-boost-t b")),
         })) : [];
-        const analyzer = document.querySelector(".ha-widget .ha-body");
+        const analyzer = document.querySelector(".ha-widget:not(.aw-widget) .ha-body");
         const shiny = isVisible(analyzer) ? analyzer.querySelector(".ha-tiles .ha-shiny") : null;
-        const total = (value, regex) => {
-            const digits = value.match(regex)?.[1]?.replaceAll(".", "");
-            const number = digits === undefined ? NaN : Number(digits);
-            return Number.isSafeInteger(number) ? number : null;
-        };
         const details = shiny ? [...analyzer.querySelectorAll(
             ".ha-profit-t, .ha-profit-rate, .ha-metric-pair .ha-metric, .ha-tiles .ha-kills, .ha-tiles .ha-catches",
         )].slice(0, 6).map(item => {
             const label = text(item.querySelector(".ha-label"));
             const value = text(item.querySelector("strong, b"));
-            const rate = item.matches(".ha-metric") ? /₽\s*[\d.]+\/h/u.exec(item.title)?.[0] : null;
+            const rate = item.matches(".ha-metric") ? item.title.split(" · ")
+                .map(part => part.match(/^(.+?)\s*\/h(?:\s|$)/u)?.[1])
+                .find(part => part && uiAmount(part) !== null) : null;
             const displayed = item.matches(".ha-profit-rate") && value !== "—" ? `${value}/h` : value;
-            return label && value ? [label, displayed, rate].filter(Boolean).join(" · ") : "";
+            return label && value ? [label, displayed, rate && `${rate}/h`].filter(Boolean).join(" · ") : "";
         }).filter(Boolean) : [];
-        const shinyText = normalize(shiny?.title || text(shiny));
-        const hunt = shiny && /\bvistos?\b/i.test(shinyText) ? {
-            shiny_seen: total(shinyText, /([\d.]+)\s+vistos?/i),
-            shiny_caught: total(shinyText, /([\d.]+)\s+capturados?/i),
+        // The live analyzer's tooltip lists seen and caught in order, without the tile's abbreviations.
+        const counts = normalize(shiny?.title).split("·");
+        const hunt = shiny && counts.length === 2 ? {
+            shiny_seen: onlyUiInteger(counts[0]),
+            shiny_caught: onlyUiInteger(counts[1]),
             details,
         } : null;
         const opponent = document.querySelector(".target.opponent:not([data-gw-totem=true])");
         const name = isVisible(opponent) ? normalize(opponent.querySelector(".name")?.title).slice(0, 80) : "";
-        const level = Number(normalize(opponent?.querySelector(".lv")?.textContent).match(/\d+$/)?.[0]);
+        const level = onlyUiInteger(opponent?.querySelector(".lv")?.textContent);
         const target = name && Number.isInteger(level) && level > 0 && level <= 0xffffffff
             ? { name, level, sprite: null } : null;
         if (effects.length !== 5 && !hunt && !target) return;
         const latest = { effects: effects.length === 5 ? effects : [], boosts, hunt, hunt_target: target };
         const serialized = JSON.stringify(latest);
         if (serialized === lastSummary && Date.now() - publishedSummaryAt < 60_000) return;
+        const token = documentToken;
         chrome.runtime.sendMessage({
-            type: SUMMARY_TYPE, token: documentToken, href: documentHref, summary: latest,
+            type: SUMMARY_TYPE, token, href: documentHref, summary: latest,
         }).then(reply => {
-            if (reply?.ok) {
+            if (reply?.ok && isCurrentDocument() && token === documentToken) {
                 lastSummary = serialized;
                 publishedSummaryAt = Date.now();
             }
         }).catch(() => {});
     };
-    const validReturnTarget = value => value === null || (hasExactKeys(value, ["name", "title"])
-        && ["VOLTAR À HUNT", "VOLTAR À PESCA"].includes(value.name)
-        && typeof value.title === "string"
-        && value.title.startsWith("Voltar para "));
     const validRequest = request => {
         if (!isRecord(request) || request.origin !== ORIGIN) return false;
         if (request.action === "vote") {
@@ -197,7 +204,7 @@
         }
         if (request.action === "open") {
             const fields = ["action", "origin", "items"];
-            const desktop = ["locate", "wait", "buy_tab", "stock"].includes(request.desktop);
+            const desktop = ["locate", "locate_after_panel_close", "wait", "buy_tab", "stock"].includes(request.desktop);
             return (hasExactKeys(request, fields) || (desktop && hasExactKeys(request, [...fields, "desktop"])))
                 && Array.isArray(request.items)
                 && request.items.every(item => typeof item === "string" && item.trim() === item && item.length > 0)
@@ -262,6 +269,12 @@
             return false;
         }
         const requireCharacter = () => {
+            if (!isCurrentDocument() || message.documentToken !== documentToken) {
+                throw new Error("A página do jogo mudou durante o pedido.");
+            }
+            if (message.request.action !== "vote" && document.visibilityState !== "visible") {
+                throw new Error("Deixe a aba do PokéAFK ativa para continuar.");
+            }
             if (!message.character || readCharacter() !== message.character) {
                 publishIdentity();
                 throw new Error("A conta mudou ou está desconectada.");
@@ -303,10 +316,13 @@
     setInterval(publishIdentity, 1500);
     setInterval(publishSummary, 5000);
     document.addEventListener("visibilitychange", publishIdentity);
-    chrome.runtime.sendMessage({ type: READY_TYPE, token: documentToken, href: documentHref }).then(reply => {
-        if (!isRecord(reply) || reply.ok !== true) return;
-        publishIdentity();
-    }).catch(() => {});
+    function announcePage() {
+        const token = documentToken;
+        chrome.runtime.sendMessage({ type: READY_TYPE, token, href: documentHref }).then(reply => {
+            if (reply?.ok === true && token === documentToken) publishIdentity();
+        }).catch(() => {});
+    }
+    announcePage();
     if (typeof globalThis.mountHubDrawer === "function") {
         drawer = globalThis.mountHubDrawer(async (request, expected) => {
             if (!isCurrentDocument()) throw new Error("A página do PokéAFK mudou.");

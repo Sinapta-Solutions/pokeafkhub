@@ -1,8 +1,8 @@
 "use strict";
 
 const salesPhases = new Set([
-    "preview_close_mart", "pc_locate", "preview_pc_locate", "protect", "pc_closed", "sell_tab", "pokemon_tab", "loot_tab",
-    "pokemon_preview", "pokemon_prepare", "pokemon_checked", "pokemon_preview_done",
+    "close_mart", "pc_locate", "protect", "pc_step", "pc_collection", "pc_closed", "pc_cleanup", "sell_tab", "loot_tab",
+    "pokemon_preview", "pokemon_prepare",
     "pokemon_confirm", "pokemon_special", "pokemon_result", "loot_prepare", "loot_confirm", "loot_result",
 ]);
 
@@ -28,287 +28,562 @@ function saleControl(selector, root = document) {
 }
 
 function saleCount(text) {
-    const value = normalize(text).match(/^[\d.]+/);
-    if (!value || !int(number(value[0]))) throw new Error("Contagem da venda inválida.");
-    return number(value[0]);
+    const count = uiInteger(uiText(text).replace(/\s*\/\s*6$/, ""));
+    if (count === null) throw new Error("Contagem do PC inválida.");
+    return count;
 }
 
 function saleRoster(card) {
     const id = card.dataset.pc;
-    const tier = Number(card.querySelector(".pcx-tier")?.textContent.match(/\b[1-5]\b/)?.[0]);
-    const iv = Number(card.querySelector(".pcx-iv")?.title.match(/:\s*(\d+)%/)?.[1]);
+    const tiers = [...card.classList].filter(value => /^t[1-5]$/.test(value));
+    const tier = tiers.length === 1 ? Number(tiers[0][1]) : NaN;
+    const ivLabel = uiText(card.querySelector(".pcx-iv > b")?.textContent);
+    const iv = ivLabel.endsWith("%") ? uiInteger(ivLabel.slice(0, -1)) : null;
     const name = normalize(card.querySelector(".pcx-top strong")?.textContent);
     if (!id || !name || !Number.isInteger(tier) || tier < 1 || tier > 5 || !int(iv) || iv > 100) {
         throw new Error("O PC não mostrou o tier e o IV de todos os Pokémon.");
     }
     return {
         id, tier, iv, name,
-        nature: normalize(card.querySelector(".pcx-nat")?.textContent) || null,
-        sprite: card.querySelector(".pcx-spr")?.getAttribute("src") || null,
-        team: card.closest("[data-pc-zone]")?.dataset.pcZone === "party",
-        favorite: card.classList.contains("fav"),
+        level: onlyUiInteger(card.querySelector(".pcx-lv")?.textContent),
+        nature: normalize(card.querySelector(".pcx-nat")?.textContent) || undefined,
+        sprite: card.querySelector("img.pcx-spr")?.getAttribute("src") || undefined,
         shiny: card.classList.contains("shiny"),
-        perfect: card.classList.contains("iv100"),
+        favorite: card.classList.contains("fav"),
     };
 }
 
-function needsFavorite(mon, settings) {
-    const minimum = settings.minimum_iv[mon.tier - 1];
-    return mon.team || mon.perfect || mon.iv === 100 || (settings.shiny && mon.shiny)
-        || (minimum !== null && mon.iv >= minimum);
-}
-
-const pcCards = () => saleElements(".t5-mon[data-pc]", saleControl(".modal.open"));
-const pcCard = id => exactly(pcCards().filter(card => card.dataset.pc === id), "O Pokémon mudou no PC.");
-const saleChecks = () => saleElements(".mart-mw [data-mart-select]");
-const setMatches = (actual, expected) => actual.length === expected.size
-    && new Set(actual).size === actual.length && actual.every(id => expected.has(id));
-let roster = null;
-let pokemonSelection = null;
-let pokemonSale = null;
-let pokemonSalePrice = null;
-let pokemonPrices = new Map();
+const pcModal = () => saleControl('.modal.open:has([data-pc-zone="box"])');
+const pcControl = selector => saleControl(selector, pcModal());
+const pcSalePanel = () => pcControl(".pcx-sale");
+const boxCards = () => saleElements('[data-pc-zone="box"] .t5-mon[data-pc]', pcModal());
+const protectionError = "A proteção do PC precisa ser verificada antes da seleção.";
+const boxChanged = "A caixa, a equipe ou os favoritos mudaram durante a venda.";
+const filtersError = "O PC não confirmou os filtros de proteção.";
+const selectionError = "A seleção do PC não corresponde ao lote esperado.";
+const quoteError = "O PC não confirmou a quantidade e o valor da venda.";
+const receiptErrorPc = "O PC não confirmou toda a venda. Confira o resultado antes de repetir.";
+let pcProtection = null;
+let pcFlow = null;
+let pcOrder = null;
 let lootSale = null;
-let lootSalePrice = null;
 
-async function protectInPc({ origin, settings }) {
-    roster = null;
-    pokemonSelection = null;
-    pokemonSale = null;
-    pokemonSalePrice = null;
-    await until(() => saleElements('[data-pc-zone="box"]').length === 1, "O PC não abriu.");
-    const modal = () => saleControl(".modal.open");
-    const clear = saleElements("[data-pc-clear]", modal())[0];
-    if (clear) click(clear, origin);
-    const expected = saleCount(saleControl('[data-pc-zone="box"] .t5-count', modal()).textContent);
-    const teamCount = saleCount(saleControl('[data-pc-zone="party"] .t5-count', modal()).textContent);
+function pcSnapshot() {
+    const total = saleCount(pcControl('[data-pc-zone="box"] .t5-count').textContent);
+    const teamCount = saleCount(pcControl('[data-pc-zone="party"] .t5-count').textContent);
+    const team = saleElements('[data-pc-zone="party"] .t5-mon[data-pc]', pcModal())
+        .map(card => ({ id: card.dataset.pc, favorite: card.classList.contains("fav") }));
+    const favorites = saleCount(pcControl(".pcx-sum-c.fav b").textContent) - team.filter(mon => mon.favorite).length;
+    if (team.length !== teamCount || team.some(mon => !mon.id) || new Set(team.map(mon => mon.id)).size !== teamCount
+        || favorites < 0 || favorites > total) throw new Error(boxChanged);
+    return { total, favorites, team: JSON.stringify(team.map(mon => [mon.id, mon.favorite])) };
+}
+
+function verifyPc(previous, current, total = previous.total, favorites = previous.favorites) {
+    if (current.total !== total || current.team !== previous.team || current.favorites !== favorites) {
+        throw new Error(boxChanged);
+    }
+}
+
+const pcFilterButton = () => pcControl('button[data-pc-filters]');
+const pcFiltersOpen = () => pcFilterButton().getAttribute("aria-expanded") === "true";
+const pcFilterCount = () => onlyUiInteger(pcControl("#pc-filters [data-pc-filters-done]").textContent);
+const pcActiveFilters = () => readActiveFilters(pcFilterButton());
+const pcSelecting = () => pcControl("[data-pc-select]").getAttribute("aria-pressed") === "true";
+const pcSelected = () => {
+    const counters = saleElements(".pcx-selbar .pcx-count > b", pcModal());
+    return counters.length === 1 ? saleCount(counters[0].textContent) : null;
+};
+
+function readActiveFilters(button) {
+    const badge = button.querySelector(".t5-pc-fn");
+    if (!badge) return 0;
+    const count = uiInteger(badge.textContent);
+    if (!count) throw new Error(filtersError);
+    return count;
+}
+
+const pcFilterPanelReady = open => pcFiltersOpen() === open
+    && saleElements("#pc-filters", pcModal()).length === Number(open);
+
+async function* openPcFilters(origin) {
+    if (!pcFiltersOpen()) yield { pc_click: pointFor(pcFilterButton(), origin) };
+    await observeStableScreen(() => pcFilterPanelReady(true), filtersError, 240);
+}
+
+async function* closePcFilters(origin) {
+    if (pcFiltersOpen()) yield { pc_click: pointFor(pcControl("#pc-filters [data-pc-filters-done]"), origin) };
+    await observeStableScreen(() => pcFilterPanelReady(false), filtersError, 240);
+}
+
+async function* clearPcFilters(origin) {
+    if (pcActiveFilters()) {
+        yield* openPcFilters(origin);
+        yield { pc_click: pointFor(pcControl("#pc-filters [data-pc-clear]"), origin) };
+        await observeStableScreen(() => !pcActiveFilters(), filtersError, 240);
+    }
+    yield* closePcFilters(origin);
+}
+
+async function* setPcFilter(origin, name, value) {
+    const toggle = typeof value === "boolean";
+    const selector = '#pc-filters ' + (toggle ? 'button' : 'select') + '[data-pc-' + name + ']';
+    // The game's visible dropdown wraps the underlying select and sets aria-hidden on it.
+    const read = () => toggle ? saleElements(selector, pcModal()) : [...pcModal().querySelectorAll(selector)];
+    const field = exactly(read(), filtersError);
+    const applied = input => toggle ? input?.getAttribute("aria-pressed") === String(value)
+        : input?.value === String(value);
+    if (!applied(field)) {
+        if (toggle) yield { pc_click: pointFor(field, origin) };
+        else {
+            if (field.disabled || ![...field.options].some(option => !option.disabled && option.value === String(value))) {
+                throw new Error(filtersError);
+            }
+            checkHubCharacter?.();
+            sameOrigin(origin);
+            field.value = String(value);
+            field.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+    }
+    await observeStableScreen(() => {
+        if (!pcFilterPanelReady(true)) return false;
+        const fields = read();
+        const chip = pcModal().querySelector('[data-pc-rmf="' + name + '"]');
+        return fields.length === 1 && applied(fields[0]) && Boolean(chip) === Boolean(value)
+            && pcFilterCount() !== null;
+    }, filtersError, 240);
+}
+
+async function* selectPc(origin, snapshot) {
+    await observeStableScreen(() => pcFilterPanelReady(false), filtersError, 2000);
+    if (pcSelecting()) throw new Error(selectionError);
+    requireMarketIdle(false);
+    verifyPc(snapshot, pcSnapshot());
+    yield { pc_click: pointFor(pcControl("[data-pc-select]"), origin) };
+    await observeStableScreen(() => pcSelecting() && pcSelected() === 0,
+        "O PC não confirmou o início da seleção.", 1000);
+}
+
+async function* selectFiltered(origin, count) {
+    const button = pcControl('[data-pcs="found"]');
+    if (onlyUiInteger(button.textContent) !== count) {
+        throw new Error("A contagem de Marcar filtrados difere do lote esperado.");
+    }
+    yield { pc_click: pointFor(button, origin) };
+    await observeStableScreen(() => pcSelecting() && pcSelected() === count,
+        "O PC não confirmou a quantidade selecionada por Marcar filtrados.", 1000);
+}
+
+// The game's IV filter compares the raw value. Protection uses the IV shown on the card.
+async function* scanTier(origin, tier, count, minimum = null) {
     const seen = new Set();
-    const protectedIds = new Set();
-    const newly = [];
-    const newlyT1 = [];
-    const pokemon = new Map();
-    const inPc = [0, 0];
-    const matchedInBox = [];
-    for (;;) {
-        const all = pcCards().map(saleRoster);
-        if (all.filter(mon => mon.team).length !== teamCount) throw new Error("A equipe não foi lida por completo.");
-        const box = all.filter(mon => !mon.team);
-        if (box.some(mon => seen.has(mon.id))) throw new Error("O PC repetiu uma página.");
-        for (const mon of box) {
+    const roster = [];
+    const chosen = [];
+    let page = boxCards();
+    while (seen.size < count) {
+        if (!page.length || seen.size + page.length > count) throw new Error(filtersError);
+        for (const card of page) {
+            const mon = saleRoster(card);
+            if ((tier && mon.tier !== tier) || seen.has(mon.id)) throw new Error(filtersError);
             seen.add(mon.id);
-            pokemon.set(mon.id, mon);
-            if (!mon.shiny && mon.tier <= 2) inPc[mon.tier - 1]++;
-            if (needsFavorite(mon, settings)) matchedInBox.push(mon.name + " T" + mon.tier + " " + mon.iv + "%");
-        }
-        for (const mon of all) {
-            if (mon.favorite || needsFavorite(mon, settings)) protectedIds.add(mon.id);
-        }
-        const candidates = all.filter(mon => !mon.favorite && needsFavorite(mon, settings));
-        if (candidates.length) {
-            const selecting = saleControl("[data-pc-select]", modal());
-            if (selecting.getAttribute("aria-pressed") !== "false") throw new Error("Já há uma seleção aberta no PC.");
-            click(selecting, origin);
-            for (const mon of candidates) {
-                const card = pcCard(mon.id);
-                if (card.getAttribute("aria-pressed") !== "false") throw new Error("A seleção do PC mudou.");
-                click(card, origin);
+            if (minimum === null) {
+                roster.push(mon);
+                continue;
             }
-            const selected = pcCards().filter(card => card.getAttribute("aria-pressed") === "true");
-            if (!setMatches(selected.map(card => card.dataset.pc), new Set(candidates.map(mon => mon.id)))) {
-                throw new Error("O PC selecionou Pokémon fora da proteção.");
-            }
-            click(saleControl('[data-pcs="fav"]', modal()), origin);
-            await until(() => candidates.every(mon => pcCard(mon.id).classList.contains("fav")),
-                "O jogo não confirmou todas as estrelas.");
-            newly.push(...candidates.map(mon => mon.name + " T" + mon.tier + " " + mon.iv + "%"));
-            newlyT1.push(...candidates.filter(mon => mon.tier === 1)
-                .map(mon => ({ name: mon.name, iv: mon.iv, minimum_iv: settings.minimum_iv[0] })));
-            const finish = saleControl("[data-pc-select]", modal());
-            if (finish.getAttribute("aria-pressed") === "true") click(finish, origin);
+            if (mon.favorite || mon.iv < minimum) continue;
+            const live = exactly(boxCards().filter(candidate => candidate.dataset.pc === mon.id), selectionError);
+            if (live.getAttribute("aria-pressed") !== "false") throw new Error(selectionError);
+            yield { pc_click: pointFor(live, origin) };
+            await observeScreen(() => boxCards().some(candidate => candidate.dataset.pc === mon.id
+                && candidate.getAttribute("aria-pressed") === "true"), selectionError);
+            chosen.push(mon);
         }
-        const next = saleElements('[data-pc-page="1"]', modal()).find(enabled);
-        if (!next) break;
-        if (seen.size >= expected) throw new Error("A paginação do PC mudou.");
-        click(next, origin);
-        await until(() => pcCards().some(card => card.dataset.box && !seen.has(card.dataset.pc)),
-            "O PC não abriu a próxima página.");
-    }
-    if (seen.size !== expected) throw new Error("O PC mostrou " + seen.size + " de " + expected + " Pokémon.");
-    roster = { seen, protectedIds, pokemon, inPc };
-    const examples = (newly.length ? newly : matchedInBox).slice(0, 4).join(", ");
-    return {
-        pointer: pointFor(saleControl("button.close", modal()), origin),
-        message: protectedIds.size + " protegidos · " + newly.length + " novos favoritos"
-            + (examples ? " (" + examples + ")" : ""),
-        favorites: newlyT1,
-        in_pc: inPc,
-    };
-}
-
-async function marketTab(origin, selector) {
-    if (!heading()) throw new Error("O Poké Mart precisa estar aberto.");
-    const button = await until(() => saleElements(selector)[0], "O Poké Mart não mostrou a aba da venda.");
-    return { pointer: pointFor(button, origin) };
-}
-
-async function preparePokemon(origin, preview) {
-    if (!roster) throw new Error("A proteção do PC precisa ser verificada antes da seleção.");
-    pokemonSale = null;
-    pokemonSalePrice = null;
-    await until(() => saleElements('.mart-mw .mart-sub [data-mart="mons"][aria-pressed="true"]').length === 1,
-        "A aba de Pokémon não abriu.");
-    const clearFilters = saleElements(".mart-mw [data-mart-fclear]")[0];
-    if (clearFilters) click(clearFilters, origin);
-    const mark = saleElements('.mart-mw [data-mart-batch="all"]')[0];
-    if (!mark) {
-        if (!saleChecks().length) return { count: 0 };
-        throw new Error("O jogo não mostrou a seleção em lote.");
-    }
-    const count = saleCount(normalize(label(mark)).replace(/^Marcar todos\s*\(/i, ""));
-    if (!count) return { count: 0 };
-    for (let more; (more = saleElements(".mart-mw [data-mart-more]")[0]);) {
-        const previousCount = saleChecks().length;
-        click(more, origin);
-        if (saleChecks().length <= previousCount) throw new Error("O jogo não mostrou o restante do lote.");
-    }
-    const checks = saleChecks();
-    const ids = new Set(checks.map(row => row.dataset.martSelect));
-    if (checks.length !== count || ids.size !== count || checks.some(row => row.checked || !enabled(row))) {
-        throw new Error("A lista do Poké Mart não corresponde à seleção esperada.");
-    }
-    if ([...ids].some(id => !roster.seen.has(id) || roster.protectedIds.has(id))) {
-        throw new Error("O lote contém um Pokémon protegido ou fora do PC conferido.");
-    }
-    if (!preview) {
-        pokemonPrices = new Map();
-        for (const row of checks) {
-            const label = row.closest(".mart-mon")?.querySelector("[data-mart-mon]")?.textContent;
-            const quote = normalize(label).match(new RegExp("^VENDER ₽\\s*(" + digits + ")$", "u"));
-            const value = quote ? number(quote[1]) : NaN;
-            if (int(value)) pokemonPrices.set(row.dataset.martSelect, value);
+        if (seen.size < count) {
+            const next = saleElements('[data-pc-page="1"]', pcModal()).find(enabled);
+            if (!next) throw new Error(filtersError);
+            yield { pc_click: pointFor(next, origin) };
+            page = await observeScreen(() => {
+                const cards = boxCards();
+                return cards.length && cards.every(card => !seen.has(card.dataset.pc)) && cards;
+            }, filtersError, 6000);
         }
     }
-    pokemonSelection = { ids, preview };
-    return { count, pointer: pointFor(saleControl('.mart-mw [data-mart-batch="all"]'), origin) };
+    if (minimum === null) return roster;
+    if (pcSelected() !== chosen.length) throw new Error(selectionError);
+    return chosen;
 }
 
-async function checkedPokemon(origin) {
-    const selection = pokemonSelection;
-    pokemonSelection = null;
-    if (!selection) throw new Error("Não há lote de Pokémon em preparação.");
-    const { ids, preview } = selection;
-    await until(() => setMatches(saleChecks().filter(row => row.checked).map(row => row.dataset.martSelect), ids),
-        "A seleção do jogo mudou.");
-    if (!preview) pokemonSale = ids;
-    return { pointer: pointFor(saleControl(preview ? '.mart-mw [data-mart-batch="clear"]'
-        : '.mart-mw [data-mart-batch="ask"]'), origin) };
-}
-
-function confirmPokemon(origin, special = false) {
-    const ids = pokemonSale;
-    if (!ids?.size || !setMatches(saleChecks().filter(row => row.checked).map(row => row.dataset.martSelect), ids)) {
-        throw new Error("O lote de Pokémon mudou antes da confirmação.");
+async function* protectFilter(origin, snapshot, { tier, minimum, shiny }) {
+    yield* openPcFilters(origin);
+    if (tier) yield* setPcFilter(origin, "tier", tier);
+    else if (shiny) yield* setPcFilter(origin, "shiny", true);
+    else yield* setPcFilter(origin, "iv", 100);
+    const exact = !tier;
+    const count = pcFilterCount();
+    if (count === null || count > snapshot.total) throw new Error(filtersError);
+    verifyPc(snapshot, pcSnapshot());
+    if (count === 0) {
+        yield* clearPcFilters(origin);
+        return { count, added: 0 };
     }
-    const confirm = saleControl(special ? '.mart-mw .mart-special [data-mart-batch="all-in"]'
-        : '.mart-mw .mart-batch-confirm [data-mart-batch="yes"]');
+
+    let roster;
+    if (tier === 1) {
+        yield* closePcFilters(origin);
+        roster = yield* scanTier(origin, tier, count);
+    }
+    if (tier && (minimum === null || minimum === 100)) {
+        yield* clearPcFilters(origin);
+        return { count, roster, added: 0 };
+    }
+    if (roster && roster[0].id !== boxCards()[0]?.dataset.pc) {
+        yield* openPcFilters(origin);
+        yield* setPcFilter(origin, "tier", "");
+        yield* setPcFilter(origin, "tier", tier);
+        if (pcFilterCount() !== count) throw new Error(filtersError);
+    }
+
+    let details = [];
+    let added;
+    if (exact) {
+        yield* setPcFilter(origin, "fav", true);
+        const existing = pcFilterCount();
+        if (existing === null || existing > count) throw new Error(filtersError);
+        added = count - existing;
+        if (!added) {
+            yield* clearPcFilters(origin);
+            return { count, added: 0 };
+        }
+        yield* setPcFilter(origin, "fav", false);
+        if (!pcFiltersOpen() || pcFilterCount() !== count) throw new Error(filtersError);
+    }
+    yield* closePcFilters(origin);
+    if (exact) {
+        const cards = yield* scanTier(origin, null, count);
+        details = cards.filter(mon => !mon.favorite);
+    }
+    yield* selectPc(origin, snapshot);
+    if (exact) {
+        yield* selectFiltered(origin, count);
+    } else {
+        details = yield* scanTier(origin, tier, count, minimum);
+        added = details.length;
+    }
+    if (added) {
+        verifyPc(snapshot, pcSnapshot());
+        yield { pc_click: pointFor(pcControl('[data-pcs="fav"]'), origin) };
+        await observeScreen(() => {
+            requireMarketIdle(false);
+            const current = pcSnapshot();
+            if (current.favorites > snapshot.favorites + added) throw new Error(boxChanged);
+            verifyPc(snapshot, current, snapshot.total, current.favorites);
+            return current.favorites === snapshot.favorites + added;
+        }, "O jogo não confirmou todos os favoritos.", 15000);
+        if (details.length !== added) throw new Error(protectionError);
+        for (let start = 0; start < details.length; start += 64) {
+            yield { favorites: details.slice(start, start + 64).map(mon => ({
+                ...pokemonDetail(mon), minimum_iv: shiny ? undefined : minimum,
+            })) };
+        }
+    }
+    yield { pc_click: pointFor(pcControl("[data-pc-select]"), origin) };
+    await observeScreen(() => !pcSelecting(), "O PC não confirmou o fim da seleção.");
+    if (exact) {
+        yield* openPcFilters(origin);
+        yield* setPcFilter(origin, "fav", true);
+        if (pcFilterCount() !== count) throw new Error(protectionError);
+    }
+    yield* clearPcFilters(origin);
+    return { count, roster, added };
+}
+
+function pokemonDetail({ name, iv, tier, shiny, nature, level, sprite }) {
+    return { name, iv, tier, shiny, nature, level: level ?? undefined, sprite };
+}
+
+async function* protectInPc({ origin, settings }) {
+    pcProtection = pcOrder = null;
+    await observeStableScreen(() => saleElements('.modal.open [data-pc-zone="box"]').length === 1,
+        "O PC não abriu.", 1000);
+    const snapshot = pcSnapshot();
+    const minimumIv = settings.minimum_iv.slice(0, 2);
+    if (!snapshot.total) {
+        pcProtection = { ...snapshot, minimumIv, tierOne: [] };
+        return { message: "0 protegidos · 0 novos favoritos", in_pc: [0, 0] };
+    }
+    if (pcSelecting() || saleElements(".pcx-sale .mart-confirm, .pcx-sale .mart-run", pcModal()).length) {
+        throw new Error("Já há uma seleção ou confirmação aberta no PC.");
+    }
+    yield* clearPcFilters(origin);
+    const inPc = [0, 0];
+    let tierOne = [];
+    let added = 0;
+    const filters = [{ shiny: true }, { minimum: 100 },
+        ...minimumIv.map((minimum, index) => ({ tier: index + 1, minimum }))];
+    for (const filter of filters) {
+        const result = yield* protectFilter(origin, { ...snapshot, favorites: snapshot.favorites + added }, filter);
+        added += result.added;
+        if (filter.tier) inPc[filter.tier - 1] = result.count;
+        if (result.roster) tierOne = result.roster;
+    }
+    verifyPc(snapshot, pcSnapshot(), snapshot.total, snapshot.favorites + added);
+    pcProtection = { ...snapshot, favorites: snapshot.favorites + added, minimumIv, tierOne, inPc };
+    return { message: pcProtection.favorites + " protegidos · " + added + " novos favoritos", in_pc: inPc };
+}
+
+async function* readPcCollection(origin) {
+    if (!pcProtection) throw new Error(protectionError);
+    const snapshot = pcSnapshot();
+    verifyPc(pcProtection, snapshot);
+    const extra = pcProtection.extra ?? [];
+    for (let start = 0; start < extra.length; start += 64) {
+        yield { pokemon: extra.slice(start, start + 64) };
+    }
+    const counts = [0, 0];
+    if (snapshot.total) {
+        yield* clearPcFilters(origin);
+        for (const tier of [1, 2]) {
+            yield* openPcFilters(origin);
+            yield* setPcFilter(origin, "tier", tier);
+            const count = pcFilterCount();
+            if (count === null || count > snapshot.total) throw new Error(filtersError);
+            counts[tier - 1] = count;
+            yield* clearPcFilters(origin);
+        }
+    }
+    verifyPc(snapshot, pcSnapshot());
+    const sold = pcProtection.inPc.map((before, index) => before - counts[index]);
+    const trusted = sold[0] === pcProtection.soldTierOne && sold.every(int)
+        && sold[0] + sold[1] <= pcProtection.sold;
+    return { in_pc: counts, sold_without_details: trusted
+        ? [sold[0] - pcProtection.detailedTierOne - extra.length, sold[1]] : undefined };
+}
+
+
+function saleQuote(text) {
+    const cleaned = uiText(text).replace(/[.!?]$/, "");
+    const quote = priceAtEnd(cleaned);
+    const count = quote && onlyUiInteger(quote.beforePrice);
+    if (!count || !quote.amount) throw new Error(quoteError);
+    return { count, amount: quote.amount };
+}
+
+const quoteRowText = row => uiText([...row.childNodes].filter(node => node.nodeType === Node.TEXT_NODE)
+    .map(node => node.textContent).join(""));
+
+async function* preparePokemon(origin, preview) {
+    if (!pcProtection) throw new Error(protectionError);
+    pcOrder = null;
+    verifyPc(pcProtection, pcSnapshot());
+    if (!pcProtection.total || pcProtection.total === pcProtection.favorites) return { count: 0 };
+    if (pcActiveFilters() || pcFiltersOpen() || pcSelecting()) throw new Error(selectionError);
+    yield* selectPc(origin, pcProtection);
+    yield* selectFiltered(origin, pcProtection.total);
+    verifyPc(pcProtection, pcSnapshot());
+    if (pcActiveFilters() || pcFiltersOpen()) throw new Error(selectionError);
+    const button = pcControl('[data-pcs="sell"]');
+    if (!enabled(button)) return { count: 0 };
+    const { count, amount } = saleQuote(button.textContent);
+    if (count > pcProtection.total - pcProtection.favorites) throw new Error(quoteError);
+    pcOrder = { count, amount };
+    return preview ? { count } : { count, pointer: pointFor(button, origin) };
+}
+
+async function confirmPokemon(origin, special = false) {
+    if (!pcOrder || !pcProtection) throw new Error(quoteError);
+    const selector = special ? ".pcx-sale .mart-special" : ".pcx-sale .mart-batch-confirm:not(.mart-special)";
+    await observeScreen(() => saleElements(selector, pcModal()).length === 1, quoteError, 6000);
+    verifyPc(pcProtection, pcSnapshot());
+    if (pcActiveFilters()) throw new Error(selectionError);
     if (!special) {
-        const summary = normalize(confirm.closest(".mart-batch-confirm")?.querySelector("strong")?.textContent);
-        const quoted = summary.match(new RegExp("^Vender (" + digits + ") Pokémon por ₽\\s*(" + digits + ")\\?$"));
-        if (quoted && number(quoted[1]) === ids.size && int(number(quoted[2]))) {
-            pokemonSalePrice = number(quoted[2]);
-        }
+        const dialog = saleControl(".mart-batch-confirm:not(.mart-special)", pcSalePanel());
+        const quote = saleQuote(saleControl("strong", dialog).textContent);
+        if (quote.count !== pcOrder.count || quote.amount !== pcOrder.amount) throw new Error(quoteError);
+        const messages = saleElements("p > span", dialog);
+        const count = messages.length === 2 ? onlyUiInteger(uiText(messages[1].textContent).replace(/tier\s*1/iu, "")) : 0;
+        if (count === null || count > quote.count || messages.length > 2) throw new Error(quoteError);
+        pcOrder.special = count;
+        pcOrder.lines = saleElements("li:not(.mart-more-li)", dialog).slice(0, 6).flatMap(row => {
+            const text = quoteRowText(row);
+            const edge = text.lastIndexOf(" · ");
+            const level = edge < 0 ? null : onlyUiInteger(text.slice(edge + 3));
+            const price = uiAmount(row.querySelector(":scope > b")?.textContent);
+            return level && price !== null ? [{name: text.slice(0, edge), quantity: 1, level, price}] : [];
+        });
+        return { pointer: pointFor(saleControl('[data-mart-batch="yes"]', dialog), origin) };
     }
-    return { pointer: pointFor(confirm, origin) };
+
+    const dialog = saleControl(".mart-special", pcSalePanel());
+    const count = onlyUiInteger(saleControl("strong", dialog).textContent);
+    const rows = saleElements("li:not(.mart-more-li)", dialog);
+    const remaining = saleElements(".mart-more-li", dialog);
+    if (!count || count !== pcOrder.special || rows.length !== Math.min(count, 8)
+        || remaining.length !== Number(count > 8)
+        || (count > 8 && onlyUiInteger(remaining[0].textContent) !== count - 8)) throw new Error(quoteError);
+    const candidates = pcProtection.tierOne.filter(mon => !mon.favorite && !mon.shiny
+        && mon.iv < (pcProtection.minimumIv[0] ?? 100));
+    const remainingCandidates = [...candidates];
+    let rosterMatches = candidates.length === count;
+    const tierOne = rows.map(row => {
+        const text = quoteRowText(row);
+        const match = text.match(/^(.+)\s*·\s*([^·]+)\s*·\s*IV\s*([0-9]{1,3})%$/iu);
+        const iv = match ? Number(match[3]) : NaN;
+        if (!match || !int(iv) || iv >= 100 || iv >= (pcProtection.minimumIv[0] ?? 100)) {
+            throw new Error(protectionError);
+        }
+        const name = match[1].trim();
+        const level = onlyUiInteger(match[2]);
+        const same = mon => uiText(mon.name) === name && mon.iv === iv && (level === null || mon.level === level);
+        const matches = candidates.filter(same);
+        const index = remainingCandidates.findIndex(same);
+        const natures = new Set(matches.map(mon => mon.nature));
+        const sprites = new Set(matches.map(mon => mon.sprite));
+        if (index < 0 || natures.size > 1 || sprites.size > 1) rosterMatches = false;
+        else remainingCandidates.splice(index, 1);
+        return { name, iv, tier: 1, shiny: false, level: level ?? undefined,
+            nature: natures.size === 1 ? [...natures][0] : undefined,
+            sprite: sprites.size === 1 ? [...sprites][0] : undefined,
+            price: uiAmount(row.querySelector(":scope > b")?.textContent) ?? undefined };
+    });
+    pcOrder.tierOne = tierOne;
+    pcOrder.extra = rosterMatches ? remainingCandidates.map(pokemonDetail) : undefined;
+    pcOrder.specialAccepted = true;
+    return { pointer: pointFor(saleControl('[data-mart-batch="all-in"]', dialog), origin) };
 }
 
 async function pokemonResult() {
-    const ids = pokemonSale;
-    if (!ids?.size) throw new Error("Não há venda de Pokémon para conferir.");
-    const result = await until(() => {
-        if (saleElements('.mart-mw .mart-special [data-mart-batch="all-in"]').length === 1) return "special";
-        const pending = saleElements('.mart-mw [data-mart-batch="stop"], .mart-mw .mart-batch-confirm');
-        return !pending.length && saleChecks().every(row => !ids.has(row.dataset.martSelect)) && "done";
-    }, "O jogo não confirmou a venda de todo o lote. Confira o Poké Mart.", 55000);
-    if (result === "special") return { special: true };
-    pokemonSale = null;
-    const price = pokemonSalePrice;
-    pokemonSalePrice = null;
-    const hasPrices = price !== null && [...ids].every(id => pokemonPrices.has(id))
-        && [...ids].reduce((total, id) => total + pokemonPrices.get(id), 0) === price;
-    const pokemon = [...ids].map(id => {
-        const { name, tier, iv, shiny, nature, sprite } = roster.pokemon.get(id);
-        if (!shiny && tier <= 2) roster.inPc[tier - 1]--;
-        return { name, tier, iv, shiny, nature, sprite, price: hasPrices ? pokemonPrices.get(id) : null };
+    if (!pcOrder || !pcProtection) throw new Error(quoteError);
+    return until(() => {
+        const modal = pcModal();
+        if (!pcOrder.specialAccepted && saleElements(".pcx-sale .mart-special", modal).length) {
+            return { special: true };
+        }
+        if (saleElements(".pcx-sale .mart-run, .pcx-sale .mart-batch-confirm", modal).length) return false;
+        const receipt = saleElements(".pcx-sale-note > span:first-child", modal)[0];
+        if (!receipt || !/^Vendeu\b/iu.test(uiText(receipt.textContent))) return false;
+        const { count, amount } = saleQuote(receipt.textContent);
+        if (count > pcOrder.count || amount > pcOrder.amount
+            || (count === pcOrder.count && amount !== pcOrder.amount)) throw new Error(receiptErrorPc);
+        const partial = count < pcOrder.count;
+        const current = pcSnapshot();
+        const remaining = pcProtection.total - count;
+        if (current.total > remaining && current.total <= pcProtection.total) return false;
+        verifyPc(pcProtection, current, remaining);
+        const pokemon = partial ? undefined : pcOrder.tierOne;
+        const lines = partial ? undefined : pcOrder.lines;
+        pcProtection = { ...pcProtection, total: remaining, sold: count,
+            soldTierOne: pcOrder.special, detailedTierOne: pokemon?.length ?? 0, extra: pcOrder.extra };
+        pcOrder = null;
+        return { message: count + " Pokémon vendidos", quantity: count, amount, pokemon, lines,
+            partial: partial || undefined };
+    }, receiptErrorPc, 75000);
+}
+
+
+async function marketTab(origin, selector) {
+    if (!heading()) throw new Error("O Poké Mart precisa estar aberto.");
+    await until(() => saleElements(selector).length, "O Poké Mart não mostrou a aba da venda.");
+    return reachableControl(origin, () => {
+        requireMarketIdle();
+        requireNoPendingMarket();
+        const button = saleControl(selector);
+        return { pointer: pointFor(button, origin) };
     });
-    return { message: ids.size + " Pokémon vendidos", quantity: ids.size, amount: price,
-        pokemon, in_pc: roster.inPc };
 }
 
 const lootBatch = () => saleControl(".mart-mw .mart-batches > .mart-batch:first-child");
-const lootCount = () => saleCount(saleControl(".mart-batch-h .mw-sub", lootBatch()).textContent);
+const lootCount = () => {
+    const count = onlyUiInteger(saleControl(".mart-batch-h .mw-sub", lootBatch()).textContent);
+    if (count === null) throw new Error("Contagem do lote de loot inválida.");
+    return count;
+};
 
 function prepareLoot(origin) {
+    requireNoPendingMarket();
     lootSale = null;
-    lootSalePrice = null;
     const count = lootCount();
     if (count === 0) return { count };
-    lootSale = count;
+    lootSale = { count };
     return { count, pointer: pointFor(saleControl('[data-loot="loot"]', lootBatch()), origin) };
 }
 
-function confirmLoot(origin) {
-    const count = lootSale;
-    const quote = normalize(saleControl(".mart-confirm > p:first-of-type", lootBatch()).textContent);
-    if (!count || !new RegExp("^Vender " + count.toLocaleString("pt-BR").replace(/\./g, "\\.") + " itens? por ₽").test(quote)) {
+async function confirmLoot(origin) {
+    const count = lootSale?.count;
+    await observeStableScreen(() => saleElements("[data-loot-yes]", lootBatch()).length === 1,
+        "O jogo não mostrou o resumo do lote de loot.", 240);
+    const quote = priceAtEnd(saleControl(".mart-confirm > p:first-of-type", lootBatch()).textContent);
+    if (!count || !quote || onlyUiInteger(quote.beforePrice) !== count) {
         throw new Error("O jogo não mostrou o resumo do lote de loot.");
     }
-    const quoted = quote.match(new RegExp("por ₽\\s*(" + digits + ")"));
-    if (quoted && int(number(quoted[1]))) lootSalePrice = number(quoted[1]);
+    const text = uiText(lootBatch().querySelector(".mart-confirm > p.mw-sub")?.textContent);
+    const pattern = new RegExp("(?:^|,\\s*)(.+?)\\s*×\\s*(" + uiDigits + ")(?=,\\s|$)", "gu");
+    const rows = [...text.matchAll(pattern)];
+    const lines = rows.map(([, name, quantity]) => ({ name, quantity: onlyUiInteger(quantity) }));
+    lootSale = { count, amount: quote.amount, lines: rows.map(row => row[0]).join("") === text
+        && lines.every(row => row.quantity > 0) && lines.reduce((total, row) => total + row.quantity, 0) === count
+        ? lines : undefined };
     return { pointer: pointFor(saleControl("[data-loot-yes]", lootBatch()), origin) };
 }
 
 async function lootResult() {
-    const count = lootSale;
+    const order = lootSale;
     lootSale = null;
-    if (!count) throw new Error("Não há lote de loot para conferir.");
+    if (!order?.count || !int(order.amount)) throw new Error("Não há lote de loot confirmado para conferir.");
     await until(() => lootCount() === 0, "O jogo ainda não confirmou todo o lote de loot.", 55000);
-    const price = lootSalePrice;
-    lootSalePrice = null;
-    return { message: count + " itens de loot vendidos", quantity: count, amount: price };
+    return { message: order.count + " itens de loot vendidos", quantity: order.count, amount: order.amount, lines: order.lines };
+}
+
+async function nextPcStep() {
+    if (!pcFlow) throw new Error("Não há uma etapa do PC em andamento.");
+    try {
+        const step = await pcFlow.next();
+        if (step.done) pcFlow = null;
+        return step.value;
+    } catch (error) {
+        pcFlow = null;
+        throw error;
+    }
 }
 
 async function runSales(request) {
+    const pcPhase = ["pc_locate", "protect", "pc_step", "pc_collection", "pc_closed"].includes(request.phase) || request.phase.startsWith("pokemon_");
+    if (request.phase !== "pc_cleanup") requireMarketIdle(!pcPhase);
     switch (request.phase) {
-        case "preview_close_mart": {
-            if (!heading()) return { opened: false };
-            if (buttons("SIM, COMPRAR").length || saleElements(
-                '.mart-mw .mart-batch-confirm, .mart-mw .mart-special, .mart-mw [data-mart-batch="stop"], .mart-mw [data-loot-yes]'
-            ).length) {
-                throw new Error("Conclua a operação aberta na loja antes de checar.");
-            }
-            return { opened: true, ...await leaveMart({ origin: request.origin, desktop: "locate" }) };
+        case "close_mart": {
+            const result = await leaveMart({ origin: request.origin, desktop: "locate" });
+            marketClosedForPc = true;
+            return result;
         }
-        case "preview_pc_locate":
-        case "pc_locate": {
-            if (request.phase === "preview_pc_locate") {
-                await until(() => !heading(), "O Poké Mart não fechou antes de abrir o PC.");
-            }
-            if (saleElements(".modal.open").length) throw new Error("Feche o painel aberto no jogo para conferir a proteção.");
-            return { pointer: pointFor(exactly(buttons("PC"), "O botão PC não está disponível."), request.origin) };
+        case "pc_locate":
+            await until(() => !heading(), "O Poké Mart não fechou antes de abrir o PC.");
+            requireMarketIdle(false);
+            if (screenPanels().length) throw new Error(screenChanged);
+            return { pointer: pointFor(saleControl('.hud-topbar button[data-act="pc"]'), request.origin) };
+        case "pc_cleanup": {
+            pcFlow = null;
+            const pc = saleElements(".modal.open").filter(modal =>
+                modal.querySelector('[data-pc-zone="box"]') && modal.querySelector('[data-pc-zone="party"]'));
+            return pc.length ? { pointer: pointFor(saleControl("button.close",
+                exactly(pc, "O PC não mostrou uma janela legível.")),
+                request.origin) } : {};
         }
-        case "protect": return protectInPc(request);
+        case "protect":
+            pcFlow = protectInPc(request);
+            return nextPcStep();
+        case "pc_collection":
+            pcFlow = readPcCollection(request.origin);
+            return nextPcStep();
+        case "pc_step":
+            return nextPcStep();
         case "pc_closed":
             await until(() => !saleElements('[data-pc-zone="box"]').length, "O PC permaneceu aberto.");
             return {};
         case "sell_tab": return marketTab(request.origin, '.mart-mw [data-mart="sell"][data-mart-top]');
-        case "pokemon_tab": return marketTab(request.origin, '.mart-mw .mart-sub [data-mart="mons"]');
         case "loot_tab": return marketTab(request.origin, '.mart-mw .mart-sub [data-mart="sell"]');
-        case "pokemon_preview": return preparePokemon(request.origin, true);
-        case "pokemon_prepare": return preparePokemon(request.origin, false);
-        case "pokemon_checked": return checkedPokemon(request.origin);
-        case "pokemon_preview_done":
-            await until(() => !saleChecks().some(row => row.checked), "A seleção de teste permaneceu aberta.");
-            return {};
+        case "pokemon_preview":
+        case "pokemon_prepare":
+            pcFlow = preparePokemon(request.origin, request.phase === "pokemon_preview");
+            return nextPcStep();
         case "pokemon_confirm": return confirmPokemon(request.origin);
         case "pokemon_special": return confirmPokemon(request.origin, true);
         case "pokemon_result": return pokemonResult();

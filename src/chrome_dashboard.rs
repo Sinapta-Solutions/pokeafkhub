@@ -18,6 +18,24 @@ pub(crate) struct OrderEntry {
     pub minimum_iv: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pokemon: Option<PokemonSale>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<ReceiptDetails>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct ReceiptDetails {
+    pub partial: bool,
+    pub stock_after: Option<u32>,
+    pub lines: Vec<ReceiptLine>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct ReceiptLine {
+    pub name: String,
+    pub quantity: u32,
+    pub level: Option<u32>,
+    pub price: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -27,6 +45,8 @@ pub(crate) struct PokemonSale {
     pub nature: Option<String>,
     pub sprite: Option<String>,
     pub price: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<u32>,
 }
 
 impl OrderEntry {
@@ -218,7 +238,12 @@ pub(crate) fn record_orders(dir: &Path, account: u8, entries: Vec<OrderEntry>) -
         serde_json::to_writer(&mut batch, &entry)?;
         batch.push(b'\n');
     }
-    ledger.write_all(&batch)
+    let offset = ledger.metadata()?.len();
+    if let Err(error) = ledger.write_all(&batch) {
+        ledger.set_len(offset)?;
+        return Err(error);
+    }
+    ledger.sync_data()
 }
 
 fn read_optional<T: serde::de::DeserializeOwned>(file: PathBuf) -> io::Result<Option<T>> {
@@ -235,6 +260,18 @@ pub(crate) fn read_telemetry(dir: &Path, account: u8) -> io::Result<Option<Telem
 
 pub(crate) fn record_collection(dir: &Path, account: u8, counts: [u64; 2]) -> io::Result<()> {
     write(&path(dir, account, "colecao.json"), &counts)
+}
+
+pub(crate) fn record_market(
+    dir: &Path,
+    account: u8,
+    balance: Option<u64>,
+    stock: &std::collections::BTreeMap<String, crate::restock::ItemStock>,
+) -> io::Result<()> {
+    write(
+        &path(dir, account, "mercado.json"),
+        &serde_json::json!({"ts": now(), "balance": balance, "stock": stock}),
+    )
 }
 
 pub(crate) fn telemetry(dir: &Path, account: u8, latest: Telemetry) -> io::Result<()> {
@@ -323,6 +360,7 @@ mod tests {
                     iv: None,
                     minimum_iv: None,
                     pokemon: None,
+                    receipt: None,
                 },
             )
             .unwrap();

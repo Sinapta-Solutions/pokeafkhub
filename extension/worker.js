@@ -207,7 +207,7 @@ async function registerReadyDocument(message, sender) {
     const tabId = sender.tab.id;
     try {
         const tab = await uniqueGameTab();
-        if (tab.id !== tabId || tab.url !== message.href || sender.url !== message.href) {
+        if (tab.id !== tabId || tab.url !== message.href) {
             documentSessions.delete(tabId);
             clearIdentity(tabId);
             return false;
@@ -385,12 +385,15 @@ function handleNativeMessage(port, message) {
     });
 }
 
-function isContentSender(sender) {
+function isContentSender(sender, href) {
+    // Chrome keeps sender.url at the URL that created the document after History navigation.
     return sender.id === chrome.runtime.id
         && sender.frameId === 0
         && sender.tab
         && Number.isInteger(sender.tab.id)
         && isGameUrl(sender.url)
+        && isGameUrl(href)
+        && sender.tab.url === href
         && (!sender.origin || sender.origin === GAME_ORIGIN);
 }
 
@@ -425,8 +428,8 @@ function validSaleSettings(settings) {
 }
 
 async function requestDrawer(message, sender) {
-    if (!isContentSender(sender) || !hasExactKeys(message, ["type", "token", "href", "request", "character", "session"])
-        || typeof message.token !== "string" || message.href !== sender.url
+    if (!isContentSender(sender, message.href) || !hasExactKeys(message, ["type", "token", "href", "request", "character", "session"])
+        || typeof message.token !== "string"
         || !validHudText(message.character)
         || !(message.session === null || (typeof message.session === "string" && /^\d{1,10}:\d{1,20}$/.test(message.session)))
         || !validDrawerRequest(message.request)) {
@@ -477,8 +480,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!isRecord(message)) return false;
     if (message.type === SUMMARY_TYPE) {
         const session = documentSessions.get(sender.tab?.id);
-        if (!isContentSender(sender) || !session || session.token !== message.token
-            || session.href !== message.href || session.href !== sender.url
+        if (!isContentSender(sender, message.href) || !session || session.token !== message.token
+            || session.href !== message.href
             || (session.documentId && session.documentId !== sender.documentId)
             || !isRecord(message.summary) || JSON.stringify(message.summary).length > 16_384) {
             sendResponse({ error: "Leitura do Resumo não autorizada." });
@@ -503,10 +506,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
     if (message.type === IDENTITY_TYPE) {
         const {type, token, href, ...profile} = message;
-        if (!isContentSender(sender)
+        if (!isContentSender(sender, href)
             || typeof token !== "string"
             || token.length === 0
-            || href !== sender.url
             || !validIdentity(profile)) {
             sendResponse({ error: "Identidade da página não autorizada." });
             return false;
@@ -519,11 +521,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return true;
     }
     if (message.type !== READY_TYPE) return false;
-    if (!isContentSender(sender)
+    if (!isContentSender(sender, message.href)
         || !hasExactKeys(message, ["type", "token", "href"])
         || typeof message.token !== "string"
-        || message.token.length === 0
-        || message.href !== sender.url) {
+        || message.token.length === 0) {
         sendResponse({ error: "Página de conteúdo não autorizada." });
         return false;
     }
