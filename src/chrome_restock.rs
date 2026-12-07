@@ -1356,7 +1356,9 @@ struct Bridge<'a, W> {
     replies: Receiver<Reply>,
     sequence: u64,
     #[cfg(feature = "dev-logs")]
-    screen_failure: Option<(&'static str, &'static str)>,
+    failure: Option<(&'static str, &'static str)>,
+    #[cfg(feature = "dev-logs")]
+    last_stage: Option<&'static str>,
 }
 
 impl<W: Write> Bridge<'_, W> {
@@ -1368,9 +1370,41 @@ impl<W: Write> Bridge<'_, W> {
     }
 
     fn send(&mut self, mut request: Value) -> Result<Value, String> {
+        request["origin"] = json!(GAME);
+        let result = self.exchange(&request);
+        let result = if request["action"] == "open"
+            && request["desktop"] == "wait"
+            && result
+                .as_ref()
+                .is_err_and(|error| error == "O Poké Mart ainda não está disponível.")
+        {
+            // This request only observes the market. The original click is never sent again.
+            self.exchange(&request)
+        } else {
+            result
+        };
+        #[cfg(feature = "dev-logs")]
+        if let Some(stage) = automation_stage(&request) {
+            if request["action"] != "leave"
+                && !matches!(request["phase"].as_str(), Some("pc_cleanup" | "pc_closed"))
+            {
+                self.last_stage = Some(stage);
+            }
+            if self.failure.is_none()
+                && let Err(error) = &result
+            {
+                let reason = screen_failure(error)
+                    .or_else(|| automation_failure(error))
+                    .unwrap_or("Falha da ponte sem motivo reconhecido");
+                self.failure = Some((stage, reason));
+            }
+        }
+        result
+    }
+
+    fn exchange(&mut self, request: &Value) -> Result<Value, String> {
         self.require_identity()?;
         self.sequence += 1;
-        request["origin"] = json!(GAME);
         let id = self.sequence;
         write_frame(
             &mut self.output,
@@ -1393,14 +1427,9 @@ impl<W: Write> Bridge<'_, W> {
             if response.id == id {
                 self.require_identity()?;
                 return response.ok.ok_or_else(|| {
-                    let error = response
+                    response
                         .error
-                        .unwrap_or_else(|| "A loja não retornou um resultado.".into());
-                    #[cfg(feature = "dev-logs")]
-                    if self.screen_failure.is_none() {
-                        self.screen_failure = screen_failure(&request, &error);
-                    }
-                    error
+                        .unwrap_or_else(|| "A loja não retornou um resultado.".into())
                 });
             }
         }
@@ -2047,8 +2076,8 @@ impl Status {
 }
 
 #[cfg(feature = "dev-logs")]
-fn screen_failure(request: &Value, error: &str) -> Option<(&'static str, &'static str)> {
-    let reason = match error {
+fn screen_failure(error: &str) -> Option<&'static str> {
+    Some(match error {
         "A tela do jogo está cobrindo o controle esperado." => "Controle coberto",
         "O aviso do jogo ainda está cobrindo a tela." => "Aviso persistente",
         "O jogo está com uma confirmação pendente." => "Confirmação pendente",
@@ -2063,34 +2092,43 @@ fn screen_failure(request: &Value, error: &str) -> Option<(&'static str, &'stati
         | "A página do PokéAFK mudou durante o pedido."
         | "A aba do PokéAFK mudou durante o pedido." => "Aba ou documento mudou",
         "A conta mudou ou está desconectada." => "Identidade diferente ou desconectada",
+        "O controle esperado está indisponível." => "Controle indisponível",
+        _ if error.starts_with("Controle de venda indisponível: ") => {
+            "Controle de venda indisponível"
+        }
+        _ if error.starts_with("Outro elemento está cobrindo “") => "Controle coberto",
         _ => return None,
-    };
-    let stage = match request["action"].as_str()? {
+    })
+}
+
+#[cfg(feature = "dev-logs")]
+fn automation_stage(request: &Value) -> Option<&'static str> {
+    Some(match request["action"].as_str()? {
         "open" => match request["desktop"].as_str() {
             Some("buy_tab" | "stock") => "Estoque",
             _ => "Abrir Poké Mart",
         },
         "buy" => match request["desktop"].as_str() {
-            Some("confirm" | "receipt") => "Confirmar compra",
+            Some("cart" | "confirm") => "Confirmar compra",
+            Some("receipt") => "Conferir recibo da compra",
             _ => "Preparar compra",
         },
         "sale" => match request["phase"].as_str() {
-            Some("pc_locate" | "protect" | "pc_closed" | "pc_cleanup") => "Conferir PC",
-            Some("close_mart") => "Fechar Poké Mart",
             Some(
-                "pokemon_confirm" | "pokemon_special" | "pokemon_result" | "loot_confirm"
-                | "loot_result",
-            ) => "Confirmar venda",
+                "pc_locate" | "protect" | "pc_step" | "pc_closed" | "pc_cleanup" | "pc_collection",
+            ) => "Conferir PC",
+            Some("close_mart") => "Fechar Poké Mart",
+            Some("pokemon_confirm" | "pokemon_special" | "loot_confirm") => "Confirmar venda",
+            Some("pokemon_result" | "loot_result") => "Conferir recibo da venda",
             _ => "Preparar venda",
         },
         "leave" => "Voltar ao jogo",
         _ => return None,
-    };
-    Some((stage, reason))
+    })
 }
 
 #[cfg(feature = "dev-logs")]
-fn automation_failure(message: &str) -> &'static str {
+fn automation_failure(message: &str) -> Option<&'static str> {
     const PUBLIC_REASONS: &[&str] = &[
         "Falha ao gravar no Resumo. Confira o resultado no jogo.",
         "Venda parcial de Pokémon",
@@ -2116,6 +2154,10 @@ fn automation_failure(message: &str) -> &'static str {
         "O Poké Mart não mostrou o saldo disponível.",
         "A proteção não foi confirmada.",
         "O PC não confirmou os filtros de proteção.",
+        "A proteção do PC precisa ser verificada antes da seleção.",
+        "O PC não mostrou o tier e o IV de todos os Pokémon.",
+        "O Poké Mart não mostrou a aba da venda.",
+        "O Poké Mart não mostrou a aba Comprar.",
         "A caixa, a equipe ou os favoritos mudaram durante a venda.",
         "A seleção do PC não corresponde ao lote esperado.",
         "O PC não confirmou o início da seleção.",
@@ -2152,7 +2194,6 @@ fn automation_failure(message: &str) -> &'static str {
         .iter()
         .copied()
         .find(|reason| message.contains(reason))
-        .unwrap_or("Não foi possível concluir a operação. Confira o estado no jogo.")
 }
 
 fn serve_bridge(
@@ -2285,7 +2326,8 @@ fn serve_bridge(
             let log_run = chrome_activity::AutomationRun::new(status.character.as_deref());
             #[cfg(feature = "dev-logs")]
             {
-                bridge.screen_failure = None;
+                bridge.failure = None;
+                bridge.last_stage = None;
             }
             #[cfg(feature = "dev-logs")]
             log_run.emit(
@@ -2348,7 +2390,7 @@ fn serve_bridge(
             } else {
                 let mut perform = |stage| match stage {
                     CycleStage::Sales => {
-                        let ask = |request: Value| {
+                        let mut ask = |bridge: &mut Bridge<'_, _>, request: Value| {
                             if request["action"] == "sale" {
                                 let phase = request["phase"].as_str().unwrap_or_default();
                                 let cleanup = matches!(phase, "pc_cleanup" | "pc_closed");
@@ -2482,7 +2524,22 @@ fn serve_bridge(
                                 )
                             }
                         };
-                        run_sales(control.sales, job == Job::SalePreview, &unconfirmed, ask)
+                        run_sales(
+                            control.sales,
+                            job == Job::SalePreview,
+                            &unconfirmed,
+                            |request| {
+                                #[cfg(feature = "dev-logs")]
+                                let collecting = request["phase"] == "pc_collection";
+                                let result = ask(bridge, request);
+                                #[cfg(feature = "dev-logs")]
+                                if collecting && result.is_err() {
+                                    // This optional collection read can fail after a confirmed sale.
+                                    bridge.failure = None;
+                                }
+                                result
+                            },
+                        )
                     }
                     CycleStage::Purchase => run_cycle(
                         prefs,
@@ -2612,11 +2669,17 @@ fn serve_bridge(
             #[cfg(feature = "dev-logs")]
             {
                 let (level, message) = if status.failed {
-                    let reason = bridge.screen_failure.map_or_else(
-                        || automation_failure(&status.message).to_owned(),
-                        |(stage, category)| format!("{stage} · {category}"),
+                    let reason = automation_failure(&status.message).unwrap_or(
+                        "Não foi possível concluir a operação. Confira o estado no jogo.",
                     );
-                    ("erro", reason)
+                    let message = match (bridge.failure, bridge.last_stage) {
+                        (Some((stage, category)), _) => format!("{stage} · {category}"),
+                        (None, Some(stage)) => {
+                            format!("Última etapa consultada: {stage} · {reason}")
+                        }
+                        (None, None) => reason.to_owned(),
+                    };
+                    ("erro", message)
                 } else if status.message.contains("Saldo insuficiente")
                     || status.message.starts_with(LIMITED_AT_CHECKOUT)
                 {
@@ -2837,7 +2900,9 @@ pub fn native_main(origin: &str) -> Result<(), String> {
             replies,
             sequence: 0,
             #[cfg(feature = "dev-logs")]
-            screen_failure: None,
+            failure: None,
+            #[cfg(feature = "dev-logs")]
+            last_stage: None,
         },
     );
     if result.is_err() {

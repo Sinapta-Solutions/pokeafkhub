@@ -2,7 +2,7 @@
 pub(crate) mod fonts;
 
 use crate::{
-    chrome_dashboard::{self, DashboardData, HuntTarget, OrderEntry},
+    chrome_dashboard::{self, DashboardData, HuntTarget, OrderEntry, ReceiptLine},
     chrome_restock::{self, Control, Status},
 };
 use gtk::prelude::*;
@@ -997,6 +997,76 @@ struct SpeciesSales {
     orders: Vec<OrderEntry>,
 }
 
+#[derive(Default, PartialEq, Eq)]
+struct SoldReceipts {
+    total: u64,
+    partial: bool,
+    samples: Vec<(u32, Vec<ReceiptLine>)>,
+    tier_counts: [u64; 5],
+}
+
+impl SoldReceipts {
+    fn from_orders(orders: &[OrderEntry]) -> Self {
+        let mut receipts = Self::default();
+        for order in orders {
+            match order.kind.as_str() {
+                "venda"
+                    if order.name == "Pokémon" && order.pokemon.is_none() && order.iv.is_none() =>
+                {
+                    receipts.total += u64::from(order.quantity);
+                    if let Some(receipt) = &order.receipt {
+                        receipts.partial |= receipt.partial;
+                        if !receipt.lines.is_empty() {
+                            receipts
+                                .samples
+                                .push((order.quantity, receipt.lines.clone()));
+                        }
+                    }
+                }
+                "venda_tier" => {
+                    if let Some(pokemon) = &order.pokemon
+                        && !pokemon.shiny
+                        && (1..=5).contains(&pokemon.tier)
+                    {
+                        receipts.tier_counts[usize::from(pokemon.tier - 1)] +=
+                            u64::from(order.quantity);
+                    }
+                }
+                _ => {}
+            }
+        }
+        receipts
+    }
+
+    fn caption(&self, tiers: u8) -> String {
+        let mut parts = Vec::new();
+        if tiers == 0 && self.total > 0 {
+            parts.push(format!("{} Pokémon vendidos em recibos", self.total));
+            if self.partial {
+                parts.push("Inclui venda parcial confirmada".into());
+            }
+        }
+        let counts: Vec<_> = self
+            .tier_counts
+            .iter()
+            .enumerate()
+            .filter(|&(index, &count)| count > 0 && tier_selected(index as u8 + 1, tiers))
+            .map(|(index, count)| format!("{count} T{}", index + 1))
+            .collect();
+        if !counts.is_empty() {
+            parts.push(format!(
+                "Recorte por tier: {} sem detalhes individuais",
+                counts.join(", ")
+            ));
+        }
+        parts.join(" · ")
+    }
+}
+
+fn tier_selected(tier: u8, tiers: u8) -> bool {
+    tiers == 0 || tiers & (1 << (tier - 1)) != 0
+}
+
 #[derive(Default)]
 struct SaleSelection {
     tiers: u8,
@@ -1016,6 +1086,9 @@ struct SoldPanel {
     records: gtk::Box,
     scroll: gtk::ScrolledWindow,
     empty: gtk::Label,
+    receipt_caption: gtk::Label,
+    record_header: gtk::Box,
+    receipts: RefCell<SoldReceipts>,
     widths: [gtk::SizeGroup; 5],
     header_cells: [gtk::Box; 5],
     groups: RefCell<Vec<SpeciesSales>>,
@@ -1041,6 +1114,9 @@ impl SoldPanel {
         let panel = column(4);
         panel.add_css_class("resumo-sales");
         panel.set_vexpand(true);
+        let receipt_caption = label("", "resumo-minor");
+        receipt_caption.set_wrap(true);
+        panel.append(&receipt_caption);
         let strip = row(4);
         let previous = gtk::Button::with_label("‹");
         let next = gtk::Button::with_label("›");
@@ -1090,6 +1166,9 @@ impl SoldPanel {
             records,
             scroll,
             empty,
+            receipt_caption,
+            record_header: header,
+            receipts: RefCell::default(),
             widths,
             header_cells,
             groups: RefCell::new(Vec::new()),
@@ -1204,17 +1283,22 @@ impl SoldPanel {
             selection.first = 0;
             selection.selected = None;
         }
-        if !account_changed && *self.groups.borrow() == groups {
+        let receipts = SoldReceipts::from_orders(orders);
+        if !account_changed
+            && *self.groups.borrow() == groups
+            && *self.receipts.borrow() == receipts
+        {
             return;
         }
         self.groups.replace(groups);
+        self.receipts.replace(receipts);
         self.apply_filter();
     }
 
     fn accepts(order: &OrderEntry, tiers: u8) -> bool {
         order
             .sold_tier()
-            .is_some_and(|tier| tiers == 0 || (tiers & (1 << (tier - 1))) != 0)
+            .is_some_and(|tier| tier_selected(tier, tiers))
     }
 
     fn apply_filter(self: &Rc<Self>) {
@@ -1314,16 +1398,21 @@ impl SoldPanel {
         let selection = self.selection.borrow();
         clear_box(&self.records);
         self.scroll.vadjustment().set_value(0.0);
-        let Some(group) = groups
+        let receipts = self.receipts.borrow();
+        let caption = receipts.caption(selection.tiers);
+        self.receipt_caption.set_text(&caption);
+        self.receipt_caption.set_visible(!caption.is_empty());
+        let group = groups
             .iter()
-            .find(|group| selection.selected.as_ref() == Some(&group.name))
-        else {
+            .find(|group| selection.selected.as_ref() == Some(&group.name));
+        self.record_header.set_visible(group.is_some());
+        if group.is_none() && caption.is_empty() {
             self.records.append(&self.empty);
             return;
-        };
+        }
         for order in group
-            .orders
-            .iter()
+            .into_iter()
+            .flat_map(|group| &group.orders)
             .filter(|order| Self::accepts(order, selection.tiers))
         {
             let entry = row(0);
@@ -1362,6 +1451,38 @@ impl SoldPanel {
                 entry.set_tooltip_text(Some(&format!("Nível {level}")));
             }
             self.records.append(&entry);
+        }
+        if selection.tiers == 0 {
+            for (quantity, lines) in &receipts.samples {
+                let shown: u64 = lines.iter().map(|line| u64::from(line.quantity)).sum();
+                let title = if shown < u64::from(*quantity) {
+                    format!("Amostra do recibo · {shown} de {quantity}")
+                } else {
+                    format!("Detalhes do recibo · {shown} Pokémon")
+                };
+                let heading = label(
+                    &format!("{title} · tier e IV indisponíveis"),
+                    "resumo-record-title",
+                );
+                heading.set_wrap(true);
+                self.records.append(&heading);
+                for line in lines {
+                    let mut text = line.name.clone();
+                    if line.quantity > 1 {
+                        text.push_str(&format!(" ×{}", line.quantity));
+                    }
+                    if let Some(level) = line.level {
+                        text.push_str(&format!(" · Nível {level}"));
+                    }
+                    if let Some(price) = line.price {
+                        text.push_str(&format!(" · {}", money(i128::from(price))));
+                    }
+                    let detail = label(&text, "resumo-record-cell");
+                    detail.add_css_class("resumo-record");
+                    detail.set_wrap(true);
+                    self.records.append(&detail);
+                }
+            }
         }
     }
 }
@@ -2435,6 +2556,85 @@ mod tests {
         modern.pokemon.as_mut().unwrap().shiny = true;
         assert!(!SoldPanel::accepts(&modern, 0));
         assert_eq!(money(15_041_025), "₽15.041.025");
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn sold_panel_shows_confirmed_total_sample_and_independent_tier_count() {
+        gtk::init().unwrap();
+        let mut orders: Vec<OrderEntry> = serde_json::from_value(serde_json::json!([
+            {"ts":1,"kind":"venda","name":"Pokémon","quantity":420,"amount":187520,"receipt":{"lines":
+                (1..=6).map(|i| serde_json::json!({"name":"Voltorb","quantity":1,"level":30+i,"price":440+i})).collect::<Vec<_>>()}},
+            {"ts":2,"kind":"venda_tier","name":"T2","quantity":23,"pokemon":{"tier":2,"shiny":false}},
+            {"ts":3,"kind":"venda","name":"Loot","quantity":1721,"amount":103992,
+                "receipt":{"lines":[{"name":"Loot descartável","quantity":1721,"price":103992}]}}
+        ])).unwrap();
+        fn labels(widget: &gtk::Widget, texts: &mut Vec<String>) {
+            if let Some(label) = widget.downcast_ref::<gtk::Label>()
+                && label.is_visible()
+            {
+                texts.push(label.text().to_string());
+            }
+            let mut child = widget.first_child();
+            while let Some(widget) = child {
+                labels(&widget, texts);
+                child = widget.next_sibling();
+            }
+        }
+        let panel = SoldPanel::new();
+        panel.render(&orders, true);
+        let displayed = || {
+            let mut texts = Vec::new();
+            labels(panel.root.upcast_ref(), &mut texts);
+            texts.join("\n")
+        };
+        let all = displayed();
+        assert!(all.contains("420 Pokémon vendidos em recibos"), "{all}");
+        assert!(all.contains("23 T2 sem detalhes individuais"), "{all}");
+        assert!(all.contains("Amostra do recibo · 6 de 420"), "{all}");
+        assert!(
+            !all.contains("Loot descartável") && !all.contains("Natureza"),
+            "{all}"
+        );
+        for level in 31..=36 {
+            assert!(
+                all.contains(&format!("Voltorb · Nível {level} · ₽{}", 410 + level)),
+                "{all}"
+            );
+        }
+        panel.selection.borrow_mut().tiers = 2;
+        panel.apply_filter();
+        let t2 = displayed();
+        assert!(t2.contains("23 T2 sem detalhes individuais"), "{t2}");
+        assert!(
+            !t2.contains("Voltorb") && !t2.contains("Nenhuma venda"),
+            "{t2}"
+        );
+        panel.selection.borrow_mut().tiers = 1;
+        panel.apply_filter();
+        let t1 = displayed();
+        assert!(!t1.contains("23 T2") && !t1.contains("Voltorb"), "{t1}");
+        let partial: OrderEntry = serde_json::from_value(serde_json::json!({
+            "ts":4,"kind":"venda","name":"Pokémon","quantity":1,"amount":40,
+            "receipt":{"partial":true,"lines":[]}
+        }))
+        .unwrap();
+        orders.push(partial);
+        panel.selection.borrow_mut().tiers = 0;
+        panel.render(&orders, false);
+        let updated = displayed();
+        assert!(
+            updated.contains("421 Pokémon vendidos em recibos"),
+            "{updated}"
+        );
+        assert!(
+            updated.contains("Inclui venda parcial confirmada"),
+            "{updated}"
+        );
+
+        let (_strip, metrics) = Metrics::new();
+        metrics.render(&orders, 3600, true);
+        assert_eq!(metrics.totals[0].text(), "₽291.552");
     }
 
     #[test]
