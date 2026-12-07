@@ -169,7 +169,24 @@ button:disabled{opacity:.55;cursor:default}
 .auto-confirm h2{font-size:16px;margin:0}
 .auto-confirm p{margin:8px 0;line-height:1.4;overflow-wrap:anywhere}
 .auto-confirm .confirm-account{color:var(--lime);font-weight:700}
+.confirm-copy{display:grid;gap:7px}
+.confirm-copy :is(p,ul,dl,dd){margin:0}
+.confirm-copy h3{margin:0 0 3px;font-size:11px;line-height:1.27}
+.confirm-copy strong{font-weight:750}
+.confirm-number{color:var(--lime);font-weight:750;font-variant-numeric:tabular-nums;white-space:nowrap}
+.confirm-goals{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(75px,100%),1fr));gap:6px}
+.confirm-goals>div{border-top:1px solid var(--edge);padding-top:4px}
+.confirm-goals dt{font-size:10px;overflow-wrap:anywhere}
+.confirm-goals dd{font-size:16px;line-height:1.15}
+.confirm-defaults{list-style:none;padding:0;font-size:11px;line-height:1.27}
+.confirm-defaults li{position:relative;padding-left:12px}
+.confirm-defaults li::before{content:"";position:absolute;left:2px;top:.58em;width:3px;height:3px;background:var(--quiet)}
+.confirm-iv{display:grid;grid-template-columns:minmax(0,1fr) auto;font-size:11px}
+.confirm-iv :is(dt,dd){padding:3px 0;border-bottom:1px solid #3a3f47}
+.confirm-iv dd{text-align:right}
 .auto-confirm .confirm-warning{color:var(--quiet)}
+.confirm-copy .confirm-warning{font-size:11px}
+@media(max-width:340px){.confirm-copy{gap:5px}}
 .auto-confirm footer{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px;margin-top:12px}
 .auto-confirm button{min-height:30px;padding:4px 9px;color:var(--ink);background:var(--raised);border:1px solid var(--edge)}
 .auto-confirm button:hover{background:var(--hover)}
@@ -591,18 +608,33 @@ button:disabled{opacity:.55;cursor:default}
         surface.append(handleTrack, drawer);
         const confirmation = element("dialog", "auto-confirm");
         confirmation.setAttribute("aria-labelledby", "auto-confirm-title");
-        confirmation.setAttribute("aria-describedby",
-            "auto-confirm-account auto-confirm-detail auto-confirm-selection auto-confirm-protection auto-confirm-warning");
+        confirmation.setAttribute("aria-describedby", "auto-confirm-account auto-confirm-detail");
         confirmation.innerHTML = `
           <header><h2 id="auto-confirm-title"></h2>
             <button type="button" class="confirm-close" aria-label="Fechar confirmação">×</button></header>
           <p class="confirm-account" id="auto-confirm-account"></p>
-          <p id="auto-confirm-detail"></p>
-          <p id="auto-confirm-selection" hidden></p>
-          <p id="auto-confirm-protection" hidden></p>
-          <p class="confirm-warning" id="auto-confirm-warning" hidden></p>
+          <div class="confirm-copy">
+            <p id="auto-confirm-detail"></p>
+            <section id="auto-confirm-selection" hidden>
+              <h3>Metas de estoque</h3><dl class="confirm-goals"></dl>
+            </section>
+            <section id="auto-confirm-protection" hidden>
+              <h3>Proteção padrão</h3>
+              <ul class="confirm-defaults" role="list">
+                <li>Equipe</li><li>Favoritos</li>
+                <li>T1 <b class="confirm-number">100%</b></li>
+                <li id="auto-confirm-shiny" hidden>Shinies</li>
+              </ul>
+            </section>
+            <section id="auto-confirm-iv" hidden>
+              <h3>Proteção da conta</h3><dl class="confirm-iv"></dl>
+            </section>
+            <p class="confirm-warning" id="auto-confirm-warning" hidden>
+              Revise e ajuste a <strong>Proteção</strong> antes de ativar.
+            </p>
+          </div>
           <footer><button type="button" class="confirm-cancel" autofocus>Cancelar</button>
-            <button type="button" class="confirm-start"></button></footer>`;
+            <button type="button" class="confirm-start">Ativar</button></footer>`;
         const confirmationButtons = [...confirmation.querySelectorAll("button")];
         root.append(surface, confirmation);
         const showErrorToast = mountErrorToast(root, reducedMotion);
@@ -831,47 +863,59 @@ button:disabled{opacity:.55;cursor:default}
 
         function describeConfirmation(routine, {account, character, prefs, sales}) {
             const purchase = routine === "purchase";
-            let detail, selection, protection, warning;
-            if (purchase) {
-                const targets = [
-                    [items.ball_kind[prefs.ball_kind][0], prefs.ball_target],
-                    [items.potion_kind[prefs.potion_kind][0], prefs.potion_target],
-                    ["REVIVER", prefs.revive_target],
-                ].filter(([, target]) => target > 0);
-                detail = targets.length
-                    ? "Ao confirmar, a primeira rodada de compra começa na hora. O Hub repõe o que falta, conforme o saldo e a disponibilidade."
-                    : "Defina uma meta de estoque para iniciar a primeira rodada de compra.";
-                if (targets.length) {
-                    const goals = targets.map(([name, target]) => name + " " + target.toLocaleString("pt-BR"));
-                    selection = "Metas de estoque · " + goals.join(" · ");
-                }
-            } else {
-                const kinds = [
-                    sales.loot && "loot",
-                    sales.pokemon && "Pokémon elegíveis sem proteção",
-                ].filter(Boolean);
-                detail = kinds.length
-                    ? "Ao confirmar, a primeira rodada de venda começa na hora."
-                    : "Para iniciar a primeira rodada de venda, marque Vender Pokémon ou Vender loot na gaveta.";
-                if (kinds.length) selection = "O Hub procura " + kinds.join(" e ") + " para vender.";
-                if (sales.pokemon) {
-                    const kept = ["Pokémon da equipe", "favoritos", "Pokémon com IV de 100%"];
-                    if (sales.shiny) kept.push("Shiny");
-                    for (const [index, minimum] of sales.minimum_iv.slice(0, 2).entries()) {
-                        if (minimum !== null) kept.push(`T${index + 1} com IV de ${minimum}% ou mais`);
-                    }
-                    protection = "A venda preserva " + new Intl.ListFormat("pt-BR").format(kept) + ".";
-                    warning = "Revise Shiny, T1 e T2 em Proteção antes de ativar.";
-                }
+            const sellPokemon = !purchase && sales?.pokemon;
+            const sellLoot = !purchase && sales?.loot;
+            const targets = purchase ? [
+                [items.ball_kind[prefs.ball_kind][0], prefs.ball_target],
+                [items.potion_kind[prefs.potion_kind][0], prefs.potion_target],
+                ["REVIVER", prefs.revive_target],
+            ].filter(([, target]) => target > 0) : [];
+            const selection = root.getElementById("auto-confirm-selection");
+            selection.querySelector("dl").replaceChildren(...targets.map(([name, target]) => {
+                const goal = element("div");
+                const label = element("dt");
+                label.textContent = name;
+                const value = element("dd", "confirm-number");
+                value.textContent = target.toLocaleString("pt-BR");
+                goal.append(label, value);
+                return goal;
+            }));
+            selection.hidden = !targets.length;
+
+            const tierSection = root.getElementById("auto-confirm-iv");
+            const tiers = tierSection.querySelector("dl");
+            tiers.replaceChildren();
+            if (sellPokemon) {
+                sales.minimum_iv.forEach((minimum, index) => {
+                    if (minimum === null) return;
+                    const label = element("dt");
+                    label.textContent = `T${index + 1}`;
+                    const threshold = element("dd");
+                    const number = element("b", "confirm-number");
+                    number.textContent = `${minimum}%`;
+                    threshold.append("IV de ", number, " ou mais");
+                    tiers.append(label, threshold);
+                });
             }
-            root.getElementById("auto-confirm-title").textContent = purchase ? "Auto de Compras" : "Auto de Vendas";
+            tierSection.hidden = !tiers.childElementCount;
+            root.getElementById("auto-confirm-protection").hidden = !sellPokemon;
+            root.getElementById("auto-confirm-shiny").hidden = !sellPokemon || !sales.shiny;
+            root.getElementById("auto-confirm-warning").hidden = !sellPokemon;
+
+            root.getElementById("auto-confirm-title").textContent = purchase ? "Compras automáticas" : "Vendas automáticas";
             root.getElementById("auto-confirm-account").textContent = `Conta ${account} · ${character}`;
-            root.getElementById("auto-confirm-detail").textContent = detail;
-            confirmation.querySelector(".confirm-start").textContent = purchase ? "Ativar compras" : "Ativar vendas";
-            for (const [field, text] of Object.entries({selection, protection, warning})) {
-                const paragraph = root.getElementById("auto-confirm-" + field);
-                paragraph.textContent = text ?? "";
-                paragraph.hidden = !text;
+            const detail = root.getElementById("auto-confirm-detail");
+            if (targets.length || sellPokemon || sellLoot) {
+                const time = element("strong");
+                time.textContent = "na hora, ao\u00a0ativar.";
+                const action = purchase ? "compras" : "venda";
+                const result = purchase ? "O HUB repõe o que falta, conforme o saldo e a disponibilidade."
+                    : `Ela vende ${sellLoot && sellPokemon ? "todo o loot e Pokémon elegíveis do\u00a0PC"
+                        : sellLoot ? "todo o loot elegível" : "os Pokémon elegíveis do\u00a0PC"}.`;
+                detail.replaceChildren(`A primeira rodada de ${action} acontece `, time, ` ${result}`);
+            } else {
+                detail.textContent = purchase ? "Defina uma meta de estoque para iniciar a primeira rodada de compra."
+                    : "Para iniciar a primeira rodada de venda, marque Vender Pokémon ou Vender loot na gaveta.";
             }
         }
 
