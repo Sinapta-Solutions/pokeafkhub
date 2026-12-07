@@ -1,4 +1,8 @@
+#[cfg(feature = "dev-logs")]
+mod chrome_activity;
 mod chrome_dashboard;
+#[cfg(all(feature = "toolbar", feature = "dev-logs"))]
+mod chrome_log;
 mod chrome_restock;
 #[cfg(feature = "toolbar")]
 mod chrome_summary;
@@ -595,6 +599,12 @@ fn serve(
         chrome_update::RESTARTING,
     ] {
         chrome_update::clear(&automation, marker).map_err(|e| e.to_string())?;
+    }
+    #[cfg(feature = "dev-logs")]
+    if let Err(error) =
+        chrome_activity::record(&automation, None, "info", "Hub", "Sessão iniciada.")
+    {
+        eprintln!("Não foi possível gravar o log: {error}");
     }
     let executable = match installation {
         Some(installation) => installation.executable(),

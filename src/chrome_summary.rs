@@ -1,5 +1,5 @@
 #[path = "chrome_summary_fonts.rs"]
-mod fonts;
+pub(crate) mod fonts;
 
 use crate::{
     chrome_dashboard::{self, DashboardData, Effect, HuntTarget, OrderEntry},

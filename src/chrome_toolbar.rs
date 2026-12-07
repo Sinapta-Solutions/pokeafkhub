@@ -1,9 +1,13 @@
+#[cfg(feature = "dev-logs")]
+use crate::chrome_log::ActivityPanel;
 use crate::chrome_restock::{Status, load_status, valid_avatar};
 use crate::chrome_update;
 use gtk::{cairo, prelude::*};
 use gtk4 as gtk;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use serde::{Deserialize, de::DeserializeOwned};
+#[cfg(feature = "dev-logs")]
+use std::time::SystemTime;
 use std::{
     cell::{Cell, RefCell},
     fs::{File, OpenOptions},
@@ -104,6 +108,20 @@ const TOOLBAR_CSS: &str = "
         box-shadow: none;
     }
     .hub-extensions:hover { background: #363a42; }
+    .hub-log-button {
+        background: #202228;
+        color: #eff0f2;
+        border: 1px solid @visor_edge;
+        border-radius: 2px;
+        box-shadow: none;
+        padding: 0 12px;
+        min-height: 34px;
+        font-size: 13px;
+        font-weight: 700;
+    }
+    .hub-log-button:hover, .hub-log-button:checked { color: @visor_accent; border-color: @visor_accent; }
+    .hub-log-button image { -gtk-icon-size: 16px; }
+    .hub-log-panel { background: @visor_menu; border-left: 1px solid @visor_edge; }
     .hub-status { color: @visor_accent; }
     .hub-status.paused { color: #ff43c5; }
     .hub-status.disconnected { color: #b9bec8; }
@@ -826,12 +844,116 @@ fn show_grid_background(app: &gtk::Application) {
     window.present();
 }
 
+#[cfg(feature = "dev-logs")]
+fn page_surface(
+    app: &gtk::Application,
+    name: &str,
+    left: bool,
+    layer: Layer,
+) -> gtk::ApplicationWindow {
+    let window = gtk::ApplicationWindow::new(app);
+    window.set_decorated(false);
+    window.init_layer_shell();
+    window.set_namespace(Some(name));
+    window.set_layer(layer);
+    window.set_anchor(Edge::Top, true);
+    window.set_anchor(Edge::Bottom, true);
+    window.set_anchor(Edge::Left, left);
+    window.set_anchor(Edge::Right, true);
+    window.set_keyboard_mode(KeyboardMode::OnDemand);
+    window.set_exclusive_zone(0);
+    window
+}
+
 struct PageInput {
     windows: Vec<gtk::ApplicationWindow>,
     pointer: File,
     overlay: File,
     held: Cell<bool>,
     pending_frames: Cell<Option<u8>>,
+}
+
+#[cfg(feature = "dev-logs")]
+struct DevLog {
+    window: gtk::ApplicationWindow,
+    button: gtk::ToggleButton,
+    panel: Rc<ActivityPanel>,
+    revision: Rc<Cell<Option<(u64, SystemTime)>>>,
+}
+
+#[cfg(feature = "dev-logs")]
+impl DevLog {
+    fn new(app: &gtk::Application, dir: &Path) -> Self {
+        let window = page_surface(app, "pokeafk-hub-log", false, Layer::Overlay);
+        window.add_css_class("hub-log-panel");
+        let close = gtk::Button::from_icon_name("window-close-symbolic");
+        close.add_css_class("hub-log-button");
+        close.set_tooltip_text(Some("Fechar log"));
+        let panel = ActivityPanel::new(&close);
+        window.set_child(Some(&panel.root));
+
+        let button = gtk::ToggleButton::new();
+        button.add_css_class("hub-log-button");
+        button.set_cursor_from_name(Some("pointer"));
+        button.set_tooltip_text(Some("Abrir log de atividade"));
+        let label = gtk::Box::new(gtk::Orientation::Horizontal, 7);
+        label.append(&gtk::Image::from_icon_name("document-open-recent-symbolic"));
+        label.append(&gtk::Label::new(Some("Log")));
+        button.set_child(Some(&label));
+
+        let log = Self {
+            window,
+            button,
+            panel,
+            revision: Rc::new(Cell::new(None)),
+        };
+        let activity_dir = dir.to_path_buf();
+        let refresh_panel = log.panel.clone();
+        let revision = log.revision.clone();
+        let show_window = log.window.clone();
+        log.button.connect_toggled(move |button| {
+            if button.is_active() {
+                let latest = crate::chrome_activity::log_revision(&activity_dir);
+                refresh_panel.refresh(&activity_dir);
+                revision.set(latest);
+            }
+            show_window.set_visible(button.is_active());
+        });
+        let dismiss_log = log.button.clone();
+        close.connect_clicked(move |_| dismiss_log.set_active(false));
+        log
+    }
+
+    fn connect_escape(
+        &self,
+        window: &gtk::ApplicationWindow,
+        page_window: &gtk::ApplicationWindow,
+    ) {
+        for surface in [window, page_window, &self.window] {
+            let keys = gtk::EventControllerKey::new();
+            let dismiss_log = self.button.clone();
+            keys.connect_key_pressed(move |_, key, _, _| {
+                if key == gtk::gdk::Key::Escape && dismiss_log.is_active() {
+                    dismiss_log.set_active(false);
+                    gtk::glib::Propagation::Stop
+                } else {
+                    gtk::glib::Propagation::Proceed
+                }
+            });
+            surface.add_controller(keys);
+        }
+    }
+
+    fn refresh_if_changed(&self, dir: &Path) {
+        if !self.button.is_active() {
+            return;
+        }
+        let latest = crate::chrome_activity::log_revision(dir);
+        if latest != self.revision.get() {
+            self.panel.refresh(dir);
+            self.revision.set(latest);
+        }
+    }
 }
 
 impl PageInput {
@@ -1297,6 +1419,8 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
         error: error.clone(),
     });
     let profiles = AccountPicker::new(&toolbar);
+    #[cfg(feature = "dev-logs")]
+    let log = DevLog::new(app, dir);
 
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     row.add_css_class("hub-nav");
@@ -1384,12 +1508,17 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
     feedback.append(&status);
     feedback.append(&error);
     feedback.append(&extensions);
+    let controls = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    controls.set_valign(gtk::Align::Center);
+    #[cfg(feature = "dev-logs")]
+    controls.append(&log.button);
+    controls.append(&profiles.button);
     let bar = gtk::CenterBox::new();
     bar.set_margin_start(8);
     bar.set_margin_end(8);
     bar.set_start_widget(Some(&feedback));
     bar.set_center_widget(Some(&row));
-    bar.set_end_widget(Some(&profiles.button));
+    bar.set_end_widget(Some(&controls));
 
     let window = gtk::ApplicationWindow::new(app);
     window.set_title(Some("PokéAFK Hub"));
@@ -1404,6 +1533,9 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
     window.set_anchor(Edge::Right, true);
     window.set_keyboard_mode(KeyboardMode::OnDemand);
     window.auto_exclusive_zone_enable();
+
+    #[cfg(feature = "dev-logs")]
+    log.connect_escape(&window, &page);
 
     if let Some(path) = mapped.map(Path::to_owned) {
         window.connect_map(move |_| {
@@ -1427,11 +1559,20 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
         .and_then(|item| item.downcast::<gtk::gdk::Monitor>().ok())
     {
         fit_toolbar(&bar, &brand, &monitor);
+        #[cfg(feature = "dev-logs")]
+        log.window
+            .set_default_size((monitor.geometry().width() / 2).max(1), -1);
+        #[cfg(feature = "dev-logs")]
+        let weak_log = log.window.downgrade();
         let bar = bar.downgrade();
         let brand = brand.downgrade();
         monitor.connect_geometry_notify(move |monitor| {
             if let (Some(bar), Some(brand)) = (bar.upgrade(), brand.upgrade()) {
                 fit_toolbar(&bar, &brand, monitor);
+            }
+            #[cfg(feature = "dev-logs")]
+            if let Some(log) = weak_log.upgrade() {
+                log.set_default_size((monitor.geometry().width() / 2).max(1), -1);
             }
         });
     }
@@ -1457,21 +1598,33 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
     show_grid_background(app);
     window.present();
     let notice = update_notice(app, dir, &error);
-    match PageInput::watch(dir, vec![page, notice.clone()]) {
+    let input = vec![
+        page,
+        notice.clone(),
+        #[cfg(feature = "dev-logs")]
+        log.window.clone(),
+    ];
+    match PageInput::watch(dir, input) {
         Ok(()) => show_summary(true),
         Err(problem) => {
             notice.close();
             show_summary(false);
             summary_tab.set_sensitive(false);
+            #[cfg(feature = "dev-logs")]
+            log.button.set_sensitive(false);
             let message = format!("Falha ao preparar a entrada do Hub: {problem}");
             error.set_text(&message);
             error.set_tooltip_text(Some(&message));
         }
     }
+    #[cfg(feature = "dev-logs")]
+    let activity_dir = dir.to_path_buf();
     let refresh_toolbar = toolbar.clone();
     gtk::glib::timeout_add_seconds_local(2, move || {
         refresh_toolbar.refresh_status();
         profiles.refresh(&refresh_toolbar);
+        #[cfg(feature = "dev-logs")]
+        log.refresh_if_changed(&activity_dir);
         gtk::glib::ControlFlow::Continue
     });
 }

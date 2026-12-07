@@ -83,7 +83,7 @@ fn load() -> Option<(gtk::pango::FontMap, FontFiles)> {
     }
 }
 
-pub(super) fn install(root: &impl IsA<gtk::Widget>) {
+pub(crate) fn install(root: &impl IsA<gtk::Widget>) {
     FONTS.with(|fonts| {
         if let Some((map, _)) = fonts.get_or_init(load) {
             root.set_font_map(Some(map));

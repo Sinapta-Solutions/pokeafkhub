@@ -23,6 +23,16 @@ const CONTROL_TYPE: &str = "pokeafk.hub.control";
 const MAX_FRAME: usize = 256 * 1024;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(35);
 
+#[cfg(feature = "dev-logs")]
+fn activity(dir: &Path, account: u8, level: &str, event: &str, message: &str) {
+    if let Err(error) = crate::chrome_activity::record(dir, Some(account), level, event, message) {
+        eprintln!("Conta {account}: não foi possível gravar o log: {error}");
+    }
+}
+
+#[cfg(not(feature = "dev-logs"))]
+fn activity(_: &Path, _: u8, _: &str, _: &str, _: &str) {}
+
 fn save_order(dir: &Path, account: u8, entry: OrderEntry) {
     if let Err(error) = chrome_dashboard::record(dir, account, entry) {
         eprintln!("Conta {account}: falha ao guardar a operação do Resumo: {error}");
@@ -1194,6 +1204,20 @@ enum Job {
     Vote,
 }
 
+impl Job {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Inspect => "Checar compras",
+            Self::Refill => "Reabastecimento",
+            Self::Sale => "Vendas",
+            Self::SaleAndRefill => "Vendas e reabastecimento",
+            Self::TestPurchase => "Compra de teste",
+            Self::SalePreview => "Checar vendas",
+            Self::Vote => "TopIdle",
+        }
+    }
+}
+
 enum CycleStage {
     Vote,
     Sales,
@@ -1359,6 +1383,7 @@ fn serve_bridge(
     if let Err(error) = chrome_dashboard::begin(dir, account) {
         eprintln!("Conta {account}: falha ao iniciar o histórico do Resumo: {error}");
     }
+    activity(dir, account, "info", "Extensão", "Extensão conectada.");
     loop {
         let identity_update = identity.lock().map_err(|e| e.to_string())?.take();
         if let Some(next) = identity_update {
@@ -1399,6 +1424,7 @@ fn serve_bridge(
             }
             .into();
             atomic_write(&path, &status).map_err(|e| e.to_string())?;
+            activity(dir, account, "info", job.name(), &status.message);
             let mut resume = Value::Null;
             let can_buy = || {
                 let current = load_control(dir, account);
@@ -1532,6 +1558,8 @@ fn serve_bridge(
                 status.message.push_str(&format!(" · ₽{total}"));
             }
             atomic_write(&path, &status).map_err(|e| e.to_string())?;
+            let level = if status.failed { "erro" } else { "sucesso" };
+            activity(dir, account, level, job.name(), &status.message);
         }
         drop(admission);
         if let Err(RecvTimeoutError::Disconnected) =
@@ -1548,6 +1576,7 @@ fn serve_bridge(
             if !status.paused {
                 status.message = "Extensão desconectada".into();
             }
+            activity(dir, account, "aviso", "Extensão", "Extensão desconectada.");
             return atomic_write(&path, &status).map_err(|e| e.to_string());
         }
     }
