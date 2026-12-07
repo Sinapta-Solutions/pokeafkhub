@@ -591,15 +591,18 @@ button:disabled{opacity:.55;cursor:default}
         surface.append(handleTrack, drawer);
         const confirmation = element("dialog", "auto-confirm");
         confirmation.setAttribute("aria-labelledby", "auto-confirm-title");
-        confirmation.setAttribute("aria-describedby", "auto-confirm-account auto-confirm-detail auto-confirm-warning");
+        confirmation.setAttribute("aria-describedby",
+            "auto-confirm-account auto-confirm-detail auto-confirm-selection auto-confirm-protection auto-confirm-warning");
         confirmation.innerHTML = `
           <header><h2 id="auto-confirm-title"></h2>
             <button type="button" class="confirm-close" aria-label="Fechar confirmação">×</button></header>
           <p class="confirm-account" id="auto-confirm-account"></p>
-          <p id="auto-confirm-detail">Ao confirmar, a primeira rodada será executada imediatamente com a configuração atual.</p>
-          <p class="confirm-warning" id="auto-confirm-warning">Se ainda não definiu as proteções de T1, T2 e Shiny, cancele para revisar ou ajustar primeiro.</p>
+          <p id="auto-confirm-detail"></p>
+          <p id="auto-confirm-selection" hidden></p>
+          <p id="auto-confirm-protection" hidden></p>
+          <p class="confirm-warning" id="auto-confirm-warning" hidden></p>
           <footer><button type="button" class="confirm-cancel" autofocus>Cancelar</button>
-            <button type="button" class="confirm-start">Confirmar e iniciar</button></footer>`;
+            <button type="button" class="confirm-start"></button></footer>`;
         const confirmationButtons = [...confirmation.querySelectorAll("button")];
         root.append(surface, confirmation);
         const showErrorToast = mountErrorToast(root, reducedMotion);
@@ -826,6 +829,52 @@ button:disabled{opacity:.55;cursor:default}
             return pending;
         }
 
+        function describeConfirmation(routine, {account, character, prefs, sales}) {
+            const purchase = routine === "purchase";
+            let detail, selection, protection, warning;
+            if (purchase) {
+                const targets = [
+                    [items.ball_kind[prefs.ball_kind][0], prefs.ball_target],
+                    [items.potion_kind[prefs.potion_kind][0], prefs.potion_target],
+                    ["REVIVER", prefs.revive_target],
+                ].filter(([, target]) => target > 0);
+                detail = targets.length
+                    ? "Ao confirmar, a primeira rodada de compra começa na hora. O Hub repõe o que falta, conforme o saldo e a disponibilidade."
+                    : "Defina uma meta de estoque para iniciar a primeira rodada de compra.";
+                if (targets.length) {
+                    const goals = targets.map(([name, target]) => name + " " + target.toLocaleString("pt-BR"));
+                    selection = "Metas de estoque · " + goals.join(" · ");
+                }
+            } else {
+                const kinds = [
+                    sales.loot && "loot",
+                    sales.pokemon && "Pokémon elegíveis sem proteção",
+                ].filter(Boolean);
+                detail = kinds.length
+                    ? "Ao confirmar, a primeira rodada de venda começa na hora."
+                    : "Para iniciar a primeira rodada de venda, marque Vender Pokémon ou Vender loot na gaveta.";
+                if (kinds.length) selection = "O Hub procura " + kinds.join(" e ") + " para vender.";
+                if (sales.pokemon) {
+                    const kept = ["Pokémon da equipe", "favoritos", "Pokémon com IV de 100%"];
+                    if (sales.shiny) kept.push("Shiny");
+                    for (const [index, minimum] of sales.minimum_iv.slice(0, 2).entries()) {
+                        if (minimum !== null) kept.push(`T${index + 1} com IV de ${minimum}% ou mais`);
+                    }
+                    protection = "A venda preserva " + new Intl.ListFormat("pt-BR").format(kept) + ".";
+                    warning = "Revise Shiny, T1 e T2 em Proteção antes de ativar.";
+                }
+            }
+            root.getElementById("auto-confirm-title").textContent = purchase ? "Auto de Compras" : "Auto de Vendas";
+            root.getElementById("auto-confirm-account").textContent = `Conta ${account} · ${character}`;
+            root.getElementById("auto-confirm-detail").textContent = detail;
+            confirmation.querySelector(".confirm-start").textContent = purchase ? "Ativar compras" : "Ativar vendas";
+            for (const [field, text] of Object.entries({selection, protection, warning})) {
+                const paragraph = root.getElementById("auto-confirm-" + field);
+                paragraph.textContent = text ?? "";
+                paragraph.hidden = !text;
+            }
+        }
+
         function setAuto(routine, enabled, expected) {
             autoPending = true;
             syncActions();
@@ -929,9 +978,7 @@ button:disabled{opacity:.55;cursor:default}
                 } else if (!confirmation.open) {
                     activation = {routine, expected: state};
                     confirmationButtons.forEach(button => { button.disabled = false; });
-                    root.getElementById("auto-confirm-title").textContent =
-                        routine === "purchase" ? "Ligar Auto de Compras" : "Ligar Auto de Vendas";
-                    root.getElementById("auto-confirm-account").textContent = `Conta ${state.account} · ${state.character}`;
+                    describeConfirmation(routine, activation.expected);
                     confirmation.showModal();
                 }
             } else if (button === check && !check.disabled) {

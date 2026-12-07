@@ -71,6 +71,67 @@ let pokemonPrices = new Map();
 let lootSale = null;
 let lootSalePrice = null;
 
+const pcPageUnreadable = "O PC não mostrou uma página legível e estável.";
+const pcBoxChanged = "A caixa do PC mudou durante a leitura.";
+const pcPageRepeated = "O PC repetiu uma página.";
+
+function readPcPage(modal) {
+    const all = saleElements(".t5-mon[data-pc]", modal).map(saleRoster);
+    const expected = saleCount(saleControl('[data-pc-zone="box"] .t5-count', modal).textContent);
+    const teamCount = saleCount(saleControl('[data-pc-zone="party"] .t5-count', modal).textContent);
+    const team = all.filter(mon => mon.team);
+    if (team.length !== teamCount || new Set(all.map(mon => mon.id)).size !== all.length) {
+        throw new Error(pcPageUnreadable);
+    }
+    const box = all.filter(mon => !mon.team);
+    const next = saleElements('[data-pc-page="1"]', modal).find(enabled);
+    return { all, expected, team, box, next };
+}
+
+function pcRosterKey(mons, includeFavorites = false) {
+    return mons.map(mon => JSON.stringify([
+        mon.id, mon.team, mon.tier, mon.iv, mon.shiny, mon.perfect, includeFavorites && mon.favorite,
+    ])).sort().join("\n");
+}
+
+async function waitForPcPage(modal, check) {
+    let key, unchangedSince, reason;
+    try {
+        return await until(() => {
+            let page;
+            try {
+                page = readPcPage(modal());
+            } catch {
+                key = reason = undefined;
+                return false;
+            }
+            const signature = JSON.stringify([page.expected, Boolean(page.next), pcRosterKey(page.all, true)]);
+            const now = performance.now();
+            // One new card can appear before the previous page has finished leaving.
+            if (signature !== key) {
+                key = signature;
+                unchangedSince = now;
+                reason = undefined;
+            }
+            if (now - unchangedSince < 240) return false;
+            reason = check(page);
+            return !reason && page;
+        }, pcPageUnreadable);
+    } catch (error) {
+        if (reason) throw new Error(reason);
+        throw error;
+    }
+}
+
+function pcCoverageIssue(page, seen) {
+    if (page.box.some(mon => seen.has(mon.id))) return pcPageRepeated;
+    const count = seen.size + page.box.length;
+    if (count > page.expected || (page.next && count >= page.expected)) return pcBoxChanged;
+    if ((!page.box.length && seen.size < page.expected) || (!page.next && count !== page.expected)) {
+        return pcPageUnreadable;
+    }
+}
+
 async function protectInPc({ origin, settings }) {
     roster = null;
     pokemonSelection = null;
@@ -80,9 +141,10 @@ async function protectInPc({ origin, settings }) {
     const modal = () => saleControl(".modal.open");
     const clear = saleElements("[data-pc-clear]", modal())[0];
     if (clear) click(clear, origin);
-    const expected = saleCount(saleControl('[data-pc-zone="box"] .t5-count', modal()).textContent);
-    const teamCount = saleCount(saleControl('[data-pc-zone="party"] .t5-count', modal()).textContent);
     const seen = new Set();
+    let page = await waitForPcPage(modal, candidate => pcCoverageIssue(candidate, seen));
+    const { expected } = page;
+    const teamKey = pcRosterKey(page.team);
     const protectedIds = new Set();
     const newly = [];
     const newlyT1 = [];
@@ -90,10 +152,10 @@ async function protectInPc({ origin, settings }) {
     const inPc = [0, 0];
     const matchedInBox = [];
     for (;;) {
-        const all = pcCards().map(saleRoster);
-        if (all.filter(mon => mon.team).length !== teamCount) throw new Error("A equipe não foi lida por completo.");
-        const box = all.filter(mon => !mon.team);
-        if (box.some(mon => seen.has(mon.id))) throw new Error("O PC repetiu uma página.");
+        const { all, box } = page;
+        const rosterKey = pcRosterKey(all);
+        const samePage = candidate =>
+            candidate.expected === expected && pcRosterKey(candidate.all) === rosterKey;
         for (const mon of box) {
             seen.add(mon.id);
             pokemon.set(mon.id, mon);
@@ -117,21 +179,30 @@ async function protectInPc({ origin, settings }) {
             if (!setMatches(selected.map(card => card.dataset.pc), new Set(candidates.map(mon => mon.id)))) {
                 throw new Error("O PC selecionou Pokémon fora da proteção.");
             }
+            if (!samePage(readPcPage(modal()))) throw new Error(pcBoxChanged);
             click(saleControl('[data-pcs="fav"]', modal()), origin);
-            await until(() => candidates.every(mon => pcCard(mon.id).classList.contains("fav")),
-                "O jogo não confirmou todas as estrelas.");
+            await waitForPcPage(modal, current => {
+                if (!samePage(current)) return pcBoxChanged;
+                const favorites = new Set(current.all.filter(mon => mon.favorite).map(mon => mon.id));
+                if (candidates.some(mon => !favorites.has(mon.id))) return "O jogo não confirmou todas as estrelas.";
+            });
             newly.push(...candidates.map(mon => mon.name + " T" + mon.tier + " " + mon.iv + "%"));
             newlyT1.push(...candidates.filter(mon => mon.tier === 1)
                 .map(mon => ({ name: mon.name, iv: mon.iv, minimum_iv: settings.minimum_iv[0] })));
             const finish = saleControl("[data-pc-select]", modal());
             if (finish.getAttribute("aria-pressed") === "true") click(finish, origin);
         }
-        const next = saleElements('[data-pc-page="1"]', modal()).find(enabled);
-        if (!next) break;
-        if (seen.size >= expected) throw new Error("A paginação do PC mudou.");
-        click(next, origin);
-        await until(() => pcCards().some(card => card.dataset.box && !seen.has(card.dataset.pc)),
-            "O PC não abriu a próxima página.");
+        const current = readPcPage(modal());
+        if (!samePage(current) || Boolean(current.next) !== Boolean(page.next)) throw new Error(pcBoxChanged);
+        for (const mon of current.all) {
+            if (mon.favorite) protectedIds.add(mon.id);
+        }
+        if (!current.next) break;
+        click(current.next, origin);
+        page = await waitForPcPage(modal, candidate => {
+            if (candidate.expected !== expected || pcRosterKey(candidate.team) !== teamKey) return pcBoxChanged;
+            return pcCoverageIssue(candidate, seen);
+        });
     }
     if (seen.size !== expected) throw new Error("O PC mostrou " + seen.size + " de " + expected + " Pokémon.");
     roster = { seen, protectedIds, pokemon, inPc };

@@ -1383,12 +1383,6 @@ fn update_notice(app: &gtk::Application, dir: &Path, error: &gtk::Label) -> gtk:
 }
 
 fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
-    let extensions = gtk::Button::from_icon_name("application-x-addon-symbolic");
-    extensions.add_css_class("hub-extensions");
-    extensions.set_cursor_from_name(Some("pointer"));
-    extensions.set_tooltip_text(Some("Abrir extensões do Chrome"));
-    extensions.update_property(&[gtk::accessible::Property::Label("Abrir extensões do Chrome")]);
-
     let marker = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     marker.add_css_class("hub-status-marker");
     marker.set_valign(gtk::Align::Start);
@@ -1522,7 +1516,7 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
     settings_extensions.set_halign(gtk::Align::Start);
     settings.append(&settings_extensions);
     pages.add_named(&settings, Some("ajustes"));
-    for button in [&settings_extensions, &extensions] {
+    let connect_extension_settings = |button: &gtk::Button| {
         let toolbar = toolbar.clone();
         let show_page = show_page.clone();
         button.connect_clicked(move |_| {
@@ -1545,7 +1539,8 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
                 }
             }
         });
-    }
+    };
+    connect_extension_settings(&settings_extensions);
     let brand = gtk::Stack::builder().hhomogeneous(false).build();
     brand.add_named(
         &brand_image(include_bytes!("../runtime/brand/assinatura.svg")),
@@ -1561,11 +1556,19 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
     feedback.append(&brand);
     feedback.append(&status);
     feedback.append(&error);
-    feedback.append(&extensions);
     let controls = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     controls.set_valign(gtk::Align::Center);
     #[cfg(feature = "dev-logs")]
-    controls.append(&log.button);
+    {
+        let extensions = gtk::Button::from_icon_name("application-x-addon-symbolic");
+        extensions.add_css_class("hub-extensions");
+        extensions.set_cursor_from_name(Some("pointer"));
+        extensions.set_tooltip_text(Some("Abrir extensões do Chrome"));
+        extensions.update_property(&[gtk::accessible::Property::Label("Abrir extensões do Chrome")]);
+        connect_extension_settings(&extensions);
+        controls.append(&extensions);
+        controls.append(&log.button);
+    }
     controls.append(&profiles.button);
     let bar = gtk::CenterBox::new();
     bar.set_margin_start(8);
