@@ -194,19 +194,20 @@ def open_database(path: Path) -> sqlite3.Connection:
 
 
 def record_event(connection: sqlite3.Connection, event: dict) -> str:
-    """Group a valid event under its SHA-256 fingerprint, enforcing global limits."""
+    """Group a valid event under its SHA-256 fingerprint, bounding outstanding work."""
     payload = canonical_event(event)
     fingerprint = hashlib.sha256(payload).hexdigest()
     connection.execute("BEGIN IMMEDIATE")
     try:
         row = connection.execute(
-            "SELECT occurrences FROM events WHERE fingerprint = ?", (fingerprint,)
+            "SELECT status FROM events WHERE fingerprint = ?", (fingerprint,)
         ).fetchone()
-        groups, occurrences = connection.execute(
-            "SELECT COUNT(*), COALESCE(SUM(occurrences), 0) FROM events"
-        ).fetchone()
-        if occurrences >= MAX_EVENT_OCCURRENCES or (row is None and groups >= MAX_EVENT_GROUPS):
-            raise IntakeFull
+        if row is None or row[0] != "created":
+            groups, occurrences = connection.execute(
+                "SELECT COUNT(*), COALESCE(SUM(occurrences), 0) FROM events WHERE status != 'created'"
+            ).fetchone()
+            if occurrences >= MAX_EVENT_OCCURRENCES or (row is None and groups >= MAX_EVENT_GROUPS):
+                raise IntakeFull
         if row is None:
             connection.execute(
                 "INSERT INTO events(fingerprint, payload, occurrences, status) VALUES(?, ?, 1, 'pending')",
@@ -425,7 +426,7 @@ def drain_events(connection: sqlite3.Connection, api, repository: str, actor: st
         "ORDER BY last_attempt, fingerprint LIMIT ?", (MAX_DRAIN_BATCH,)
     ).fetchall()
     created = 0
-    unavailable = rejected = False
+    unavailable = False
     for fingerprint, payload, status in rows:
         title = "PokéHUB error " + fingerprint
         body = payload
@@ -435,59 +436,32 @@ def drain_events(connection: sqlite3.Connection, api, repository: str, actor: st
             raise StoreUnavailable("stored event is invalid")
         if canonical.decode("ascii") != body or hashlib.sha256(canonical).hexdigest() != fingerprint:
             raise StoreUnavailable("stored event fingerprint mismatch")
-        if status in ("in_flight", "ambiguous"):
+        for attempt in range(2):
             try:
-                result = api.find_issue(repository, title, body, actor)
+                issue_number = api.find_issue(repository, title, body, actor)
             except APIUnavailable:
-                _touch_event(connection, fingerprint)
+                if attempt == 0:
+                    _touch_event(connection, fingerprint)
                 unavailable = True
-                continue
-            if type(result) is int and result > 0:
-                _set_status(connection, fingerprint, "created", result)
+                break
+            if status == "pending" and issue_number == RECONCILE_ABSENT:
+                _set_status(connection, fingerprint, "in_flight")
+                try:
+                    issue_number = api.create_issue(repository, title, body, actor)
+                except APIRejected:
+                    _set_status(connection, fingerprint, "pending")
+                    raise APIRejected("GitHub rejected issue creation") from None
+                except APIAmbiguous:
+                    # An uncertain POST gets one immediate lookup without permission to post again.
+                    status = "ambiguous"
+                    _set_status(connection, fingerprint, status)
+                    continue
+            if type(issue_number) is int and issue_number > 0:
+                _set_status(connection, fingerprint, "created", issue_number)
                 created += 1
             else:
                 _set_status(connection, fingerprint, "ambiguous")
-            continue
-        try:
-            result = api.find_issue(repository, title, body, actor)
-        except APIUnavailable:
-            _touch_event(connection, fingerprint)
-            unavailable = True
-            continue
-        if type(result) is int and result > 0:
-            _set_status(connection, fingerprint, "created", result)
-            created += 1
-            continue
-        if result != RECONCILE_ABSENT:
-            _set_status(connection, fingerprint, "ambiguous")
-            continue
-        _set_status(connection, fingerprint, "in_flight")
-        try:
-            issue_number = api.create_issue(repository, title, body, actor)
-        except APIRejected:
-            _set_status(connection, fingerprint, "pending")
-            rejected = True
             break
-        except APIAmbiguous:
-            _set_status(connection, fingerprint, "ambiguous")
-            try:
-                result = api.find_issue(repository, title, body, actor)
-            except APIUnavailable:
-                unavailable = True
-                continue
-            if type(result) is int and result > 0:
-                _set_status(connection, fingerprint, "created", result)
-                created += 1
-            else:
-                _set_status(connection, fingerprint, "ambiguous")
-            continue
-        if type(issue_number) is not int or issue_number < 1:
-            _set_status(connection, fingerprint, "ambiguous")
-            continue
-        _set_status(connection, fingerprint, "created", issue_number)
-        created += 1
-    if rejected:
-        raise APIRejected("GitHub rejected issue creation")
     if unavailable:
         raise APIUnavailable("GitHub issue queue unavailable during reconciliation")
     return created

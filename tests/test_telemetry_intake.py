@@ -9,7 +9,7 @@ import socket
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 intake = runpy.run_path(str(Path(__file__).parents[1] / "scripts/telemetry-intake.py"))
@@ -106,6 +106,31 @@ class QueueDrainTests(unittest.TestCase):
                 contextlib.redirect_stderr(stderr):
             return intake["main"](["drain"])
 
+    def test_completed_history_releases_capacity_and_keeps_occurrences(self):
+        new_events = [RAW.replace(b"dev-42", f"dev-{build}".encode()) for build in (43, 44, 45)]
+        accept = intake["accept_raw"]
+        record_globals = intake["record_event"].__globals__
+        with contextlib.closing(intake["open_database"](self.database)) as connection:
+            fingerprint = connection.execute("SELECT fingerprint FROM events").fetchone()[0]
+            with patch.dict(record_globals, {"MAX_EVENT_GROUPS": 2, "MAX_EVENT_OCCURRENCES": 2}):
+                self.assertEqual(accept(self.database, RAW), 202)
+                self.assertEqual(accept(self.database, new_events[0]), 503)
+                intake["_set_status"](connection, fingerprint, "created", 17)
+                self.assertEqual(accept(self.database, new_events[0]), 202)
+                self.assertEqual(accept(self.database, new_events[1]), 202)
+                self.assertEqual(accept(self.database, new_events[0]), 503)
+                self.assertEqual(accept(self.database, RAW), 202)
+                with patch.dict(record_globals, {"MAX_EVENT_OCCURRENCES": 3}):
+                    self.assertEqual(accept(self.database, new_events[2]), 503)
+
+            self.assertEqual(connection.execute(
+                "SELECT occurrences, status, issue_number FROM events WHERE fingerprint = ?",
+                (fingerprint,),
+            ).fetchone(), (3, "created", 17))
+            self.assertEqual(connection.execute(
+                "SELECT SUM(occurrences) FROM events WHERE status = 'pending'"
+            ).fetchone(), (2,))
+
     def test_creates_one_issue_after_an_absence_check(self):
         class API:
             def __init__(self):
@@ -127,7 +152,31 @@ class QueueDrainTests(unittest.TestCase):
 
         api = API()
         self.assertEqual(intake["run_drain"](self.database, api, REPOSITORY, ACTOR), 1)
+        self.assertEqual(intake["run_drain"](self.database, api, REPOSITORY, ACTOR), 0)
         self.assertEqual((api.posts, self.row()), (1, ("created", 17)))
+
+    def test_existing_issue_and_quarantine_do_not_post(self):
+        cases = (
+            ("pending", 17, ("created", 17)),
+            ("pending", intake["RECONCILE_CONFLICT"], ("ambiguous", None)),
+            ("ambiguous", intake["RECONCILE_CONFLICT"], ("ambiguous", None)),
+            ("in_flight", intake["RECONCILE_ABSENT"], ("ambiguous", None)),
+            ("ambiguous", intake["RECONCILE_ABSENT"], ("ambiguous", None)),
+            ("ambiguous", 17, ("created", 17)),
+        )
+        with contextlib.closing(intake["open_database"](self.database)) as connection:
+            fingerprint = connection.execute("SELECT fingerprint FROM events").fetchone()[0]
+            for status, result, expected in cases:
+                with self.subTest(status=status, result=result):
+                    intake["_set_status"](connection, fingerprint, status)
+                    api = Mock(spec=intake["GitHubAPI"])
+                    api.find_issue.return_value = result
+                    self.assertEqual(intake["run_drain"](self.database, api, REPOSITORY, ACTOR),
+                                     int(expected[0] == "created"))
+                    self.assertEqual(intake["run_drain"](self.database, api, REPOSITORY, ACTOR), 0)
+                    self.assertEqual(self.row(), expected)
+                    self.assertEqual(api.find_issue.call_count, 1 if expected[0] == "created" else 2)
+                    api.create_issue.assert_not_called()
 
     def test_outage_is_reported_and_reconciles_without_a_second_post(self):
         second = {**EVENT, "build": "dev-43-0123456789ab"}
