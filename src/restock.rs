@@ -74,7 +74,7 @@ impl Preferences {
     }
 }
 
-#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct ItemStock {
     pub stock: u32,
     pub price: u32,

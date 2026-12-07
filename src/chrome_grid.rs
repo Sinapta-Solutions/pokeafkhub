@@ -477,6 +477,7 @@ fn open_chrome_grid(
             .args([
                 "--no-first-run",
                 "--no-default-browser-check",
+                "--profile-directory=Default",
                 "--ozone-platform=wayland",
             ])
             .arg(format!("--app={GAME}"))
@@ -590,6 +591,11 @@ fn serve(
                 "O perfil da Conta {index} já está aberto em outro lugar."
             ));
         }
+    }
+    if let Some(installation) = installation {
+        installation
+            .verify_running_extension(profiles)
+            .map_err(|error| error.to_string())?;
     }
     let automation = profiles.with_file_name("automacao");
     chrome_restock::prepare(&automation).map_err(|e| e.to_string())?;

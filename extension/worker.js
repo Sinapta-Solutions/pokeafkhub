@@ -1,5 +1,7 @@
 "use strict";
 
+// pokeafk-drawer-protocol: 2
+
 const GAME_ORIGIN = "https://pokeafk.io";
 const GAME_MATCH = "https://pokeafk.io/*";
 const NATIVE_HOST = "io.pokeafk.hub";
@@ -288,7 +290,8 @@ function connectNative() {
 }
 
 function validRequestEnvelope(message) {
-    return hasExactKeys(message, ["id", "request"])
+    return hasExactKeys(message, ["id", "character", "request"])
+        && typeof message.character === "string" && validHudText(message.character)
         && isRecord(message.request)
         && ["open", "buy", "leave", "sale", "vote"].includes(message.request.action)
         && message.request.origin === GAME_ORIGIN;
@@ -303,7 +306,7 @@ function validContentReply(reply, id) {
     return null;
 }
 
-async function sendToGame(id, request) {
+async function sendToGame(id, character, request) {
     let tab = await uniqueGameTab();
     let session = documentSessions.get(tab.id);
     if (!session || session.href !== tab.url) {
@@ -322,6 +325,7 @@ async function sendToGame(id, request) {
         type: REQUEST_TYPE,
         id,
         documentToken: session.token,
+        character,
         request,
     }, target);
 
@@ -372,7 +376,7 @@ function handleNativeMessage(port, message) {
     }
 
     activeRequestId = id;
-    void sendToGame(id, message.request).then(result => {
+    void sendToGame(id, message.character, message.request).then(result => {
         post(port, result);
     }).catch(error => {
         replyError(port, id, error instanceof Error ? error.message : "Não foi possível enviar o pedido à loja.");
@@ -391,11 +395,16 @@ function isContentSender(sender) {
 }
 
 function validDrawerRequest(request) {
+    if (request?.action === "auto") {
+        return hasExactKeys(request, ["action", "routine", "enabled"])
+            && ["purchase", "sale"].includes(request.routine)
+            && typeof request.enabled === "boolean";
+    }
     if (request?.action === "sales") {
         return hasExactKeys(request, ["action", "settings"]) && validSaleSettings(request.settings);
     }
     if (request?.action === "set") {
-        const booleanField = ["enabled", "sales_enabled", "drawer_left"].includes(request.field);
+        const booleanField = request.field === "drawer_left";
         return hasExactKeys(request, ["action", "field", "value"])
             && (booleanField ? typeof request.value === "boolean"
                 : ["hours", "sales_hours", "ball_kind", "ball_target", "potion_kind", "potion_target", "revive_target"].includes(request.field)
@@ -416,8 +425,10 @@ function validSaleSettings(settings) {
 }
 
 async function requestDrawer(message, sender) {
-    if (!isContentSender(sender) || !hasExactKeys(message, ["type", "token", "href", "request"])
+    if (!isContentSender(sender) || !hasExactKeys(message, ["type", "token", "href", "request", "character", "session"])
         || typeof message.token !== "string" || message.href !== sender.url
+        || !validHudText(message.character)
+        || !(message.session === null || (typeof message.session === "string" && /^\d{1,10}:\d{1,20}$/.test(message.session)))
         || !validDrawerRequest(message.request)) {
         throw new Error("Pedido da gaveta não autorizado.");
     }
@@ -430,6 +441,15 @@ async function requestDrawer(message, sender) {
         || (session.documentId && session.documentId !== sender.documentId)) {
         throw new Error("A página do PokéAFK mudou.");
     }
+    if (!["state", "asset"].includes(message.request.action)) {
+        const ready = await pingContent(tab);
+        if (!message.session || !ready || ready.token !== session.token
+            || ready.href !== session.href || documentSessions.get(tab.id) !== session
+            || !ready.identity.character || ready.identity.character !== message.character) {
+            throw new Error("A conta mudou ou está desconectada. Abra os controles novamente.");
+        }
+        updateIdentity(tab.id, ready.token, ready.href, ready.identity);
+    }
     connectNative();
     const port = nativePort;
     if (!port) throw new Error("O Hub está desconectado.");
@@ -441,7 +461,10 @@ async function requestDrawer(message, sender) {
         }, 7000);
         pendingControls.set(id, { resolve, reject, timer });
         try {
-            port.postMessage({ type: CONTROL_TYPE, id, request: message.request });
+            port.postMessage({
+                type: CONTROL_TYPE, id, request: message.request,
+                character: message.character, session: message.session,
+            });
         } catch (error) {
             clearTimeout(timer);
             pendingControls.delete(id);

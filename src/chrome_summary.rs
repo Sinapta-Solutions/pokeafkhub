@@ -1852,10 +1852,17 @@ impl SummaryState {
         if force || account_changed || now.saturating_sub(self.last_refresh.get()) >= 3 {
             self.loaded_account.set(account);
             self.last_refresh.set(now);
+            let mut control_error = None;
             for (index, card) in self.cards.iter().enumerate() {
                 let slot = index as u8 + 1;
                 let status = chrome_restock::load_status(&self.dir, slot);
-                let control = chrome_restock::load_control(&self.dir, slot);
+                let control = match chrome_restock::load_control(&self.dir, slot, &status) {
+                    Ok(control) => control,
+                    Err(error) => {
+                        control_error = Some(format!("Falha ao ler o Auto da conta {slot}. {error}"));
+                        continue;
+                    }
+                };
                 let hunt = if status.connected {
                     chrome_dashboard::read_telemetry(&self.dir, slot)
                         .ok()
@@ -1872,7 +1879,11 @@ impl SummaryState {
             }
             let (data, available) = match chrome_dashboard::read(&self.dir, account) {
                 Ok(data) => {
-                    self.error.set_visible(false);
+                    if let Some(error) = control_error {
+                        self.show_error(&error);
+                    } else {
+                        self.error.set_visible(false);
+                    }
                     (data, true)
                 }
                 Err(error) => {
