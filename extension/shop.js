@@ -58,7 +58,9 @@ const pointFor = (element, origin) => {
         ? "Outro elemento está cobrindo “" + name.slice(0, 48) + "”."
         : "Outro elemento está cobrindo o controle esperado.");
 };
+let checkHubCharacter;
 const click = (element, origin) => {
+    checkHubCharacter?.();
     pointFor(element, origin);
     element.click();
 };

@@ -120,6 +120,70 @@ fn copy_extension(source: &Path, dest: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn verify_drawer_protocol(extension: &Path) -> io::Result<()> {
+    const MARKER: &str = "// pokeafk-drawer-protocol: 2";
+    for script in ["content.js", "worker.js"] {
+        if !fs::read_to_string(extension.join(script))?
+            .lines()
+            .any(|line| line == MARKER)
+        {
+            return Err(io::Error::other(
+                "A extensão e o executável usam protocolos diferentes. Compile a partir da mesma cópia.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_profile_paths(profiles: &Path, extension: &Path) -> io::Result<()> {
+    let expected = match fs::symlink_metadata(extension) {
+        Ok(meta) if meta.is_dir() => extension.canonicalize()?,
+        Ok(_) => {
+            return Err(io::Error::other(
+                "O diretório instalado da extensão é inválido.",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => std::path::absolute(extension)?,
+        Err(error) => return Err(error),
+    };
+    let id = crate::chrome_restock::EXTENSION_ORIGIN
+        .trim_start_matches("chrome-extension://")
+        .trim_end_matches('/');
+    for slot in 1..=4 {
+        for name in ["Preferences", "Secure Preferences"] {
+            let file = profiles.join(format!("conta-{slot}/Default")).join(name);
+            let bytes = match fs::read(&file) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let prefs: serde_json::Value = serde_json::from_slice(&bytes)?;
+            if let Some(entry) = prefs["extensions"]["settings"].get(id)
+                && (entry["location"].as_u64() != Some(4)
+                    || entry["path"].as_str().map(Path::new) != Some(expected.as_path()))
+            {
+                return Err(io::Error::other(format!(
+                    "A extensão da Conta {slot} aponta para outro local. Com o Hub fechado, carregue a extensão de {} no Chrome.",
+                    expected.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn extension_digest(dir: &Path) -> io::Result<Vec<u8>> {
+    if !fs::symlink_metadata(dir)?.is_dir() {
+        return Err(io::Error::other(
+            "O diretório instalado da extensão é inválido.",
+        ));
+    }
+    let mut files = Vec::new();
+    extension_files(dir, Path::new(""), &mut files)?;
+    files.sort_unstable();
+    sha256(dir, &files)
+}
+
 fn install_extension(root: &Path, id: &str) -> io::Result<()> {
     // Chrome records the canonical path at installation, so this directory must be real.
     let pending = root.join(format!(".extension-{}", std::process::id()));
@@ -227,6 +291,8 @@ pub fn stage(state: &Path, extension: &Path) -> Result<(), String> {
     }
     let result = (|| -> io::Result<String> {
         let root = state.join("hub-update");
+        verify_drawer_protocol(extension)?;
+        verify_profile_paths(&state.join("chrome-app"), &root.join("extension"))?;
         crate::private_dir(&root.join("packages"))?;
         let _publish = publication_lock(&root)?;
         _publish.lock()?;
@@ -312,10 +378,32 @@ impl Installation {
         }
     }
 
+    pub fn verify_running_extension(&self, profiles: &Path) -> io::Result<()> {
+        let installed = self.root.join("extension");
+        let packaged = self.root.join("packages").join(&self.id).join("extension");
+        if link_id(&self.root, "active").as_deref() != Some(self.id.as_str()) {
+            return Err(io::Error::other(
+                "O executável em uso não pertence ao pacote ativo.",
+            ));
+        }
+        self.verify(&self.id)?;
+        verify_drawer_protocol(&packaged)?;
+        if extension_digest(&installed)? != extension_digest(&packaged)? {
+            return Err(io::Error::other(
+                "A extensão instalada não corresponde ao pacote ativo.",
+            ));
+        }
+        verify_profile_paths(profiles, &installed)
+    }
+
     pub fn activate(&self, id: &str) -> io::Result<()> {
         let lock = publication_lock(&self.root)?;
         lock.lock()?;
         self.verify(id)?;
+        verify_profile_paths(
+            &self.root.with_file_name("chrome-app"),
+            &self.root.join("extension"),
+        )?;
         replace_link(&self.root, "previous", &self.id)?;
         install_extension(&self.root, id)?;
         replace_link(&self.root, "active", id)
@@ -406,6 +494,54 @@ pub fn drained(dir: &Path) -> io::Result<Option<File>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_unpacked_profiles_bound_to_the_installed_bundle() -> io::Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("pokeafk-extension-path-{}", std::process::id()));
+        let profiles = dir.join("chrome-app");
+        let default = profiles.join("conta-1/Default");
+        let target = dir.join("hub-update/extension");
+        fs::create_dir_all(&default)?;
+        fs::create_dir_all(&target)?;
+        assert!(verify_profile_paths(&profiles, &target).is_ok());
+        let prefs = default.join("Preferences");
+        let write_prefs = |file, location, path: &Path| {
+            let id = crate::chrome_restock::EXTENSION_ORIGIN
+                .trim_start_matches("chrome-extension://")
+                .trim_end_matches('/');
+            let data = serde_json::json!({"extensions":{"settings":{
+                id:{"location":location,"path":path}
+            }}});
+            fs::write(file, serde_json::to_vec(&data)?)
+        };
+        write_prefs(&prefs, 4, &dir.join("checkout/extension"))?;
+        assert!(verify_profile_paths(&profiles, &target).is_err());
+        write_prefs(&prefs, 4, &target)?;
+        assert!(verify_profile_paths(&profiles, &target).is_ok());
+        let secure = default.join("Secure Preferences");
+        write_prefs(&secure, 4, &dir.join("other/extension"))?;
+        assert!(verify_profile_paths(&profiles, &target).is_err());
+        fs::remove_file(&secure)?;
+        fs::remove_dir(&target)?;
+        symlink(&default, &target)?;
+        assert!(verify_profile_paths(&profiles, &target).is_err());
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn rejects_a_split_drawer_protocol_before_packaging() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("pokeafk-protocol-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("content.js"), "// pokeafk-drawer-protocol: 2\n")?;
+        fs::write(dir.join("worker.js"), "// old\n")?;
+        assert!(verify_drawer_protocol(&dir).is_err());
+        let before = extension_digest(&dir)?;
+        fs::write(dir.join("worker.js"), "// pokeafk-drawer-protocol: 2\n")?;
+        assert!(verify_drawer_protocol(&dir).is_ok());
+        assert_ne!(before, extension_digest(&dir)?);
+        fs::remove_dir_all(dir)
+    }
 
     #[test]
     fn drains_existing_work_and_rejects_duplicate_requests() -> io::Result<()> {

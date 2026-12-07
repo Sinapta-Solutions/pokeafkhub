@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use std::{env, fs, thread};
 
 pub const EXTENSION_ORIGIN: &str = "chrome-extension://nfhekdjmacjhgnpdjmafikijidkkamhp/";
@@ -156,14 +156,14 @@ pub struct Control {
     pub prefs: Preferences,
     pub enabled: bool,
     drawer_left: bool,
-    pub inspect: u64,
     sales: Sales,
     #[serde(skip_serializing_if = "Option::is_none")]
     sales_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sales_hours: Option<u32>,
-    sale_preview: u64,
-    vote: u64,
+    purchase_due: Option<u64>,
+    sale_due: Option<u64>,
+    paused: bool,
 }
 
 impl Control {
@@ -181,6 +181,105 @@ impl Control {
 
     fn sales_interval(self) -> Duration {
         Duration::from_secs(u64::from(self.sales_hours()) * 3600)
+    }
+
+    fn set_auto(&mut self, routine: Routine, enabled: bool, now: u64) -> Result<(), String> {
+        match routine {
+            Routine::Purchase if self.enabled != enabled => {
+                self.enabled = enabled;
+                self.purchase_due = enabled.then_some(now);
+            }
+            Routine::Sale if self.sales_enabled() != enabled => {
+                if enabled && !self.sales.active() {
+                    return Err("Selecione Pokémon ou Loot antes de ligar o Auto de vendas.".into());
+                }
+                self.sales_enabled = Some(enabled);
+                self.sale_due = enabled.then_some(now);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn finished(&mut self, started: Self, now: u64, job: Job, failed: bool) {
+        if job.automatic() {
+            self.paused = failed && (self.enabled || self.runs_sales());
+            if !failed {
+                if matches!(job, Job::Sale | Job::SaleAndRefill)
+                    && self.runs_sales()
+                    && self.sale_due == started.sale_due
+                {
+                    self.sale_due = Some(now + self.sales_interval().as_secs());
+                }
+                if matches!(job, Job::Refill | Job::SaleAndRefill)
+                    && self.enabled
+                    && self.purchase_due == started.purchase_due
+                {
+                    self.purchase_due = Some(now + self.prefs.interval().as_secs());
+                }
+            }
+        }
+    }
+
+    fn update_schedule(&mut self, previous: Self, now: u64) {
+        if !self.enabled {
+            self.purchase_due = None;
+        } else if self.prefs != previous.prefs {
+            self.purchase_due = Some(now + self.prefs.interval().as_secs());
+        }
+        if !self.runs_sales() {
+            self.sale_due = None;
+        } else if self.sales != previous.sales || self.sales_hours() != previous.sales_hours() {
+            self.sale_due = Some(now + self.sales_interval().as_secs());
+        }
+        if !self.enabled && !self.runs_sales() {
+            self.paused = false;
+        }
+    }
+
+    fn resume(&mut self, now: u64) {
+        if self.paused {
+            return;
+        }
+        if self.enabled && self.purchase_due.is_none_or(|due| due <= now) {
+            self.purchase_due = Some(now + self.prefs.interval().as_secs());
+        }
+        if self.runs_sales() && self.sale_due.is_none_or(|due| due <= now) {
+            self.sale_due = Some(now + self.sales_interval().as_secs());
+        }
+    }
+
+    fn scheduled(self, now: u64) -> Option<Job> {
+        if self.paused {
+            return None;
+        }
+        match (
+            self.runs_sales() && self.sale_due.is_some_and(|due| due <= now),
+            self.enabled && self.purchase_due.is_some_and(|due| due <= now),
+        ) {
+            (true, true) => Some(Job::SaleAndRefill),
+            (true, false) => Some(Job::Sale),
+            (false, true) => Some(Job::Refill),
+            (false, false) => None,
+        }
+    }
+
+    fn next(self) -> Option<u64> {
+        if self.paused {
+            return None;
+        }
+        self.sale_due
+            .filter(|_| self.runs_sales())
+            .into_iter()
+            .chain(self.purchase_due.filter(|_| self.enabled))
+            .min()
+    }
+
+    fn publish(self, status: &mut Status) {
+        status.next = self.next();
+        status.purchase_next = self.purchase_due.filter(|_| self.enabled && !self.paused);
+        status.sale_next = self.sale_due.filter(|_| self.runs_sales() && !self.paused);
+        status.paused = self.paused && !status.busy;
     }
 }
 
@@ -210,7 +309,7 @@ impl Sales {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Status {
     pub connected: bool,
@@ -222,6 +321,7 @@ pub struct Status {
     pub purchase_next: Option<u64>,
     pub sale_next: Option<u64>,
     pub character: Option<String>,
+    session: Option<String>,
     pub email: Option<String>,
     pub level: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -242,6 +342,7 @@ impl Default for Status {
             purchase_next: None,
             sale_next: None,
             character: None,
+            session: None,
             email: None,
             level: None,
             avatar: None,
@@ -267,12 +368,12 @@ fn control_file(dir: &Path, account: u8) -> PathBuf {
     dir.join(format!("conta-{account}.json"))
 }
 
-fn lock_control(dir: &Path, account: u8) -> io::Result<fs::File> {
+fn lock_control(dir: &Path) -> io::Result<fs::File> {
     let lock = fs::File::options()
         .write(true)
         .create(true)
         .truncate(false)
-        .open(dir.join(format!("conta-{account}-controle.lock")))?;
+        .open(dir.join("identidades-controle.lock"))?;
     lock.lock()?;
     Ok(lock)
 }
@@ -359,22 +460,28 @@ pub fn queue_test_purchase(
         .map_err(|e| e.to_string())?;
     lock.try_lock()
         .map_err(|_| "Já há um pedido de teste em preparação.")?;
-    let _control_lock = lock_control(dir, account).map_err(|e| e.to_string())?;
     let status = load_status(dir, account);
-    let mut control = load_control(dir, account);
+    let character = status.character.ok_or("A conta está desconectada.")?;
+    let session = status.session.ok_or("A conta está desconectada.")?;
     let path = test_file(dir, account);
-    if !status.connected || status.busy || status.paused || control.enabled || path.exists() {
-        return Err("A conta precisa estar conectada, livre e com Auto desligado.".into());
-    }
     let test = TestPurchase {
         item,
         stock,
         max_total,
         expires: UNIX_EPOCH.elapsed().map_err(|e| e.to_string())?.as_secs() + 90,
     };
-    item.set_target(&mut control.prefs, stock + 1);
-    save_control(dir, account, control).map_err(|e| e.to_string())?;
-    atomic_write(&path, &test).map_err(|e| e.to_string())?;
+    edit_control(dir, account, &character, |control| {
+        if !status.connected || status.busy || control.paused || control.enabled || path.exists() {
+            return Err("A conta precisa estar conectada, livre e com Auto desligado.".into());
+        }
+        item.set_target(&mut control.prefs, stock + 1);
+        Ok(())
+    })?;
+    atomic_write(
+        &path,
+        &json!({"character": character, "session": session, "test": test}),
+    )
+    .map_err(|e| e.to_string())?;
     println!(
         "Conta {account} · teste de uma {}, meta {} e teto ₽{max_total}.",
         item.name(),
@@ -383,30 +490,64 @@ pub fn queue_test_purchase(
     Ok(())
 }
 
-fn claim_test(dir: &Path, account: u8) -> io::Result<Option<TestPurchase>> {
+fn claim_test(
+    dir: &Path,
+    account: u8,
+    character: &str,
+    session: &str,
+) -> io::Result<Option<TestPurchase>> {
     let path = test_file(dir, account);
     match fs::read(&path) {
         Ok(bytes) => {
             // Consume the request before sending any browser action, including after a reconnect.
             fs::remove_file(&path)?;
-            Ok(Some(serde_json::from_slice(&bytes)?))
+            let request: Value = serde_json::from_slice(&bytes)?;
+            if request["character"] != character || request["session"] != session {
+                return Ok(None);
+            }
+            Ok(Some(serde_json::from_value(request["test"].clone())?))
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
 }
 
-pub fn load_control(dir: &Path, account: u8) -> Control {
-    let mut control: Control = read(&control_file(dir, account));
+fn read_controls(dir: &Path) -> io::Result<BTreeMap<String, Control>> {
+    match fs::read(dir.join("identidades.json")) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(error) => Err(error),
+    }
+}
+
+fn control_for(dir: &Path, account: u8, saved: Option<&Control>) -> Control {
+    let mut control = saved.copied().unwrap_or_else(|| Control {
+        drawer_left: read::<Control>(&control_file(dir, account)).drawer_left,
+        ..Control::default()
+    });
     control.prefs = control.prefs.normalized();
     control.sales.minimum_iv[2..].fill(None);
-    control.sales_enabled = Some(control.sales_enabled());
+    control.sales_enabled = Some(saved.is_some() && control.sales_enabled());
     control.sales_hours = Some(control.sales_hours());
     control
 }
 
-pub fn save_control(dir: &Path, account: u8, control: Control) -> io::Result<()> {
-    atomic_write(&control_file(dir, account), &control)
+fn edit_control<T>(
+    dir: &Path,
+    account: u8,
+    character: &str,
+    edit: impl FnOnce(&mut Control) -> Result<T, String>,
+) -> Result<(Control, T), String> {
+    let _lock = lock_control(dir).map_err(|e| e.to_string())?;
+    let mut controls = read_controls(dir).map_err(|e| e.to_string())?;
+    let original = control_for(dir, account, controls.get(character));
+    let mut control = original;
+    let result = edit(&mut control)?;
+    if control != original {
+        controls.insert(character.to_owned(), control);
+        atomic_write(&dir.join("identidades.json"), &controls).map_err(|e| e.to_string())?;
+    }
+    Ok((control, result))
 }
 
 pub fn load_status(dir: &Path, account: u8) -> Status {
@@ -414,18 +555,45 @@ pub fn load_status(dir: &Path, account: u8) -> Status {
 }
 
 #[cfg(feature = "toolbar")]
+pub(crate) fn load_control(dir: &Path, account: u8, status: &Status) -> io::Result<Control> {
+    let Some(character) = status.character.as_deref().filter(|_| status.connected) else {
+        return Ok(Control::default());
+    };
+    Ok(control_for(
+        dir,
+        account,
+        read_controls(dir)?.get(character),
+    ))
+}
+
+fn vote_file(dir: &Path, account: u8) -> PathBuf {
+    dir.join(format!("conta-{account}-voto.json"))
+}
+
+#[cfg(feature = "toolbar")]
 pub(crate) fn open_topidle(dir: &Path, account: u8) -> io::Result<()> {
     let _admission = chrome_update::admit(dir)?;
+    let _lock = lock_control(dir)?;
     let status = load_status(dir, account);
-    if !status.connected || status.character.is_none() || status.busy {
-        return Err(io::Error::other(
-            "A conta precisa estar no jogo e disponível para votar.",
-        ));
+    let session = status
+        .session
+        .filter(|_| status.connected && !status.busy)
+        .ok_or_else(|| {
+            io::Error::other("A conta precisa estar no jogo e disponível para votar.")
+        })?;
+    atomic_write(&vote_file(dir, account), &session)
+}
+
+fn claim_vote(dir: &Path, account: u8, session: &str) -> io::Result<bool> {
+    let path = vote_file(dir, account);
+    match fs::read(&path) {
+        Ok(bytes) => {
+            fs::remove_file(&path)?;
+            Ok(serde_json::from_slice::<String>(&bytes)? == session)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
-    let _lock = lock_control(dir, account)?;
-    let mut control = load_control(dir, account);
-    control.vote = control.vote.saturating_add(1);
-    save_control(dir, account, control)
 }
 
 #[derive(Deserialize)]
@@ -433,10 +601,18 @@ pub(crate) fn open_topidle(dir: &Path, account: u8) -> io::Result<()> {
 enum DrawerRequest {
     State {},
     Set { field: DrawerField, value: Value },
+    Auto { routine: Routine, enabled: bool },
     Inspect {},
     Sales { settings: Sales },
     SalePreview {},
     Asset { name: DrawerAsset },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Routine {
+    Purchase,
+    Sale,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -449,8 +625,6 @@ enum DrawerField {
     PotionKind,
     PotionTarget,
     ReviveTarget,
-    Enabled,
-    SalesEnabled,
     DrawerLeft,
 }
 
@@ -471,12 +645,6 @@ impl DrawerField {
             Self::PotionKind => control.prefs.potion_kind = number(0, POTIONS.len() as u64 - 1)?,
             Self::PotionTarget => control.prefs.potion_target = number(0, 100_000)?,
             Self::ReviveTarget => control.prefs.revive_target = number(0, 100_000)?,
-            Self::Enabled => {
-                control.enabled = value.as_bool().ok_or("Estado de Auto inválido.")?;
-            }
-            Self::SalesEnabled => {
-                control.sales_enabled = Some(value.as_bool().ok_or("Estado de Auto inválido.")?);
-            }
             Self::DrawerLeft => {
                 control.drawer_left = value.as_bool().ok_or("Lado da gaveta inválido.")?;
             }
@@ -539,101 +707,125 @@ impl DrawerAsset {
     }
 }
 
-fn drawer_request(dir: &Path, account: u8, request: DrawerRequest) -> Result<Value, String> {
-    let _admission = match request {
-        DrawerRequest::State {} | DrawerRequest::Asset { .. } => None,
-        _ => Some(chrome_update::admit(dir).map_err(|e| e.to_string())?),
-    };
-    match request {
-        DrawerRequest::State {} => {}
-        DrawerRequest::Set { field, value } => {
-            let _lock = lock_control(dir, account).map_err(|error| error.to_string())?;
-            let mut control = load_control(dir, account);
-            let previous = control;
-            field.set(&mut control, value)?;
-            save_control(dir, account, control).map_err(|error| error.to_string())?;
-            if previous != control {
-                let message = if matches!(field, DrawerField::DrawerLeft) {
-                    format!(
-                        "Gaveta movida para a {}.",
-                        if control.drawer_left {
-                            "esquerda"
-                        } else {
-                            "direita"
-                        }
-                    )
-                } else {
-                    let switch = |enabled| if enabled { "ligado" } else { "desligado" };
-                    let goals = control
-                        .prefs
-                        .items()
-                        .map(|(name, quantity)| format!("{name} até {}", localized(quantity)))
-                        .collect::<Vec<_>>()
-                        .join(" · ");
-                    format!(
-                        "Auto de Compras {} ({} h) · {goals} · Auto de Vendas {} ({} h)",
-                        switch(control.enabled),
-                        control.prefs.hours,
-                        switch(control.runs_sales()),
-                        control.sales_hours()
-                    )
-                };
-                activity(dir, account, "info", "Configuração", &message);
-            }
-        }
-        DrawerRequest::Inspect {} => {
-            let _lock = lock_control(dir, account).map_err(|error| error.to_string())?;
-            let mut control = load_control(dir, account);
-            control.inspect = control.inspect.saturating_add(1);
-            save_control(dir, account, control).map_err(|error| error.to_string())?;
-        }
-        DrawerRequest::Sales { settings } => {
-            if settings
-                .minimum_iv
-                .iter()
-                .flatten()
-                .any(|&value| value > 100)
-            {
-                return Err("O IV mínimo deve estar entre 0 e 100.".into());
-            }
-            if settings.minimum_iv[2..].iter().any(Option::is_some) {
-                return Err("Escolha um IV mínimo para T1 ou T2.".into());
-            }
-            let _lock = lock_control(dir, account).map_err(|error| error.to_string())?;
-            let mut control = load_control(dir, account);
-            if control.sales != settings {
-                control.sales = settings;
-                save_control(dir, account, control).map_err(|error| error.to_string())?;
-                activity(
-                    dir,
-                    account,
-                    "info",
-                    "Configuração",
-                    "Regras de proteção e vendas atualizadas.",
-                );
-            }
-        }
-        DrawerRequest::SalePreview {} => {
-            let _lock = lock_control(dir, account).map_err(|error| error.to_string())?;
-            let mut control = load_control(dir, account);
-            control.sale_preview = control.sale_preview.saturating_add(1);
-            save_control(dir, account, control).map_err(|error| error.to_string())?;
-        }
-        DrawerRequest::Asset { name } => {
-            return name
-                .read(&dir.with_file_name("visor"))
-                .map_err(|_| "Recurso visual indisponível.".into());
-        }
+fn drawer_request(
+    dir: &Path,
+    account: u8,
+    request: DrawerRequest,
+    character: Option<&str>,
+    session: Option<&str>,
+    live_session: &str,
+    manual: &mut Option<Job>,
+) -> Result<Value, String> {
+    if let DrawerRequest::Asset { name } = request {
+        return name
+            .read(&dir.with_file_name("visor"))
+            .map_err(|_| "Recurso visual indisponível.".into());
     }
-    let control = load_control(dir, account);
     let status = load_status(dir, account);
+    let connected = character.is_some()
+        && status.connected
+        && status.character.as_deref() == character
+        && status.session.as_deref() == Some(live_session);
+    let control = if matches!(request, DrawerRequest::State {}) {
+        let controls = read_controls(dir).map_err(|e| e.to_string())?;
+        control_for(
+            dir,
+            account,
+            character
+                .filter(|_| connected)
+                .and_then(|key| controls.get(key)),
+        )
+    } else {
+        let character = character
+            .filter(|_| connected && session == Some(live_session))
+            .ok_or("A conta mudou ou está desconectada. Abra os controles novamente.")?;
+        let _admission = chrome_update::admit(dir).map_err(|e| e.to_string())?;
+        let (control, message) = edit_control(dir, account, character, |control| {
+            let previous = *control;
+            let protection = matches!(request, DrawerRequest::Sales { .. });
+            let now = epoch_seconds();
+            match request {
+                DrawerRequest::Set { field, value } => field.set(control, value)?,
+                DrawerRequest::Auto { routine, enabled } => {
+                    let already_enabled = match routine {
+                        Routine::Purchase => control.enabled,
+                        Routine::Sale => control.sales_enabled(),
+                    };
+                    if already_enabled == enabled {
+                        return Ok(None);
+                    }
+                    if enabled && (control.paused || identity_busy(dir, character)) {
+                        return Err(
+                            "Confira a rodada em andamento ou pausada antes de ligar o Auto."
+                                .into(),
+                        );
+                    }
+                    control.set_auto(routine, enabled, now)?;
+                }
+                DrawerRequest::Inspect {} => *manual = Some(Job::Inspect),
+                DrawerRequest::SalePreview {} => *manual = Some(Job::SalePreview),
+                DrawerRequest::Sales { settings } => {
+                    if settings
+                        .minimum_iv
+                        .iter()
+                        .flatten()
+                        .any(|&value| value > 100)
+                    {
+                        return Err("O IV mínimo deve estar entre 0 e 100.".into());
+                    }
+                    if settings.minimum_iv[2..].iter().any(Option::is_some) {
+                        return Err("Escolha um IV mínimo para T1 ou T2.".into());
+                    }
+                    control.sales = settings;
+                }
+                DrawerRequest::State {} | DrawerRequest::Asset { .. } => unreachable!(),
+            }
+            control.update_schedule(previous, now);
+            let message = if *control == previous {
+                None
+            } else if protection {
+                Some("Regras de proteção e vendas atualizadas.".to_owned())
+            } else if control.drawer_left != previous.drawer_left {
+                Some(format!(
+                    "Gaveta movida para a {}.",
+                    if control.drawer_left {
+                        "esquerda"
+                    } else {
+                        "direita"
+                    }
+                ))
+            } else {
+                let switch = |enabled| if enabled { "ligado" } else { "desligado" };
+                let goals = control
+                    .prefs
+                    .items()
+                    .map(|(name, quantity)| format!("{name} até {}", localized(quantity)))
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                Some(format!(
+                    "Auto de Compras {} ({} h) · {goals} · Auto de Vendas {} ({} h)",
+                    switch(control.enabled),
+                    control.prefs.hours,
+                    switch(control.runs_sales()),
+                    control.sales_hours()
+                ))
+            };
+            Ok(message)
+        })?;
+        if let Some(message) = message {
+            activity(dir, account, "info", "Configuração", &message);
+        }
+        control
+    };
     Ok(json!({
-        "account": account, "prefs": control.prefs, "enabled": control.enabled, "sales": control.sales,
-        "sales_enabled": control.sales_enabled(),
-        "sales_hours": control.sales_hours(),
-        "drawer_left": control.drawer_left,
-        "connected": status.connected, "busy": status.busy, "paused": status.paused, "failed": status.failed,
-        "message": status.message, "next": status.next
+        "account": account, "character": character.filter(|_| connected),
+        "session": connected.then_some(live_session),
+        "prefs": control.prefs, "enabled": control.enabled, "sales": control.sales,
+        "sales_enabled": control.sales_enabled(), "sales_hours": control.sales_hours(),
+        "drawer_left": control.drawer_left, "connected": connected, "busy": connected && status.busy,
+        "paused": connected && control.paused && !status.busy, "failed": connected && status.failed,
+        "message": if connected { status.message } else { "Conta desconectada".into() },
+        "next": connected.then(|| control.next()).flatten()
     }))
 }
 
@@ -674,10 +866,6 @@ pub fn prepare(dir: &Path) -> io::Result<()> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => (),
             Err(error) => return Err(error),
         }
-        let mut control = load_control(dir, account);
-        control.enabled = false;
-        control.sales_enabled = Some(false);
-        save_control(dir, account, control)?;
         atomic_write(&status_file(dir, account), &Status::default())?;
     }
     match fs::remove_file(dir.join("desktop.json")) {
@@ -710,7 +898,12 @@ struct Pointer {
     height: f64,
 }
 
-fn click_inside_hub(dir: &Path, account: u8, point: Value) -> Result<(), String> {
+fn click_inside_hub(
+    dir: &Path,
+    account: u8,
+    point: Value,
+    authorize: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     let lock = fs::File::options()
         .write(true)
         .create(true)
@@ -776,6 +969,7 @@ fn click_inside_hub(dir: &Path, account: u8, point: Value) -> Result<(), String>
     if let Some((old_x, old_y)) = cursor_inside_host(desktop.pid) {
         commands.push_str(&format!("; seat seat0 cursor set {old_x} {old_y}"));
     }
+    authorize()?;
     desktop.runtime.dispatch(&desktop.socket, &commands)
 }
 
@@ -890,7 +1084,7 @@ struct Reply {
     error: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct AccountIdentity {
     character: Option<String>,
     email: Option<String>,
@@ -985,19 +1179,66 @@ fn write_frame(output: &mut impl Write, value: &Value) -> io::Result<()> {
     output.flush()
 }
 
-struct Bridge<W> {
+#[derive(Default)]
+struct LiveIdentity {
+    revision: u64,
+    profile: Option<AccountIdentity>,
+    manual: Option<Job>,
+}
+
+impl LiveIdentity {
+    fn character(&self) -> Option<&str> {
+        self.profile.as_ref()?.character.as_deref()
+    }
+
+    fn session(&self) -> String {
+        format!("{}:{}", std::process::id(), self.revision)
+    }
+
+    fn require_revision(&self, revision: u64) -> Result<(), String> {
+        if self.revision == revision && self.character().is_some() {
+            Ok(())
+        } else {
+            Err("A conta mudou ou foi desconectada durante a rodada.".into())
+        }
+    }
+
+    fn update(&mut self, profile: AccountIdentity) {
+        if self.character() != profile.character.as_deref() {
+            self.revision += 1;
+            self.manual = None;
+        }
+        self.profile = Some(profile);
+    }
+}
+
+struct Bridge<'a, W> {
+    identity: &'a Mutex<LiveIdentity>,
+    revision: u64,
+    character: String,
     output: W,
     replies: Receiver<Reply>,
     sequence: u64,
 }
 
-impl<W: Write> Bridge<W> {
+impl<W: Write> Bridge<'_, W> {
+    fn require_identity(&self) -> Result<(), String> {
+        self.identity
+            .lock()
+            .map_err(|e| e.to_string())?
+            .require_revision(self.revision)
+    }
+
     fn send(&mut self, mut request: Value) -> Result<Value, String> {
+        self.require_identity()?;
         self.sequence += 1;
         request["origin"] = json!(GAME);
         let id = self.sequence;
-        write_frame(&mut self.output, &json!({"id": id, "request": request}))
-            .map_err(|_| "A extensão foi desconectada.".to_owned())?;
+        write_frame(
+            &mut self.output,
+            &json!({"id": id, "character": self.character, "request": request}),
+        )
+        .map_err(|_| "A extensão foi desconectada.".to_owned())?;
         let timeout = if request["action"] == "sale" {
             Duration::from_secs(90)
         } else {
@@ -1012,6 +1253,7 @@ impl<W: Write> Bridge<W> {
                     |_| "O painel não respondeu. Confira o resultado no jogo antes de repetir.",
                 )?;
             if response.id == id {
+                self.require_identity()?;
                 return response.ok.ok_or_else(|| {
                     response
                         .error
@@ -1023,19 +1265,27 @@ impl<W: Write> Bridge<W> {
 }
 
 fn shop_action(
-    bridge: &mut Bridge<impl Write>,
+    bridge: &mut Bridge<'_, impl Write>,
     dir: &Path,
     account: u8,
     resume: &mut Value,
     can_buy: &impl Fn() -> bool,
     mut request: Value,
 ) -> Result<Value, String> {
+    let identity = bridge.identity;
+    let revision = bridge.revision;
+    let authorize = || {
+        identity
+            .lock()
+            .map_err(|e| e.to_string())?
+            .require_revision(revision)
+    };
     if request["action"] == "open" {
         return open_shop(
             request,
             resume,
             |request| bridge.send(request),
-            |pointer| click_inside_hub(dir, account, pointer),
+            |pointer| click_inside_hub(dir, account, pointer, authorize),
         );
     }
     if request["action"] == "leave" {
@@ -1044,7 +1294,7 @@ fn shop_action(
         leave_shop(
             request,
             |request| bridge.send(request),
-            |pointer| click_inside_hub(dir, account, pointer),
+            |pointer| click_inside_hub(dir, account, pointer, authorize),
         )?;
         return Ok(json!({}));
     }
@@ -1062,12 +1312,15 @@ fn shop_action(
             if index + 1 == phases.len() {
                 return Err("O painel pediu um clique fora da etapa esperada.".into());
             }
-            if !can_buy() {
-                return Err(
-                    "A reposição foi interrompida por uma alteração na configuração.".into(),
-                );
-            }
-            click_inside_hub(dir, account, pointer)?;
+            click_inside_hub(dir, account, pointer, || {
+                authorize()?;
+                if !can_buy() {
+                    return Err(
+                        "A reposição foi interrompida por uma alteração na configuração.".into(),
+                    );
+                }
+                Ok(())
+            })?;
         } else if !phases
             .get(index + 1)
             .is_some_and(|next| reply["advance"].as_str() == Some(*next))
@@ -1458,135 +1711,30 @@ fn run_job(
     Ok(messages.join(" · "))
 }
 
-struct Schedule {
-    previous: Control,
-    purchase_due: Option<Instant>,
-    sale_due: Option<Instant>,
-    paused: bool,
+fn epoch_seconds() -> u64 {
+    UNIX_EPOCH.elapsed().unwrap_or_default().as_secs()
 }
 
-impl Schedule {
-    fn new(control: Control, paused: bool) -> Self {
-        Self {
-            previous: control,
-            purchase_due: None,
-            sale_due: None,
-            paused,
-        }
-    }
+fn identity_busy(dir: &Path, character: &str) -> bool {
+    (1..=4).any(|slot| {
+        let status = load_status(dir, slot);
+        status.busy && status.character.as_deref() == Some(character)
+    })
+}
 
-    fn poll(&mut self, now: Instant, control: Control) -> Option<Job> {
-        let runs_sales = control.runs_sales();
-        if !control.enabled && !runs_sales {
-            self.paused = false;
-        }
-        if !control.enabled {
-            self.purchase_due = None;
-        } else if !self.paused
-            && (self.purchase_due.is_none() || self.previous.prefs != control.prefs)
-        {
-            self.purchase_due = Some(now + control.prefs.interval());
-        }
-        if !runs_sales {
-            self.sale_due = None;
-        } else if !self.paused
-            && (self.sale_due.is_none()
-                || self.previous.sales_hours() != control.sales_hours()
-                || self.previous.sales != control.sales)
-        {
-            self.sale_due = Some(now + control.sales_interval());
-        }
-        let inspect = self.previous.inspect != control.inspect;
-        let sale_preview = self.previous.sale_preview != control.sale_preview;
-        let vote = self.previous.vote != control.vote;
-        self.previous = control;
-        if sale_preview {
-            Some(Job::SalePreview)
-        } else if inspect {
-            Some(Job::Inspect)
-        } else if vote {
-            Some(Job::Vote)
-        } else {
-            match (
-                self.sale_due.is_some_and(|due| due <= now),
-                self.purchase_due.is_some_and(|due| due <= now),
-            ) {
-                (true, true) => Some(Job::SaleAndRefill),
-                (true, false) => Some(Job::Sale),
-                (false, true) => Some(Job::Refill),
-                (false, false) => None,
-            }
-        }
-    }
-
-    fn finished(&mut self, now: Instant, job: Job, failed: bool) {
-        let sales = matches!(job, Job::Sale | Job::SaleAndRefill);
-        let purchases = matches!(job, Job::Refill | Job::SaleAndRefill);
-        if sales || purchases {
-            self.paused = failed;
-            if failed {
-                self.sale_due = None;
-                self.purchase_due = None;
-            } else {
-                if sales {
-                    self.sale_due = Some(now + self.previous.sales_interval());
-                }
-                if purchases {
-                    self.purchase_due = Some(now + self.previous.prefs.interval());
-                }
-            }
-        }
-    }
-
-    fn next_due(&self) -> Option<Instant> {
-        self.sale_due.into_iter().chain(self.purchase_due).min()
-    }
-
-    fn next_time(&self) -> Option<u64> {
-        Self::timestamp(self.next_due())
-    }
-
-    fn timestamp(due: Option<Instant>) -> Option<u64> {
-        let duration = due?.saturating_duration_since(Instant::now());
-        Some(
-            (SystemTime::now() + duration)
-                .duration_since(UNIX_EPOCH)
-                .ok()?
-                .as_secs(),
-        )
-    }
-
-    fn publish(&self, status: &mut Status) {
-        status.next = self.next_time();
-        status.sale_next = Self::timestamp(self.sale_due);
-        status.purchase_next = Self::timestamp(self.purchase_due);
-        status.paused = self.paused;
+impl Job {
+    fn automatic(self) -> bool {
+        matches!(self, Self::Sale | Self::Refill | Self::SaleAndRefill)
     }
 }
 
 fn serve_bridge(
     dir: &Path,
     account: u8,
-    bridge: &mut Bridge<impl Write>,
-    identity: &Mutex<Option<AccountIdentity>>,
+    bridge: &mut Bridge<'_, impl Write>,
 ) -> Result<(), String> {
     let path = status_file(dir, account);
-    let previous = load_status(dir, account);
-    let control = load_control(dir, account);
-    let mut schedule = Schedule::new(
-        control,
-        (control.enabled || control.runs_sales()) && (previous.paused || previous.busy),
-    );
-    let mut status = Status {
-        connected: true,
-        paused: schedule.paused,
-        message: if schedule.paused {
-            "Confira o estoque antes de reativar.".into()
-        } else {
-            "Aguardando ação".into()
-        },
-        ..Status::default()
-    };
+    let mut status = Status::default();
     atomic_write(&path, &status).map_err(|e| e.to_string())?;
     if let Err(error) = chrome_dashboard::begin(dir, account) {
         activity(
@@ -1598,61 +1746,105 @@ fn serve_bridge(
         );
     }
     activity(dir, account, "info", "Extensão", "Extensão conectada.");
-    if status.paused {
-        activity(
-            dir,
-            account,
-            "aviso",
-            "Automação",
-            "Ciclo anterior interrompido. Automação pausada para conferência.",
-        );
-    }
     loop {
-        let identity_update = identity.lock().map_err(|e| e.to_string())?.take();
-        if let Some(next) = identity_update {
-            if status.character.is_some() != next.character.is_some() {
-                let message = if next.character.is_some() {
+        let before = status.clone();
+        let (revision, session, profile) = {
+            let live = bridge.identity.lock().map_err(|e| e.to_string())?;
+            (live.revision, live.session(), live.profile.clone())
+        };
+        let character = profile
+            .as_ref()
+            .and_then(|profile| profile.character.as_deref());
+        let changed = status.session.as_deref() != Some(&session);
+        if changed {
+            if before.character.as_deref() != character {
+                let message = if character.is_some() {
                     "Personagem disponível no jogo."
                 } else {
                     "Personagem indisponível no jogo."
                 };
                 activity(dir, account, "info", "Sessão do jogo", message);
             }
-            status.character = next.character;
-            status.email = next.email;
-            status.avatar = next.avatar;
-            status.level = next.level;
-            atomic_write(&path, &status).map_err(|e| e.to_string())?;
-        }
-        let control = load_control(dir, account);
-        let due_before = (schedule.purchase_due, schedule.sale_due);
-        let paused_before = schedule.paused;
-        let admission = chrome_update::try_job(dir).map_err(|e| e.to_string())?;
-        let (test, job) = if admission.is_some() {
-            let test = claim_test(dir, account).map_err(|e| e.to_string())?;
-            let scheduled = schedule.poll(Instant::now(), control);
-            (test, test.map(|_| Job::TestPurchase).or(scheduled))
-        } else {
-            (None, None)
-        };
-        let due_changed = due_before != (schedule.purchase_due, schedule.sale_due);
-        if due_changed || paused_before != schedule.paused {
-            schedule.publish(&mut status);
-            atomic_write(&path, &status).map_err(|e| e.to_string())?;
-            if due_changed {
-                let message = if status.next.is_some() {
-                    format!(
-                        "Próxima rodada agendada · compras a cada {} h · vendas a cada {} h.",
-                        control.prefs.hours,
-                        control.sales_hours()
-                    )
+            status = Status {
+                connected: character.is_some(),
+                session: Some(session.clone()),
+                message: if character.is_some() {
+                    "Pronto para consultar".into()
                 } else {
-                    "Sem rodada agendada.".to_owned()
-                };
-                activity(dir, account, "info", "Agendamento", &message);
-            }
+                    "Conta desconectada".into()
+                },
+                ..Status::default()
+            };
         }
-        if let Some(job) = job {
+        let mut admission = None;
+        let mut intervals = None;
+        let work = if let Some(profile) = profile
+            && let Some(character) = profile.character
+        {
+            status.character = Some(character.clone());
+            status.email = profile.email;
+            status.avatar = profile.avatar;
+            status.level = profile.level;
+            bridge.revision = revision;
+            bridge.character.clone_from(&character);
+            if changed {
+                edit_control(dir, account, &character, |control| {
+                    if !(1..=4).filter(|slot| *slot != account).any(|slot| {
+                        let other = load_status(dir, slot);
+                        other.connected && other.character.as_deref() == Some(&character)
+                    }) {
+                        control.resume(epoch_seconds());
+                    }
+                    Ok(())
+                })?;
+                atomic_write(&path, &status).map_err(|e| e.to_string())?;
+            }
+            admission = chrome_update::try_job(dir).map_err(|e| e.to_string())?;
+            let (control, (test, job)) = {
+                let mut live = bridge.identity.lock().map_err(|e| e.to_string())?;
+                edit_control(dir, account, &character, |control| {
+                    if admission.is_none() || live.revision != revision {
+                        return Ok((None, None));
+                    }
+                    let scheduled = control.scheduled(epoch_seconds());
+                    let has_test = test_file(dir, account).exists();
+                    let has_vote = vote_file(dir, account).exists();
+                    if (scheduled.is_none() && live.manual.is_none() && !has_test && !has_vote)
+                        || identity_busy(dir, &character)
+                    {
+                        return Ok((None, None));
+                    }
+                    let test = claim_test(dir, account, &character, &session)
+                        .map_err(|e| e.to_string())?
+                        .filter(|test| !control.paused && test.allowed(*control));
+                    let mut job = test.map(|_| Job::TestPurchase).or(live.manual.take());
+                    if job.is_none()
+                        && has_vote
+                        && claim_vote(dir, account, &session).map_err(|e| e.to_string())?
+                    {
+                        job = Some(Job::Vote);
+                    }
+                    let job = job.or(scheduled);
+                    if let Some(job) = job {
+                        // A crash or an unconfirmed result leaves this identity paused.
+                        control.paused |= job.automatic();
+                        status.busy = true;
+                        atomic_write(&path, &status).map_err(|e| e.to_string())?;
+                    }
+                    Ok((test, job))
+                })?
+            };
+            intervals = Some((control.prefs.hours, control.sales_hours()));
+            control.publish(&mut status);
+            if changed && status.paused {
+                status.message = "Confira o resultado da rodada antes de reativar.".into();
+                activity(dir, account, "aviso", "Automação", &status.message);
+            }
+            job.map(|job| (character, control, test, job))
+        } else {
+            None
+        };
+        if let Some((character, control, test, job)) = work {
             status.busy = true;
             status.failed = false;
             status.quotes.clear();
@@ -1669,14 +1861,20 @@ fn serve_bridge(
             activity(dir, account, "info", job.name(), &status.message);
             let mut resume = Value::Null;
             let can_buy = || {
-                let current = load_control(dir, account);
+                let Ok(controls) = read_controls(dir) else {
+                    return false;
+                };
+                let current = control_for(dir, account, controls.get(&character));
                 match test {
                     Some(test) => test.allowed(current),
                     None => current.enabled && current.prefs == control.prefs,
                 }
             };
             let sales_unchanged = || {
-                let current = load_control(dir, account);
+                let Ok(controls) = read_controls(dir) else {
+                    return false;
+                };
+                let current = control_for(dir, account, controls.get(&character));
                 current.sales == control.sales && (job == Job::SalePreview || current.runs_sales())
             };
             let mut prefs = control.prefs;
@@ -1692,11 +1890,15 @@ fn serve_bridge(
                     let menu = bridge.send(json!({"action":"vote", "desktop":"menu"}))?;
                     if menu["ready"] != true {
                         if !menu["pointer"].is_null() {
-                            click_inside_hub(dir, account, menu["pointer"].clone())?;
+                            click_inside_hub(dir, account, menu["pointer"].clone(), || {
+                                bridge.require_identity()
+                            })?;
                         }
                         let entry = bridge.send(json!({"action":"vote", "desktop":"open"}))?;
                         if entry["ready"] != true {
-                            click_inside_hub(dir, account, entry["pointer"].clone())?;
+                            click_inside_hub(dir, account, entry["pointer"].clone(), || {
+                                bridge.require_identity()
+                            })?;
                         }
                     }
                     bridge.send(json!({"action":"vote", "desktop":"verify"}))?;
@@ -1747,7 +1949,16 @@ fn serve_bridge(
                                         .get("pointer")
                                         .cloned()
                                         .ok_or("O painel não localizou o controle pedido.")?;
-                                    click_inside_hub(dir, account, pointer)?;
+                                    click_inside_hub(dir, account, pointer, || {
+                                        bridge.require_identity()?;
+                                        if !sales_unchanged() {
+                                            return Err(
+                                                "A configuração de vendas mudou durante o ciclo."
+                                                    .into(),
+                                            );
+                                        }
+                                        Ok(())
+                                    })?;
                                 }
                                 Ok(result)
                             } else {
@@ -1803,9 +2014,13 @@ fn serve_bridge(
                 ));
             }
             status.failed = answer.is_err();
-            schedule.finished(Instant::now(), job, status.failed);
+            let (current, ()) = edit_control(dir, account, &character, |current| {
+                current.finished(control, epoch_seconds(), job, status.failed);
+                Ok(())
+            })?;
             status.busy = false;
-            schedule.publish(&mut status);
+            intervals = Some((current.prefs.hours, current.sales_hours()));
+            current.publish(&mut status);
             if status.failed {
                 status.quotes.clear();
             }
@@ -1832,6 +2047,18 @@ fn serve_bridge(
                 );
             }
         }
+        if status != before {
+            atomic_write(&path, &status).map_err(|e| e.to_string())?;
+        }
+        if (status.purchase_next, status.sale_next) != (before.purchase_next, before.sale_next) {
+            let message = match (status.next, intervals) {
+                (Some(_), Some((purchase, sale))) => format!(
+                    "Próxima rodada agendada · compras a cada {purchase} h · vendas a cada {sale} h."
+                ),
+                _ => "Sem rodada agendada.".to_owned(),
+            };
+            activity(dir, account, "info", "Agendamento", &message);
+        }
         drop(admission);
         if let Err(RecvTimeoutError::Disconnected) =
             bridge.replies.recv_timeout(Duration::from_millis(400))
@@ -1841,6 +2068,7 @@ fn serve_bridge(
             status.purchase_next = None;
             status.sale_next = None;
             status.character = None;
+            status.session = None;
             status.email = None;
             status.avatar = None;
             status.level = None;
@@ -1875,7 +2103,7 @@ pub fn native_main(origin: &str) -> Result<(), String> {
     lock.try_lock()
         .map_err(|_| "A extensão desta conta já está conectada.")?;
     let (send, replies) = mpsc::channel();
-    let identity = Arc::new(Mutex::new(None));
+    let identity = Arc::new(Mutex::new(LiveIdentity::default()));
     let reader_identity = Arc::clone(&identity);
     let reader_dir = dir.clone();
     thread::spawn(move || {
@@ -1887,10 +2115,29 @@ pub fn native_main(origin: &str) -> Result<(), String> {
                 }) else {
                     continue;
                 };
-                let answer = if frame.as_object().is_some_and(|fields| fields.len() == 3) {
+                let answer = if frame.as_object().is_some_and(|fields| {
+                    fields.len() == 5
+                        && fields.contains_key("session")
+                        && fields.contains_key("character")
+                }) {
                     serde_json::from_value(frame["request"].clone())
                         .map_err(|_| "Pedido da gaveta inválido.".to_owned())
-                        .and_then(|request| drawer_request(&reader_dir, account, request))
+                        .and_then(|request| {
+                            let mut live = reader_identity.lock().map_err(|e| e.to_string())?;
+                            let character = live
+                                .character()
+                                .filter(|name| frame["character"].as_str() == Some(name))
+                                .map(str::to_owned);
+                            drawer_request(
+                                &reader_dir,
+                                account,
+                                request,
+                                character.as_deref(),
+                                frame["session"].as_str(),
+                                &live.session(),
+                                &mut live.manual,
+                            )
+                        })
                 } else {
                     Err("Pedido da gaveta inválido.".into())
                 };
@@ -1910,7 +2157,7 @@ pub fn native_main(origin: &str) -> Result<(), String> {
                 if let Some(update) = AccountIdentity::from_frame(frame)
                     && let Ok(mut current) = reader_identity.lock()
                 {
-                    *current = Some(update);
+                    current.update(update);
                 }
                 continue;
             }
@@ -1945,16 +2192,23 @@ pub fn native_main(origin: &str) -> Result<(), String> {
                 break;
             }
         }
+        if let Ok(mut live) = reader_identity.lock() {
+            live.profile = None;
+            live.manual = None;
+            live.revision += 1;
+        }
     });
     let result = serve_bridge(
         &dir,
         account,
         &mut Bridge {
+            identity: &identity,
+            character: String::new(),
+            revision: 0,
             output: io::stdout(),
             replies,
             sequence: 0,
         },
-        &identity,
     );
     if let Err(error) = &result {
         activity(&dir, account, "erro", "Extensão", error);
@@ -2075,7 +2329,12 @@ mod tests {
     fn drawer_updates_only_the_selected_field_with_a_valid_value() {
         let mut control = Control::default();
         assert!(DrawerField::Hours.set(&mut control, json!(0)).is_err());
-        assert!(DrawerField::Enabled.set(&mut control, json!(1)).is_err());
+        assert!(
+            serde_json::from_value::<DrawerRequest>(json!({
+                "action": "auto", "routine": "purchase", "enabled": 1
+            }))
+            .is_err()
+        );
         assert!(
             DrawerField::PotionKind
                 .set(&mut control, json!(POTIONS.len()))
@@ -2094,6 +2353,27 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn dashboard_vote_is_consumed_only_by_its_session() {
+        let dir = env::temp_dir().join(format!("pokeafk-vote-session-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        assert!(open_topidle(&dir, 1).is_err());
+        let status = Status {
+            connected: true,
+            session: Some("100:1".into()),
+            ..Status::default()
+        };
+        atomic_write(&status_file(&dir, 1), &status).unwrap();
+        open_topidle(&dir, 1).unwrap();
+        assert!(!claim_vote(&dir, 1, "100:2").unwrap());
+        assert!(!claim_vote(&dir, 1, "100:1").unwrap());
+        open_topidle(&dir, 1).unwrap();
+        assert!(claim_vote(&dir, 1, "100:1").unwrap());
+        assert!(!claim_vote(&dir, 1, "100:1").unwrap());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2219,23 +2499,60 @@ mod tests {
     }
 
     #[test]
-    fn checks_only_after_the_interval_and_pauses_on_failure() {
-        let now = Instant::now();
+    fn confirmed_auto_is_immediate_and_failure_pauses_it() {
+        let now = 100;
         let mut control = Control::default();
-        let mut schedule = Schedule::new(control, false);
-        assert_eq!(schedule.poll(now, control), None);
-        control.enabled = true;
-        assert_eq!(schedule.poll(now, control), None);
-        let due = now + control.prefs.interval();
-        assert_eq!(schedule.poll(due - Duration::from_secs(1), control), None);
-        assert_eq!(schedule.poll(due, control), Some(Job::Refill));
-        schedule.finished(due, Job::Refill, true);
-        assert_eq!(schedule.poll(due + control.prefs.interval(), control), None);
-        control.inspect += 1;
-        assert_eq!(
-            schedule.poll(due + control.prefs.interval(), control),
-            Some(Job::Inspect)
-        );
+        assert_eq!(control.scheduled(now), None);
+        control.set_auto(Routine::Purchase, true, now).unwrap();
+        control.set_auto(Routine::Purchase, true, now + 1).unwrap();
+        assert_eq!(control.purchase_due, Some(now));
+        assert_eq!(control.scheduled(now), Some(Job::Refill));
+        control.finished(control, now + 5, Job::Refill, false);
+        let due = now + 5 + 7200;
+        assert_eq!(control.purchase_due, Some(due));
+        assert_eq!(control.scheduled(due - 1), None);
+        assert_eq!(control.scheduled(due), Some(Job::Refill));
+        control.finished(control, due, Job::Refill, true);
+        assert_eq!(control.scheduled(due + 7200), None);
+        assert!(control.paused);
+    }
+
+    #[test]
+    fn reopening_preserves_owned_controls_without_assigning_legacy_or_expired_work() {
+        let dir = env::temp_dir().join(format!("pokeafk-feat08-owned-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let old = control_file(&dir, 1);
+        let legacy = br#"{"enabled":true,"drawer_left":true,"prefs":{"hours":5},"sales":{"pokemon":true,"loot":false,"shiny":false,"minimum_iv":[90,92,null,null,null]}}"#;
+        fs::write(&old, legacy).unwrap();
+        edit_control(&dir, 1, "Nébula de Teste", |control| {
+            assert!(control.drawer_left);
+            assert!(!control.enabled && !control.sales_enabled());
+            assert_eq!(control.sales, Sales::default());
+            control.sales.minimum_iv[0] = Some(92);
+            control.sales.loot = true;
+            control.sales_hours = Some(3);
+            control.set_auto(Routine::Sale, true, 100)?;
+            control.set_auto(Routine::Purchase, true, 100)?;
+            control.finished(*control, 110, Job::SaleAndRefill, false);
+            Ok(())
+        })
+        .unwrap();
+        prepare(&dir).unwrap();
+        assert_eq!(fs::read(&old).unwrap(), legacy);
+        let (other, ()) = edit_control(&dir, 1, "Outra conta", |_| Ok(())).unwrap();
+        assert_eq!(other.sales, Sales::default());
+        assert!(!other.enabled);
+        let (same, ()) = edit_control(&dir, 2, "Nébula de Teste", |control| {
+            control.resume(7500);
+            Ok(())
+        })
+        .unwrap();
+        assert!(same.enabled && same.sales_enabled());
+        assert_eq!(same.sales.minimum_iv[0], Some(92));
+        assert_eq!(same.purchase_due, Some(14_700));
+        assert_eq!(same.sale_due, Some(10_910));
+        assert_eq!(same.scheduled(7500), None);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2253,28 +2570,26 @@ mod tests {
         assert!(DrawerField::SalesHours.set(&mut control, json!(0)).is_err());
         assert_eq!(control.sales_hours(), 3);
 
-        let now = Instant::now();
-        let hour = Duration::from_secs(3600);
-        let mut schedule = Schedule::new(control, false);
-        assert_eq!(schedule.poll(now, control), None);
+        let now = 100;
+        let hour = 3600;
+        control.resume(now);
+        assert_eq!(control.scheduled(now), None);
         for elapsed in 1..=2 {
             let due = now + hour * elapsed;
-            assert_eq!(schedule.poll(due, control), Some(Job::Refill));
-            schedule.finished(due, Job::Refill, false);
-            assert_eq!(schedule.sale_due, Some(now + hour * 3));
+            assert_eq!(control.scheduled(due), Some(Job::Refill));
+            control.finished(control, due, Job::Refill, false);
+            assert_eq!(control.sale_due, Some(now + hour * 3));
         }
-        assert_eq!(
-            schedule.poll(now + hour * 3, control),
-            Some(Job::SaleAndRefill)
-        );
-        schedule.finished(now + hour * 3, Job::SaleAndRefill, false);
-        assert_eq!(schedule.purchase_due, Some(now + hour * 4));
-        assert_eq!(schedule.sale_due, Some(now + hour * 6));
+        assert_eq!(control.scheduled(now + hour * 3), Some(Job::SaleAndRefill));
+        control.finished(control, now + hour * 3, Job::SaleAndRefill, false);
+        assert_eq!(control.purchase_due, Some(now + hour * 4));
+        assert_eq!(control.sale_due, Some(now + hour * 6));
 
+        let previous = control;
         DrawerField::SalesHours.set(&mut control, json!(4)).unwrap();
-        assert_eq!(schedule.poll(now + hour * 3, control), None);
-        assert_eq!(schedule.purchase_due, Some(now + hour * 4));
-        assert_eq!(schedule.sale_due, Some(now + hour * 7));
+        control.update_schedule(previous, now + hour * 3);
+        assert_eq!(control.purchase_due, Some(now + hour * 4));
+        assert_eq!(control.sale_due, Some(now + hour * 7));
     }
 
     #[test]
@@ -2288,6 +2603,7 @@ mod tests {
             sales: Sales {
                 loot: true,
                 pokemon: true,
+                minimum_iv: [Some(90), Some(92), None, None, None],
                 ..Sales::default()
             },
             ..Control::default()
@@ -2302,7 +2618,14 @@ mod tests {
             match action {
                 "pc_locate" | "pc_closed" | "sell_tab" | "pokemon_tab" | "pokemon_checked"
                 | "pokemon_confirm" | "loot_tab" | "loot_confirm" => Ok(json!({})),
-                "protect" => Ok(json!({"message":"Protegido"})),
+                "protect" => {
+                    assert_eq!(
+                        request["settings"]["minimum_iv"],
+                        json!([90, 92, null, null, null])
+                    );
+                    assert_eq!(request["settings"]["shiny"], json!(true));
+                    Ok(json!({"message":"Protegido"}))
+                }
                 "pokemon_prepare" | "loot_prepare" => Ok(json!({"count":1})),
                 "pokemon_result" => Ok(json!({"message":"Pokémon vendido"})),
                 "loot_result" => Ok(json!({"message":"Loot vendido"})),
@@ -2360,36 +2683,13 @@ mod tests {
         .unwrap();
         assert!(control.runs_sales());
 
-        DrawerField::SalesEnabled
-            .set(&mut control, json!(false))
-            .unwrap();
+        control.set_auto(Routine::Sale, false, 100).unwrap();
         assert!(control.enabled && control.sales.loot);
-        assert_eq!(
-            run_job(Job::Refill, |stage| {
-                assert!(matches!(stage, CycleStage::Purchase));
-                Ok("Compra".into())
-            })
-            .as_deref(),
-            Ok("Compra")
-        );
-
-        DrawerField::Enabled
-            .set(&mut control, json!(false))
-            .unwrap();
-        let now = Instant::now();
-        let mut schedule = Schedule::new(control, false);
-        assert_eq!(schedule.poll(now, control), None);
-        assert!(schedule.next_due().is_none());
-
-        DrawerField::SalesEnabled
-            .set(&mut control, json!(true))
-            .unwrap();
+        control.set_auto(Routine::Purchase, false, 100).unwrap();
+        assert_eq!(control.next(), None);
+        control.set_auto(Routine::Sale, true, 100).unwrap();
         assert!(!control.enabled);
-        assert_eq!(schedule.poll(now, control), None);
-        assert_eq!(
-            schedule.poll(now + control.prefs.interval(), control),
-            Some(Job::Sale)
-        );
+        assert_eq!(control.scheduled(100), Some(Job::Sale));
         assert_eq!(
             run_job(Job::Sale, |stage| {
                 assert!(matches!(stage, CycleStage::Sales));
@@ -2463,15 +2763,12 @@ mod tests {
 
     #[test]
     fn loot_can_run_on_the_timer_with_restock_and_pokemon_sales_off() {
-        let now = Instant::now();
+        let now = 100;
         let mut control = Control::default();
-        let mut schedule = Schedule::new(control, false);
         control.sales.loot = true;
-        assert_eq!(schedule.poll(now, control), None);
-        assert_eq!(
-            schedule.poll(now + control.prefs.interval(), control),
-            Some(Job::Sale)
-        );
+        control.set_auto(Routine::Sale, false, now).unwrap();
+        control.set_auto(Routine::Sale, true, now).unwrap();
+        assert_eq!(control.scheduled(now), Some(Job::Sale));
         let result = run_sales(control.sales, false, |request| {
             match request["phase"].as_str() {
                 Some("sell_tab" | "loot_tab") => Ok(json!({})),
@@ -2487,17 +2784,12 @@ mod tests {
 
     #[test]
     fn scheduled_refill_replenishes_both_items_once_at_the_due_time() {
-        let now = Instant::now();
+        let now = 100;
         let mut control = Control::default();
-        let mut schedule = Schedule::new(control, false);
-        control.enabled = true;
         control.prefs.ball_target = 2;
         control.prefs.potion_target = 613;
-
-        assert_eq!(schedule.poll(now, control), None);
-        let due = now + control.prefs.interval();
-        assert_eq!(schedule.poll(due - Duration::from_secs(1), control), None);
-        assert_eq!(schedule.poll(due, control), Some(Job::Refill));
+        control.set_auto(Routine::Purchase, true, now).unwrap();
+        assert_eq!(control.scheduled(now), Some(Job::Refill));
 
         let mut purchases = Vec::new();
         let result = run_cycle(
@@ -2533,8 +2825,8 @@ mod tests {
             result,
             "Poké Ball: +1 → 2 (meta 2, ₽5) · Poção: +1 → 613 (meta 613, ₽30)"
         );
-        schedule.finished(due, Job::Refill, false);
-        assert_eq!(schedule.poll(due + Duration::from_secs(1), control), None);
+        control.finished(control, now, Job::Refill, false);
+        assert_eq!(control.scheduled(now + 1), None);
     }
 
     #[test]

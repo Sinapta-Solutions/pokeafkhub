@@ -82,6 +82,7 @@
 .resumo-reset > button { color: @resumo_text; }
 .resumo-reset-actions .resumo-control { min-height: 18px; padding: 2px 12px; }
 .resumo-control:hover, .resumo-reset > button:hover { border-color: @resumo_green; }
+.resumo-period { min-width: 50px; font-size: 14px; }
 .resumo-period:checked, .resumo-arrow { color: #142006; border-color: @resumo_green; background: @resumo_green; }
 
 .resumo-metric { border-top: 3px solid #9ab86e; background: #252c24; padding: 5px 9px 4px; }

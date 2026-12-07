@@ -159,6 +159,22 @@ button:disabled{opacity:.55;cursor:default}
 .auto[aria-pressed=true]{--fill:var(--control-white);color:var(--control-text)}
 .auto:hover{--fill:var(--control-white-hover);color:var(--control-text)}
 .auto:active{--fill:#cfd0d4;color:var(--control-text)}
+.auto-confirm{
+  position:fixed;inset:0;margin:auto;width:min(330px,calc(100% - 20px));max-height:calc(100% - 20px);
+  padding:14px;color:var(--ink);background:var(--menu);border:1px solid var(--edge);
+  border-top:3px solid var(--lime);box-shadow:0 10px 32px #0009;pointer-events:auto;overflow:auto
+}
+.auto-confirm::backdrop{background:#121318b8;pointer-events:auto}
+.auto-confirm header{display:flex;justify-content:space-between;gap:10px;align-items:start}
+.auto-confirm h2{font-size:16px;margin:0}
+.auto-confirm p{margin:8px 0;line-height:1.4;overflow-wrap:anywhere}
+.auto-confirm .confirm-account{color:var(--lime);font-weight:700}
+.auto-confirm .confirm-warning{color:var(--quiet)}
+.auto-confirm footer{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px;margin-top:12px}
+.auto-confirm button{min-height:30px;padding:4px 9px;color:var(--ink);background:var(--raised);border:1px solid var(--edge)}
+.auto-confirm button:hover{background:var(--hover)}
+.auto-confirm .confirm-start{background:var(--lime);color:var(--control-text)}
+.auto-confirm .confirm-start:hover{background:var(--lime-hover)}
 .tip{
   position:absolute;z-index:6;width:max-content;overflow-wrap:anywhere;
   padding:5px 7px;font-size:12px;line-height:1.3;color:var(--ink);background:var(--menu);
@@ -573,7 +589,19 @@ button:disabled{opacity:.55;cursor:default}
         handleTrack.append(handle);
         const surface = element("div", "restock-surface");
         surface.append(handleTrack, drawer);
-        root.append(surface);
+        const confirmation = element("dialog", "auto-confirm");
+        confirmation.setAttribute("aria-labelledby", "auto-confirm-title");
+        confirmation.setAttribute("aria-describedby", "auto-confirm-account auto-confirm-detail auto-confirm-warning");
+        confirmation.innerHTML = `
+          <header><h2 id="auto-confirm-title"></h2>
+            <button type="button" class="confirm-close" aria-label="Fechar confirmação">×</button></header>
+          <p class="confirm-account" id="auto-confirm-account"></p>
+          <p id="auto-confirm-detail">Ao confirmar, a primeira rodada será executada imediatamente com a configuração atual.</p>
+          <p class="confirm-warning" id="auto-confirm-warning">Se ainda não definiu as proteções de T1, T2 e Shiny, cancele para revisar ou ajustar primeiro.</p>
+          <footer><button type="button" class="confirm-cancel" autofocus>Cancelar</button>
+            <button type="button" class="confirm-start">Confirmar e iniciar</button></footer>`;
+        const confirmationButtons = [...confirmation.querySelectorAll("button")];
+        root.append(surface, confirmation);
         const showErrorToast = mountErrorToast(root, reducedMotion);
         const updateTooltip = mountTooltips(root, surface, drawer);
         document.documentElement.append(host);
@@ -601,6 +629,8 @@ button:disabled{opacity:.55;cursor:default}
         let suspendedUntil = 0;
         let reopenAfterCheck = false;
         let assetsRequested = false;
+        let activation = null;
+        let autoPending = false;
         const fieldValue = field => field === "sales_hours" ? state.sales_hours : state.prefs[field];
 
         function feedback() {
@@ -623,7 +653,8 @@ button:disabled{opacity:.55;cursor:default}
                 : "Consultar o estoque agora, sem comprar.";
             if (checkTip.textContent !== text) checkTip.textContent = text;
             const enabled = preview ? state?.sales_enabled : state?.enabled;
-            auto.disabled = typeof enabled !== "boolean";
+            auto.disabled = !state?.connected || Boolean(connectionError) || autoPending
+                || (!enabled && (state.busy || state.paused));
             auto.setAttribute("aria-pressed", String(enabled === true));
             if (state) {
                 const hours = preview ? state.sales_hours : state.prefs.hours;
@@ -637,6 +668,7 @@ button:disabled{opacity:.55;cursor:default}
         }
 
         function display(next) {
+            if (confirmation.open && (!next.connected || next.session !== activation.expected.session)) confirmation.close();
             state = next;
             const left = state.drawer_left === true;
             surface.classList.toggle("left", left);
@@ -722,6 +754,8 @@ button:disabled{opacity:.55;cursor:default}
             } catch (failure) {
                 if (currentVersion !== version) return;
                 connectionError = failure.message;
+                if (confirmation.open) confirmation.close();
+                syncActions();
                 if (suspendedUntil && Date.now() >= suspendedUntil) {
                     suspendedUntil = 0;
                     host.hidden = false;
@@ -737,24 +771,35 @@ button:disabled{opacity:.55;cursor:default}
             }
         }
         function suspend() {
+            if (confirmation.open) confirmation.close();
             version++;
             if (!suspendedUntil) lastFailure = "";
             suspendedUntil = Date.now()+700;
             host.hidden = true;
             schedule(300);
         }
-        function submit(payload) {
+        function submit(payload, expected = state) {
             pending = pending.then(async () => {
                 version++;
                 error = "";
                 try {
-                    display(await request(typeof payload === "function" ? payload(state) : payload));
+                    display(await request(typeof payload === "function" ? payload(state) : payload, expected));
                 } catch (failure) {
                     error = failure.message;
                     lastFailure = "";
                     feedback();
                 }
                 schedule(160);
+            });
+            return pending;
+        }
+
+        function setAuto(routine, enabled, expected) {
+            autoPending = true;
+            syncActions();
+            return submit({action:"auto", routine, enabled}, expected).finally(() => {
+                autoPending = false;
+                syncActions();
             });
         }
 
@@ -830,7 +875,12 @@ button:disabled{opacity:.55;cursor:default}
             if (!event.isTrusted) return;
             dismissPickers(event.target.closest("details"));
             const button = event.target.closest("button");
-            if (button === handle) setOpen(drawer.inert);
+            if (button?.matches(".confirm-close, .confirm-cancel") && !autoPending) confirmation.close();
+            else if (button?.matches(".confirm-start") && confirmation.open && !autoPending) {
+                const { routine, expected } = activation;
+                confirmationButtons.forEach(button => { button.disabled = true; });
+                void setAuto(routine, true, expected).finally(() => confirmation.close());
+            } else if (button === handle) setOpen(drawer.inert);
             else if (tabs.includes(button)) selectTab(button);
             else if (sideSwitches.includes(button) && !button.disabled) {
                 submit(current => ({action:"set",field:"drawer_left",value:current.drawer_left !== true}));
@@ -841,8 +891,17 @@ button:disabled{opacity:.55;cursor:default}
                 const iv = minimums[tier].valueAsNumber;
                 updateSales(settings => { settings.minimum_iv[tier] = settings.minimum_iv[tier] === null ? iv : null; });
             } else if (button === auto && !auto.disabled) {
-                const field = sales.hidden ? "enabled" : "sales_enabled";
-                submit(current => ({action:"set",field,value:!current[field]}));
+                const routine = sales.hidden ? "purchase" : "sale";
+                if (sales.hidden ? state.enabled : state.sales_enabled) {
+                    void setAuto(routine, false, state);
+                } else if (!confirmation.open) {
+                    activation = {routine, expected: state};
+                    confirmationButtons.forEach(button => { button.disabled = false; });
+                    root.getElementById("auto-confirm-title").textContent =
+                        routine === "purchase" ? "Ligar Auto de Compras" : "Ligar Auto de Vendas";
+                    root.getElementById("auto-confirm-account").textContent = `Conta ${state.account} · ${state.character}`;
+                    confirmation.showModal();
+                }
             } else if (button === check && !check.disabled) {
                 const action = sales.hidden ? "inspect" : "sale_preview";
                 handle.disabled = true;
@@ -892,7 +951,10 @@ button:disabled{opacity:.55;cursor:default}
             event.stopPropagation();
             const picker = event.target.closest("details");
             if (event.key === "Escape") {
-                if (picker?.open) {
+                if (confirmation.open) {
+                    if (!autoPending) confirmation.close();
+                }
+                else if (picker?.open) {
                     picker.open = false;
                     picker.querySelector("summary").focus();
                 } else setOpen(false);

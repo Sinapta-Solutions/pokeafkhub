@@ -1,6 +1,6 @@
-use crate::chrome_pages;
 #[cfg(feature = "dev-logs")]
-use crate::chrome_pages::ActivityPanel;
+use crate::chrome_log::ActivityPanel;
+use crate::chrome_pages;
 use crate::chrome_restock::{Status, load_status, valid_avatar};
 use crate::chrome_update;
 use gtk::{cairo, prelude::*};
@@ -127,16 +127,6 @@ const TOOLBAR_CSS: &str = "
     .hub-page-frame { padding: 24px 28px; }
     .hub-page-title { color: #eff0f2; font-size: 30px; font-weight: 700; }
     .hub-page-note { color: #c4c9d1; font-size: 14px; }
-    .hub-event-list { background: #202228; border-top: 1px solid @visor_edge; }
-    .hub-event-row { border-bottom: 1px solid #3a3e46; padding: 12px 16px; }
-    .hub-event-meta, .hub-event-level { font-family: 'UAV OSD Sans Mono', monospace; font-size: 12px; }
-    .hub-event-meta { color: #b9bec8; }
-    .hub-event-level { font-weight: 700; }
-    .hub-event-level.info { color: #d4d9e1; }
-    .hub-event-level.success { color: @visor_accent; }
-    .hub-event-level.warning { color: #ffcc70; }
-    .hub-event-level.failure { color: #ff8e9d; }
-    .hub-event-title { color: #eff0f2; font-weight: 700; }
     .hub-status { color: @visor_accent; }
     .hub-status.paused { color: #ff43c5; }
     .hub-status.disconnected { color: #b9bec8; }
@@ -904,7 +894,7 @@ impl DevLog {
         let close = gtk::Button::from_icon_name("window-close-symbolic");
         close.add_css_class("hub-log-button");
         close.set_tooltip_text(Some("Fechar log"));
-        let panel = Rc::new(ActivityPanel::new("Log de atividade", Some(&close)));
+        let panel = ActivityPanel::new(&close);
         window.set_child(Some(&panel.root));
 
         let button = gtk::ToggleButton::new();
@@ -929,7 +919,7 @@ impl DevLog {
         log.button.connect_toggled(move |button| {
             if button.is_active() {
                 let latest = crate::chrome_activity::log_revision(&activity_dir);
-                chrome_pages::refresh_activity(&activity_dir, &refresh_panel);
+                refresh_panel.refresh(&activity_dir);
                 revision.set(latest);
             }
             show_window.set_visible(button.is_active());
@@ -965,7 +955,7 @@ impl DevLog {
         }
         let latest = crate::chrome_activity::log_revision(dir);
         if latest != self.revision.get() {
-            chrome_pages::refresh_activity(dir, &self.panel);
+            self.panel.refresh(dir);
             self.revision.set(latest);
         }
     }

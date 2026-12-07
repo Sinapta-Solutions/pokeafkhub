@@ -1,6 +1,8 @@
 #[cfg(feature = "dev-logs")]
 mod chrome_activity;
 mod chrome_dashboard;
+#[cfg(all(feature = "toolbar", feature = "dev-logs"))]
+mod chrome_log;
 #[cfg(feature = "toolbar")]
 mod chrome_pages;
 mod chrome_restock;
@@ -477,6 +479,7 @@ fn open_chrome_grid(
             .args([
                 "--no-first-run",
                 "--no-default-browser-check",
+                "--profile-directory=Default",
                 "--ozone-platform=wayland",
             ])
             .arg(format!("--app={GAME}"))
@@ -590,6 +593,11 @@ fn serve(
                 "O perfil da Conta {index} já está aberto em outro lugar."
             ));
         }
+    }
+    if let Some(installation) = installation {
+        installation
+            .verify_running_extension(profiles)
+            .map_err(|error| error.to_string())?;
     }
     let automation = profiles.with_file_name("automacao");
     chrome_restock::prepare(&automation).map_err(|e| e.to_string())?;

@@ -1,6 +1,8 @@
 (() => {
     "use strict";
 
+// pokeafk-drawer-protocol: 2
+
     const ORIGIN = "https://pokeafk.io";
     const WORKER_URL = chrome.runtime.getURL("worker.js");
     const STATE_KEY = "__pokeafkHubContentState";
@@ -82,17 +84,21 @@
         });
         return null;
     };
-    const readIdentity = () => {
-        const empty = { character: null, email: null, avatar: null, level: null };
-        if (!isCurrentDocument()) return empty;
-        const card = document.querySelector(".hud-player");
+    const readCharacter = (card = document.querySelector(".hud-player")) => {
+        if (!isCurrentDocument()) return null;
         const name = card?.querySelector(".hud-trainer-name");
-        if (!isVisible(card) || !isVisible(name)) return empty;
+        if (!isVisible(card) || !isVisible(name)) return null;
 
         const character = name.textContent?.replace(/\s+/g, " ").trim();
         if (!character || character.length > 80 || /^(guest|convidado|invitado|invité|gast|ospite|游客)$/iu.test(character)) {
-            return empty;
+            return null;
         }
+        return character;
+    };
+    const readIdentity = () => {
+        const card = document.querySelector(".hud-player");
+        const character = readCharacter(card);
+        if (!character) return { character: null, email: null, avatar: null, level: null };
         const levelLabel = card.querySelector(".hud-trainer-level")?.textContent?.trim() ?? "";
         const level = Number(/\d+$/u.exec(levelLabel)?.[0]);
         return {
@@ -243,7 +249,7 @@
 
         if (message.type !== REQUEST_TYPE) return false;
         if (!validId(message.id)) return false;
-        if (!hasExactKeys(message, ["type", "id", "documentToken", "request"])) {
+        if (!hasExactKeys(message, ["type", "id", "documentToken", "character", "request"])) {
             sendResponse({ id: message.id, error: "Pedido da extensão inválido." });
             return false;
         }
@@ -255,17 +261,25 @@
             sendResponse({ id: message.id, error: "Pedido da loja inválido." });
             return false;
         }
+        const requireCharacter = () => {
+            if (!message.character || readCharacter() !== message.character) {
+                publishIdentity();
+                throw new Error("A conta mudou ou está desconectada.");
+            }
+        };
         if (handlingRequest) {
             sendResponse({ id: message.id, error: "Já há uma ação da loja em andamento." });
             return false;
         }
         handlingRequest = true;
         Promise.resolve().then(() => {
-            if (!isCurrentDocument()) throw new Error("A página do jogo mudou.");
+            requireCharacter();
             if (typeof run !== "function") throw new Error("O adaptador da loja não está disponível.");
+            checkHubCharacter = requireCharacter;
             drawer?.suspend();
             return run(message.request);
         }).then(result => {
+            requireCharacter();
             const response = JSON.parse(result);
             if (hasExactKeys(response, ["ok"])) {
                 sendResponse({ id: message.id, ok: response.ok });
@@ -280,6 +294,7 @@
                 error: error instanceof Error ? error.message : "Não foi possível concluir o pedido da loja.",
             });
         }).finally(() => {
+            checkHubCharacter = undefined;
             handlingRequest = false;
         });
         return true;
@@ -293,13 +308,22 @@
         publishIdentity();
     }).catch(() => {});
     if (typeof globalThis.mountHubDrawer === "function") {
-        drawer = globalThis.mountHubDrawer(async request => {
+        drawer = globalThis.mountHubDrawer(async (request, expected) => {
             if (!isCurrentDocument()) throw new Error("A página do PokéAFK mudou.");
+            const character = readCharacter();
+            if (expected && (!character || character !== expected.character)) {
+                publishIdentity();
+                throw new Error("A conta mudou ou está desconectada.");
+            }
             const response = await chrome.runtime.sendMessage({
                 type: CONTROL_TYPE, token: documentToken, href: documentHref, request,
+                character, session: expected?.session ?? null,
             });
             if (!hasExactKeys(response, ["ok"])) {
                 throw new Error(response?.error || "O Hub não respondeu.");
+            }
+            if (expected && readCharacter() !== character) {
+                throw new Error("A conta mudou ou está desconectada.");
             }
             return response.ok;
         });
