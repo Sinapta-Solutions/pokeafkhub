@@ -9,6 +9,7 @@
   --menu:#202228;--raised:#2b2e34;--hover:#363a42;--stroke:#090a0c;
   --control-white:#ececee;--control-white-hover:#fff;--control-text:#18191c;
   --drawer-width:218px;--drawer-motion:160ms;--picker-motion:120ms;
+  --handle-width:39px;
   font:500 13px "Hub Tektur",system-ui,sans-serif!important;color:var(--ink)!important;color-scheme:dark
 }
 :host([hidden]),[hidden]{display:none!important}
@@ -28,47 +29,54 @@ button:disabled{opacity:.55;cursor:default}
 .cut-control:focus-visible{outline:0}
 .cut-control:focus-visible::before{box-shadow:inset 0 0 0 1px currentColor}
 .restock-surface{
-  --handle-size:30px;--drawer-padding:6px;
-  position:absolute;inset:0 0 0 auto;width:min(var(--drawer-width),100%)
+  --drawer-padding:6px;--drawer-footer-space:30px;
+  position:absolute;inset:0 0 0 auto;width:min(100%,calc(var(--drawer-width) + var(--handle-width)))
 }
 .restock-surface.left{inset:0 auto 0 0;--drawer-closed-x:-100%}
 .handle-track{
-  position:absolute;z-index:3;inset:auto 0 0 auto;
-  width:var(--handle-size);height:var(--handle-size);pointer-events:none
+  position:absolute;z-index:3;inset:0 var(--handle-offset,0px) 0 auto;
+  width:var(--handle-width);pointer-events:none
 }
-.handle-track:has(+.drawer.open){
-  left:calc(var(--drawer-padding) + 1px);right:auto
+.handle-track:has(+.drawer.open){--handle-offset:calc(100% - var(--handle-width))}
+.restock-surface.left .handle-track{
+  inset:0 auto 0 var(--handle-offset,0px);transform:scaleX(-1)
 }
-.restock-surface.left .handle-track{left:0;right:auto;transform:scaleX(-1)}
-.restock-surface.left .handle-track:has(+.drawer.open){left:var(--drawer-padding)}
+.handle-rail,.handle-track::after{position:absolute;right:0;background:var(--lime)}
+.handle-rail{inset-block:0;width:3px}
+.handle-track::after{
+  content:"";top:50%;translate:0 -50%;width:36px;height:52px;
+  clip-path:polygon(0 34%,72% 34%,100% 0,100% 100%,72% 66%,0 66%)
+}
 .handle{
-  width:100%;height:100%;padding:0;
+  --cut-corner:polygon(0 23%,7px 0,100% 0,100% 100%,7px 100%,0 77%);
+  position:absolute;z-index:1;top:50%;right:0;translate:0 -50%;width:100%;height:34px;padding:0;
+  background:var(--fill);
   display:grid;place-items:center;pointer-events:auto
 }
-.handle-track:not(:has(+.drawer.open)) .handle{--cut-corner:polygon(5px 0,100% 0,100% 100%,0 100%,0 5px)}
 .handle-track:has(+.drawer.open) .handle-icon{rotate:180deg}
-.handle-icon{display:block;width:14px;height:14px}
+.handle-icon{display:block;width:16px;height:16px}
 .drawer{
   --field-height:26px;--field-font:12px;--quantity-width:56px;
-  position:absolute;z-index:2;inset:0;display:flex;flex-direction:column;
-  gap:6px;padding:var(--drawer-padding) var(--drawer-padding) calc(var(--handle-size) + var(--drawer-padding));
+  position:absolute;z-index:2;inset:0 0 0 var(--handle-width);display:flex;flex-direction:column;
+  gap:6px;padding:var(--drawer-padding) var(--drawer-padding) calc(var(--drawer-footer-space) + var(--drawer-padding));
   background:var(--menu);border-left:1px solid var(--edge);box-shadow:-7px 0 13px #0005;
   visibility:hidden;translate:var(--drawer-closed-x,100%) 0;pointer-events:none;overflow:hidden;
   transition:translate var(--drawer-motion) ease-out,visibility 0s var(--drawer-motion)
 }
 .drawer-page,.choices,.auto-confirm{scrollbar-width:none}
 .restock-surface.left .drawer{
-  border-left:0;border-right:1px solid var(--edge);box-shadow:7px 0 13px #0005
+  inset:0 var(--handle-width) 0 0;border-left:0;border-right:1px solid var(--edge);box-shadow:7px 0 13px #0005
 }
 .drawer.open{visibility:visible;translate:0 0;pointer-events:auto;transition-delay:0s}
 .drawer.building{transition:none}
 .drawer.building>*{interactivity:inert}
 .t-gen{
-  z-index:2;--gen-line:#929b7b;--gen-strong:var(--lime);--gen-ink:#c9ff472e;
+  z-index:2;--gen-line:var(--menu);--gen-strong:var(--menu);--gen-ink:color-mix(in srgb,var(--menu) 18%,transparent);
   --gen-surface:var(--menu);--gen-font:"Hub Mono",monospace
 }
 @media (prefers-reduced-motion:reduce){:host{--drawer-motion:0ms;--picker-motion:0ms}}
 .drawer-head{
+  --header-control-height:31px;
   position:relative;display:flex;align-items:center;gap:8px;flex:none;
   margin:calc(-1 * var(--drawer-padding)) calc(-1 * var(--drawer-padding)) 0;padding:0 8px 6px 0;
   background:var(--raised)
@@ -78,7 +86,7 @@ button:disabled{opacity:.55;cursor:default}
   background:repeating-linear-gradient(135deg,#a9ba75 0 2px,#35402a 2px 5px)
 }
 .timing{
-  display:flex;flex:none;align-items:center;gap:1px;min-height:31px;padding:0 5px;
+  display:flex;flex:none;align-items:center;gap:1px;min-height:var(--header-control-height);padding:0 5px;
   border:1px solid #c2c4ca;border-radius:2px;background:var(--control-white);color:var(--control-text)
 }
 .clock-hint{display:grid;place-items:center;width:25px;height:25px;font-size:25px;line-height:1;cursor:help}
@@ -212,7 +220,7 @@ button:disabled{opacity:.55;cursor:default}
 .potion .choices{max-height:min(116px,33vh);overflow:auto}
 .section-tabs{display:flex;flex:1;min-width:0;isolation:isolate}
 .section-tab{
-  --fill:var(--menu);flex:1 1 auto;min-width:0;min-height:43px;padding:0 4px;
+  --fill:var(--menu);flex:1 1 auto;min-width:0;min-height:var(--header-control-height);padding:0 4px;
   color:var(--quiet);font-size:13px;font-weight:650;letter-spacing:.02em;white-space:nowrap
 }
 .section-tab + .section-tab{margin-left:-2px}
@@ -274,12 +282,12 @@ button:disabled{opacity:.55;cursor:default}
 .sales-controls input:checked::before{
   content:"";width:6px;height:3px;border:solid currentColor;border-width:0 0 2px 2px;transform:translateY(-1px) rotate(-45deg)
 }
-@media(max-height:459px),(max-width:239px){
-  .restock-surface{--handle-size:26px;--drawer-padding:5px}
+@media(max-height:459px),(max-width:257px){
+  .restock-surface{--drawer-footer-space:26px;--drawer-padding:5px}
   .drawer{--field-height:22px;--field-font:11px;--quantity-width:49px;gap:5px}
-  .drawer-head{gap:6px;padding-right:6px}
-  .section-tab{min-height:38px;padding-inline:3px;font-size:12px}
-  .timing{min-height:27px;padding-inline:4px}
+  .drawer-head{--header-control-height:27px;gap:6px;padding-right:6px}
+  .section-tab{padding-inline:3px;font-size:12px}
+  .timing{padding-inline:4px}
   .clock-hint,.clock{width:22px;height:22px;font-size:22px}
   .fields,.drawer-page{gap:5px}
   .sale-group{gap:4px}
@@ -289,7 +297,7 @@ button:disabled{opacity:.55;cursor:default}
   .sales-controls label{min-height:17px;font-size:12px}
   .sales-controls input{width:14px;height:14px}
 }
-@media(max-width:190px){
+@media(max-width:229px){
   .drawer-head{flex-wrap:wrap}
   .section-tabs{flex-basis:100%}
   .timing{margin-inline-start:6px}
@@ -362,7 +370,7 @@ button:disabled{opacity:.55;cursor:default}
             const gap = 6;
             const frame = root.host.getBoundingClientRect();
             const anchor = trigger.getBoundingClientRect();
-            const edge = drawer.inert ? anchor : surface.getBoundingClientRect();
+            const edge = drawer.inert || !drawer.contains(trigger) ? anchor : drawer.getBoundingClientRect();
             const right = surface.classList.contains("left");
             const room = (right ? frame.right - edge.right : edge.left - frame.left) - 2 * gap;
             const beside = room >= 72;
@@ -519,8 +527,8 @@ button:disabled{opacity:.55;cursor:default}
         let build = null;
 
         const handle = element("button", "handle cut-control");
-        handle.innerHTML = `<svg class="handle-icon" viewBox="0 0 12 12" aria-hidden="true">
-          <path d="M11 6H1m5-5L1 6l5 5" fill="none" stroke="currentColor" stroke-width="2"/>
+        handle.innerHTML = `<svg class="handle-icon" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M12 3 4 8l8 5V3Z" fill="currentColor" stroke="currentColor" stroke-width="1.8"/>
         </svg>`;
         handle.type = "button";
         handle.setAttribute("aria-label", "Abrir automações");
@@ -630,7 +638,9 @@ button:disabled{opacity:.55;cursor:default}
             pickers[key] = { picker, summary, selected, list, label };
         }
         const handleTrack = element("div", "handle-track");
-        handleTrack.append(handle);
+        const rail = element("div", "handle-rail");
+        rail.setAttribute("aria-hidden", "true");
+        handleTrack.append(rail, handle);
         const surface = element("div", "restock-surface");
         surface.append(handleTrack, drawer);
         const confirmation = element("dialog", "auto-confirm");
@@ -997,6 +1007,7 @@ button:disabled{opacity:.55;cursor:default}
                         build = null;
                         if (drawer.inert) drawer.classList.remove("open");
                         else drawer.classList.remove("building");
+                        updateTooltip();
                     },
                 });
             } else build?.cancel();
