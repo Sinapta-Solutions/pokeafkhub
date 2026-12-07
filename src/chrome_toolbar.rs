@@ -2,11 +2,11 @@
 use crate::chrome_log::ActivityPanel;
 use crate::chrome_pages;
 use crate::chrome_restock::{Status, load_status, valid_avatar};
-use crate::chrome_update;
+use crate::chrome_update::{self, DOWNLOAD, DownloadProgress, MAX_NOTES, ReleaseNotes};
 use gtk::{cairo, prelude::*};
 use gtk4 as gtk;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 #[cfg(feature = "dev-logs")]
 use std::time::SystemTime;
 use std::{
@@ -1110,31 +1110,12 @@ impl PageInput {
     }
 }
 
-#[derive(Deserialize)]
-struct DownloadProgress {
-    received_bytes: u64,
-    total_bytes: Option<u64>,
-}
-
 impl DownloadProgress {
     fn percent(&self) -> Option<u8> {
         self.total_bytes.filter(|&total| total > 0).map(|total| {
             (u128::from(self.received_bytes.min(total)) * 100 / u128::from(total)) as u8
         })
     }
-}
-
-#[derive(Deserialize)]
-struct ReleaseNotes {
-    version: String,
-    title: String,
-    items: Vec<ReleaseNote>,
-}
-
-#[derive(Deserialize)]
-struct ReleaseNote {
-    title: String,
-    summary: String,
 }
 
 fn read_update_json<T: DeserializeOwned>(path: &Path, limit: usize) -> Option<T> {
@@ -1160,13 +1141,6 @@ fn release_text(text: &str, limit: usize) -> String {
     text
 }
 
-fn valid_offer_id(id: &str) -> bool {
-    id.len() == 64
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 fn read_update_offer(dir: &Path) -> Option<String> {
     let mut id = String::new();
     File::open(dir.join(chrome_update::OFFER))
@@ -1174,15 +1148,15 @@ fn read_update_offer(dir: &Path) -> Option<String> {
         .take(65)
         .read_to_string(&mut id)
         .ok()?;
-    valid_offer_id(&id).then_some(id)
+    chrome_update::valid_id(&id).then_some(id)
 }
 
 fn read_release_notes(dir: &Path, id: &str) -> Option<ReleaseNotes> {
-    if !valid_offer_id(id) {
+    if !chrome_update::valid_id(id) {
         return None;
     }
     let mut notes: ReleaseNotes =
-        read_update_json(&dir.join(format!("update-notes-{id}.json")), 16 * 1024)?;
+        read_update_json(&dir.join(chrome_update::notes_filename(id)), MAX_NOTES)?;
     notes.version = release_text(&notes.version, 24);
     notes.title = release_text(&notes.title, 58);
     notes.items.truncate(4);
@@ -1328,7 +1302,7 @@ fn update_notice(app: &gtk::Application, dir: &Path, error: &gtk::Label) -> gtk:
         };
         let offer = read_update_offer(&dir);
         let download = if offer.is_none() {
-            read_update_json::<DownloadProgress>(&dir.join("update-download.json"), 512)
+            read_update_json::<DownloadProgress>(&dir.join(DOWNLOAD), 512)
         } else {
             None
         };

@@ -12,6 +12,32 @@ pub const OFFER: &str = "update-offer";
 pub const REQUEST: &str = "update-request";
 pub const RESTARTING: &str = "update-restarting";
 pub const ERROR: &str = "update-error";
+pub(crate) const DOWNLOAD: &str = "update-download.json";
+pub(crate) const MAX_NOTES: usize = 16 * 1024;
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct DownloadProgress {
+    pub(crate) received_bytes: u64,
+    pub(crate) total_bytes: Option<u64>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ReleaseNotes {
+    pub(crate) version: String,
+    pub(crate) title: String,
+    pub(crate) items: Vec<ReleaseNote>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ReleaseNote {
+    pub(crate) title: String,
+    pub(crate) summary: String,
+}
+
+pub(crate) fn notes_filename(id: &str) -> String {
+    format!("update-notes-{id}.json")
+}
+
 const EXECUTABLE: &str = "pokeafk-hub";
 const METADATA: &str = "bundle.json";
 const CHECKSUMS: &str = "SHA256SUMS";
@@ -33,7 +59,7 @@ fn platform() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     id.len() == 64
         && id
             .bytes()
@@ -439,8 +465,11 @@ pub fn clear(dir: &Path, name: &str) -> io::Result<()> {
 
 pub fn publish(dir: &Path, name: &str, value: &str) -> io::Result<()> {
     let temp = dir.join(format!(".{name}-{}", std::process::id()));
-    fs::write(&temp, value)?;
-    fs::rename(temp, dir.join(name))
+    let result = fs::write(&temp, value).and_then(|_| fs::rename(&temp, dir.join(name)));
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
 }
 
 pub fn request(dir: &Path, id: &str) -> io::Result<()> {

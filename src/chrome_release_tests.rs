@@ -75,6 +75,7 @@ impl Fixture {
 
     fn run(&self, releases: Value, interrupted: bool) -> io::Result<()> {
         fs::write(self.root.join("api"), serde_json::to_vec(&releases)?)?;
+        let previous_offer = fs::read_to_string(self.automation.join(OFFER)).ok();
         let transport = |url: &str, asset: bool| {
             let file = if asset {
                 url.rsplit_once('/').unwrap().1
@@ -91,7 +92,10 @@ impl Fixture {
                     state["received_bytes"],
                     self.root.join(ASSET).metadata().unwrap().len()
                 );
-                assert!(!self.automation.join(OFFER).exists());
+                assert_eq!(
+                    fs::read_to_string(self.automation.join(OFFER)).ok(),
+                    previous_offer
+                );
             }
             if file == ASSET && interrupted {
                 let mut command = Command::new("/bin/sh");
@@ -156,7 +160,7 @@ fn prepares_notes_and_keeps_the_active_package_until_apply() -> io::Result<()> {
             Some(installation.id.clone())
         );
         let id = installation.candidate().expect("pacote pronto");
-        let notes: Notes = serde_json::from_slice(&fs::read(
+        let notes: ReleaseNotes = serde_json::from_slice(&fs::read(
             fixture.automation.join(format!("update-notes-{id}.json")),
         )?)?;
         assert_eq!(notes.version, tag);
@@ -343,5 +347,137 @@ fn downloads_higher_dev_version_from_later_page() -> io::Result<()> {
         Some(fixture.installation.id.clone())
     );
     assert!(!fixture.automation.join(REQUEST).exists());
+    Ok(())
+}
+
+#[test]
+fn optional_notes_failures_do_not_block_a_verified_release() -> io::Result<()> {
+    let mut blocked = Vec::new();
+    for case in [
+        "ausente",
+        "indisponível",
+        "adulterada",
+        "inválida",
+        "resíduo antigo",
+    ] {
+        let fixture = Fixture::new()?;
+        if case == "resíduo antigo" {
+            fixture.release(&tag(10), CHANNEL, &platform(), true)?;
+            let package = fixture.root.join("fixture");
+            let id = bundle_id(&package)?;
+            store_package(&fixture.installation.root, &package, &id)?;
+            fs::create_dir(fixture.automation.join(format!("update-notes-{id}.json")))?;
+        }
+
+        let mut release = fixture.release(&tag(20), CHANNEL, &platform(), true)?;
+        let notes_path = fixture.root.join(NOTES);
+        match case {
+            "ausente" => {
+                release["assets"].as_array_mut().unwrap().pop();
+            }
+            "indisponível" => fs::remove_file(notes_path)?,
+            "adulterada" => {
+                release["assets"][1]["digest"] = json!(format!("sha256:{}", "0".repeat(64)));
+            }
+            "inválida" => {
+                fs::write(&notes_path, b"JSON invalido")?;
+                release["assets"][1]["size"] = json!(notes_path.metadata()?.len());
+                release["assets"][1]["digest"] =
+                    json!(format!("sha256:{}", hash_file(&fixture.root, NOTES)?));
+            }
+            _ => {}
+        }
+        let installation = &fixture.installation;
+        let result = fixture.run(json!([release]), false);
+        assert_eq!(
+            link_id(&installation.root, "active"),
+            Some(installation.id.clone())
+        );
+        assert!(!fixture.automation.join(REQUEST).exists());
+        if let Err(error) = result {
+            blocked.push(format!("{case}: {error}"));
+            continue;
+        }
+        let id = installation
+            .candidate()
+            .expect("pacote verificado disponível");
+        installation.verify(&id)?;
+        assert_eq!(
+            fixture
+                .automation
+                .join(format!("update-notes-{id}.json"))
+                .is_file(),
+            case == "resíduo antigo",
+            "{case}"
+        );
+    }
+    assert!(
+        blocked.is_empty(),
+        "ofertas bloqueadas por notas: {blocked:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn cached_package_remains_strict_when_a_notes_sidecar_cannot_be_written() -> io::Result<()> {
+    for tampered in [true, false] {
+        let fixture = Fixture::new()?;
+        let release = fixture.release(&tag(20), CHANNEL, &platform(), true)?;
+        let installation = &fixture.installation;
+        let package = fixture.root.join("fixture");
+        let id = bundle_id(&package)?;
+        store_package(&installation.root, &package, &id)?;
+        let cached = installation.root.join("packages").join(&id);
+        use std::os::unix::fs::MetadataExt;
+        let inode = cached.metadata()?.ino();
+        if tampered {
+            fs::write(cached.join(EXECUTABLE), "executável alterado")?;
+        }
+        publish(&fixture.automation, OFFER, &id)?;
+        let name = format!("update-notes-{id}.json");
+        fs::create_dir(fixture.automation.join(&name))?;
+        let result = fixture.run(json!([release]), false);
+        assert_eq!(
+            link_id(&installation.root, "active"),
+            Some(installation.id.clone())
+        );
+        assert!(!fixture.automation.join(REQUEST).exists());
+
+        if tampered {
+            assert!(result.is_err());
+            assert!(installation.candidate().is_none());
+        } else {
+            result?;
+            assert_eq!(installation.candidate(), Some(id.clone()));
+            installation.verify(&id)?;
+            assert_eq!(cached.metadata()?.ino(), inode);
+            assert!(
+                !fixture
+                    .automation
+                    .join(format!(".{name}-{}", std::process::id()))
+                    .exists()
+            );
+            #[cfg(feature = "dev-logs")]
+            {
+                let events = crate::chrome_activity::recent(&fixture.automation)?;
+                assert!(
+                    events
+                        .iter()
+                        .any(|entry| entry.event == "atualizador_remoto_pronto")
+                );
+                let diagnostic = events
+                    .iter()
+                    .find(|entry| entry.event == "atualizador_remoto_notas_indisponiveis")
+                    .expect("diagnóstico das notas");
+                assert!(!diagnostic.message.contains("https://"));
+                assert!(!diagnostic.message.contains(fixture.root.to_str().unwrap()));
+                assert!(
+                    events
+                        .iter()
+                        .all(|entry| !entry.event.starts_with("atualizador_remoto_falha_"))
+                );
+            }
+        }
+    }
     Ok(())
 }

@@ -1,10 +1,11 @@
 use super::{
-    CHANNEL, CHECKSUMS, EXECUTABLE, Installation, METADATA, OFFER, REQUEST, bundle_id, clear,
-    hash_file, is_requested, link_id, platform, publication_lock, publish, replace_link,
-    store_package, valid_id, validate,
+    CHANNEL, CHECKSUMS, DOWNLOAD, DownloadProgress, EXECUTABLE, Installation, MAX_NOTES, METADATA,
+    OFFER, REQUEST, ReleaseNotes, bundle_id, clear, hash_file, is_requested, link_id,
+    notes_filename, platform, publication_lock, publish, replace_link, store_package, valid_id,
+    validate,
 };
 use flate2::read::MultiGzDecoder;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, de::DeserializeOwned};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -14,12 +15,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const REPO: &str = "Sinapta-Solutions/pokeafkhub";
-const DOWNLOAD: &str = "update-download.json";
 const NOTES: &str = "update-notes.json";
 const MAX_ARCHIVE: u64 = 64 * 1024 * 1024;
 const MAX_EXTRACTED: u64 = 256 * 1024 * 1024;
 const MAX_FILES: usize = 512;
-const MAX_NOTES: u64 = 16 * 1024;
 const INTERVAL: Duration = Duration::from_secs(15 * 60);
 const INSTALLED_RELEASE: &str = "installed-release";
 
@@ -40,25 +39,6 @@ struct Asset {
     browser_download_url: String,
     digest: Option<String>,
     size: Option<u64>,
-}
-
-#[derive(Deserialize, Serialize)]
-struct Notes {
-    version: String,
-    title: String,
-    items: Vec<Note>,
-}
-
-#[derive(Deserialize, Serialize)]
-struct Note {
-    title: String,
-    summary: String,
-}
-
-#[derive(Serialize)]
-struct Download {
-    received_bytes: u64,
-    total_bytes: Option<u64>,
 }
 
 fn number(text: &str) -> Option<u64> {
@@ -396,12 +376,16 @@ fn compatible_host() -> bool {
     output.status.success() && release.is_some_and(|version| version >= (2, 43))
 }
 
-fn notes(release: &Release, dir: &Path, transport: &Transport<'_>) -> io::Result<Option<Notes>> {
+fn notes(
+    release: &Release,
+    dir: &Path,
+    transport: &Transport<'_>,
+) -> io::Result<Option<ReleaseNotes>> {
     if !release.assets.iter().any(|asset| asset.name == NOTES) {
         return Ok(None);
     }
-    download_asset(transport, release, NOTES, dir, MAX_NOTES, |_| Ok(()))?;
-    let notes: Notes = serde_json::from_slice(&fs::read(dir.join(NOTES))?)?;
+    download_asset(transport, release, NOTES, dir, MAX_NOTES as u64, |_| Ok(()))?;
+    let notes: ReleaseNotes = serde_json::from_slice(&fs::read(dir.join(NOTES))?)?;
     if notes.version != release.tag_name
         || notes.title.trim().is_empty()
         || notes.title.chars().count() > 100
@@ -445,10 +429,22 @@ fn prune(installation: &Installation, automation: &Path, dev: bool) -> io::Resul
             .and_then(|data| serde_json::from_slice::<super::Manifest>(&data).ok());
         if manifest.is_some_and(|m| m.channel == CHANNEL && version(&m.version, dev).is_some()) {
             fs::remove_dir_all(entry.path())?;
-            clear(automation, &format!("update-notes-{id}.json"))?;
+            if let Err(error) = clear(automation, &notes_filename(id)) {
+                log_notes_error(automation, error.kind());
+            }
         }
     }
     Ok(())
+}
+
+fn log_notes_error(automation: &Path, reason: io::ErrorKind) {
+    crate::chrome_activity::emit(
+        automation,
+        None,
+        "aviso",
+        "atualizador_remoto_notas_indisponiveis",
+        &format!("Falha ao processar as notas opcionais da atualização. Motivo: {reason:?}."),
+    );
 }
 
 #[derive(Clone, Copy)]
@@ -579,7 +575,7 @@ fn prepare(
             publish(
                 automation,
                 DOWNLOAD,
-                &serde_json::to_string(&Download {
+                &serde_json::to_string(&DownloadProgress {
                     received_bytes,
                     total_bytes: total,
                 })?,
@@ -627,7 +623,6 @@ fn prepare(
             if validate(&package, &id)?.version != release.tag_name {
                 return Err(io::Error::other("A versão do pacote difere da release."));
             }
-            let notes = notes(&release, &scratch, transport)?;
             crate::chrome_activity::emit(
                 automation,
                 None,
@@ -635,6 +630,10 @@ fn prepare(
                 "atualizador_remoto_verificacao_concluida",
                 &format!("Verificação da release {} concluída.", release.tag_name),
             );
+            let notes = notes(&release, &scratch, transport)
+                .inspect_err(|error| log_notes_error(automation, error.kind()))
+                .ok()
+                .flatten();
             stage = UpdateStage::Publish;
             let lock = publication_lock(&installation.root)?;
             lock.lock()?;
@@ -645,12 +644,12 @@ fn prepare(
                 return Ok(());
             }
             store_package(&installation.root, &package, &id)?;
-            if let Some(notes) = notes {
-                publish(
-                    automation,
-                    &format!("update-notes-{id}.json"),
-                    &serde_json::to_string(&notes)?,
-                )?;
+            if let Some(notes) = notes
+                && let Err(error) = serde_json::to_string(&notes)
+                    .map_err(io::Error::from)
+                    .and_then(|text| publish(automation, &notes_filename(&id), &text))
+            {
+                log_notes_error(automation, error.kind());
             }
             replace_link(&installation.root, &format!("ready-{CHANNEL}"), &id)?;
             crate::chrome_activity::emit(
