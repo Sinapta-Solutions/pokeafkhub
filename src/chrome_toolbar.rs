@@ -274,6 +274,7 @@ struct StatusDetail {
 
 impl StatusDetail {
     const GAP: i32 = 24;
+    const WIDTH: i32 = 216;
 
     fn new() -> Self {
         let label = gtk::Label::builder().single_line_mode(true).build();
@@ -289,7 +290,7 @@ impl StatusDetail {
 
         let viewport = gtk::ScrolledWindow::new();
         viewport.set_policy(gtk::PolicyType::External, gtk::PolicyType::Never);
-        viewport.set_min_content_width(216);
+        viewport.set_min_content_width(Self::WIDTH);
         viewport.set_kinetic_scrolling(false);
         viewport.set_child(Some(&line));
         Self {
@@ -777,16 +778,25 @@ fn brand_image(svg: &'static [u8]) -> gtk::Widget {
     image.upcast()
 }
 
-fn fit_toolbar(bar: &gtk::CenterBox, brand: &gtk::Stack, monitor: &gtk::gdk::Monitor) {
+fn fit_toolbar(
+    bar: &gtk::CenterBox,
+    brand: &gtk::Stack,
+    detail: &gtk::ScrolledWindow,
+    monitor: &gtk::gdk::Monitor,
+) {
     let viewport = monitor.geometry();
     let extra = toolbar_space([viewport.width(), viewport.height()]);
     bar.set_height_request(44 + extra);
     bar.remove_css_class("hub-compact-brand");
     brand.set_visible_child_name("assinatura");
+    detail.set_min_content_width(StatusDetail::WIDTH);
     let (minimum_width, _, _, _) = bar.measure(gtk::Orientation::Horizontal, -1);
     if minimum_width > viewport.width() {
         brand.set_visible_child_name("orbita");
         bar.add_css_class("hub-compact-brand");
+        let (compact_width, _, _, _) = bar.measure(gtk::Orientation::Horizontal, -1);
+        let overflow = (compact_width - viewport.width()).max(0);
+        detail.set_min_content_width((StatusDetail::WIDTH - overflow).max(72));
     }
 }
 
@@ -1602,7 +1612,8 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
         .item(0)
         .and_then(|item| item.downcast::<gtk::gdk::Monitor>().ok())
     {
-        fit_toolbar(&bar, &brand, &monitor);
+        let detail = &toolbar.status_detail.viewport;
+        fit_toolbar(&bar, &brand, detail, &monitor);
         #[cfg(feature = "dev-logs")]
         log.window
             .set_default_size((monitor.geometry().width() / 2).max(1), -1);
@@ -1610,9 +1621,12 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
         let weak_log = log.window.downgrade();
         let bar = bar.downgrade();
         let brand = brand.downgrade();
+        let detail = detail.downgrade();
         monitor.connect_geometry_notify(move |monitor| {
-            if let (Some(bar), Some(brand)) = (bar.upgrade(), brand.upgrade()) {
-                fit_toolbar(&bar, &brand, monitor);
+            if let (Some(bar), Some(brand), Some(detail)) =
+                (bar.upgrade(), brand.upgrade(), detail.upgrade())
+            {
+                fit_toolbar(&bar, &brand, &detail, monitor);
             }
             #[cfg(feature = "dev-logs")]
             if let Some(log) = weak_log.upgrade() {
