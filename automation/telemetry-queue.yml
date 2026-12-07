@@ -1,0 +1,24 @@
+name: Encaminhar relato privado ao SinaBot
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  contents: read
+
+jobs:
+  forward:
+    if: github.event.repository.private && github.repository == vars.POKEHUB_QUEUE_REPO && github.event.sender.login == vars.POKEHUB_INTAKE_ACTOR
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: python3 scripts/forward-telemetry.py
+        env:
+          POKEHUB_QUEUE_REPO: ${{ vars.POKEHUB_QUEUE_REPO }}
+          POKEHUB_INTAKE_ACTOR: ${{ vars.POKEHUB_INTAKE_ACTOR }}
+          SINABOT_WEBHOOK_URL: ${{ secrets.SINABOT_WEBHOOK_URL }}
+          SINABOT_WEBHOOK_SECRET: ${{ secrets.SINABOT_WEBHOOK_SECRET }}

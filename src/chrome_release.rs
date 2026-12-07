@@ -181,6 +181,7 @@ fn candidate(
 ) -> io::Result<Option<(Version, Release)>> {
     // shortcut: scan three pages of recent dev history, increase if other releases crowd it out.
     let pages = if dev { 3 } else { 1 };
+    let mut selected = None;
     for page in 1..=pages {
         let releases: Vec<Release> = api(transport, &format!("?per_page=50&page={page}"))?;
         let count = releases.len();
@@ -188,18 +189,25 @@ fn candidate(
             .into_iter()
             .filter_map(|release| eligible(release, dev, asset))
             .max_by_key(|(order, _)| *order);
-        if newest.is_some() || (dev && count < 50) {
-            return Ok(newest);
-        }
         if !dev {
-            // A stable release may be older than an entire page of dev builds.
-            if count < 50 {
-                return Ok(None);
+            if newest.is_some() || count < 50 {
+                return Ok(newest);
             }
+            // A stable release may be older than an entire page of dev builds.
             return Ok(eligible(api(transport, "/latest")?, dev, asset));
         }
+        if let Some((order, release)) = newest
+            && selected
+                .as_ref()
+                .is_none_or(|(previous, _)| order > *previous)
+        {
+            selected = Some((order, release));
+        }
+        if count < 50 {
+            break;
+        }
     }
-    Ok(None)
+    Ok(selected)
 }
 
 fn eligible(release: Release, dev: bool, asset: &str) -> Option<(Version, Release)> {
@@ -461,7 +469,16 @@ fn prepare(
         prune(installation, automation, dev)?;
     }
     let asset = format!("pokeafk-hub-{}.tar.gz", platform());
-    let Some((order, release)) = candidate(transport, dev, &asset)? else {
+    let selection = candidate(transport, dev, &asset).inspect_err(|_| {
+        if let (Some(state), Some(build)) = (
+            installation.root.parent(),
+            option_env!("POKEAFK_HUB_RELEASE").filter(|tag| version(tag, dev).is_some()),
+        ) && crate::chrome_telemetry::report_update_check(state, build).is_err()
+        {
+            eprintln!("O Hub não conseguiu enviar o diagnóstico opcional.");
+        }
+    });
+    let Some((order, release)) = selection? else {
         return Ok(());
     };
     if !newer(installation, order, dev) || is_requested(automation)? {
