@@ -1081,9 +1081,9 @@ button:disabled{opacity:.55;cursor:default}
             if (event.isTrusted && !event.composedPath().includes(host)) closeFromOutside();
         }, true);
         window.addEventListener("blur", closeFromOutside);
-        compactToast.addEventListener("change", placeErrorToast);
         window.addEventListener("resize", () => {
             build?.cancel();
+            placeErrorToast();
             updateTooltip();
         });
         reducedMotion.addEventListener("change", () => build?.cancel());
