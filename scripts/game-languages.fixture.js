@@ -60,11 +60,28 @@ function openModal(html, mart = false) {
     modal.querySelector(".close").onclick = close;
 }
 const renderPc = () => {
+    const percent = current[0] === "zh-CN" ? "％" : "%";
     openModal(`<section data-pc-zone="party"><span class="t5-count">０/６</span></section>
-      <section data-pc-zone="box"><span class="t5-count">${group(box.length)}</span>${box.map(pokemon =>
-        `<button class="t5-mon t1 ${pokemon.shiny ? "shiny fav" : ""}" data-pc="${pokemon.id}">
-         <span class="pcx-top"><strong>${pokemon.name}</strong></span>
-         <span class="pcx-iv" title="Localized tooltip"><span class="pcx-tier">一级</span><b>８６％</b></span></button>`).join("")}</section>`);
+      <section data-pc-zone="box"><span class="t5-count">${group(box.length)}</span>
+      ${box.map(([id, name, tier, iv, classes = ""]) => `<button class="t5-mon t${tier} ${classes}" data-pc="${id}" aria-pressed="false">
+        <span class="pcx-top"><strong>${name}</strong></span>
+        <span class="pcx-iv" title="Localized tooltip"><span class="pcx-tier">一级</span><b>${group(iv)}${percent}</b></span>
+      </button>`).join("")}</section>
+      <button data-pc-select aria-pressed="false">✓</button><button data-pcs="fav">★</button>`);
+    const select = $("[data-pc-select]");
+    const selecting = () => select.getAttribute("aria-pressed") === "true";
+    select.onclick = () => select.setAttribute("aria-pressed", String(!selecting()));
+    for (const card of modal.querySelectorAll("[data-pc]")) {
+        card.onclick = () => {
+            if (selecting()) card.setAttribute("aria-pressed", "true");
+        };
+    }
+    $('[data-pcs="fav"]').onclick = () => {
+        for (const card of modal.querySelectorAll('[data-pc][aria-pressed="true"]')) {
+            card.classList.add("fav");
+            card.setAttribute("aria-pressed", "false");
+        }
+    };
 };
 function renderMart(tab, pane = "") {
     openModal(`<div class="mart-mw">
@@ -177,7 +194,16 @@ const confirmInDocument = (documentToken, character) => new Promise(resolve => {
         [hud, modal, banner] = [$("#hud"), $(".modal"), $("[role=status]")];
         activity = "hunt";
         boughtCount = soldCount = restoreCount = 0;
-        box = [{ id: "demo", name: "Évoli" }, { id: "safe", name: "妙蛙种子", shiny: true }];
+        box = [
+            ["demo", "Évoli", 1, 94],
+            ["safe", "妙蛙种子", 1, 86, "shiny fav"],
+            ["shiny", "Shiny", 3, 30, "shiny"],
+            ["t1-perfect", "T1 IV perfeito", 1, 100],
+            ["t4-perfect", "T4 IV perfeito", 4, 100],
+            ["t1-minimum", "T1 no limite", 1, 95],
+            ["t2-minimum", "T2 no limite", 2, 94],
+            ["t2-below", "T2 abaixo do limite", 2, 93],
+        ];
         renderHud();
         await verifyIdentity();
         pulses.get(5000)();
@@ -251,17 +277,23 @@ const confirmInDocument = (documentToken, character) => new Promise(resolve => {
         at(await sale("pc_locate"), "[data-act=pc]");
         renderPc();
         const protectedPc = await sale("protect", { settings: {
-            pokemon: true, loot: true, shiny: true, minimum_iv: [null, null, null, null, null],
+            pokemon: true, loot: true, shiny: false, minimum_iv: [95, 94, null, null, null],
         } });
-        equal(protectedPc.in_pc, [1, 0], "covered box");
+        const favorites = [...modal.querySelectorAll("[data-pc].fav")].map(card => card.dataset.pc);
+        equal(favorites, ["safe", "shiny", "t1-perfect", "t4-perfect", "t1-minimum", "t2-minimum"],
+            "favorites for " + locale);
+        equal(protectedPc.in_pc, [3, 2], "covered box for " + locale);
         at(protectedPc, ".close").click();
         await sale("pc_closed");
         at(await ok("open", { desktop: "locate" }), "[data-act=shop]").click();
         equal((await ok("open", { desktop: "wait" })).return_to, { name: "hunt", title: "Route A" },
             "return target still present after PC");
 
-        renderPokemon("safe");
-        expect((await ask("sale", { phase: "pokemon_preview" })).error.includes("protegido"), "protected row was eligible");
+        for (const id of favorites) {
+            renderPokemon(id);
+            expect((await ask("sale", { phase: "pokemon_preview" })).error?.includes("protegido"),
+                "protected row was eligible: " + id);
+        }
         renderPokemon();
         at(await sale("pokemon_preview"), "[data-mart-batch=all]").click();
         at(await sale("pokemon_checked"), "[data-mart-batch=clear]").click();
@@ -280,8 +312,9 @@ const confirmInDocument = (documentToken, character) => new Promise(resolve => {
             at(await sale("pokemon_special"), "[data-mart-batch=all-in]").click();
         }
         const pokemon = await sale("pokemon_result");
-        equal([pokemon.quantity, pokemon.amount, pokemon.pokemon[0].price, pokemon.in_pc], [1, 12345, 12345, [0, 0]],
+        equal([pokemon.quantity, pokemon.amount, pokemon.pokemon[0].price, pokemon.in_pc], [1, 12345, 12345, [2, 2]],
             "Pokémon receipt / summary figures");
+        equal([pokemon.pokemon[0].tier, pokemon.pokemon[0].iv], [1, 94], "eligible tier and IV for " + locale);
 
         renderLoot(12345);
         at(await sale("loot_prepare"), "[data-loot=loot]").click();
