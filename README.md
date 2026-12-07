@@ -35,4 +35,14 @@ A publicação estável usa uma tag `vMAJOR.MINOR.PATCH` sobre um commit present
 
 ```sh
 ./build test
+./build test --features dev-logs
+node scripts/test-drawer-diagnostics.cjs
 ```
+
+### Erros da interface e Log dev
+
+Ao acrescentar um erro no GTK, use `chrome_activity::shown_error` no ponto que publica o erro, com código estável, conta quando aplicável e texto público sem dados externos. Use o método de erro da superfície quando ele já chama essa rota. Se o estado de erro é produzido no bridge ou no atualizador, registre na origem e deixe a interface apenas apresentar o estado. Preserve a exibição na edição pública.
+
+Em telas e consultas periódicas, registre a entrada no estado de falha e rearme após a recuperação. `error_episode` faz isso para o mesmo campo ou conta. Registre cada ação explícita que falhar, inclusive uma nova tentativa com o mesmo texto. Na extensão, vincule códigos permitidos ao ponto de falha via `reportDrawerActivity`, usando o frame de diagnóstico separado. As falhas de leitura ou gravação do próprio Log usam apenas o stderr local, uma vez por episódio.
+
+Mantenha textos de subprocessos, payloads, tokens, senhas, emails, IDs de usuário e URLs fora dos eventos. A extensão só envia códigos fixos e sua versão ao bridge de desenvolvimento. O nome do personagem e o ID da execução ficam no Log dev local, em campos opcionais do JSONL. Para um novo ponto de erro, cubra em teste a exibição pública e o registro no dev. Se houver atualização periódica, cubra repetição e recuperação.

@@ -244,6 +244,9 @@ mod tests {
             level: "info".into(),
             event: "Hub".into(),
             message: String::new(),
+            character: None,
+            previous_character: None,
+            run_id: None,
         };
         let events = [
             event(Some(2), 33),

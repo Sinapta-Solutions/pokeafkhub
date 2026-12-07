@@ -85,6 +85,18 @@ fn version(tag: &str, dev: bool) -> Option<Version> {
     Some([number(major)?, number(minor)?, number(patch)?])
 }
 
+fn hub_version_for_log() -> &'static str {
+    let tag = crate::chrome_activity::HUB_VERSION;
+    if version(tag, true).is_some()
+        || version(tag, false).is_some()
+        || version(&format!("v{tag}"), false).is_some()
+    {
+        tag
+    } else {
+        "desconhecida"
+    }
+}
+
 fn curl(url: &str, asset: bool) -> Command {
     let mut command = Command::new("/usr/bin/curl");
     command.args([
@@ -431,107 +443,216 @@ fn prune(installation: &Installation, automation: &Path, dev: bool) -> io::Resul
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum UpdateStage {
+    Search,
+    Download,
+    Verify,
+    Publish,
+}
+
+fn log_failure(
+    automation: &Path,
+    stage: UpdateStage,
+    release: Option<&str>,
+    reason: io::ErrorKind,
+) {
+    let (event, phase) = match stage {
+        UpdateStage::Search => ("atualizador_remoto_falha_busca", "busca"),
+        UpdateStage::Download => ("atualizador_remoto_falha_download", "download"),
+        UpdateStage::Verify => ("atualizador_remoto_falha_verificacao", "verificação"),
+        UpdateStage::Publish => ("atualizador_remoto_falha_publicacao", "publicação"),
+    };
+    let message = release.map_or_else(
+        || {
+            format!(
+                "Falha na etapa {phase} do atualizador remoto (Hub {}). Motivo: {reason:?}.",
+                hub_version_for_log()
+            )
+        },
+        |version| {
+            format!(
+                "Falha na etapa {phase} da release {version} (Hub {}). Motivo: {reason:?}.",
+                hub_version_for_log()
+            )
+        },
+    );
+    crate::chrome_activity::emit(automation, None, "erro", event, &message);
+}
+
 fn prepare(
     installation: &Installation,
     automation: &Path,
     transport: &Transport<'_>,
 ) -> io::Result<()> {
-    let lock = File::options()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(installation.root.join("remote.lock"))?;
-    lock.lock()?;
-    clear(automation, DOWNLOAD)?;
-    let scratch = installation.root.join(".remote-download");
-    match fs::remove_dir_all(&scratch) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    if !cfg!(test) && !compatible_host() {
-        return Err(io::Error::other(
-            "A distribuição Linux exige glibc 2.43 ou superior.",
-        ));
-    }
-    let dev = CHANNEL == "dev";
-    {
-        let lock = publication_lock(&installation.root)?;
-        lock.lock()?;
-        prune(installation, automation, dev)?;
-    }
-    let asset = format!("pokeafk-hub-{}.tar.gz", platform());
-    let Some((order, release)) = candidate(transport, dev, &asset)? else {
-        return Ok(());
-    };
-    if !newer(installation, order, dev) || is_requested(automation)? {
-        return Ok(());
-    }
-    let total = release
-        .assets
-        .iter()
-        .find(|a| a.name == asset)
-        .and_then(|a| a.size);
-    crate::private_dir(&scratch)?;
-    let on_progress = |received_bytes| {
-        publish(
-            automation,
-            DOWNLOAD,
-            &serde_json::to_string(&Download {
-                received_bytes,
-                total_bytes: total,
-            })?,
-        )
-    };
+    let mut stage = UpdateStage::Search;
+    let mut release_tag = None;
+    crate::chrome_activity::emit(
+        automation,
+        None,
+        "info",
+        "atualizador_remoto_busca",
+        &format!(
+            "Busca de atualização iniciada (Hub {}).",
+            hub_version_for_log()
+        ),
+    );
     let result = (|| {
-        on_progress(0)?;
-        let mut last_progress = Instant::now();
-        let mut received = 0;
-        download_asset(
-            transport,
-            &release,
-            &asset,
-            &scratch,
-            MAX_ARCHIVE,
-            |bytes| {
-                received = bytes;
-                if last_progress.elapsed() >= Duration::from_millis(150) {
-                    on_progress(bytes)?;
-                    last_progress = Instant::now();
-                }
-                Ok(())
-            },
-        )?;
-        on_progress(received)?;
-        let package = scratch.join("package");
-        fs::create_dir(&package)?;
-        extract(File::open(scratch.join(&asset))?, &package)?;
-        let id = bundle_id(&package)?;
-        if validate(&package, &id)?.version != release.tag_name {
-            return Err(io::Error::other("A versão do pacote difere da release."));
-        }
-        let notes = notes(&release, &scratch, transport)?;
-        let lock = publication_lock(&installation.root)?;
+        let lock = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(installation.root.join("remote.lock"))?;
         lock.lock()?;
-        if !newer(installation, order, dev)
-            || is_requested(automation)?
-            || installation.root.join(format!("rejected-{id}")).exists()
+        clear(automation, DOWNLOAD)?;
+        let scratch = installation.root.join(".remote-download");
+        match fs::remove_dir_all(&scratch) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        if !cfg!(test) && !compatible_host() {
+            return Err(io::Error::other(
+                "A distribuição Linux exige glibc 2.43 ou superior.",
+            ));
+        }
+        let dev = CHANNEL == "dev";
         {
+            let lock = publication_lock(&installation.root)?;
+            lock.lock()?;
+            prune(installation, automation, dev)?;
+        }
+        let asset = format!("pokeafk-hub-{}.tar.gz", platform());
+        let Some((order, release)) = candidate(transport, dev, &asset)? else {
+            crate::chrome_activity::emit(
+                automation,
+                None,
+                "info",
+                "atualizador_remoto_sem_release",
+                "Nenhuma release elegível foi encontrada.",
+            );
+            return Ok(());
+        };
+        release_tag = Some(release.tag_name.clone());
+        crate::chrome_activity::emit(
+            automation,
+            None,
+            "info",
+            "atualizador_remoto_release_encontrada",
+            &format!("Release {} encontrada.", release.tag_name),
+        );
+        if !newer(installation, order, dev) || is_requested(automation)? {
             return Ok(());
         }
-        store_package(&installation.root, &package, &id)?;
-        if let Some(notes) = notes {
+        let total = release
+            .assets
+            .iter()
+            .find(|a| a.name == asset)
+            .and_then(|a| a.size);
+        stage = UpdateStage::Download;
+        crate::chrome_activity::emit(
+            automation,
+            None,
+            "info",
+            "atualizador_remoto_download_iniciado",
+            &format!("Download da release {} iniciado.", release.tag_name),
+        );
+        crate::private_dir(&scratch)?;
+        let on_progress = |received_bytes| {
             publish(
                 automation,
-                &format!("update-notes-{id}.json"),
-                &serde_json::to_string(&notes)?,
+                DOWNLOAD,
+                &serde_json::to_string(&Download {
+                    received_bytes,
+                    total_bytes: total,
+                })?,
+            )
+        };
+        let result = (|| {
+            on_progress(0)?;
+            let mut last_progress = Instant::now();
+            let mut received = 0;
+            download_asset(
+                transport,
+                &release,
+                &asset,
+                &scratch,
+                MAX_ARCHIVE,
+                |bytes| {
+                    received = bytes;
+                    if last_progress.elapsed() >= Duration::from_millis(150) {
+                        on_progress(bytes)?;
+                        last_progress = Instant::now();
+                    }
+                    Ok(())
+                },
             )?;
-        }
-        replace_link(&installation.root, &format!("ready-{CHANNEL}"), &id)
+            on_progress(received)?;
+            crate::chrome_activity::emit(
+                automation,
+                None,
+                "info",
+                "atualizador_remoto_download_concluido",
+                &format!("Download da release {} concluído.", release.tag_name),
+            );
+            stage = UpdateStage::Verify;
+            crate::chrome_activity::emit(
+                automation,
+                None,
+                "info",
+                "atualizador_remoto_verificacao_iniciada",
+                &format!("Verificação da release {} iniciada.", release.tag_name),
+            );
+            let package = scratch.join("package");
+            fs::create_dir(&package)?;
+            extract(File::open(scratch.join(&asset))?, &package)?;
+            let id = bundle_id(&package)?;
+            if validate(&package, &id)?.version != release.tag_name {
+                return Err(io::Error::other("A versão do pacote difere da release."));
+            }
+            let notes = notes(&release, &scratch, transport)?;
+            crate::chrome_activity::emit(
+                automation,
+                None,
+                "info",
+                "atualizador_remoto_verificacao_concluida",
+                &format!("Verificação da release {} concluída.", release.tag_name),
+            );
+            stage = UpdateStage::Publish;
+            let lock = publication_lock(&installation.root)?;
+            lock.lock()?;
+            if !newer(installation, order, dev)
+                || is_requested(automation)?
+                || installation.root.join(format!("rejected-{id}")).exists()
+            {
+                return Ok(());
+            }
+            store_package(&installation.root, &package, &id)?;
+            if let Some(notes) = notes {
+                publish(
+                    automation,
+                    &format!("update-notes-{id}.json"),
+                    &serde_json::to_string(&notes)?,
+                )?;
+            }
+            replace_link(&installation.root, &format!("ready-{CHANNEL}"), &id)?;
+            crate::chrome_activity::emit(
+                automation,
+                None,
+                "info",
+                "atualizador_remoto_pronto",
+                &format!("Release {} pronta para aplicar.", release.tag_name),
+            );
+            Ok(())
+        })();
+        let progress_cleanup = clear(automation, DOWNLOAD);
+        let scratch_cleanup = fs::remove_dir_all(scratch);
+        result.and(progress_cleanup).and(scratch_cleanup)
     })();
-    let progress_cleanup = clear(automation, DOWNLOAD);
-    let scratch_cleanup = fs::remove_dir_all(scratch);
-    result.and(progress_cleanup).and(scratch_cleanup)
+    if let Err(error) = &result {
+        log_failure(automation, stage, release_tag.as_deref(), error.kind());
+    }
+    result
 }
 
 pub struct Checker {
@@ -555,6 +676,7 @@ impl Checker {
         self.next = Instant::now() + INTERVAL;
         let installation = installation.clone();
         let automation = automation.to_owned();
+        let spawn_automation = automation.clone();
         self.worker = thread::Builder::new()
             .name("github-updater".into())
             .spawn(move || {
@@ -562,7 +684,20 @@ impl Checker {
                     eprintln!("Consulta de atualização pelo GitHub: {error}");
                 }
             })
-            .map_err(|error| eprintln!("Falha ao iniciar consulta de atualização: {error}"))
+            .map_err(|error| {
+                crate::chrome_activity::emit(
+                    &spawn_automation,
+                    None,
+                    "erro",
+                    "atualizador_remoto_falha_worker",
+                    &format!(
+                        "Falha ao iniciar a etapa de consulta do atualizador remoto (Hub {}). Motivo: {:?}.",
+                        hub_version_for_log(),
+                        error.kind()
+                    ),
+                );
+                eprintln!("Falha ao iniciar consulta de atualização: {error}");
+            })
             .ok();
     }
 }

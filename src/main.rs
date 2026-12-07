@@ -1,5 +1,8 @@
 use pokeafk_hub::restock;
 
+#[allow(dead_code, unused_imports)]
+mod chrome_activity;
+
 use restock::{BALLS, ItemStock, POTIONS, Preferences, order};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -218,6 +221,8 @@ struct Panel {
     due: Cell<Option<Instant>>,
     busy: Cell<bool>,
     prefs_path: PathBuf,
+    log_dir: PathBuf,
+    account: u8,
 }
 
 impl Panel {
@@ -242,9 +247,18 @@ impl Panel {
         });
     }
 
+    fn show_error(&self, code: &str, message: &str, display: &str) {
+        chrome_activity::shown_error(&self.log_dir, Some(self.account), code, message);
+        self.status(display, true);
+    }
+
     fn save(&self) {
         if let Err(error) = self.prefs().write(&self.prefs_path) {
-            self.status(&format!("Não deu para salvar as metas: {error}"), true);
+            self.show_error(
+                "webkit.metas",
+                "Não deu para salvar as metas.",
+                &format!("Não deu para salvar as metas: {error}"),
+            );
         }
     }
 
@@ -275,7 +289,11 @@ impl Panel {
                 Ok(message) => panel.status(&message, false),
                 Err(error) => {
                     panel.automatic.set_active(false);
-                    panel.status(&error, true);
+                    panel.show_error(
+                        "webkit.operacao",
+                        "Não foi possível concluir a operação no Poké Mart.",
+                        &error,
+                    );
                 }
             }
         });
@@ -308,7 +326,8 @@ impl Panel {
                 }
             } else if panel.prefs().items().all(|(_, target)| target == 0) {
                 switch.set_active(false);
-                panel.status("Defina a meta de pelo menos um item.", true);
+                let message = "Defina a meta de pelo menos um item.";
+                panel.show_error("webkit.meta_ausente", message, message);
             } else {
                 let prefs = panel.prefs();
                 panel.due.set(Some(Instant::now() + prefs.interval()));
@@ -434,6 +453,8 @@ fn panel(
         due: Cell::new(None),
         busy: Cell::new(false),
         prefs_path,
+        log_dir: root.join("automacao"),
+        account: number as u8,
     });
     controls.ball.set_selected(preferences.ball_kind);
     controls.potion.set_selected(preferences.potion_kind);
@@ -572,6 +593,12 @@ fn main() -> glib::ExitCode {
         if test {
             self_test(app, &state, code.clone());
         } else if let Err(error) = application_window(app, &state) {
+            chrome_activity::shown_error(
+                &state.join("automacao"),
+                None,
+                "webkit.abertura",
+                "Não foi possível abrir o PokéHUB.",
+            );
             eprintln!("Não foi possível abrir o PokéHUB: {error}");
             code.set(1);
             app.quit();

@@ -453,7 +453,7 @@ button:disabled{opacity:.55;cursor:default}
         };
     }
 
-    globalThis.mountHubDrawer = request => {
+    globalThis.mountHubDrawer = (request, reportLocalError = () => {}) => {
         // Live extension reloads can leave the old controls on the page.
         for (const child of [...document.documentElement.children]) {
             if (!(child instanceof HTMLDivElement)) continue;
@@ -623,6 +623,7 @@ button:disabled{opacity:.55;cursor:default}
         let error = "";
         let connectionError = "";
         let lastFailure = "";
+        let localStateErrorActive = false;
         let pending = Promise.resolve();
         let timer = 0;
         let version = 0;
@@ -639,6 +640,12 @@ button:disabled{opacity:.55;cursor:default}
                 lastFailure = failure;
                 if (failure) showErrorToast(failure);
             }
+        }
+
+        function reportLocalStateError() {
+            if (localStateErrorActive) return;
+            localStateErrorActive = true;
+            reportLocalError();
         }
 
         function syncActions() {
@@ -742,17 +749,25 @@ button:disabled{opacity:.55;cursor:default}
         }
         async function refresh() {
             const currentVersion = version;
+            let requestSucceeded = false;
+            let next;
             try {
-                const next = await request({action:"state"});
+                next = await request({action:"state"});
+                requestSucceeded = true;
                 if (currentVersion !== version) return;
-                if (!next?.prefs || !Number.isInteger(next.account)) throw new Error("O Hub retornou um estado inválido.");
+                if (!next?.prefs || !Number.isInteger(next.account)) {
+                    if (next !== false) reportLocalStateError();
+                    throw new Error("O Hub retornou um estado inválido.");
+                }
                 if (suspendedUntil && !next.busy && Date.now() >= suspendedUntil) suspendedUntil = 0;
                 connectionError = "";
                 host.hidden = Boolean(suspendedUntil);
                 display(next);
+                localStateErrorActive = false;
                 if (!assetsRequested) loadAssets();
             } catch (failure) {
                 if (currentVersion !== version) return;
+                if (requestSucceeded && next !== false) reportLocalStateError();
                 connectionError = failure.message;
                 if (confirmation.open) confirmation.close();
                 syncActions();
@@ -782,9 +797,15 @@ button:disabled{opacity:.55;cursor:default}
             pending = pending.then(async () => {
                 version++;
                 error = "";
+                let requestSucceeded = false;
+                let next;
                 try {
-                    display(await request(typeof payload === "function" ? payload(state) : payload, expected));
+                    next = await request(typeof payload === "function" ? payload(state) : payload, expected);
+                    requestSucceeded = true;
+                    display(next);
+                    localStateErrorActive = false;
                 } catch (failure) {
+                    if (requestSucceeded && next !== false) reportLocalError();
                     error = failure.message;
                     lastFailure = "";
                     feedback();

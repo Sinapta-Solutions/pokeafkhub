@@ -12,14 +12,26 @@ const REQUEST_TYPE = "pokeafk.hub.shop.request";
 const IDENTITY_TYPE = "pokeafk.hub.account.identity";
 const SUMMARY_TYPE = "pokeafk.hub.account.summary";
 const CONTROL_TYPE = "pokeafk.hub.control";
+const DEV_ACTIVITY_TYPE = "pokeafk.hub.dev.activity";
 const CONTENT_STATE_KEY = "__pokeafkHubContentState";
 const RECONNECT_BASE_MS = 250;
 const RECONNECT_MAX_MS = 15000;
+const DEV_ACTIVITY_CODES = new Set([
+    "drawer_unauthorized", "drawer_document_changed", "drawer_tabs_multiple",
+    "drawer_tab_missing", "drawer_tab_loading", "drawer_bridge_unavailable", "drawer_timeout",
+    "drawer_invalid_reply", "drawer_send_failed", "drawer_request_failed", "drawer_sent",
+    "drawer_completed", "drawer_local_error", "drawer_identity_changed",
+]);
+const MAX_LOCAL_DEV_ACTIVITY = 8;
 
 let nativePort = null;
 let reconnectTimer = null;
 let reconnectDelay = RECONNECT_BASE_MS;
 let activeRequestId = null;
+let devActivityEnabled = false;
+let localDevFallbackEnabled = false;
+let localDevActivityCount = 0;
+const pollFailureCodes = new Set();
 let identity = null;
 const seenRequestIds = new Set();
 const documentSessions = new Map();
@@ -108,6 +120,70 @@ function sendIdentity(port, value) {
         });
     } catch {
         // onDisconnect owns reconnecting; identity is replayed on the next connection.
+    }
+}
+
+function logLocalDevActivity(code) {
+    if (!localDevFallbackEnabled || localDevActivityCount >= MAX_LOCAL_DEV_ACTIVITY) return;
+    localDevActivityCount++;
+    console.info("PokéHUB dev activity", code);
+}
+
+function reportDrawerActivity(code, { poll = false } = {}) {
+    if (!DEV_ACTIVITY_CODES.has(code)) return;
+    if (poll) {
+        if (pollFailureCodes.has(code)) return;
+        pollFailureCodes.add(code);
+    }
+
+    if (devActivityEnabled && nativePort) {
+        try {
+            nativePort.postMessage({
+                type: DEV_ACTIVITY_TYPE,
+                code,
+                version: chrome.runtime.getManifest().version,
+            });
+            return;
+        } catch {
+            devActivityEnabled = false;
+            localDevFallbackEnabled = true;
+            logLocalDevActivity(code);
+            return;
+        }
+    }
+    if (!devActivityEnabled && localDevFallbackEnabled) logLocalDevActivity(code);
+}
+
+function reportDrawerRequestActivity(code, request) {
+    if (request?.action === "asset") return;
+    reportDrawerActivity(code, { poll: request?.action === "state" });
+}
+
+function drawerTabFailureCode(error) {
+    switch (error?.message) {
+        case "Mantenha apenas uma aba do PokéAFK aberta.": return "drawer_tabs_multiple";
+        case "Abra o PokéAFK em uma aba antes de usar a loja.": return "drawer_tab_missing";
+        case "A aba do PokéAFK ainda está carregando.": return "drawer_tab_loading";
+        default: return "drawer_request_failed";
+    }
+}
+
+async function acceptDrawerLocalError(message, sender) {
+    if (!isContentSender(sender)
+        || !hasExactKeys(message, ["type", "token", "href", "code"])
+        || !["drawer_local_error", "drawer_identity_changed"].includes(message.code)
+        || typeof message.token !== "string"
+        || message.href !== sender.url) return;
+    const session = documentSessions.get(sender.tab.id);
+    if (!session || session.token !== message.token || session.href !== message.href
+        || (session.documentId && session.documentId !== sender.documentId)) return;
+    try {
+        const tab = await uniqueGameTab();
+        if (tab.id !== sender.tab.id || tab.url !== message.href
+            || documentSessions.get(sender.tab.id) !== session) return;
+        reportDrawerActivity(message.code);
+    } catch {
+        // A stale document cannot report a local drawer diagnostic.
     }
 }
 
@@ -265,14 +341,20 @@ function connectNative() {
     if (nativePort || reconnectTimer !== null) return;
     try {
         const port = chrome.runtime.connectNative(NATIVE_HOST);
+        devActivityEnabled = false;
+        localDevFallbackEnabled = false;
+        pollFailureCodes.clear();
         nativePort = port;
         seenRequestIds.clear();
         port.onMessage.addListener(message => handleNativeMessage(port, message));
         port.onDisconnect.addListener(() => {
             if (nativePort !== port) return;
+            if (devActivityEnabled) localDevFallbackEnabled = true;
+            devActivityEnabled = false;
             nativePort = null;
             for (const pending of pendingControls.values()) {
                 clearTimeout(pending.timer);
+                reportDrawerRequestActivity("drawer_bridge_unavailable", pending.request);
                 pending.reject(new Error("O Hub foi desconectado."));
             }
             pendingControls.clear();
@@ -344,14 +426,29 @@ async function sendToGame(id, character, request) {
 function handleNativeMessage(port, message) {
     if (nativePort !== port) return;
     reconnectDelay = RECONNECT_BASE_MS;
+    if (message?.type === DEV_ACTIVITY_TYPE) {
+        if (!hasExactKeys(message, ["type", "enabled"]) || typeof message.enabled !== "boolean") return;
+        devActivityEnabled = message.enabled;
+        localDevFallbackEnabled = false;
+        pollFailureCodes.clear();
+        return;
+    }
     if (message?.type === CONTROL_TYPE) {
         const pending = pendingControls.get(message.id);
         if (!pending) return;
         pendingControls.delete(message.id);
         clearTimeout(pending.timer);
         if (hasExactKeys(message, ["type", "id", "ok"])) {
+            if (pending.request.action === "state") {
+                if (message.ok !== false) pollFailureCodes.clear();
+            } else if (pending.request.action !== "asset" && message.ok !== false) {
+                reportDrawerRequestActivity("drawer_completed", pending.request);
+            }
             pending.resolve(message.ok);
         } else {
+            const validError = hasExactKeys(message, ["type", "id", "error"])
+                && typeof message.error === "string";
+            if (!validError) reportDrawerRequestActivity("drawer_invalid_reply", pending.request);
             pending.reject(new Error(typeof message.error === "string"
                 ? message.error : "O Hub retornou uma resposta inválida."));
         }
@@ -425,20 +522,37 @@ function validSaleSettings(settings) {
 }
 
 async function requestDrawer(message, sender) {
-    if (!isContentSender(sender) || !hasExactKeys(message, ["type", "token", "href", "request", "character", "session"])
+    const request = message?.request;
+    const contentSender = isContentSender(sender);
+    if (!contentSender || !hasExactKeys(message, ["type", "token", "href", "request", "character", "session"])
         || typeof message.token !== "string" || message.href !== sender.url
         || !validHudText(message.character)
         || !(message.session === null || (typeof message.session === "string" && /^\d{1,10}:\d{1,20}$/.test(message.session)))
-        || !validDrawerRequest(message.request)) {
+        || !validDrawerRequest(request)) {
+        if (contentSender) reportDrawerRequestActivity("drawer_unauthorized", request);
         throw new Error("Pedido da gaveta não autorizado.");
     }
-    const tab = await uniqueGameTab();
+    let tab;
+    try {
+        tab = await uniqueGameTab();
+    } catch (error) {
+        reportDrawerRequestActivity(drawerTabFailureCode(error), request);
+        throw error;
+    }
     if (tab.id !== sender.tab.id || tab.url !== message.href) {
+        reportDrawerRequestActivity("drawer_document_changed", request);
         throw new Error("A página do PokéAFK mudou.");
     }
-    const session = documentSessions.get(tab.id) ?? (await ensureContent(tab)).session;
+    let session;
+    try {
+        session = documentSessions.get(tab.id) ?? (await ensureContent(tab)).session;
+    } catch (error) {
+        reportDrawerRequestActivity("drawer_request_failed", request);
+        throw error;
+    }
     if (!session || session.token !== message.token || session.href !== message.href
         || (session.documentId && session.documentId !== sender.documentId)) {
+        reportDrawerRequestActivity("drawer_document_changed", request);
         throw new Error("A página do PokéAFK mudou.");
     }
     if (!["state", "asset"].includes(message.request.action)) {
@@ -446,28 +560,37 @@ async function requestDrawer(message, sender) {
         if (!message.session || !ready || ready.token !== session.token
             || ready.href !== session.href || documentSessions.get(tab.id) !== session
             || !ready.identity.character || ready.identity.character !== message.character) {
+            reportDrawerRequestActivity("drawer_identity_changed", request);
             throw new Error("A conta mudou ou está desconectada. Abra os controles novamente.");
         }
         updateIdentity(tab.id, ready.token, ready.href, ready.identity);
     }
     connectNative();
     const port = nativePort;
-    if (!port) throw new Error("O Hub está desconectado.");
+    if (!port) {
+        reportDrawerRequestActivity("drawer_bridge_unavailable", request);
+        throw new Error("O Hub está desconectado.");
+    }
     const id = crypto.randomUUID();
     return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
             pendingControls.delete(id);
+            reportDrawerRequestActivity("drawer_timeout", request);
             reject(new Error("O Hub não respondeu. Confira o estado antes de repetir."));
         }, 7000);
-        pendingControls.set(id, { resolve, reject, timer });
+        pendingControls.set(id, { resolve, reject, timer, request });
         try {
             port.postMessage({
                 type: CONTROL_TYPE, id, request: message.request,
                 character: message.character, session: message.session,
             });
+            if (request.action !== "state" && request.action !== "asset") {
+                reportDrawerRequestActivity("drawer_sent", request);
+            }
         } catch (error) {
             clearTimeout(timer);
             pendingControls.delete(id);
+            reportDrawerRequestActivity("drawer_send_failed", request);
             reject(error);
         }
     });
@@ -475,6 +598,10 @@ async function requestDrawer(message, sender) {
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!isRecord(message)) return false;
+    if (message.type === DEV_ACTIVITY_TYPE) {
+        void acceptDrawerLocalError(message, sender);
+        return false;
+    }
     if (message.type === SUMMARY_TYPE) {
         const session = documentSessions.get(sender.tab?.id);
         if (!isContentSender(sender) || !session || session.token !== message.token

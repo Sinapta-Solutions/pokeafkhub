@@ -1842,6 +1842,8 @@ struct SummaryState {
     collection: Collection,
     sold: Rc<SoldPanel>,
     last_orders: RefCell<Vec<OrderEntry>>,
+    failed_reads: RefCell<[Option<std::io::ErrorKind>; 4]>,
+    shown_control_error: Cell<Option<(u8, std::io::ErrorKind)>>,
     error: gtk::Label,
 }
 
@@ -1859,7 +1861,7 @@ impl SummaryState {
                 let control = match chrome_restock::load_control(&self.dir, slot, &status) {
                     Ok(control) => control,
                     Err(error) => {
-                        control_error = Some(format!("Falha ao ler o Auto da conta {slot}. {error}"));
+                        control_error = Some((slot, error));
                         continue;
                     }
                 };
@@ -1877,19 +1879,37 @@ impl SummaryState {
                 };
                 card.update(slot, control, &status, hunt, account == slot);
             }
-            let (data, available) = match chrome_dashboard::read(&self.dir, account) {
+            let result = chrome_dashboard::read(&self.dir, account);
+            let occurrence = crate::chrome_activity::error_episode(
+                &mut self.failed_reads.borrow_mut()[usize::from(account - 1)],
+                result.as_ref().err().map(std::io::Error::kind),
+            );
+            let (data, available) = match result {
                 Ok(data) => {
-                    if let Some(error) = control_error {
-                        self.show_error(&error);
+                    if let Some((slot, error)) = control_error {
+                        let current = Some((slot, error.kind()));
+                        self.show_error(
+                            slot,
+                            "resumo.auto.leitura",
+                            "Falha ao ler o Auto",
+                            &error,
+                            self.shown_control_error.replace(current) != current,
+                        );
                     } else {
+                        self.shown_control_error.set(None);
                         self.error.set_visible(false);
                     }
                     (data, true)
                 }
                 Err(error) => {
-                    self.show_error(&format!(
-                        "Falha ao ler o Resumo da conta {account}. {error}"
-                    ));
+                    self.shown_control_error.set(None);
+                    self.show_error(
+                        account,
+                        "resumo.leitura",
+                        "Falha ao ler o Resumo",
+                        &error,
+                        occurrence,
+                    );
                     (DashboardData::default(), false)
                 }
             };
@@ -1916,8 +1936,19 @@ impl SummaryState {
         }
     }
 
-    fn show_error(&self, message: &str) {
-        self.error.set_text(message);
+    fn show_error(
+        &self,
+        account: u8,
+        code: &str,
+        message: &str,
+        detail: &std::io::Error,
+        occurrence: bool,
+    ) {
+        if occurrence {
+            crate::chrome_activity::shown_error(&self.dir, Some(account), code, message);
+        }
+        self.error
+            .set_text(&format!("{message} da conta {account}. {detail}"));
         self.error.set_visible(true);
     }
 }
@@ -2067,6 +2098,8 @@ pub(crate) fn build(
         collection,
         sold,
         error,
+        failed_reads: RefCell::new([None; 4]),
+        shown_control_error: Cell::new(None),
         last_orders: RefCell::new(Vec::new()),
     });
     for (index, card) in state.cards.iter().enumerate() {
@@ -2151,7 +2184,7 @@ pub(crate) fn build(
             match chrome_dashboard::reset(&state.dir, account) {
                 Ok(()) => state.refresh(unix_now(), true),
                 Err(error) => {
-                    state.show_error(&format!("Falha ao zerar a conta {account}. {error}"))
+                    state.show_error(account, "resumo.zerar", "Falha ao zerar", &error, true)
                 }
             }
         });
@@ -2163,9 +2196,13 @@ pub(crate) fn build(
                 let account = state.current.get().clamp(1, 4);
                 match chrome_restock::open_topidle(&state.dir, account) {
                     Ok(()) => show_game(),
-                    Err(error) => state.show_error(&format!(
-                        "Falha ao abrir votação da conta {account}. {error}"
-                    )),
+                    Err(error) => state.show_error(
+                        account,
+                        "resumo.abrir_topidle",
+                        "Falha ao abrir votação",
+                        &error,
+                        true,
+                    ),
                 }
             }
         });

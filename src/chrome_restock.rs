@@ -1,3 +1,4 @@
+use crate::chrome_activity;
 use crate::chrome_dashboard::{self, OrderEntry, PokemonSale, Telemetry};
 use crate::restock::{BALLS, ItemStock, POTIONS, Preferences, REVIVER, order};
 use crate::{APP_ID, HostWindow, Node, Runtime, chrome_update};
@@ -20,27 +21,22 @@ const GAME: &str = "https://pokeafk.io";
 const IDENTITY_TYPE: &str = "pokeafk.hub.account.identity";
 const SUMMARY_TYPE: &str = "pokeafk.hub.account.summary";
 const CONTROL_TYPE: &str = "pokeafk.hub.control";
+const ACTIVITY_TYPE: &str = "pokeafk.hub.dev.activity";
 const MAX_FRAME: usize = 256 * 1024;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(35);
 
-#[cfg(feature = "dev-logs")]
 fn activity(dir: &Path, account: u8, level: &str, event: &str, message: &str) {
-    if let Err(error) = crate::chrome_activity::record(dir, Some(account), level, event, message) {
-        eprintln!("Conta {account}: não foi possível gravar o log: {error}");
-    }
+    chrome_activity::emit(dir, Some(account), level, event, message);
 }
 
-#[cfg(not(feature = "dev-logs"))]
-fn activity(_: &Path, _: u8, _: &str, _: &str, _: &str) {}
-
 fn save_order(dir: &Path, account: u8, entry: OrderEntry) {
-    if let Err(error) = chrome_dashboard::record(dir, account, entry) {
+    if chrome_dashboard::record(dir, account, entry).is_err() {
         activity(
             dir,
             account,
             "erro",
             "Resumo",
-            &format!("Falha ao guardar a operação: {error}"),
+            "Falha ao guardar a operação.",
         );
     }
 }
@@ -128,24 +124,18 @@ fn save_sale(dir: &Path, account: u8, phase: &str, result: &Value) {
             });
         }
     }
-    if let Err(error) = chrome_dashboard::record_orders(dir, account, orders) {
-        activity(
-            dir,
-            account,
-            "erro",
-            "Resumo",
-            &format!("Falha ao guardar a venda: {error}"),
-        );
+    if chrome_dashboard::record_orders(dir, account, orders).is_err() {
+        activity(dir, account, "erro", "Resumo", "Falha ao guardar a venda.");
     }
     if let Ok(counts) = serde_json::from_value::<[u64; 2]>(result["in_pc"].clone())
-        && let Err(error) = chrome_dashboard::record_collection(dir, account, counts)
+        && chrome_dashboard::record_collection(dir, account, counts).is_err()
     {
         activity(
             dir,
             account,
             "erro",
             "Resumo",
-            &format!("Falha ao guardar a coleção: {error}"),
+            "Falha ao guardar a coleção.",
         );
     }
 }
@@ -1670,6 +1660,7 @@ enum Job {
 }
 
 impl Job {
+    #[cfg(feature = "dev-logs")]
     fn name(self) -> &'static str {
         match self {
             Self::Inspect => "Checar compras",
@@ -1728,6 +1719,57 @@ impl Job {
     }
 }
 
+#[cfg(feature = "dev-logs")]
+impl Status {
+    fn log_next(&self) -> String {
+        let now = epoch_seconds();
+        let delay = |due: Option<u64>| {
+            due.map(|time| format!("em {} min", time.saturating_sub(now).div_ceil(60)))
+            .unwrap_or_else(|| "sem agendamento".into())
+        };
+        if self.paused {
+            "Automação pausada para conferir o resultado. Sem próximo agendamento.".into()
+        } else {
+            format!(
+                "Compras {} · vendas {}.",
+                delay(self.purchase_next),
+                delay(self.sale_next)
+            )
+        }
+    }
+}
+
+#[cfg(feature = "dev-logs")]
+fn automation_failure(message: &str) -> &'static str {
+    const PUBLIC_REASONS: &[&str] = &[
+        "A extensão foi desconectada.",
+        "O painel não respondeu. Confira o resultado no jogo antes de repetir.",
+        "O Resumo está cobrindo os controles do jogo.",
+        "Feche a janela auxiliar do Chrome para continuar a consulta.",
+        "O tamanho do painel mudou. Tente consultar novamente.",
+        "O painel não localizou o Poké Mart.",
+        "A loja não confirmou o resultado da operação.",
+        "A leitura do estoque não pôde ser validada.",
+        "Defina a meta de pelo menos um item.",
+        "O Poké Mart não mostrou o saldo disponível.",
+        "A proteção não foi confirmada.",
+        "A seleção de Pokémon não foi confirmada.",
+        "Faltou conferir a venda de Pokémon.",
+        "A cotação do loot não foi confirmada.",
+        "Faltou conferir a venda de loot.",
+        "A configuração de vendas mudou durante o ciclo.",
+        "O estoque ou preço mudou. A compra de teste foi interrompida.",
+        "A cotação do estoque não pôde ser validada.",
+        "Compra de teste não realizada",
+        "Falha ao voltar ao jogo",
+    ];
+    PUBLIC_REASONS
+        .iter()
+        .copied()
+        .find(|reason| message.contains(reason))
+        .unwrap_or("Não foi possível concluir a operação. Confira o estado no jogo.")
+}
+
 fn serve_bridge(
     dir: &Path,
     account: u8,
@@ -1736,13 +1778,13 @@ fn serve_bridge(
     let path = status_file(dir, account);
     let mut status = Status::default();
     atomic_write(&path, &status).map_err(|e| e.to_string())?;
-    if let Err(error) = chrome_dashboard::begin(dir, account) {
+    if chrome_dashboard::begin(dir, account).is_err() {
         activity(
             dir,
             account,
             "erro",
             "Resumo",
-            &format!("Falha ao iniciar o histórico: {error}"),
+            "Falha ao iniciar o histórico.",
         );
     }
     activity(dir, account, "info", "Extensão", "Extensão conectada.");
@@ -1757,14 +1799,6 @@ fn serve_bridge(
             .and_then(|profile| profile.character.as_deref());
         let changed = status.session.as_deref() != Some(&session);
         if changed {
-            if before.character.as_deref() != character {
-                let message = if character.is_some() {
-                    "Personagem disponível no jogo."
-                } else {
-                    "Personagem indisponível no jogo."
-                };
-                activity(dir, account, "info", "Sessão do jogo", message);
-            }
             status = Status {
                 connected: character.is_some(),
                 session: Some(session.clone()),
@@ -1844,6 +1878,7 @@ fn serve_bridge(
         } else {
             None
         };
+        let ran_job = work.is_some();
         if let Some((character, control, test, job)) = work {
             status.busy = true;
             status.failed = false;
@@ -1858,7 +1893,16 @@ fn serve_bridge(
             }
             .into();
             atomic_write(&path, &status).map_err(|e| e.to_string())?;
-            activity(dir, account, "info", job.name(), &status.message);
+            #[cfg(feature = "dev-logs")]
+            let log_run = chrome_activity::AutomationRun::new(status.character.as_deref());
+            #[cfg(feature = "dev-logs")]
+            log_run.emit(
+                dir,
+                account,
+                "info",
+                "automacao.inicio",
+                &format!("{} · {}", job.name(), status.message),
+            );
             let mut resume = Value::Null;
             let can_buy = || {
                 let Ok(controls) = read_controls(dir) else {
@@ -2028,29 +2072,40 @@ fn serve_bridge(
             if let Some(total) = spent {
                 status.message.push_str(&format!(" · ₽{total}"));
             }
-            atomic_write(&path, &status).map_err(|e| e.to_string())?;
-            let level = if status.failed {
-                "erro"
-            } else if status.message.contains("Saldo insuficiente") {
-                "aviso"
-            } else {
-                "sucesso"
-            };
-            activity(dir, account, level, job.name(), &status.message);
-            if status.failed && status.paused {
-                activity(
+            #[cfg(feature = "dev-logs")]
+            {
+                let (level, message) = if status.failed {
+                    ("erro", automation_failure(&status.message))
+                } else if status.message.contains("Saldo insuficiente")
+                    || status.message.contains("sem saldo")
+                {
+                    ("aviso", "Saldo insuficiente para concluir.")
+                } else {
+                    ("sucesso", "Operação concluída.")
+                };
+                log_run.emit(
                     dir,
                     account,
-                    "aviso",
-                    "Automação",
-                    "Automação pausada para conferir o resultado.",
+                    level,
+                    "automacao.resultado",
+                    &format!("{} · {message}", job.name()),
+                );
+                log_run.emit(
+                    dir,
+                    account,
+                    if status.paused { "aviso" } else { "info" },
+                    "automacao.agendamento",
+                    &status.log_next(),
                 );
             }
+            atomic_write(&path, &status).map_err(|e| e.to_string())?;
         }
         if status != before {
             atomic_write(&path, &status).map_err(|e| e.to_string())?;
         }
-        if (status.purchase_next, status.sale_next) != (before.purchase_next, before.sale_next) {
+        if !ran_job
+            && (status.purchase_next, status.sale_next) != (before.purchase_next, before.sale_next)
+        {
             let message = match (status.next, intervals) {
                 (Some(_), Some((purchase, sale))) => format!(
                     "Próxima rodada agendada · compras a cada {purchase} h · vendas a cada {sale} h."
@@ -2102,13 +2157,33 @@ pub fn native_main(origin: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     lock.try_lock()
         .map_err(|_| "A extensão desta conta já está conectada.")?;
+    // An older worker ignores this frame, since it has no action or request ID.
+    let diagnostic_channel = json!({
+        "type": ACTIVITY_TYPE, "enabled": cfg!(feature = "dev-logs")
+    });
+    if write_frame(&mut io::stdout(), &diagnostic_channel).is_err() {
+        chrome_activity::emit(
+            &dir,
+            Some(account),
+            "aviso",
+            "gaveta.diagnostico",
+            "Não foi possível informar o canal do diagnóstico à extensão.",
+        );
+    }
     let (send, replies) = mpsc::channel();
     let identity = Arc::new(Mutex::new(LiveIdentity::default()));
     let reader_identity = Arc::clone(&identity);
     let reader_dir = dir.clone();
     thread::spawn(move || {
+        #[cfg(feature = "dev-logs")]
+        let mut session = chrome_activity::CharacterSession::new(&reader_dir, account);
         let mut input = io::stdin().lock();
         while let Ok(frame) = read_frame(&mut input) {
+            if frame["type"] == ACTIVITY_TYPE {
+                #[cfg(feature = "dev-logs")]
+                chrome_activity::drawer_diagnostic(&reader_dir, account, &frame);
+                continue;
+            }
             if frame["type"] == CONTROL_TYPE {
                 let Some(id) = frame["id"].as_str().filter(|id| {
                     id.len() == 36 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
@@ -2144,7 +2219,8 @@ pub fn native_main(origin: &str) -> Result<(), String> {
                 let response = match answer {
                     Ok(value) => json!({"type": CONTROL_TYPE, "id": id, "ok": value}),
                     Err(error) => {
-                        activity(&reader_dir, account, "erro", "Gaveta", &error);
+                        #[cfg(feature = "dev-logs")]
+                        chrome_activity::drawer_bridge_error(&reader_dir, account, &error);
                         json!({"type": CONTROL_TYPE, "id": id, "error": error})
                     }
                 };
@@ -2157,21 +2233,25 @@ pub fn native_main(origin: &str) -> Result<(), String> {
                 if let Some(update) = AccountIdentity::from_frame(frame)
                     && let Ok(mut current) = reader_identity.lock()
                 {
+                    #[cfg(feature = "dev-logs")]
+                    let character = update.character.clone();
                     current.update(update);
+                    drop(current);
+                    #[cfg(feature = "dev-logs")]
+                    session.observe(&reader_dir, account, character.as_deref(), false);
                 }
                 continue;
             }
             if frame["type"] == SUMMARY_TYPE {
                 match serde_json::from_value::<Telemetry>(frame["summary"].clone()) {
                     Ok(data) if data.valid() => {
-                        if let Err(error) = chrome_dashboard::telemetry(&reader_dir, account, data)
-                        {
+                        if chrome_dashboard::telemetry(&reader_dir, account, data).is_err() {
                             activity(
                                 &reader_dir,
                                 account,
                                 "erro",
                                 "Resumo",
-                                &format!("Falha ao guardar a leitura do jogo: {error}"),
+                                "Falha ao guardar a leitura do jogo.",
                             );
                         }
                     }
@@ -2197,6 +2277,8 @@ pub fn native_main(origin: &str) -> Result<(), String> {
             live.manual = None;
             live.revision += 1;
         }
+        #[cfg(feature = "dev-logs")]
+        session.observe(&reader_dir, account, None, true);
     });
     let result = serve_bridge(
         &dir,
@@ -2210,8 +2292,13 @@ pub fn native_main(origin: &str) -> Result<(), String> {
             sequence: 0,
         },
     );
-    if let Err(error) = &result {
-        activity(&dir, account, "erro", "Extensão", error);
+    if result.is_err() {
+        chrome_activity::shown_error(
+            &dir,
+            Some(account),
+            "extensao.bridge",
+            "Falha na comunicação com a extensão.",
+        );
     }
     result
 }

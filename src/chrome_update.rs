@@ -303,9 +303,7 @@ pub fn stage(state: &Path, extension: &Path) -> Result<(), String> {
             copy_extension(extension, &temp.join("extension"))?;
             let manifest = Manifest {
                 format: 1,
-                version: option_env!("POKEAFK_HUB_RELEASE")
-                    .unwrap_or(env!("CARGO_PKG_VERSION"))
-                    .into(),
+                version: crate::chrome_activity::HUB_VERSION.into(),
                 platform: platform(),
                 channel: CHANNEL.into(),
             };

@@ -1,4 +1,3 @@
-#[cfg(feature = "dev-logs")]
 mod chrome_activity;
 mod chrome_dashboard;
 #[cfg(all(feature = "toolbar", feature = "dev-logs"))]
@@ -283,6 +282,16 @@ struct Restart {
     _drained: File,
 }
 
+fn update_event(dir: &Path, level: &str, code: &str, message: &str) {
+    chrome_activity::emit(
+        dir,
+        None,
+        level,
+        code,
+        &format!("{message} Hub {}.", chrome_activity::HUB_VERSION),
+    );
+}
+
 fn watch_output(
     runtime: &Runtime,
     socket: &Path,
@@ -292,6 +301,7 @@ fn watch_output(
     installation: Option<&Installation>,
 ) -> Result<Option<Restart>, String> {
     let mut previous_error = None;
+    let mut update_error = None;
     let mut seen = None;
     let mut offered = None;
     let mut releases = chrome_update::release::Checker::new();
@@ -314,6 +324,12 @@ fn watch_output(
                         && let Ok(launch) = file_lock(&dir.join("launch.lock"))
                     {
                         if let Err(error) = installation.verify(&id) {
+                            update_event(
+                                automation,
+                                "erro",
+                                "atualizador.validacao",
+                                "Pacote de atualização inválido.",
+                            );
                             clear(automation, OFFER)?;
                             clear(automation, REQUEST)?;
                             offered = None;
@@ -325,6 +341,12 @@ fn watch_output(
                             return Ok(None);
                         }
                         publish(automation, RESTARTING, "")?;
+                        update_event(
+                            automation,
+                            "info",
+                            "atualizador.aplicacao_autorizada",
+                            "Pedido confirmado. Operações em andamento encerradas.",
+                        );
                         return Ok(Some(Restart {
                             id,
                             _launch: launch,
@@ -341,8 +363,22 @@ fn watch_output(
                                 Ok(()) => {
                                     publish(automation, OFFER, id)?;
                                     offered = Some(id.clone());
+                                    update_event(
+                                        automation,
+                                        "info",
+                                        "atualizador.oferta",
+                                        "Pacote verificado e disponível para confirmação.",
+                                    );
                                 }
-                                Err(error) => eprintln!("Pacote ignorado: {error}"),
+                                Err(error) => {
+                                    eprintln!("Pacote ignorado: {error}");
+                                    update_event(
+                                        automation,
+                                        "erro",
+                                        "atualizador.pacote_ignorado",
+                                        "Pacote ignorado por falha de verificação.",
+                                    );
+                                }
                             }
                         }
                         seen = candidate;
@@ -350,6 +386,17 @@ fn watch_output(
                 }
                 Ok(None)
             })();
+            if chrome_activity::error_episode(
+                &mut update_error,
+                poll.as_ref().err().map(io::Error::kind),
+            ) {
+                update_event(
+                    automation,
+                    "erro",
+                    "atualizador.preparacao",
+                    "Falha ao preparar a atualização.",
+                );
+            }
             match poll {
                 Ok(Some(restart)) => return Ok(Some(restart)),
                 Ok(None) => {}
@@ -608,12 +655,7 @@ fn serve(
     ] {
         chrome_update::clear(&automation, marker).map_err(|e| e.to_string())?;
     }
-    #[cfg(feature = "dev-logs")]
-    if let Err(error) =
-        chrome_activity::record(&automation, None, "info", "Hub", "Sessão iniciada.")
-    {
-        eprintln!("Não foi possível gravar o log: {error}");
-    }
+    chrome_activity::emit(&automation, None, "info", "Hub", "Sessão iniciada.");
     let executable = match installation {
         Some(installation) => installation.executable(),
         None => env::current_exe().map_err(|e| e.to_string())?,
@@ -831,35 +873,92 @@ fn restart(
     restart: Restart,
 ) -> Result<(), String> {
     let automation = profiles.with_file_name("automacao");
+    update_event(
+        &automation,
+        "info",
+        "atualizador.aplicacao",
+        "Aplicando o pacote confirmado.",
+    );
     let applied = (|| {
         installation
             .activate(&restart.id)
             .map_err(|e| e.to_string())?;
+        update_event(
+            &automation,
+            "info",
+            "atualizador.reinicio",
+            "Abrindo a versão aplicada.",
+        );
         launch(dir, profiles, &installation.executable(), Some(&restart.id))
     })();
     let ready = match applied {
         Ok(ready) => {
-            installation.commit().map_err(|e| e.to_string())?;
+            installation.commit().map_err(|error| {
+                update_event(
+                    &automation,
+                    "erro",
+                    "atualizador.confirmacao",
+                    "Falha ao confirmar a atualização.",
+                );
+                error.to_string()
+            })?;
             chrome_update::clear(&automation, chrome_update::ERROR).map_err(|e| e.to_string())?;
+            update_event(
+                &automation,
+                "sucesso",
+                "atualizador.aplicado",
+                "Atualização iniciada e confirmada.",
+            );
             ready
         }
         Err(error) => {
+            update_event(
+                &automation,
+                "erro",
+                "atualizador.aplicacao_falhou",
+                "A atualização falhou durante a aplicação ou o reinício.",
+            );
             // Do not redirect Native Messaging while a failed attempt still owns the compositor.
             drop(file_lock(&dir.join("compositor.lock"))?);
             eprintln!("Falha na atualização: {error}");
-            let previous = installation.recover().map_err(|e| e.to_string())?;
+            let previous = installation.recover().map_err(|error| {
+                update_event(
+                    &automation,
+                    "erro",
+                    "atualizador.reversao_falhou",
+                    "Falha ao restaurar a versão anterior.",
+                );
+                error.to_string()
+            })?;
             chrome_update::publish(
                 &automation,
                 chrome_update::ERROR,
                 "A atualização falhou. A versão anterior foi restaurada.",
             )
             .map_err(|e| e.to_string())?;
+            let (event, message) = if previous.is_some() {
+                ("atualizador.revertido", "A versão anterior foi restaurada.")
+            } else {
+                (
+                    "atualizador.reversao_sem_pacote",
+                    "Nenhum pacote anterior foi selecionado para a reversão.",
+                )
+            };
+            update_event(&automation, "aviso", event, message);
             launch(
                 dir,
                 profiles,
                 &installation.executable(),
                 Some(previous.as_deref().unwrap_or(&installation.id)),
-            )?
+            )
+            .inspect_err(|_| {
+                update_event(
+                    &automation,
+                    "erro",
+                    "atualizador.reinicio_anterior",
+                    "Falha ao abrir a versão restaurada.",
+                );
+            })?
         }
     };
     if let Some(target) = host_window(ready.pid)? {
@@ -892,6 +991,12 @@ fn open(dir: &Path, profiles: &Path, background: bool) -> Result<(), String> {
                         "Uma atualização interrompida foi revertida.",
                     )
                     .map_err(|e| e.to_string())?;
+                    update_event(
+                        &automation,
+                        "aviso",
+                        "atualizador.revertido",
+                        "Uma atualização interrompida foi revertida.",
+                    );
                 }
                 launch(
                     dir,
@@ -961,19 +1066,14 @@ fn run() -> Result<(), String> {
         let profiles = Path::new(profiles);
         let installation = Installation::running(profiles);
         let result = serve(&dir, &data, &display, profiles, installation.as_ref());
-        #[cfg(feature = "dev-logs")]
         {
             let automation = profiles.with_file_name("automacao");
             if automation.is_dir() {
                 let (level, message) = match &result {
                     Ok(_) => ("info", "Sessão encerrada."),
-                    Err(error) => ("erro", error.as_str()),
+                    Err(_) => ("erro", "Falha durante a sessão do Hub."),
                 };
-                if let Err(error) =
-                    chrome_activity::record(&automation, None, level, "Hub", message)
-                {
-                    eprintln!("Não foi possível gravar o log: {error}");
-                }
+                chrome_activity::emit(&automation, None, level, "Hub", message);
             }
         }
         return match result {

@@ -183,6 +183,60 @@ fn prepares_notes_and_keeps_the_active_package_until_apply() -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "dev-logs")]
+#[test]
+fn logs_each_remote_update_attempt_with_safe_stage_codes() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let tag = tag(20);
+    let release = fixture.release(&tag, CHANNEL, &platform(), true)?;
+    assert!(fixture.run(json!([release.clone()]), true).is_err());
+    fixture.run(json!([release]), false)?;
+
+    let events: Vec<_> = crate::chrome_activity::recent(&fixture.automation)?
+        .into_iter()
+        .filter(|activity| activity.event.starts_with("atualizador_remoto_"))
+        .collect();
+    let codes: Vec<_> = events
+        .iter()
+        .map(|activity| activity.event.as_str())
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            "atualizador_remoto_busca",
+            "atualizador_remoto_release_encontrada",
+            "atualizador_remoto_download_iniciado",
+            "atualizador_remoto_falha_download",
+            "atualizador_remoto_busca",
+            "atualizador_remoto_release_encontrada",
+            "atualizador_remoto_download_iniciado",
+            "atualizador_remoto_download_concluido",
+            "atualizador_remoto_verificacao_iniciada",
+            "atualizador_remoto_verificacao_concluida",
+            "atualizador_remoto_pronto",
+        ]
+    );
+    let fixture_path = fixture.root.to_string_lossy();
+    assert!(events[3].message.contains(&tag));
+    assert!(events[3].message.contains("Motivo: Other"));
+    assert_eq!(events[3].level, "erro");
+    assert!(events.iter().all(|activity| {
+        !activity.message.contains("https://")
+            && !activity.message.contains(ASSET)
+            && !activity.message.contains("parte do pacote")
+            && !activity.message.contains("exit status")
+            && !activity.message.contains(fixture_path.as_ref())
+    }));
+    assert!(events[0].message.contains("Hub "));
+    assert!(events.iter().all(|activity| {
+        (activity.event == "atualizador_remoto_busca" || activity.message.contains(&tag))
+            && (activity.event == "atualizador_remoto_busca"
+                || !activity.event.contains("_falha_")
+                || activity.message.contains("Hub "))
+    }));
+    Ok(())
+}
+
 #[test]
 fn rejects_incomplete_tampered_or_incompatible_releases_and_preserves_offer() -> io::Result<()> {
     let fixture = Fixture::new()?;

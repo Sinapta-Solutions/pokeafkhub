@@ -13,6 +13,7 @@
     const IDENTITY_TYPE = "pokeafk.hub.account.identity";
     const SUMMARY_TYPE = "pokeafk.hub.account.summary";
     const CONTROL_TYPE = "pokeafk.hub.control";
+    const DEV_ACTIVITY_TYPE = "pokeafk.hub.dev.activity";
 
     if (globalThis[STATE_KEY] === "ready" || window.top !== window || location.origin !== ORIGIN) return;
 
@@ -20,6 +21,7 @@
     const documentHref = location.href;
     const documentToken = crypto.randomUUID();
     let handlingRequest = false;
+    let localWorkerFailureActive = false;
     let drawer = null;
     let lastIdentity = null;
     let publishingIdentity = false;
@@ -308,25 +310,52 @@
         publishIdentity();
     }).catch(() => {});
     if (typeof globalThis.mountHubDrawer === "function") {
+        const reportDrawerLocalError = (code = "drawer_local_error") => {
+            if (!isCurrentDocument()) return;
+            try {
+                void chrome.runtime.sendMessage({
+                    type: DEV_ACTIVITY_TYPE,
+                    token: documentToken,
+                    href: documentHref,
+                    code,
+                }).catch(() => {});
+            } catch {
+                // Diagnostics never change the drawer's existing error flow.
+            }
+        };
         drawer = globalThis.mountHubDrawer(async (request, expected) => {
             if (!isCurrentDocument()) throw new Error("A página do PokéAFK mudou.");
             const character = readCharacter();
             if (expected && (!character || character !== expected.character)) {
+                reportDrawerLocalError("drawer_identity_changed");
                 publishIdentity();
                 throw new Error("A conta mudou ou está desconectada.");
             }
-            const response = await chrome.runtime.sendMessage({
-                type: CONTROL_TYPE, token: documentToken, href: documentHref, request,
-                character, session: expected?.session ?? null,
-            });
+            let response;
+            try {
+                response = await chrome.runtime.sendMessage({
+                    type: CONTROL_TYPE, token: documentToken, href: documentHref, request,
+                    character, session: expected?.session ?? null,
+                });
+            } catch (error) {
+                if (request.action === "state") {
+                    if (!localWorkerFailureActive) reportDrawerLocalError();
+                    localWorkerFailureActive = true;
+                } else if (request.action !== "asset") {
+                    reportDrawerLocalError();
+                }
+                throw error;
+            }
+            if (request.action === "state") localWorkerFailureActive = false;
             if (!hasExactKeys(response, ["ok"])) {
                 throw new Error(response?.error || "O Hub não respondeu.");
             }
             if (expected && readCharacter() !== character) {
+                reportDrawerLocalError("drawer_identity_changed");
                 throw new Error("A conta mudou ou está desconectada.");
             }
             return response.ok;
-        });
+        }, reportDrawerLocalError);
     }
     publishIdentity();
 })();

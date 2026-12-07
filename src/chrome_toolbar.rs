@@ -1296,7 +1296,12 @@ fn update_notice(app: &gtk::Application, dir: &Path, error: &gtk::Label) -> gtk:
                     waiting.set_text("Aguardando operações em andamento…");
                 }
                 Err(error) => {
-                    feedback.set_text("Falha ao solicitar a atualização.");
+                    feedback.set_text(crate::chrome_activity::shown_error(
+                        &request_dir,
+                        None,
+                        "atualizador.solicitacao",
+                        "Falha ao solicitar a atualização.",
+                    ));
                     feedback.set_tooltip_text(Some(&error.to_string()));
                 }
             }
@@ -1521,9 +1526,15 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
                     toolbar.error.set_text("");
                     show_page("jogo");
                 }
-                Err(error) => toolbar
-                    .error
-                    .set_text(&format!("Falha ao abrir extensões: {error}")),
+                Err(error) => {
+                    let message = crate::chrome_activity::shown_error(
+                        &toolbar.dir,
+                        Some(toolbar.account.get()),
+                        "barra.extensoes",
+                        "Falha ao abrir extensões",
+                    );
+                    toolbar.error.set_text(&format!("{message}: {error}"));
+                }
             }
         });
     }
@@ -1634,9 +1645,13 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
             }
             #[cfg(feature = "dev-logs")]
             log.button.set_sensitive(false);
-            toolbar
-                .error
-                .set_text(&format!("Falha ao preparar as páginas: {error}"));
+            let message = crate::chrome_activity::shown_error(
+                &toolbar.dir,
+                None,
+                "barra.paginas",
+                "Falha ao preparar as páginas",
+            );
+            toolbar.error.set_text(&format!("{message}: {error}"));
         }
     }
     #[cfg(feature = "dev-logs")]
