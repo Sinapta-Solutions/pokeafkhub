@@ -29,7 +29,7 @@ button:disabled{opacity:.55;cursor:default}
 .cut-control:focus-visible{outline:0}
 .cut-control:focus-visible::before{box-shadow:inset 0 0 0 1px currentColor}
 .restock-surface{
-  --drawer-padding:6px;--drawer-footer-space:30px;
+  --drawer-padding:6px;
   position:absolute;inset:0 0 0 auto;width:min(100%,calc(var(--drawer-width) + var(--handle-width)))
 }
 .restock-surface.left{inset:0 auto 0 0;--drawer-closed-x:-100%}
@@ -58,7 +58,7 @@ button:disabled{opacity:.55;cursor:default}
 .drawer{
   --field-height:26px;--field-font:12px;--quantity-width:56px;
   position:absolute;z-index:2;inset:0 0 0 var(--handle-width);display:flex;flex-direction:column;
-  gap:6px;padding:var(--drawer-padding) var(--drawer-padding) calc(var(--drawer-footer-space) + var(--drawer-padding));
+  gap:6px;padding:var(--drawer-padding);
   background:var(--menu);border-left:1px solid var(--edge);box-shadow:-7px 0 13px #0005;
   visibility:hidden;translate:var(--drawer-closed-x,100%) 0;pointer-events:none;overflow:hidden;
   transition:translate var(--drawer-motion) ease-out,visibility 0s var(--drawer-motion)
@@ -71,7 +71,10 @@ button:disabled{opacity:.55;cursor:default}
 .drawer.building{transition:none}
 .drawer.building>*{interactivity:inert}
 .t-gen{
-  z-index:2;--gen-line:var(--menu);--gen-strong:var(--menu);--gen-ink:color-mix(in srgb,var(--menu) 18%,transparent);
+  z-index:2;
+  --gen-line:color-mix(in srgb,var(--lime) 42%,var(--menu));
+  --gen-strong:color-mix(in srgb,var(--lime) 58%,var(--menu));
+  --gen-ink:color-mix(in srgb,var(--gen-strong) 18%,transparent);
   --gen-surface:var(--menu);--gen-font:"Hub Mono",monospace
 }
 @media (prefers-reduced-motion:reduce){:host{--drawer-motion:0ms;--picker-motion:0ms}}
@@ -166,7 +169,7 @@ button:disabled{opacity:.55;cursor:default}
 }
 .handle,.check{color:#171b0c}
 .handle-track,.check{--fill:var(--lime)}
-.handle-track:has(>.handle:hover),.check:hover{--fill:var(--lime-hover)}
+.handle-track:has(>.handle:hover),.check:hover,.drawer-side:enabled:hover{--fill:var(--lime-hover)}
 .handle-track:has(>.handle:active),.check:active{--fill:#adc96e}
 .auto{--stroke:var(--edge)}
 .auto::before{
@@ -238,7 +241,7 @@ button:disabled{opacity:.55;cursor:default}
   --corner-size:4px;--fill:var(--raised);display:grid;place-items:center;
   flex:none;width:25px;height:25px;padding:0;color:var(--lime)
 }
-.drawer-side:hover{--fill:var(--hover)}
+.drawer-side:enabled:hover{color:#171b0c}
 .drawer-side svg{width:15px;height:15px}
 .section-note{margin:0 0 2px;color:var(--quiet);font-size:var(--field-font);line-height:1.3}
 .section-divider{
@@ -250,8 +253,10 @@ button:disabled{opacity:.55;cursor:default}
     #0008 0 6px,transparent 6px 12px,#000b 12px 18px,transparent 18px 24px,
     #000 24px 30px,transparent 30px 36px,#000a 36px 42px,transparent 42px 48px)
 }
-.protection{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px}
-.protect-fixed{grid-column:1/-1;margin:0 0 3px;color:var(--quiet)}
+.protection{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px;container-type:inline-size}
+.protect-fixed{
+  grid-column:1/-1;margin:0 0 3px;color:var(--quiet);font-size:clamp(8px,5.25cqi,11px);white-space:nowrap
+}
 .protect-fixed strong{color:var(--ink);font-weight:650}
 .protect-option{display:grid;align-content:start;gap:3px;min-width:0}
 .protect{gap:3px;padding:0 3px}
@@ -283,7 +288,7 @@ button:disabled{opacity:.55;cursor:default}
   content:"";width:6px;height:3px;border:solid currentColor;border-width:0 0 2px 2px;transform:translateY(-1px) rotate(-45deg)
 }
 @media(max-height:459px),(max-width:257px){
-  .restock-surface{--drawer-footer-space:26px;--drawer-padding:5px}
+  .restock-surface{--drawer-padding:5px}
   .drawer{--field-height:22px;--field-font:11px;--quantity-width:49px;gap:5px}
   .drawer-head{--header-control-height:27px;gap:6px;padding-right:6px}
   .section-tab{padding-inline:3px;font-size:12px}
@@ -712,6 +717,7 @@ button:disabled{opacity:.55;cursor:default}
         let assetsRequested = false;
         let activation = null;
         let autoPending = false;
+        let sideMove = null;
         const fieldValue = field => field === "sales_hours" ? state.sales_hours : state.prefs[field];
 
         function placeErrorToast() {
@@ -888,6 +894,7 @@ button:disabled{opacity:.55;cursor:default}
         }
         function suspend() {
             if (confirmation.open) confirmation.close();
+            if (sideMove) sideMove.reopen = false;
             version++;
             if (!suspendedUntil) lastFailure = "";
             suspendedUntil = Date.now()+700;
@@ -1038,8 +1045,34 @@ button:disabled{opacity:.55;cursor:default}
             return build?.finished;
         }
 
+        async function moveSide(button) {
+            if (sideMove || drawer.inert) return;
+            const expected = state;
+            const move = {reopen: true};
+            sideMove = move;
+            const animate = Boolean(generation && !reducedMotion.matches);
+            const keepMoving = () => move.reopen && !host.hidden && !connectionError
+                && state?.connected && state.session === expected.session && state.character === expected.character;
+            try {
+                if (animate) await setOpen(false);
+                if (!keepMoving()) return;
+                await submit({action:"set",field:"drawer_left",value:expected.drawer_left !== true}, expected);
+                if (animate && keepMoving()) {
+                    await setOpen(true);
+                    if (keepMoving() && !drawer.inert) button.focus();
+                }
+            } finally {
+                sideMove = null;
+            }
+        }
+
+        function dismissDrawer(restoreFocus) {
+            if (sideMove) sideMove.reopen = false;
+            setOpen(false, restoreFocus);
+        }
+
         const closeFromOutside = () => {
-            if (!host.hidden) setOpen(false, false);
+            if (!host.hidden) dismissDrawer(false);
         };
         window.addEventListener("click", event => {
             if (event.isTrusted && !event.composedPath().includes(host)) closeFromOutside();
@@ -1062,10 +1095,12 @@ button:disabled{opacity:.55;cursor:default}
                 const { routine, expected } = activation;
                 confirmationButtons.forEach(button => { button.disabled = true; });
                 void setAuto(routine, true, expected).finally(() => confirmation.close());
-            } else if (button === handle) setOpen(drawer.inert);
-            else if (tabs.includes(button)) selectTab(button);
+            } else if (button === handle) {
+                if (sideMove || !drawer.inert) dismissDrawer();
+                else setOpen(true);
+            } else if (tabs.includes(button)) selectTab(button);
             else if (sideSwitches.includes(button) && !button.disabled) {
-                submit(current => ({action:"set",field:"drawer_left",value:current.drawer_left !== true}));
+                void moveSide(button);
             } else if (tierButtons.includes(button) && state?.sales) {
                 const tier = Number(button.dataset.protectTier);
                 const iv = minimums[tier].valueAsNumber;
@@ -1135,7 +1170,7 @@ button:disabled{opacity:.55;cursor:default}
                 else if (picker?.open) {
                     picker.open = false;
                     picker.querySelector("summary").focus();
-                } else setOpen(false);
+                } else dismissDrawer();
                 event.preventDefault();
             } else if (tabs.includes(event.target) && ["ArrowLeft","ArrowRight"].includes(event.key)) {
                 event.preventDefault();
