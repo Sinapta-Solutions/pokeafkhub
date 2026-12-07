@@ -29,7 +29,9 @@ const until = async (predicate, message, milliseconds = 6000) => {
 const sameOrigin = origin => {
     if (location.origin !== origin) throw new Error("O painel saiu do PokéAFK.");
 };
+class CoveredControl extends Error {}
 const pointFor = (element, origin) => {
+    checkHubCharacter?.();
     sameOrigin(origin);
     if (!shown(element) || !enabled(element)) throw new Error("O controle esperado está indisponível.");
     for (const block of ["nearest", "center"]) {
@@ -54,7 +56,7 @@ const pointFor = (element, origin) => {
         }
     }
     const name = label(element);
-    throw new Error(name
+    throw new CoveredControl(name
         ? "Outro elemento está cobrindo “" + name.slice(0, 48) + "”."
         : "Outro elemento está cobrindo o controle esperado.");
 };
@@ -97,6 +99,44 @@ const itemData = element => {
 };
 const textElements = (selector, predicate) =>
     [...document.querySelectorAll(selector)].filter(element => shown(element) && predicate(element));
+const noticeClose = [
+    "aside.social-toasts article.st-card button[data-st-close]",
+    "aside:is(#coliseum-live, #tournament-call, #tournament-wo) > button.coliseum-close",
+    "aside#tournament-entries button.coliseum-watch-action.is-on",
+    "aside#moltres-call .mc-head > button.mc-x",
+].join(", ");
+
+async function dismissGameNotices(origin) {
+    const controls = () => textElements(noticeClose, enabled);
+    if (!controls().length) return;
+    const sent = new Set();
+    const listener = new AbortController();
+    const options = { capture: true, signal: listener.signal };
+    let interrupted = false;
+    const interrupt = event => { interrupted ||= event.isTrusted; };
+    window.addEventListener("pointerdown", interrupt, options);
+    window.addEventListener("keydown", interrupt, options);
+    const deadline = performance.now() + 1200;
+    try {
+        await until(() => {
+            checkHubCharacter?.();
+            if (interrupted) throw new Error("Uma interação mudou a tela durante a preparação.");
+            for (const button of controls()) {
+                if (sent.has(button) || !shown(button) || !enabled(button)) continue;
+                try {
+                    click(button, origin);
+                    sent.add(button);
+                } catch (error) {
+                    if (!(error instanceof CoveredControl)) throw error;
+                }
+            }
+            return !controls().length || performance.now() >= deadline;
+        }, "O aviso do jogo ainda está cobrindo a tela.", 1800);
+    } finally {
+        listener.abort();
+    }
+}
+
 const returnToGame = () => {
     const matches = ["VOLTAR À HUNT", "VOLTAR À PESCA"].flatMap(name => buttons(name));
     if (matches.length !== 1 || !matches[0].title.startsWith("Voltar para ")) return null;
@@ -335,6 +375,12 @@ async function openVote(request) {
 async function run(request) {
     try {
         sameOrigin(request.origin);
+        if (request.action === "open" && !["stock", "wait"].includes(request.desktop)
+            || request.action === "buy" && request.desktop !== "receipt"
+            || request.action === "sale" && !["pokemon_result", "loot_result", "pc_closed", "pokemon_preview_done"].includes(request.phase)
+            || request.action === "leave" && request.desktop !== "verify") {
+            await dismissGameNotices(request.origin);
+        }
         if (request.action === "sale") return JSON.stringify({ ok: await runSales(request) });
         const action = { open: openMart, buy, leave: leaveMart, vote: openVote }[request.action];
         return JSON.stringify({ ok: await action(request) });
