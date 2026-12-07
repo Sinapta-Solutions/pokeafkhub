@@ -343,11 +343,9 @@ impl StatusDetail {
 struct Toolbar {
     dir: PathBuf,
     account: Rc<Cell<u8>>,
-    extensions: gtk::Button,
     status: gtk::Box,
     status_state: gtk::Label,
     status_detail: StatusDetail,
-    status_next: gtk::CenterBox,
     status_time: gtk::Label,
     error: gtk::Label,
 }
@@ -355,7 +353,6 @@ struct Toolbar {
 impl Toolbar {
     fn refresh_status(&self) {
         let status = load_status(&self.dir, self.account.get());
-        self.extensions.set_visible(!status.connected);
         let state = if status.paused {
             "Pausado"
         } else if status.busy {
@@ -385,12 +382,14 @@ impl Toolbar {
         self.status.set_css_classes(&["hub-status", style]);
         self.status_state.set_text(state);
         self.status_detail.set_text(message);
-        let next = status
-            .next
+        let next = [status.next, status.purchase_next, status.sale_next]
+            .into_iter()
+            .flatten()
+            .min()
             .and_then(|time| i64::try_from(time).ok())
             .and_then(|time| gtk::glib::DateTime::from_unix_local(time).ok())
             .and_then(|time| time.format("%H:%M").ok());
-        self.status_next.set_visible(next.is_some());
+        self.status_time.set_text(next.as_deref().unwrap_or("—"));
 
         let mut summary = state.to_owned();
         if !message.is_empty() {
@@ -398,9 +397,10 @@ impl Toolbar {
             summary.push_str(message);
         }
         if let Some(time) = next {
-            self.status_time.set_text(time.as_str());
             summary.push_str(" · Próx. ");
             summary.push_str(time.as_str());
+        } else {
+            summary.push_str(" · Sem rodada agendada");
         }
         self.status.set_tooltip_text(Some(&summary));
     }
@@ -1377,7 +1377,7 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
     extensions.add_css_class("hub-extensions");
     extensions.set_cursor_from_name(Some("pointer"));
     extensions.set_tooltip_text(Some("Abrir extensões do Chrome"));
-    extensions.set_visible(false);
+    extensions.update_property(&[gtk::accessible::Property::Label("Abrir extensões do Chrome")]);
 
     let marker = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     marker.add_css_class("hub-status-marker");
@@ -1420,11 +1420,9 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
     let toolbar = Rc::new(Toolbar {
         dir: dir.to_path_buf(),
         account: Rc::new(Cell::new(1)),
-        extensions: extensions.clone(),
         status: status.clone(),
         status_state,
         status_detail,
-        status_next,
         status_time,
         error: error.clone(),
     });

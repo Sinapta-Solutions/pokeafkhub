@@ -18,8 +18,8 @@
     if (globalThis[STATE_KEY] === "ready" || window.top !== window || location.origin !== ORIGIN) return;
 
     globalThis[STATE_KEY] = "ready";
-    const documentHref = location.href;
-    const documentToken = crypto.randomUUID();
+    let documentHref = location.href;
+    let documentToken = crypto.randomUUID();
     let handlingRequest = false;
     let localWorkerFailureActive = false;
     let drawer = null;
@@ -33,9 +33,18 @@
     const hasExactKeys = (value, keys) => isRecord(value)
         && Object.keys(value).sort().join("\u0000") === [...keys].sort().join("\u0000");
     const validId = id => Number.isSafeInteger(id) && id > 0;
-    const isCurrentDocument = () => window.top === window
-        && location.origin === ORIGIN
-        && location.href === documentHref;
+    const isCurrentDocument = () => {
+        if (window.top !== window || location.origin !== ORIGIN) return false;
+        if (location.href !== documentHref) {
+            // History navigation keeps this script in the same document.
+            documentHref = location.href;
+            documentToken = crypto.randomUUID();
+            lastIdentity = null;
+            lastSummary = null;
+            announcePage();
+        }
+        return true;
+    };
     const isWorker = sender => sender.id === chrome.runtime.id
         && sender.url === WORKER_URL;
     const isVisible = element => {
@@ -114,18 +123,18 @@
         const serialized = JSON.stringify(identity);
         if (serialized === lastIdentity || publishingIdentity) return;
         publishingIdentity = true;
+        const token = documentToken;
         let retry = false;
         chrome.runtime.sendMessage({
             type: IDENTITY_TYPE,
-            token: documentToken,
+            token,
             href: documentHref,
             ...identity,
         }).then(reply => {
             const current = JSON.stringify(readIdentity());
-            if (isRecord(reply) && reply.ok === true && isCurrentDocument() && current === serialized) {
-                lastIdentity = serialized;
-            }
-            retry = isRecord(reply) && reply.ok === true && isCurrentDocument() && current !== serialized;
+            const accepted = isRecord(reply) && reply.ok === true && isCurrentDocument();
+            if (accepted && token === documentToken && current === serialized) lastIdentity = serialized;
+            retry = token !== documentToken || (accepted && current !== serialized);
         }).catch(() => {}).finally(() => {
             publishingIdentity = false;
             if (retry) publishIdentity();
@@ -175,10 +184,11 @@
         const latest = { effects: effects.length === 5 ? effects : [], boosts, hunt, hunt_target: target };
         const serialized = JSON.stringify(latest);
         if (serialized === lastSummary && Date.now() - publishedSummaryAt < 60_000) return;
+        const token = documentToken;
         chrome.runtime.sendMessage({
-            type: SUMMARY_TYPE, token: documentToken, href: documentHref, summary: latest,
+            type: SUMMARY_TYPE, token, href: documentHref, summary: latest,
         }).then(reply => {
-            if (reply?.ok) {
+            if (reply?.ok && isCurrentDocument() && token === documentToken) {
                 lastSummary = serialized;
                 publishedSummaryAt = Date.now();
             }
@@ -264,7 +274,8 @@
             return false;
         }
         const requireCharacter = () => {
-            if (!message.character || readCharacter() !== message.character) {
+            if (!message.character || readCharacter() !== message.character
+                || message.documentToken !== documentToken) {
                 publishIdentity();
                 throw new Error("A conta mudou ou está desconectada.");
             }
@@ -305,10 +316,13 @@
     setInterval(publishIdentity, 1500);
     setInterval(publishSummary, 5000);
     document.addEventListener("visibilitychange", publishIdentity);
-    chrome.runtime.sendMessage({ type: READY_TYPE, token: documentToken, href: documentHref }).then(reply => {
-        if (!isRecord(reply) || reply.ok !== true) return;
-        publishIdentity();
-    }).catch(() => {});
+    function announcePage() {
+        const token = documentToken;
+        chrome.runtime.sendMessage({ type: READY_TYPE, token, href: documentHref }).then(reply => {
+            if (reply?.ok === true && token === documentToken) publishIdentity();
+        }).catch(() => {});
+    }
+    announcePage();
     if (typeof globalThis.mountHubDrawer === "function") {
         const reportDrawerLocalError = (code = "drawer_local_error") => {
             if (!isCurrentDocument()) return;
@@ -326,6 +340,7 @@
         drawer = globalThis.mountHubDrawer(async (request, expected) => {
             if (!isCurrentDocument()) throw new Error("A página do PokéAFK mudou.");
             const character = readCharacter();
+            const token = documentToken;
             if (expected && (!character || character !== expected.character)) {
                 reportDrawerLocalError("drawer_identity_changed");
                 publishIdentity();
@@ -334,22 +349,27 @@
             let response;
             try {
                 response = await chrome.runtime.sendMessage({
-                    type: CONTROL_TYPE, token: documentToken, href: documentHref, request,
+                    type: CONTROL_TYPE, token, href: documentHref, request,
                     character, session: expected?.session ?? null,
                 });
             } catch (error) {
-                if (request.action === "state") {
-                    if (!localWorkerFailureActive) reportDrawerLocalError();
-                    localWorkerFailureActive = true;
-                } else if (request.action !== "asset") {
-                    reportDrawerLocalError();
+                if (isCurrentDocument() && token === documentToken) {
+                    if (request.action === "state") {
+                        if (!localWorkerFailureActive) reportDrawerLocalError();
+                        localWorkerFailureActive = true;
+                    } else if (request.action !== "asset") {
+                        reportDrawerLocalError();
+                    }
                 }
                 throw error;
             }
-            if (request.action === "state") localWorkerFailureActive = false;
             if (!hasExactKeys(response, ["ok"])) {
                 throw new Error(response?.error || "O Hub não respondeu.");
             }
+            if (!isCurrentDocument() || token !== documentToken) {
+                throw new Error("A página do PokéAFK mudou.");
+            }
+            if (request.action === "state") localWorkerFailureActive = false;
             if (expected && readCharacter() !== character) {
                 reportDrawerLocalError("drawer_identity_changed");
                 throw new Error("A conta mudou ou está desconectada.");

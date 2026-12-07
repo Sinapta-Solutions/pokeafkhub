@@ -98,6 +98,9 @@ async function uniqueGameTab() {
 }
 
 function rememberDocument(tabId, token, href, documentId) {
+    const current = documentSessions.get(tabId);
+    if (current?.token === token && current.href === href
+        && (typeof documentId !== "string" || current.documentId === documentId)) return;
     if (identity?.tabId === tabId && (identity.token !== token || identity.href !== href)) {
         clearIdentity(tabId);
     }
@@ -169,11 +172,10 @@ function drawerTabFailureCode(error) {
 }
 
 async function acceptDrawerLocalError(message, sender) {
-    if (!isContentSender(sender)
+    if (!isContentSender(sender, message.href)
         || !hasExactKeys(message, ["type", "token", "href", "code"])
         || !["drawer_local_error", "drawer_identity_changed"].includes(message.code)
-        || typeof message.token !== "string"
-        || message.href !== sender.url) return;
+        || typeof message.token !== "string") return;
     const session = documentSessions.get(sender.tab.id);
     if (!session || session.token !== message.token || session.href !== message.href
         || (session.documentId && session.documentId !== sender.documentId)) return;
@@ -283,7 +285,7 @@ async function registerReadyDocument(message, sender) {
     const tabId = sender.tab.id;
     try {
         const tab = await uniqueGameTab();
-        if (tab.id !== tabId || tab.url !== message.href || sender.url !== message.href) {
+        if (tab.id !== tabId || tab.url !== message.href) {
             documentSessions.delete(tabId);
             clearIdentity(tabId);
             return false;
@@ -482,12 +484,15 @@ function handleNativeMessage(port, message) {
     });
 }
 
-function isContentSender(sender) {
+function isContentSender(sender, href) {
+    // Chrome keeps sender.url at the URL that created the document after History navigation.
     return sender.id === chrome.runtime.id
         && sender.frameId === 0
         && sender.tab
         && Number.isInteger(sender.tab.id)
         && isGameUrl(sender.url)
+        && isGameUrl(href)
+        && sender.tab.url === href
         && (!sender.origin || sender.origin === GAME_ORIGIN);
 }
 
@@ -523,9 +528,9 @@ function validSaleSettings(settings) {
 
 async function requestDrawer(message, sender) {
     const request = message?.request;
-    const contentSender = isContentSender(sender);
+    const contentSender = isContentSender(sender, message.href);
     if (!contentSender || !hasExactKeys(message, ["type", "token", "href", "request", "character", "session"])
-        || typeof message.token !== "string" || message.href !== sender.url
+        || typeof message.token !== "string"
         || !validHudText(message.character)
         || !(message.session === null || (typeof message.session === "string" && /^\d{1,10}:\d{1,20}$/.test(message.session)))
         || !validDrawerRequest(request)) {
@@ -604,8 +609,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
     if (message.type === SUMMARY_TYPE) {
         const session = documentSessions.get(sender.tab?.id);
-        if (!isContentSender(sender) || !session || session.token !== message.token
-            || session.href !== message.href || session.href !== sender.url
+        if (!isContentSender(sender, message.href) || !session || session.token !== message.token
+            || session.href !== message.href
             || (session.documentId && session.documentId !== sender.documentId)
             || !isRecord(message.summary) || JSON.stringify(message.summary).length > 16_384) {
             sendResponse({ error: "Leitura do Resumo não autorizada." });
@@ -630,10 +635,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
     if (message.type === IDENTITY_TYPE) {
         const {type, token, href, ...profile} = message;
-        if (!isContentSender(sender)
+        if (!isContentSender(sender, href)
             || typeof token !== "string"
             || token.length === 0
-            || href !== sender.url
             || !validIdentity(profile)) {
             sendResponse({ error: "Identidade da página não autorizada." });
             return false;
@@ -646,11 +650,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return true;
     }
     if (message.type !== READY_TYPE) return false;
-    if (!isContentSender(sender)
+    if (!isContentSender(sender, message.href)
         || !hasExactKeys(message, ["type", "token", "href"])
         || typeof message.token !== "string"
-        || message.token.length === 0
-        || message.href !== sender.url) {
+        || message.token.length === 0) {
         sendResponse({ error: "Página de conteúdo não autorizada." });
         return false;
     }
@@ -676,12 +679,14 @@ chrome.runtime.onStartup.addListener(() => {
     void prepareExistingTab();
 });
 
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     if (changeInfo.status === "loading" || changeInfo.url) {
         documentSessions.delete(tabId);
         clearIdentity(tabId);
     }
-    if (changeInfo.status === "complete") void prepareExistingTab();
+    if (changeInfo.status === "complete" || (changeInfo.url && tab?.status === "complete")) {
+        void prepareExistingTab();
+    }
 });
 
 chrome.tabs.onRemoved.addListener(tabId => {

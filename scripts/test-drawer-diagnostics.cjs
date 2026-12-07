@@ -99,7 +99,7 @@ function createHarness() {
     const contentSender = {
         id: "extension-id",
         frameId: 0,
-        tab: { id: tab.id },
+        tab: { id: tab.id, url: tab.url },
         url: GAME_URL,
         origin: "https://pokeafk.io",
         documentId: tab.documentId,

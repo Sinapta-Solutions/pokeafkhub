@@ -619,6 +619,7 @@ button:disabled{opacity:.55;cursor:default}
         const shiny = sales.querySelector("[data-protect-shiny]");
         const tierButtons = [...sales.querySelectorAll("[data-protect-tier]")];
         const minimums = [...sales.querySelectorAll("[data-minimum]")];
+        const saleOptions = [...sales.querySelectorAll("input[data-sale]")];
         let state = null;
         let error = "";
         let connectionError = "";
@@ -635,7 +636,8 @@ button:disabled{opacity:.55;cursor:default}
         const fieldValue = field => field === "sales_hours" ? state.sales_hours : state.prefs[field];
 
         function feedback() {
-            const failure = error || connectionError || (state?.failed ? state.message : "");
+            const disconnected = state?.connected === false && !drawer.inert;
+            const failure = error || connectionError || (state?.failed || disconnected ? state.message : "");
             if (!host.hidden && failure !== lastFailure) {
                 lastFailure = failure;
                 if (failure) showErrorToast(failure);
@@ -650,6 +652,14 @@ button:disabled{opacity:.55;cursor:default}
 
         function syncActions() {
             const preview = !sales.hidden;
+            const protectionReady = state?.connected && Boolean(state.sales) && !connectionError;
+            for (const control of [...sideSwitches, shiny, ...tierButtons, ...saleOptions]) {
+                control.disabled = !protectionReady;
+            }
+            minimums.forEach((input, tier) => {
+                input.disabled = !protectionReady || state.sales.minimum_iv[tier] === null;
+                input.parentElement.classList.toggle("disabled", input.disabled);
+            });
             salesHours.hidden = !preview;
             purchaseHours.hidden = preview;
             const clockText = `Intervalo entre ${preview ? "vendas" : "compras"} automáticas, em horas.`;
@@ -681,12 +691,11 @@ button:disabled{opacity:.55;cursor:default}
             surface.classList.toggle("left", left);
             const switchLabel = `Mover gaveta para a ${left ? "direita" : "esquerda"}`;
             for (const button of sideSwitches) {
-                button.disabled = !state.connected;
                 button.setAttribute("aria-label", switchLabel);
             }
             syncActions();
             if (state.sales) {
-                sales.querySelectorAll("input[data-sale]").forEach(input => {
+                saleOptions.forEach(input => {
                     input.checked = state.sales[input.dataset.sale];
                 });
                 shiny.setAttribute("aria-pressed", String(state.sales.shiny));
@@ -694,8 +703,6 @@ button:disabled{opacity:.55;cursor:default}
                     const input = minimums[tier];
                     const iv = state.sales.minimum_iv[tier];
                     button.setAttribute("aria-pressed", String(iv !== null));
-                    input.disabled = iv === null;
-                    input.parentElement.classList.toggle("disabled", input.disabled);
                     if (iv !== null && root.activeElement !== input) input.value = iv;
                 });
             }
