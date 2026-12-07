@@ -1,4 +1,4 @@
-# PokéAFK Hub
+# PokéHUB
 
 Hub para Linux que abre quatro perfis do Chrome em uma única janela para jogar PokéAFK. A interface é escrita em Rust e GTK4 e usa Sway dentro de uma sessão Hyprland.
 
@@ -15,7 +15,7 @@ A primeira build prepara a instalação usada por `./run`. Use `./build build --
 
 O Hub cria perfis próprios do Chrome em `${XDG_DATA_HOME:-$HOME/.local/share}/pokeafk-hub/chrome-app`. Se precisar usar outro diretório para os perfis e as preferências, defina `POKEAFK_HUB_STATE` antes de rodar.
 
-Para habilitar os controles de estoque, carregue como extensão descompactada a pasta `hub-update/extension` **dentro da pasta de estado** em cada perfil. O botão de extensões na barra abre a configuração do perfil selecionado. Se o perfil ainda usa a pasta `extension/` do checkout, selecione o novo diretório uma vez. Nas próximas atualizações locais, o Hub troca a extensão junto com o executável. A seta no meio da borda direita de cada painel abre os controles de intervalo, metas e Auto daquela conta. O botão Checar consulta o estoque sem comprar. A reposição automática começa desativada a cada abertura do Hub.
+Para habilitar os controles de estoque, carregue como extensão descompactada a pasta `hub-update/extension` **dentro da pasta de estado** em cada perfil. Ela aparece na lista de extensões como **PokéHUB**. O botão de extensões na barra abre a configuração do perfil selecionado. Se o perfil ainda usa a pasta `extension/` do checkout, selecione o novo diretório uma vez. Nas próximas atualizações locais, o Hub troca a extensão junto com o executável. A seta no meio da borda direita de cada painel abre os controles de intervalo, metas e Auto daquela conta. O botão Checar consulta o estoque sem comprar. A reposição automática começa desativada a cada abertura do Hub.
 
 ## Atualizar no Linux
 

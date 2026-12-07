@@ -9,7 +9,7 @@
 ## Encaminhamento para o SinaBot
 
 1. Na fila privada, copie `telemetry-queue.yml` para `.github/workflows/telemetry-queue.yml` e os dois scripts Python para `scripts/`. Revise as alterações ao workflow nas regras da fila. Defina `POKEHUB_QUEUE_REPO` e `POKEHUB_INTAKE_ACTOR`. Use somente o armazenamento de segredos para `SINABOT_WEBHOOK_URL` e `SINABOT_WEBHOOK_SECRET`.
-2. Configure a tarefa nativa **On webhook** do SinaBot no projeto PokéHub, com **New thread each run** e worktree isolada a partir do ramo `dev` aprovado. Exija HMAC-SHA256 no cabeçalho `x-hub-signature-256`, formato hexadecimal e prefixo `sha256=`. Filtre `body.event` por `pokehub.error.v1`, `body.repository` pelo nome exato da fila e `body.destination` por `pokehub-dev`. Use `{{body.fingerprint}}` como chave de deduplicação. O encaminhador aceita somente issues recém-abertas (até 24 horas).
+2. Configure a tarefa nativa **On webhook** do SinaBot no projeto PokéHUB, com **New thread each run** e worktree isolada a partir do ramo `dev` aprovado. Exija HMAC-SHA256 no cabeçalho `x-hub-signature-256`, formato hexadecimal e prefixo `sha256=`. Filtre `body.event` por `pokehub.error.v1`, `body.repository` pelo nome exato da fila e `body.destination` por `pokehub-dev`. Use `{{body.fingerprint}}` como chave de deduplicação. O encaminhador aceita somente issues recém-abertas (até 24 horas).
 3. O encaminhador confirma que a build relatada foi publicada no repositório do aplicativo. Para investigar uma interrupção, confira o run da fila antes de repetir. O mesmo fingerprint permite repetir a tentativa durante a janela de entrega sem abrir outro caso. Confira o resultado da execução em **Deliveries** e na sessão criada pelo SinaBot.
 
 ## Prova e promoção

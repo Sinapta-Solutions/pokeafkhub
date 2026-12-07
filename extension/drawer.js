@@ -156,7 +156,13 @@ button:disabled{opacity:.55;cursor:default}
 .handle-track,.check{--fill:var(--lime)}
 .handle-track:has(>.handle:hover),.check:hover{--fill:var(--lime-hover)}
 .handle-track:has(>.handle:active),.check:active{--fill:#adc96e}
-.auto[aria-pressed=true]{--fill:var(--control-white);color:var(--control-text)}
+.auto{--stroke:var(--edge)}
+.auto::before{
+  --inner-corner:calc(var(--corner-size,5px) - .6px);
+  clip-path:polygon(0 0,calc(100% - var(--inner-corner)) 0,100% var(--inner-corner),100% 100%,0 100%)
+}
+.auto:focus-visible{--stroke:var(--lime)}
+.auto[aria-pressed=true]:not([data-paused]){--fill:var(--control-white);color:var(--control-text)}
 .auto:hover{--fill:var(--control-white-hover);color:var(--control-text)}
 .auto:active{--fill:#cfd0d4;color:var(--control-text)}
 .auto-confirm{
@@ -229,16 +235,13 @@ button:disabled{opacity:.55;cursor:default}
     #0008 0 6px,transparent 6px 12px,#000b 12px 18px,transparent 18px 24px,
     #000 24px 30px,transparent 30px 36px,#000a 36px 42px,transparent 42px 48px)
 }
-.protection{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px}
+.protection{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px}
+.protect-fixed{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:3px 6px;margin:0 0 3px;color:var(--quiet)}
+.protect-fixed strong{color:var(--ink);font-weight:650}
 .protect-option{display:grid;align-content:start;gap:3px;min-width:0}
 .protect{gap:3px;padding:0 3px}
 .protect .sprite{width:11px;height:12px}
 .protect:hover{--fill:var(--hover)}
-.protect[data-protect-shiny]{
-  --selected-fill:radial-gradient(ellipse at 18% 0,#fffac1,transparent 58%),
-    linear-gradient(115deg,#ffe887 12%,#ffbc55 39%,#ffa6ae 76%,#f494df);
-  --selected-ink:#401c23;--sheen:#ffffffe0
-}
 .protect[data-protect-tier]{font-family:"Hub Mono",monospace}
 .protect[data-protect-tier="0"]{--selected-fill:linear-gradient(120deg,#fff8d6,#ffe07a 40%,#ffc53a 70%,#ffe9a0);--selected-ink:#6e3f00}
 .protect[data-protect-tier="1"]{--selected-fill:linear-gradient(135deg,#c8a3ff,#ae81e8 54%,#9d72d2);--selected-ink:#28143f;--sheen:#fff1}
@@ -248,7 +251,6 @@ button:disabled{opacity:.55;cursor:default}
   background:linear-gradient(105deg,transparent 40%,var(--sheen,#fff7) 50%,transparent 60%) 0 0 / 250% 100%;
   animation:protect-shine 4s ease-in-out infinite
 }
-.protect[data-protect-shiny][aria-pressed=true]::after{animation-duration:3s}
 @keyframes protect-shine{0%,15%{background-position:100% 0}55%,100%{background-position:0 0}}
 @media (prefers-reduced-motion:reduce){.protect[aria-pressed=true]::after{animation:none;background-position:50% 0}}
 .minimum{position:relative;display:flex;align-items:center}
@@ -543,15 +545,13 @@ button:disabled{opacity:.55;cursor:default}
             <div class="sale-group" role="group" aria-labelledby="protect-heading">
               <header>
                 <div class="section-heading"><h3 class="section-title" id="protect-heading">Proteção</h3>${sideSwitch}</div>
-                <p class="section-note" id="protect-note">Escolha quais Pokémon manter.</p>
+                <p class="section-note" id="protect-note">Ajuste o IV mínimo para proteger mais T1 e T2.</p>
               </header>
               <div class="protection">
-                <div class="protect-option">
-                  <button class="action protect cut-control" type="button" data-protect-shiny aria-label="Proteger Shiny" aria-pressed="false"><img class="sprite" data-sprite="shiny" alt="" hidden>Shiny</button>
-                </div>
+                <p class="protect-fixed">Sempre protegidos <strong>Shiny e T1 com IV de 100%</strong></p>
                 ${[1, 2].map(tier => `
                   <div class="protect-option">
-                    <button class="action protect cut-control" type="button" data-protect-tier="${tier - 1}" aria-label="Proteger T${tier}" aria-pressed="false">T${tier}</button>
+                    <button class="action protect cut-control" type="button" data-protect-tier="${tier - 1}" aria-label="Filtro adicional de IV para T${tier}" aria-pressed="false">T${tier}</button>
                     <label class="minimum disabled"><input class="quantity" type="number" inputmode="numeric" min="0" max="100" value="90" data-minimum="${tier - 1}" aria-label="IV mínimo T${tier}" disabled><span aria-hidden="true">%</span></label>
                   </div>`).join("")}
               </div>
@@ -623,14 +623,14 @@ button:disabled{opacity:.55;cursor:default}
               <ul class="confirm-defaults" role="list">
                 <li>Equipe</li><li>Favoritos</li>
                 <li>T1 <b class="confirm-number">100%</b></li>
-                <li id="auto-confirm-shiny" hidden>Shinies</li>
+                <li id="auto-confirm-shiny">Shinies</li>
               </ul>
             </section>
             <section id="auto-confirm-iv" hidden>
               <h3>Proteção da conta</h3><dl class="confirm-iv"></dl>
             </section>
             <p class="confirm-warning" id="auto-confirm-warning" hidden>
-              Revise e ajuste a <strong>Proteção</strong> antes de ativar.
+              Revise os filtros de IV em <strong>Proteção</strong> antes de ativar.
             </p>
           </div>
           <footer><button type="button" class="confirm-cancel" autofocus>Cancelar</button>
@@ -651,7 +651,6 @@ button:disabled{opacity:.55;cursor:default}
         const clockTip = root.getElementById("clock-tip");
         const salesHours = drawer.querySelector('[data-field="sales_hours"]');
         const purchaseHours = drawer.querySelector('[data-field="hours"]');
-        const shiny = sales.querySelector("[data-protect-shiny]");
         const protectionNote = root.getElementById("protect-note");
         const tierButtons = [...sales.querySelectorAll("[data-protect-tier]")];
         const minimums = [...sales.querySelectorAll("[data-minimum]")];
@@ -690,9 +689,9 @@ button:disabled{opacity:.55;cursor:default}
             const protectionReady = state?.connected && Boolean(state.sales) && !connectionError;
             const note = state?.connected === false
                 ? "Entre no jogo para ajustar a proteção."
-                : "Escolha quais Pokémon manter.";
+                : "Ajuste o IV mínimo para proteger mais T1 e T2.";
             if (protectionNote.textContent !== note) protectionNote.textContent = note;
-            for (const control of [...sideSwitches, shiny, ...tierButtons, ...saleOptions]) {
+            for (const control of [...sideSwitches, ...tierButtons, ...saleOptions]) {
                 control.disabled = !protectionReady;
             }
             minimums.forEach((input, tier) => {
@@ -712,12 +711,16 @@ button:disabled{opacity:.55;cursor:default}
             auto.disabled = !state?.connected || Boolean(connectionError) || autoPending
                 || (!enabled && (state.busy || state.paused));
             auto.setAttribute("aria-pressed", String(enabled === true));
+            auto.toggleAttribute("data-paused", state?.paused === true);
             if (state) {
                 const hours = preview ? state.sales_hours : state.prefs.hours;
                 const timing = hours === 1 ? "a cada hora" : `a cada ${hours} horas`;
-                const tip = enabled
-                    ? `Ligado. O Hub ${preview ? "vende" : "compra"} ${timing}, ${preview ? "conforme marcado" : "até a meta de estoque"}.`
-                    : `Ligue para ${preview ? "vender" : "comprar"} ${timing}, ${preview ? "conforme marcado" : "até a meta de estoque"}.`;
+                let tip = "Confira o resultado no jogo e use Checar na aba da rotina que falhou.";
+                if (!state.paused) {
+                    tip = enabled
+                        ? `Ligado. O Hub ${preview ? "vende" : "compra"} ${timing}, ${preview ? "conforme marcado" : "até a meta de estoque"}.`
+                        : `Ligue para ${preview ? "vender" : "comprar"} ${timing}, ${preview ? "conforme marcado" : "até a meta de estoque"}.`;
+                }
                 if (autoTip.textContent !== tip) autoTip.textContent = tip;
             }
             updateTooltip();
@@ -737,7 +740,6 @@ button:disabled{opacity:.55;cursor:default}
                 saleOptions.forEach(input => {
                     input.checked = state.sales[input.dataset.sale];
                 });
-                shiny.setAttribute("aria-pressed", String(state.sales.shiny));
                 tierButtons.forEach((button, tier) => {
                     const input = minimums[tier];
                     const iv = state.sales.minimum_iv[tier];
@@ -899,7 +901,6 @@ button:disabled{opacity:.55;cursor:default}
             }
             tierSection.hidden = !tiers.childElementCount;
             root.getElementById("auto-confirm-protection").hidden = !sellPokemon;
-            root.getElementById("auto-confirm-shiny").hidden = !sellPokemon || !sales.shiny;
             root.getElementById("auto-confirm-warning").hidden = !sellPokemon;
 
             root.getElementById("auto-confirm-title").textContent = purchase ? "Compras automáticas" : "Vendas automáticas";
@@ -1009,8 +1010,6 @@ button:disabled{opacity:.55;cursor:default}
             else if (tabs.includes(button)) selectTab(button);
             else if (sideSwitches.includes(button) && !button.disabled) {
                 submit(current => ({action:"set",field:"drawer_left",value:current.drawer_left !== true}));
-            } else if (button === shiny && state?.sales) {
-                updateSales(settings => { settings.shiny = !settings.shiny; });
             } else if (tierButtons.includes(button) && state?.sales) {
                 const tier = Number(button.dataset.protectTier);
                 const iv = minimums[tier].valueAsNumber;

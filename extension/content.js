@@ -95,23 +95,26 @@
         });
         return null;
     };
-    const readCharacter = (card = document.querySelector(".hud-player")) => {
+    const trainerCard = () => {
+        const cards = [...document.querySelectorAll(".hud-player")].filter(isVisible);
+        return cards.length === 1 ? cards[0] : null;
+    };
+    const readCharacter = (card = trainerCard()) => {
         if (!isCurrentDocument()) return null;
-        const name = card?.querySelector(".hud-trainer-name");
-        if (!isVisible(card) || !isVisible(name)) return null;
+        const names = [...(card?.querySelectorAll('button.hud-trainer-name[data-act="trainer"]') ?? [])].filter(isVisible);
+        if (names.length !== 1) return null;
 
-        const character = name.textContent?.replace(/\s+/g, " ").trim();
+        const character = normalize(names[0].textContent);
         if (!character || character.length > 80 || /^(guest|convidado|invitado|invité|gast|ospite|游客)$/iu.test(character)) {
             return null;
         }
         return character;
     };
     const readIdentity = () => {
-        const card = document.querySelector(".hud-player");
+        const card = trainerCard();
         const character = readCharacter(card);
         if (!character) return { character: null, email: null, avatar: null, level: null };
-        const levelLabel = card.querySelector(".hud-trainer-level")?.textContent?.trim() ?? "";
-        const level = Number(/\d+$/u.exec(levelLabel)?.[0]);
+        const level = onlyUiInteger(card.querySelector(".hud-trainer-level")?.textContent);
         return {
             character, email: null, avatar: readPortrait(card),
             level: Number.isInteger(level) && level > 0 && level <= 0xffffffff ? level : null,
@@ -143,7 +146,7 @@
     const publishSummary = () => {
         if (!isCurrentDocument()) return;
         const text = element => normalize(element?.innerText || element?.textContent).slice(0, 300);
-        const effects = [...document.querySelectorAll(".mc-mults .mc-mult")].filter(isVisible).slice(0, 5).map(item => ({
+        const effects = [...document.querySelectorAll(".mc-mults > .mc-mult")].filter(isVisible).map(item => ({
             label: text(item.querySelector("small")),
             value: text(item.querySelector("b")),
             source: text(item.querySelector(".mc-mult-sum")),
@@ -153,31 +156,29 @@
             description: text(item.querySelector(".mc-boost-x p")),
             time: text(item.querySelector(".mc-boost-t b")),
         })) : [];
-        const analyzer = document.querySelector(".ha-widget .ha-body");
+        const analyzer = document.querySelector(".ha-widget:not(.aw-widget) .ha-body");
         const shiny = isVisible(analyzer) ? analyzer.querySelector(".ha-tiles .ha-shiny") : null;
-        const total = (value, regex) => {
-            const digits = value.match(regex)?.[1]?.replaceAll(".", "");
-            const number = digits === undefined ? NaN : Number(digits);
-            return Number.isSafeInteger(number) ? number : null;
-        };
         const details = shiny ? [...analyzer.querySelectorAll(
             ".ha-profit-t, .ha-profit-rate, .ha-metric-pair .ha-metric, .ha-tiles .ha-kills, .ha-tiles .ha-catches",
         )].slice(0, 6).map(item => {
             const label = text(item.querySelector(".ha-label"));
             const value = text(item.querySelector("strong, b"));
-            const rate = item.matches(".ha-metric") ? /₽\s*[\d.]+\/h/u.exec(item.title)?.[0] : null;
+            const rate = item.matches(".ha-metric") ? item.title.split(" · ")
+                .map(part => part.match(/^(.+?)\s*\/h(?:\s|$)/u)?.[1])
+                .find(part => part && uiAmount(part) !== null) : null;
             const displayed = item.matches(".ha-profit-rate") && value !== "—" ? `${value}/h` : value;
-            return label && value ? [label, displayed, rate].filter(Boolean).join(" · ") : "";
+            return label && value ? [label, displayed, rate && `${rate}/h`].filter(Boolean).join(" · ") : "";
         }).filter(Boolean) : [];
-        const shinyText = normalize(shiny?.title || text(shiny));
-        const hunt = shiny && /\bvistos?\b/i.test(shinyText) ? {
-            shiny_seen: total(shinyText, /([\d.]+)\s+vistos?/i),
-            shiny_caught: total(shinyText, /([\d.]+)\s+capturados?/i),
+        // The live analyzer's tooltip lists seen and caught in order, without the tile's abbreviations.
+        const counts = normalize(shiny?.title).split("·");
+        const hunt = shiny && counts.length === 2 ? {
+            shiny_seen: onlyUiInteger(counts[0]),
+            shiny_caught: onlyUiInteger(counts[1]),
             details,
         } : null;
         const opponent = document.querySelector(".target.opponent:not([data-gw-totem=true])");
         const name = isVisible(opponent) ? normalize(opponent.querySelector(".name")?.title).slice(0, 80) : "";
-        const level = Number(normalize(opponent?.querySelector(".lv")?.textContent).match(/\d+$/)?.[0]);
+        const level = onlyUiInteger(opponent?.querySelector(".lv")?.textContent);
         const target = name && Number.isInteger(level) && level > 0 && level <= 0xffffffff
             ? { name, level, sprite: null } : null;
         if (effects.length !== 5 && !hunt && !target) return;
@@ -194,10 +195,6 @@
             }
         }).catch(() => {});
     };
-    const validReturnTarget = value => value === null || (hasExactKeys(value, ["name", "title"])
-        && ["VOLTAR À HUNT", "VOLTAR À PESCA"].includes(value.name)
-        && typeof value.title === "string"
-        && value.title.startsWith("Voltar para "));
     const validRequest = request => {
         if (!isRecord(request) || request.origin !== ORIGIN) return false;
         if (request.action === "vote") {

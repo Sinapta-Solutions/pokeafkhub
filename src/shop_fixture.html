@@ -7,48 +7,71 @@
   button, input { font: inherit; margin: .35rem; }
   #items { display: grid; grid-template-columns: max-content max-content; }
 </style>
-<button id="market" aria-label="Poke Market">Abrir loja local</button>
-<section id="shop" hidden>
-  <h1>POKÉ MART</h1>
-  <button type="button" id="close">Fechar</button>
-  <button type="button" role="tab" aria-selected="true">COMPRAR</button>
-  <div id="items">
-    <button type="button" id="ball">Poké Ball tem 3.200 ₽50</button>
-    <button type="button" id="potion">Poção tem 620 ₽30</button>
-    <button type="button" id="revive">Reviver tem 200 ₽2.500</button>
+<div class="hud-quick">
+  <button id="market" class="mart" data-act="shop">Abrir loja local</button>
+</div>
+<section id="shop" class="modal" hidden>
+  <div class="sheet mart-dock">
+    <h1>POKÉ MART</h1>
+    <button type="button" class="close" id="close">Fechar</button>
+    <div class="mart-mw">
+      <header class="mart-head"><span class="mw-money"><span>₽100.000</span></span></header>
+      <nav class="mart-tabs"><button type="button" role="tab" data-mart="buy" data-mart-top aria-selected="true">COMPRAR</button></nav>
+      <div class="mart-pane" data-scroll-key="mart-buy">
+        <div id="items"></div>
+        <section id="order" hidden>
+          <input id="amount" type="text" inputmode="numeric">
+          <input id="limit" type="range" max="5000">
+          <button id="buy">COMPRAR ₽0</button>
+          <section id="confirm" class="mart-buy-confirm" hidden><p id="quote"></p><button id="yes">SIM, COMPRAR</button></section>
+        </section>
+        <div id="receipt" role="status"></div>
+      </div>
+    </div>
   </div>
-  <section id="order" hidden>
-    <input id="amount" type="text" aria-label="Quantidade de Poké Ball">
-    <input id="limit" type="range" max="5000" aria-label="Quantidade de Poké Ball">
-    <button id="buy">COMPRAR ₽0</button>
-    <section id="confirm" hidden><span id="quote"></span><button id="yes">SIM, COMPRAR</button></section>
-  </section>
-  <div id="receipt" role="status"></div>
 </section>
 <script>
   const $ = id => document.getElementById(id);
   const format = n => Number(n).toLocaleString("pt-BR");
   let active;
-  $("market").onclick = () => { $("shop").hidden = false; $("market").hidden = true; };
-  $("close").onclick = () => { $("shop").hidden = true; $("market").hidden = false; $("receipt").textContent = ""; };
+  $("market").onclick = () => {
+    $("shop").hidden = false;
+    $("shop").classList.add("open");
+    $("market").hidden = true;
+  };
+  $("close").onclick = () => {
+    $("shop").hidden = true;
+    $("shop").classList.remove("open");
+    $("market").hidden = false;
+    $("receipt").textContent = "";
+  };
   for (const [id, name, stock, price] of [
-    ["ball", "Poké Ball", 3200, 50], ["potion", "Poção", 620, 30], ["revive", "Reviver", 200, 2500],
+    ["poke-ball", "Poké Ball", 3200, 50], ["potion", "Poção", 620, 30], ["revive", "Reviver", 200, 2500],
   ]) {
     const item = { id, name, stock, price };
-    $(id).onclick = () => {
+    const button = document.createElement("button");
+    button.dataset.martSel = id;
+    button.innerHTML = `<span class="mart-item-x"><b>${name}</b><span class="mart-item-tags">
+      <span class="mw-sub">tem ${format(stock)}</span></span></span> <span class="mart-price">₽${format(price)}</span>`;
+    $("items").append(button);
+    button.onclick = () => {
       active = item;
-      for (const control of [$("amount"), $("limit")]) control.setAttribute("aria-label", "Quantidade de " + name);
+      $("amount").dataset.martQty = id;
+      $("limit").dataset.martBar = id;
+      $("buy").dataset.martBuy = id;
+      $("yes").dataset.martBuyYes = id;
       $("order").hidden = false;
     };
+    item.showStock = () => { button.querySelector(".mw-sub").textContent = "tem " + format(item.stock); };
   }
   $("amount").oninput = () => { $("buy").textContent = "COMPRAR ₽" + format($("amount").value * active.price); };
   $("buy").onclick = () => {
-    $("quote").textContent = "Comprar " + format($("amount").value) + "× " + active.name + " por ₽" + format($("amount").value * active.price);
+    $("quote").textContent = "Comprar " + format($("amount").value) + "× " + active.name + " por ₽" + format($("amount").value * active.price) + "?";
     $("confirm").hidden = false;
   };
   $("yes").onclick = () => {
     active.stock += Number($("amount").value);
-    $(active.id).textContent = active.name + " tem " + format(active.stock) + " ₽" + format(active.price);
+    active.showStock();
     $("receipt").textContent = "Comprou " + format($("amount").value) + "× " + active.name + ". Obrigado!";
     $("order").hidden = true;
     $("confirm").hidden = true;

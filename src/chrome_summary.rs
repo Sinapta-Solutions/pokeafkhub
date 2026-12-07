@@ -2,7 +2,7 @@
 pub(crate) mod fonts;
 
 use crate::{
-    chrome_dashboard::{self, DashboardData, Effect, HuntTarget, OrderEntry},
+    chrome_dashboard::{self, DashboardData, HuntTarget, OrderEntry},
     chrome_restock::{self, Control, Status},
 };
 use gtk::prelude::*;
@@ -86,20 +86,6 @@ fn icon(name: &str, size: i32) -> gtk::Image {
         picture.set_paintable(Some(&texture));
     }
     picture
-}
-
-fn effect_for<'a>(effects: &'a [Effect], key: &str) -> Option<&'a Effect> {
-    effects.iter().find(|effect| {
-        let label = effect.label.to_lowercase();
-        match key {
-            "xp" => label.contains("treinador"),
-            "xpmon" => label.contains("pokémon") || label.contains("pokemon"),
-            "drop" => label.contains("drop"),
-            "capture" => label.contains("captura"),
-            "shiny" => label.contains("shiny"),
-            _ => false,
-        }
-    })
 }
 
 fn clear_box(container: &gtk::Box) {
@@ -1766,7 +1752,8 @@ impl BonusStrip {
         self.origins.set_visible(!data.effects.is_empty());
         self.pending.set_visible(data.effects.is_empty());
         for (index, ((_, key), value)) in GAME_BADGES.iter().zip(&self.values).enumerate() {
-            let effect = effect_for(&data.effects, key).or_else(|| data.effects.get(index));
+            // The game renders these five effects in GAME_BADGES order.
+            let effect = data.effects.get(index);
             let observed = effect
                 .map(|effect| {
                     effect
@@ -2435,7 +2422,7 @@ mod tests {
                             ("×1", "Sem bônus"),
                             ("×1,05", "Buff de mundo ×1,05"),
                         ])
-                        .map(|((name, _), (value, source))| Effect {
+                        .map(|((name, _), (value, source))| chrome_dashboard::Effect {
                             label: (*name).into(),
                             value: value.into(),
                             source: source.into(),
