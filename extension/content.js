@@ -206,7 +206,7 @@
         }
         if (request.action === "open") {
             const fields = ["action", "origin", "items"];
-            const desktop = ["locate", "wait", "buy_tab", "stock"].includes(request.desktop);
+            const desktop = ["locate", "locate_after_panel_close", "wait", "buy_tab", "stock"].includes(request.desktop);
             return (hasExactKeys(request, fields) || (desktop && hasExactKeys(request, [...fields, "desktop"])))
                 && Array.isArray(request.items)
                 && request.items.every(item => typeof item === "string" && item.trim() === item && item.length > 0)

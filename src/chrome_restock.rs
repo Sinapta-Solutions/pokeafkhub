@@ -1483,7 +1483,12 @@ fn open_shop(
 ) -> Result<Value, String> {
     *resume = Value::Null;
     request["desktop"] = json!("locate");
-    let located = send(request.clone())?;
+    let mut located = send(request.clone())?;
+    if let Some(close) = located.get("close_panel") {
+        click(close.clone())?;
+        request["desktop"] = json!("locate_after_panel_close");
+        located = send(request.clone())?;
+    }
     let opened = if let Some(pointer) = located.get("pointer") {
         click(pointer.clone())?;
         *resume = located["resume"].clone();
@@ -2659,6 +2664,42 @@ mod tests {
         assert!(script.contains(active.to_str().unwrap()));
         assert!(!script.contains(old.to_str().unwrap()));
         fs::remove_dir_all(state).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn waits_for_panel_closure_before_clicking_the_market() {
+        for closed in [true, false] {
+            let steps = std::cell::RefCell::new(Vec::new());
+            let mut resume = Value::Null;
+            let result = open_shop(
+                json!({"action": "open", "items": []}),
+                &mut resume,
+                |request| match request["desktop"].as_str().unwrap() {
+                    "locate" => Ok(json!({"close_panel": "close"})),
+                    "locate_after_panel_close" => {
+                        assert_eq!(*steps.borrow(), ["close"]);
+                        if closed {
+                            Ok(json!({"pointer": "market"}))
+                        } else {
+                            Err("Painel ainda aberto.".into())
+                        }
+                    }
+                    "wait" => Ok(json!({"return_to": null})),
+                    phase => panic!("Fase inesperada: {phase}"),
+                },
+                |pointer| {
+                    steps.borrow_mut().push(pointer.as_str().unwrap().to_owned());
+                    Ok(())
+                },
+            );
+            if closed {
+                assert_eq!(*steps.borrow(), ["close", "market"]);
+                assert_eq!(result.unwrap()["opened"], true);
+            } else {
+                assert_eq!(*steps.borrow(), ["close"]);
+                assert_eq!(result.unwrap_err(), "Painel ainda aberto.");
+            }
+        }
     }
 
     #[test]

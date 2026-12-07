@@ -216,7 +216,16 @@ async function waitForGameNotices() {
     }, "O aviso do jogo ainda está cobrindo a tela.", 4500);
 }
 
-async function prepareMarketScreen(origin) {
+const screenDidNotClose = "O painel do jogo continuou aberto após clicar em Fechar.";
+
+async function prepareMarketScreen({ origin, desktop }) {
+    if (desktop === "locate_after_panel_close") {
+        await observeScreen(() => {
+            requireNoPendingMarket();
+            return screenPanels().length === 0;
+        }, screenDidNotClose);
+        return;
+    }
     await waitForGameNotices();
     requireNoPendingMarket();
 
@@ -242,6 +251,7 @@ async function prepareMarketScreen(origin) {
         : panel.matches(".hud-settings-panel.open") ? "button.hs-close[data-act=settings]" : null;
     if (!closeSelector || textElements(marketControl, enabled).length !== 1) throw new Error(screenPanel);
     const close = exactly(textElements(closeSelector, enabled, panel), screenPanel);
+    if (desktop === "locate") return { close_panel: pointFor(close, origin) };
 
     let sent = false;
     await observeScreen(() => {
@@ -257,7 +267,7 @@ async function prepareMarketScreen(origin) {
         sent = true;
         click(close, origin);
         return false;
-    }, "O painel do jogo continuou aberto após clicar em Fechar.");
+    }, screenDidNotClose);
 }
 
 async function marketEntry(origin) {
@@ -299,17 +309,19 @@ async function openMart(request) {
         await until(() => marketOpen() && marketIdle(), marketActivityError);
         return { return_to: returnToGame(), stock: {} };
     }
-    await prepareMarketScreen(request.origin);
+    const preparation = await prepareMarketScreen(request);
+    if (preparation) return preparation;
+    const locate = request.desktop === "locate" || request.desktop === "locate_after_panel_close";
     marketClosedForPc = false;
     const opened = !heading();
     let resume = null;
     if (opened) {
         const { target, ...entry } = await marketEntry(request.origin);
         resume = entry.resume;
-        if (request.desktop === "locate") return entry;
+        if (locate) return entry;
         click(target, request.origin);
     }
-    if (request.desktop === "locate") return { opened: false };
+    if (locate) return { opened: false };
     await until(marketOpen, "O Poké Mart ainda não está disponível.");
     await until(() => marketOpen() && marketIdle(), marketActivityError);
     if (request.items.length && !buyPane()) {
