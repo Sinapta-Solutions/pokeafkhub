@@ -1,4 +1,11 @@
+#[cfg(feature = "dev-logs")]
+mod chrome_activity;
+mod chrome_dashboard;
+#[cfg(feature = "toolbar")]
+mod chrome_pages;
 mod chrome_restock;
+#[cfg(feature = "toolbar")]
+mod chrome_summary;
 #[cfg(feature = "toolbar")]
 mod chrome_toolbar;
 mod chrome_update;
@@ -593,6 +600,12 @@ fn serve(
     ] {
         chrome_update::clear(&automation, marker).map_err(|e| e.to_string())?;
     }
+    #[cfg(feature = "dev-logs")]
+    if let Err(error) =
+        chrome_activity::record(&automation, None, "info", "Hub", "Sessão iniciada.")
+    {
+        eprintln!("Não foi possível gravar o log: {error}");
+    }
     let executable = match installation {
         Some(installation) => installation.executable(),
         None => env::current_exe().map_err(|e| e.to_string())?,
@@ -897,7 +910,7 @@ fn open(dir: &Path, profiles: &Path, background: bool) -> Result<(), String> {
         let address = target.address;
         host_dispatch(&format!("hl.dsp.focus({{window='address:{address}'}})"))?;
     }
-    println!("PokéAFK Hub · uma janela com quatro perfis na área {AREA}.");
+    println!("PokéHUB · uma janela com quatro perfis na área {AREA}.");
     Ok(())
 }
 
@@ -940,6 +953,21 @@ fn run() -> Result<(), String> {
         let profiles = Path::new(profiles);
         let installation = Installation::running(profiles);
         let result = serve(&dir, &data, &display, profiles, installation.as_ref());
+        #[cfg(feature = "dev-logs")]
+        {
+            let automation = profiles.with_file_name("automacao");
+            if automation.is_dir() {
+                let (level, message) = match &result {
+                    Ok(_) => ("info", "Sessão encerrada."),
+                    Err(error) => ("erro", error.as_str()),
+                };
+                if let Err(error) =
+                    chrome_activity::record(&automation, None, level, "Hub", message)
+                {
+                    eprintln!("Não foi possível gravar o log: {error}");
+                }
+            }
+        }
         return match result {
             Ok(Some(update)) => restart(&dir, profiles, installation.as_ref().unwrap(), update),
             Ok(None) => Ok(()),
@@ -997,7 +1025,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("PokéAFK Hub: {error}");
+            eprintln!("PokéHUB: {error}");
             ExitCode::FAILURE
         }
     }

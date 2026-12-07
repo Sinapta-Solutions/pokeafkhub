@@ -499,7 +499,7 @@ fn panel(
 fn application_window(app: &gtk::Application, state: &Path) -> std::io::Result<()> {
     let window = gtk::ApplicationWindow::builder()
         .application(app)
-        .title("PokéAFK Hub")
+        .title("PokéHUB")
         .default_width(1440)
         .default_height(950)
         .build();
@@ -550,6 +550,7 @@ fn application_window(app: &gtk::Application, state: &Path) -> std::io::Result<(
 }
 
 fn main() -> glib::ExitCode {
+    glib::set_application_name("PokéHUB");
     let test = std::env::args().any(|arg| arg == "--self-test");
     let state = std::env::var_os("POKEAFK_HUB_STATE")
         .map(PathBuf::from)
@@ -571,7 +572,7 @@ fn main() -> glib::ExitCode {
         if test {
             self_test(app, &state, code.clone());
         } else if let Err(error) = application_window(app, &state) {
-            eprintln!("Não foi possível abrir o Hub: {error}");
+            eprintln!("Não foi possível abrir o PokéHUB: {error}");
             code.set(1);
             app.quit();
         }
@@ -583,7 +584,7 @@ fn main() -> glib::ExitCode {
 fn self_test(app: &gtk::Application, state: &Path, result: Rc<Cell<u8>>) {
     let window = gtk::ApplicationWindow::builder()
         .application(app)
-        .title("PokéAFK Hub · Teste local")
+        .title("PokéHUB · Teste local")
         .default_width(700)
         .default_height(630)
         .build();

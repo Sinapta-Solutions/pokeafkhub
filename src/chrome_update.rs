@@ -372,15 +372,6 @@ pub fn is_requested(dir: &Path) -> io::Result<bool> {
     dir.join(REQUEST).try_exists()
 }
 
-pub fn notice_access(dir: &Path) -> io::Result<File> {
-    File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join("update-notice.lock"))
-}
-
 fn work_lock(dir: &Path) -> io::Result<File> {
     File::options()
         .read(true)
