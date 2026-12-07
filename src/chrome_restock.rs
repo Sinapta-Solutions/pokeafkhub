@@ -154,7 +154,8 @@ fn save_sale(dir: &Path, account: u8, phase: &str, result: &Value) -> io::Result
     }
     if phase == "pc_collection"
         && let Ok(counts) =
-            serde_json::from_value::<[u32; 2]>(result["sold_without_details"].clone())
+            serde_json::from_value::<Vec<u32>>(result["sold_without_details"].clone())
+        && matches!(counts.len(), 2 | 5)
     {
         for (index, quantity) in counts
             .into_iter()
@@ -2079,6 +2080,8 @@ impl Status {
 fn screen_failure(error: &str) -> Option<&'static str> {
     Some(match error {
         "A tela do jogo está cobrindo o controle esperado." => "Controle coberto",
+        "O Resumo ou o Log está cobrindo os controles do jogo."
+        | "O Resumo está cobrindo os controles do jogo." => "O Hub não liberou a entrada do jogo",
         "O aviso do jogo ainda está cobrindo a tela." => "Aviso persistente",
         "O jogo está com uma confirmação pendente." => "Confirmação pendente",
         "A tela do jogo tem um painel que precisa ser conferido." => "Painel aberto",
@@ -3793,6 +3796,33 @@ mod tests {
         assert_eq!(recorded[0].amount, Some(30));
         assert_eq!(recorded[0].receipt.as_ref().unwrap().stock_after, Some(3));
         assert!(left);
+    }
+
+    #[test]
+    fn persists_additional_sold_counts_by_tier_and_account() {
+        let dir = std::env::temp_dir().join(format!("pokehub-tier-sales-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        save_sale(
+            &dir, 1, "pc_collection",
+            &json!({"in_pc":[2, 3], "sold_without_details":[0, 1, 2, 3, 4]}),
+        ).unwrap();
+        save_sale(
+            &dir, 2, "pc_collection",
+            &json!({"in_pc":[0, 0], "sold_without_details":[1, 0]}),
+        ).unwrap();
+        save_sale(&dir, 2, "pc_collection", &json!({"sold_without_details":[0, 1, 2]})).unwrap();
+        for (account, expected) in [(1, vec![(2, 1), (3, 2), (4, 3), (5, 4)]), (2, vec![(1, 1)])] {
+            let rows = fs::read_to_string(dir.join(format!("resumo-{account}-historico.jsonl")))
+                .unwrap();
+            let counts = rows.lines().map(|line| {
+                let row: OrderEntry = serde_json::from_str(line).unwrap();
+                assert_eq!(row.kind, "venda_tier");
+                assert!(row.receipt.is_none() && row.amount.is_none() && row.iv.is_none());
+                (row.pokemon.unwrap().tier, row.quantity)
+            }).collect::<Vec<_>>();
+            assert_eq!(counts, expected);
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

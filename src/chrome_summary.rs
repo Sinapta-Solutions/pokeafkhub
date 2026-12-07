@@ -2,7 +2,7 @@
 pub(crate) mod fonts;
 
 use crate::{
-    chrome_dashboard::{self, DashboardData, HuntTarget, OrderEntry, ReceiptLine},
+    chrome_dashboard::{self, DashboardData, HuntTarget, OrderEntry},
     chrome_restock::{self, Control, Status},
 };
 use gtk::prelude::*;
@@ -997,72 +997,6 @@ struct SpeciesSales {
     orders: Vec<OrderEntry>,
 }
 
-#[derive(Default, PartialEq, Eq)]
-struct SoldReceipts {
-    total: u64,
-    partial: bool,
-    samples: Vec<(u32, Vec<ReceiptLine>)>,
-    tier_counts: [u64; 5],
-}
-
-impl SoldReceipts {
-    fn from_orders(orders: &[OrderEntry]) -> Self {
-        let mut receipts = Self::default();
-        for order in orders {
-            match order.kind.as_str() {
-                "venda"
-                    if order.name == "Pokémon" && order.pokemon.is_none() && order.iv.is_none() =>
-                {
-                    receipts.total += u64::from(order.quantity);
-                    if let Some(receipt) = &order.receipt {
-                        receipts.partial |= receipt.partial;
-                        if !receipt.lines.is_empty() {
-                            receipts
-                                .samples
-                                .push((order.quantity, receipt.lines.clone()));
-                        }
-                    }
-                }
-                "venda_tier" => {
-                    if let Some(pokemon) = &order.pokemon
-                        && !pokemon.shiny
-                        && (1..=5).contains(&pokemon.tier)
-                    {
-                        receipts.tier_counts[usize::from(pokemon.tier - 1)] +=
-                            u64::from(order.quantity);
-                    }
-                }
-                _ => {}
-            }
-        }
-        receipts
-    }
-
-    fn caption(&self, tiers: u8) -> String {
-        let mut parts = Vec::new();
-        if tiers == 0 && self.total > 0 {
-            parts.push(format!("{} Pokémon vendidos em recibos", self.total));
-            if self.partial {
-                parts.push("Inclui venda parcial confirmada".into());
-            }
-        }
-        let counts: Vec<_> = self
-            .tier_counts
-            .iter()
-            .enumerate()
-            .filter(|&(index, &count)| count > 0 && tier_selected(index as u8 + 1, tiers))
-            .map(|(index, count)| format!("{count} T{}", index + 1))
-            .collect();
-        if !counts.is_empty() {
-            parts.push(format!(
-                "Recorte por tier: {} sem detalhes individuais",
-                counts.join(", ")
-            ));
-        }
-        parts.join(" · ")
-    }
-}
-
 fn tier_selected(tier: u8, tiers: u8) -> bool {
     tiers == 0 || tiers & (1 << (tier - 1)) != 0
 }
@@ -1086,12 +1020,11 @@ struct SoldPanel {
     records: gtk::Box,
     scroll: gtk::ScrolledWindow,
     empty: gtk::Label,
-    receipt_caption: gtk::Label,
     record_header: gtk::Box,
-    receipts: RefCell<SoldReceipts>,
-    widths: [gtk::SizeGroup; 5],
-    header_cells: [gtk::Box; 5],
+    widths: [gtk::SizeGroup; 6],
+    header_cells: [gtk::Box; 6],
     groups: RefCell<Vec<SpeciesSales>>,
+    tier_counts: RefCell<Vec<OrderEntry>>,
     selection: RefCell<SaleSelection>,
     capacity: Cell<usize>,
 }
@@ -1114,9 +1047,6 @@ impl SoldPanel {
         let panel = column(4);
         panel.add_css_class("resumo-sales");
         panel.set_vexpand(true);
-        let receipt_caption = label("", "resumo-minor");
-        receipt_caption.set_wrap(true);
-        panel.append(&receipt_caption);
         let strip = row(4);
         let previous = gtk::Button::with_label("‹");
         let next = gtk::Button::with_label("›");
@@ -1137,7 +1067,7 @@ impl SoldPanel {
         let header = row(0);
         header.add_css_class("resumo-record-header");
         let mut index = 0;
-        let header_cells = ["Data", "Hora", "IV", "Natureza", "Preço"].map(|text| {
+        let header_cells = ["Pokémon", "Data", "Hora", "IV", "Natureza", "Preço"].map(|text| {
             let cell = Self::record_cell(&widths, index, &label(text, "resumo-record-title"));
             header.append(&cell);
             index += 1;
@@ -1150,7 +1080,10 @@ impl SoldPanel {
         scroll.add_css_class("resumo-record-scroll");
         scroll.update_property(&[gtk::accessible::Property::Label("Vendas individuais")]);
         panel.append(&scroll);
-        let empty = label("Nenhuma venda de Pokémon neste período.", "resumo-minor");
+        let empty = label(
+            "Nenhum registro por espécie ou tier neste recorte.",
+            "resumo-minor",
+        );
         empty.set_wrap(true);
         records.append(&empty);
         root.append(&panel);
@@ -1166,12 +1099,11 @@ impl SoldPanel {
             records,
             scroll,
             empty,
-            receipt_caption,
             record_header: header,
-            receipts: RefCell::default(),
             widths,
             header_cells,
             groups: RefCell::new(Vec::new()),
+            tier_counts: RefCell::new(Vec::new()),
             selection: RefCell::new(SaleSelection::default()),
             capacity: Cell::new(3),
         });
@@ -1195,6 +1127,7 @@ impl SoldPanel {
                         selection.tiers &= !bit;
                     }
                     selection.first = 0;
+                    selection.selected = None;
                     drop(selection);
                     sold.apply_filter();
                 }
@@ -1221,23 +1154,23 @@ impl SoldPanel {
     }
 
     fn record_cell(
-        widths: &[gtk::SizeGroup; 5],
+        widths: &[gtk::SizeGroup; 6],
         index: usize,
         child: &impl IsA<gtk::Widget>,
     ) -> gtk::Box {
         let cell = row(0);
         cell.add_css_class("resumo-record-cell");
-        if matches!(index, 3 | 4) {
+        if matches!(index, 0 | 4 | 5) {
             cell.set_hexpand(true);
-            child.set_hexpand(index == 3);
-            if index == 4 {
+            child.set_hexpand(index != 5);
+            if index == 5 {
                 child.set_halign(gtk::Align::End);
                 let space = row(0);
                 space.set_hexpand(true);
                 cell.append(&space);
             }
         }
-        cell.set_size_request([40, 39, 36, 52, 56][index], -1);
+        cell.set_size_request([57, 34, 34, 46, 45, 53][index], -1);
         if let Some(text) = child.as_ref().downcast_ref::<gtk::Label>() {
             clipped(text);
         }
@@ -1283,15 +1216,15 @@ impl SoldPanel {
             selection.first = 0;
             selection.selected = None;
         }
-        let receipts = SoldReceipts::from_orders(orders);
-        if !account_changed
-            && *self.groups.borrow() == groups
-            && *self.receipts.borrow() == receipts
-        {
+        let tier_counts = orders.iter().filter(|order| {
+            order.kind == "venda_tier" && order.quantity > 0
+                && order.pokemon.as_ref().is_some_and(|pokemon| (1..=5).contains(&pokemon.tier))
+        }).cloned().collect::<Vec<_>>();
+        if !account_changed && *self.groups.borrow() == groups && *self.tier_counts.borrow() == tier_counts {
             return;
         }
         self.groups.replace(groups);
-        self.receipts.replace(receipts);
+        self.tier_counts.replace(tier_counts);
         self.apply_filter();
     }
 
@@ -1320,10 +1253,7 @@ impl SoldPanel {
             .iter()
             .any(|&index| Some(&groups[index].name) == selection.selected.as_ref())
         {
-            selection.selected = selection
-                .visible
-                .first()
-                .map(|&index| groups[index].name.clone());
+            selection.selected = None;
         }
         drop(selection);
         drop(groups);
@@ -1371,57 +1301,63 @@ impl SoldPanel {
             let group_name = group.name.clone();
             card.connect_clicked(move |button| {
                 let Some(sold) = weak.upgrade() else { return };
-                let previous = sold
-                    .selection
-                    .borrow_mut()
-                    .selected
-                    .replace(group_name.clone());
-                if previous.as_ref() != Some(&group_name) {
-                    let mut other = sold.cards.first_child();
-                    while let Some(widget) = other {
-                        other = widget.next_sibling();
-                        if let Ok(card) = widget.downcast::<gtk::ToggleButton>() {
-                            card.set_active(&card == button);
-                        }
-                    }
-                    sold.render_records();
-                } else {
-                    button.set_active(true);
-                }
+                let selected = sold.selection.borrow().selected.as_ref() != Some(&group_name);
+                sold.select_species(selected.then(|| group_name.clone()), selected.then_some(button));
             });
             self.cards.append(&card);
         }
     }
 
+    fn select_species(&self, species: Option<String>, active: Option<&gtk::ToggleButton>) {
+        if self.selection.borrow().selected == species {
+            return;
+        }
+        self.selection.borrow_mut().selected = species;
+        let mut cursor = self.cards.first_child();
+        while let Some(widget) = cursor {
+            cursor = widget.next_sibling();
+            if let Ok(card) = widget.downcast::<gtk::ToggleButton>() {
+                card.set_active(Some(&card) == active);
+            }
+        }
+        self.render_records();
+    }
+
     fn render_records(&self) {
         let groups = self.groups.borrow();
+        let tier_counts = self.tier_counts.borrow();
         let selection = self.selection.borrow();
         clear_box(&self.records);
         self.scroll.vadjustment().set_value(0.0);
-        let receipts = self.receipts.borrow();
-        let caption = receipts.caption(selection.tiers);
-        self.receipt_caption.set_text(&caption);
-        self.receipt_caption.set_visible(!caption.is_empty());
-        let group = groups
-            .iter()
-            .find(|group| selection.selected.as_ref() == Some(&group.name));
-        self.record_header.set_visible(group.is_some());
-        if group.is_none() && caption.is_empty() {
+        let mut rows = groups.iter()
+            .filter(|group| selection.selected.as_ref().is_none_or(|name| *name == group.name))
+            .flat_map(|group| group.orders.iter().map(move |order| (Some(group.name.as_str()), order)))
+            .filter(|(_, order)| Self::accepts(order, selection.tiers))
+            .collect::<Vec<_>>();
+        if selection.selected.is_none() {
+            rows.extend(tier_counts.iter().filter(|order| {
+                order.pokemon.as_ref().is_some_and(|pokemon| tier_selected(pokemon.tier, selection.tiers))
+            }).map(|order| (None, order)));
+        }
+        self.record_header.set_visible(!rows.is_empty());
+        if rows.is_empty() {
             self.records.append(&self.empty);
             return;
         }
-        for order in group
-            .into_iter()
-            .flat_map(|group| &group.orders)
-            .filter(|order| Self::accepts(order, selection.tiers))
-        {
+        rows.sort_by_key(|(_, order)| std::cmp::Reverse(order.ts));
+        for (species, order) in rows {
             let entry = row(0);
             entry.add_css_class("resumo-record");
             let pokemon = order.pokemon.as_ref();
             let texts = [
+                species.unwrap_or("Sem ficha").to_owned(),
                 date(order.ts, "%d/%m"),
                 date(order.ts, "%H:%M"),
-                order.iv.map_or_else(|| "—".into(), |iv| format!("{iv}%")),
+                if let (None, Some(pokemon)) = (species, pokemon) {
+                    format!("T{} ×{}", pokemon.tier, order.quantity)
+                } else {
+                    order.iv.map_or_else(|| "—".into(), |iv| format!("{iv}%"))
+                },
                 pokemon
                     .and_then(|pokemon| pokemon.nature.clone())
                     .unwrap_or_else(|| "—".into()),
@@ -1430,59 +1366,23 @@ impl SoldPanel {
                     .map_or_else(|| "—".into(), |price| money(i128::from(price))),
             ];
             for (index, text) in texts.iter().enumerate() {
-                let display: gtk::Widget = if index == 2 && selection.tiers == 0 {
-                    let badge = protection_badge(order.sold_tier().unwrap_or(1), false, None);
-                    badge.add_css_class("resumo-iv");
-                    badge.upcast()
-                } else {
-                    label(
-                        text,
-                        if index == 2 {
-                            "resumo-iv-percent"
-                        } else {
-                            "resumo-record-value"
-                        },
-                    )
-                    .upcast()
-                };
+                let display: gtk::Widget = label(
+                    text,
+                    if index == 3 {
+                        "resumo-iv-percent"
+                    } else {
+                        "resumo-record-value"
+                    },
+                )
+                .upcast();
                 entry.append(&Self::record_cell(&self.widths, index, &display));
             }
-            if let Some(level) = pokemon.and_then(|pokemon| pokemon.level) {
-                entry.set_tooltip_text(Some(&format!("Nível {level}")));
+            match (species, pokemon.and_then(|pokemon| pokemon.level)) {
+                (Some(name), Some(level)) => entry.set_tooltip_text(Some(&format!("{name} · Nível {level}"))),
+                (Some(name), None) => entry.set_tooltip_text(Some(name)),
+                (None, _) => entry.set_tooltip_text(Some("Quantidade confirmada por tier, sem ficha individual")),
             }
             self.records.append(&entry);
-        }
-        if selection.tiers == 0 {
-            for (quantity, lines) in &receipts.samples {
-                let shown: u64 = lines.iter().map(|line| u64::from(line.quantity)).sum();
-                let title = if shown < u64::from(*quantity) {
-                    format!("Amostra do recibo · {shown} de {quantity}")
-                } else {
-                    format!("Detalhes do recibo · {shown} Pokémon")
-                };
-                let heading = label(
-                    &format!("{title} · tier e IV indisponíveis"),
-                    "resumo-record-title",
-                );
-                heading.set_wrap(true);
-                self.records.append(&heading);
-                for line in lines {
-                    let mut text = line.name.clone();
-                    if line.quantity > 1 {
-                        text.push_str(&format!(" ×{}", line.quantity));
-                    }
-                    if let Some(level) = line.level {
-                        text.push_str(&format!(" · Nível {level}"));
-                    }
-                    if let Some(price) = line.price {
-                        text.push_str(&format!(" · {}", money(i128::from(price))));
-                    }
-                    let detail = label(&text, "resumo-record-cell");
-                    detail.add_css_class("resumo-record");
-                    detail.set_wrap(true);
-                    self.records.append(&detail);
-                }
-            }
         }
     }
 }
@@ -2243,6 +2143,20 @@ pub(crate) fn build(
     collections.set_vexpand(false);
     let collection = Collection::new();
     let sold = SoldPanel::new();
+    let outside_species = gtk::GestureClick::new();
+    outside_species.set_button(1);
+    outside_species.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let sold_weak = Rc::downgrade(&sold);
+    outside_species.connect_pressed(move |gesture, _, x, y| {
+        let Some(sold) = sold_weak.upgrade() else { return };
+        if let Some(target) = gesture.widget().and_then(|widget| widget.pick(x, y, gtk::PickFlags::DEFAULT))
+            && target != sold.strip.clone().upcast::<gtk::Widget>()
+            && !target.is_ancestor(&sold.strip)
+        {
+            sold.select_species(None, None);
+        }
+    });
+    root.add_controller(outside_species);
     let collection_titles = gtk::SizeGroup::new(gtk::SizeGroupMode::None);
     collection_titles.add_widget(&collection.title);
     collection_titles.add_widget(&sold.title);
@@ -2516,7 +2430,7 @@ pub(crate) fn build(
                     sold.filters.set_margin_bottom(margin);
                 }
                 let usable = (width - 24).max(0);
-                for (cell, share) in sold.header_cells.iter().zip([16, 16, 17, 25, 24]) {
+                for (cell, share) in sold.header_cells.iter().zip([21, 13, 12, 15, 20, 19]) {
                     cell.set_size_request(usable * share / 100, -1);
                 }
                 let capacity = ((width - 54) / 122).clamp(1, 8) as usize;
@@ -2560,9 +2474,12 @@ mod tests {
 
     #[test]
     #[ignore = "requires a GTK display"]
-    fn sold_panel_shows_confirmed_total_sample_and_independent_tier_count() {
+    fn sold_panel_distinguishes_verified_fields_and_tier_only_sales_from_receipt_samples() {
         gtk::init().unwrap();
         let mut orders: Vec<OrderEntry> = serde_json::from_value(serde_json::json!([
+            {"ts":0,"kind":"venda","name":"DIGLETT","quantity":1,"amount":null,"iv":89},
+            {"ts":1,"kind":"venda","name":"Psyduck","quantity":1,"amount":null,"iv":94,
+                "pokemon":{"tier":2,"shiny":false,"nature":"Calma","price":16000}},
             {"ts":1,"kind":"venda","name":"Pokémon","quantity":420,"amount":187520,"receipt":{"lines":
                 (1..=6).map(|i| serde_json::json!({"name":"Voltorb","quantity":1,"level":30+i,"price":440+i})).collect::<Vec<_>>()}},
             {"ts":2,"kind":"venda_tier","name":"T2","quantity":23,"pokemon":{"tier":2,"shiny":false}},
@@ -2589,31 +2506,53 @@ mod tests {
             texts.join("\n")
         };
         let all = displayed();
-        assert!(all.contains("420 Pokémon vendidos em recibos"), "{all}");
-        assert!(all.contains("23 T2 sem detalhes individuais"), "{all}");
-        assert!(all.contains("Amostra do recibo · 6 de 420"), "{all}");
-        assert!(
-            !all.contains("Loot descartável") && !all.contains("Natureza"),
-            "{all}"
+        assert!(all.contains("DIGLETT") && all.contains("Psyduck"), "{all}");
+        assert!(all.contains("Sem ficha") && all.contains("T2 ×23"), "{all}");
+        assert!(!all.contains("Voltorb"), "{all}");
+        assert_eq!(
+            panel
+                .groups
+                .borrow()
+                .iter()
+                .map(|group| group.name.as_str())
+                .collect::<Vec<_>>(),
+            ["DIGLETT", "Psyduck"]
         );
-        for level in 31..=36 {
-            assert!(
-                all.contains(&format!("Voltorb · Nível {level} · ₽{}", 410 + level)),
-                "{all}"
-            );
-        }
-        panel.selection.borrow_mut().tiers = 2;
-        panel.apply_filter();
-        let t2 = displayed();
-        assert!(t2.contains("23 T2 sem detalhes individuais"), "{t2}");
+        let mut legacy_values = Vec::new();
+        labels(panel.records.upcast_ref(), &mut legacy_values);
+        assert!(legacy_values.iter().any(|text| text.contains("89%")));
+        assert_eq!(visible_label_count(panel.records.upcast_ref(), "—"), 4);
+
+        panel
+            .cards
+            .last_child()
+            .unwrap()
+            .downcast::<gtk::ToggleButton>()
+            .unwrap()
+            .emit_clicked();
+        let verified = displayed();
         assert!(
-            !t2.contains("Voltorb") && !t2.contains("Nenhuma venda"),
+            verified.contains("94%") && verified.contains("Calma") && verified.contains("₽16.000"),
+            "{verified}"
+        );
+        assert!(!verified.contains("Sem ficha"));
+
+        let t1_filter = panel.filters.first_child().unwrap().downcast::<gtk::ToggleButton>().unwrap();
+        let t2_filter = t1_filter.next_sibling().unwrap().downcast::<gtk::ToggleButton>().unwrap();
+        t2_filter.set_active(true);
+        let t2 = displayed();
+        assert!(t2.contains("Psyduck") && t2.contains("94%") && t2.contains("T2 ×23"), "{t2}");
+        assert!(
+            !t2.contains("DIGLETT")
+                && !t2.contains("Voltorb")
+                && !t2.contains("Nenhum registro"),
             "{t2}"
         );
-        panel.selection.borrow_mut().tiers = 1;
-        panel.apply_filter();
+        t2_filter.set_active(false);
+        t1_filter.set_active(true);
         let t1 = displayed();
-        assert!(!t1.contains("23 T2") && !t1.contains("Voltorb"), "{t1}");
+        assert!(t1.contains("DIGLETT") && t1.contains("89%"), "{t1}");
+        assert!(!t1.contains("Psyduck") && !t1.contains("Voltorb"), "{t1}");
         let partial: OrderEntry = serde_json::from_value(serde_json::json!({
             "ts":4,"kind":"venda","name":"Pokémon","quantity":1,"amount":40,
             "receipt":{"partial":true,"lines":[]}
@@ -2623,18 +2562,113 @@ mod tests {
         panel.selection.borrow_mut().tiers = 0;
         panel.render(&orders, false);
         let updated = displayed();
-        assert!(
-            updated.contains("421 Pokémon vendidos em recibos"),
-            "{updated}"
-        );
-        assert!(
-            updated.contains("Inclui venda parcial confirmada"),
-            "{updated}"
-        );
+        assert!(!updated.contains("Voltorb"), "{updated}");
 
         let (_strip, metrics) = Metrics::new();
         metrics.render(&orders, 3600, true);
         assert_eq!(metrics.totals[0].text(), "₽291.552");
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn sold_panel_selector_tracks_clicks_filters_and_replacements() {
+        gtk::init().unwrap();
+        let order = |name: &str, tier: u8| OrderEntry {
+            ts: 1,
+            kind: "venda".into(),
+            name: name.into(),
+            quantity: 1,
+            amount: None,
+            iv: Some(90),
+            minimum_iv: None,
+            pokemon: Some(crate::chrome_dashboard::PokemonSale {
+                tier,
+                shiny: false,
+                nature: Some("Calma".into()),
+                sprite: None,
+                price: Some(1_000),
+                level: None,
+            }),
+            receipt: None,
+        };
+        let panel = SoldPanel::new();
+        panel.render(&[order("Diglett", 1), order("Pikachu", 2)], true);
+        assert_eq!(panel.groups.borrow().len(), 2);
+        assert!(panel.selection.borrow().selected.is_none());
+        assert_eq!(panel.records.observe_children().n_items(), 2);
+
+        let diglett = panel
+            .cards
+            .first_child()
+            .unwrap()
+            .downcast::<gtk::ToggleButton>()
+            .unwrap();
+        let pikachu = diglett
+            .next_sibling()
+            .unwrap()
+            .downcast::<gtk::ToggleButton>()
+            .unwrap();
+        pikachu.emit_clicked();
+        assert!(pikachu.is_active());
+        assert_eq!(
+            panel.selection.borrow().selected.as_deref(),
+            Some("Pikachu")
+        );
+        assert_eq!(panel.records.observe_children().n_items(), 1);
+        pikachu.emit_clicked();
+        assert!(!pikachu.is_active() && !diglett.is_active());
+        assert_eq!(panel.records.observe_children().n_items(), 2);
+        diglett.emit_clicked();
+        assert!(diglett.is_active());
+        panel.select_species(None, None);
+        assert!(!diglett.is_active());
+        assert_eq!(panel.records.observe_children().n_items(), 2);
+
+        panel
+            .filters
+            .first_child()
+            .unwrap()
+            .downcast::<gtk::ToggleButton>()
+            .unwrap()
+            .set_active(true);
+        assert!(panel.selection.borrow().selected.is_none());
+        assert_eq!(panel.selection.borrow().visible.len(), 1);
+
+        panel.render(&[order("Psyduck", 1)], true);
+        assert!(panel.selection.borrow().selected.is_none());
+        panel.render(&[order("Eevee", 1)], false);
+        assert!(panel.selection.borrow().selected.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn sold_panel_shows_an_empty_state_without_sales() {
+        gtk::init().unwrap();
+        let panel = SoldPanel::new();
+        panel.render(&[], true);
+        assert!(panel.empty.is_visible());
+        assert_eq!(
+            panel.empty.text(),
+            "Nenhum registro por espécie ou tier neste recorte."
+        );
+        assert!(!panel.strip.is_visible());
+        assert!(!panel.record_header.is_visible());
+
+        let batch = OrderEntry {
+            ts: 1,
+            kind: "venda".into(),
+            name: "Pokémon".into(),
+            quantity: 420,
+            amount: Some(187_520),
+            iv: None,
+            minimum_iv: None,
+            pokemon: None,
+            receipt: None,
+        };
+        panel.render(&[batch], true);
+        assert!(panel.empty.is_visible());
+        assert!(!panel.strip.is_visible());
+        assert!(!panel.record_header.is_visible());
     }
 
     #[test]
@@ -2720,6 +2754,7 @@ mod tests {
         let mut orders = Vec::new();
         for (name, tier, count) in [
             ("Electrode", 1, 6),
+            ("Diglett", 1, 1),
             ("Machop", 2, 2),
             ("Dratini", 3, 2),
             ("Pikachu", 4, 1),
@@ -2733,15 +2768,16 @@ mod tests {
             ("Eevee", 1, 1),
         ] {
             for index in 0..count {
+                let legacy = name == "Diglett";
                 orders.push(OrderEntry {
                     ts: now,
                     kind: "venda".into(),
                     name: name.into(),
                     quantity: 1,
                     amount: None,
-                    iv: Some(92 - index),
+                    iv: Some(if legacy { 89 } else { 92 - index }),
                     minimum_iv: None,
-                    pokemon: Some(crate::chrome_dashboard::PokemonSale {
+                    pokemon: (!legacy).then(|| crate::chrome_dashboard::PokemonSale {
                         tier: if name == "Electrode" {
                             [1, 1, 3, 4, 5, 2][usize::from(index)]
                         } else {
@@ -2761,19 +2797,46 @@ mod tests {
             ts: now,
             kind: "venda".into(),
             name: "Pokémon".into(),
-            quantity: orders.len() as u32,
-            amount: Some(305_000),
+            quantity: 420,
+            amount: Some(187_520),
             iv: None,
             minimum_iv: None,
             pokemon: None,
+            receipt: Some(crate::chrome_dashboard::ReceiptDetails {
+                partial: false,
+                stock_after: None,
+                lines: (1_u32..=6)
+                    .map(|i| crate::chrome_dashboard::ReceiptLine {
+                        name: "Voltorb".into(),
+                        quantity: 1,
+                        level: Some(30 + i),
+                        price: Some(440 + u64::from(i)),
+                    })
+                    .collect(),
+            }),
+        });
+        orders.push(OrderEntry {
+            ts: now,
+            kind: "venda_tier".into(),
+            name: "T2".into(),
+            quantity: 23,
+            amount: None,
+            iv: None,
+            minimum_iv: None,
+            pokemon: Some(crate::chrome_dashboard::PokemonSale {
+                tier: 2,
+                shiny: false,
+                nature: None,
+                sprite: None,
+                price: None,
+                level: None,
+            }),
             receipt: None,
         });
         for (name, kind, quantity, amount) in [
             ("Loot", "venda", 12, 35_000),
             ("Loot", "venda", 5, 20_400),
-            ("Pokémon", "venda", 4, 45_600),
             ("Loot", "venda", 7, 48_000),
-            ("Pokémon", "venda", 2, 21_500),
             ("Ultra Ball", "compra", 100, 15_400),
             ("Super Poção", "compra", 50, 7_000),
             ("Great Ball", "compra", 70, 9_800),
@@ -2795,6 +2858,30 @@ mod tests {
         }
         orders.reverse();
         chrome_dashboard::record_orders(&fixture, 1, orders).unwrap();
+        let psyduck = serde_json::to_string(&OrderEntry {
+            ts: now - 2 * 3600,
+            kind: "venda".into(),
+            name: "Psyduck".into(),
+            quantity: 1,
+            amount: None,
+            iv: Some(92),
+            minimum_iv: None,
+            pokemon: Some(crate::chrome_dashboard::PokemonSale {
+                tier: 2,
+                shiny: false,
+                nature: Some("Calma".into()),
+                sprite: species_sprite("Psyduck"),
+                price: Some(16_000),
+                level: None,
+            }),
+            receipt: None,
+        })
+        .unwrap();
+        std::fs::write(
+            fixture.join("resumo-2-historico.jsonl"),
+            format!("{psyduck}\n"),
+        )
+        .unwrap();
         chrome_dashboard::record_collection(&fixture, 1, [12, 4]).unwrap();
         let mut collection_height_at_1024 = None;
         for (width, height) in [
@@ -2804,12 +2891,8 @@ mod tests {
             (390, 850),
             (360, 850),
         ] {
-            let view = build(
-                &fixture,
-                Rc::new(Cell::new(1)),
-                Rc::new(|_| {}),
-                Rc::new(|| {}),
-            );
+            let current = Rc::new(Cell::new(1));
+            let view = build(&fixture, current.clone(), Rc::new(|_| {}), Rc::new(|| {}));
             let page = gtk::Window::builder()
                 .default_width(width)
                 .default_height(height)
@@ -2847,8 +2930,14 @@ mod tests {
                 .downcast::<gtk::ScrolledWindow>()
                 .unwrap();
             let panel = record_header.parent().unwrap();
+            assert!(has_visible_label(&panel, "Electrode"));
+            assert!(has_visible_label(&panel, "92%"));
+            assert!(has_visible_label(&panel, "Calma"));
+            assert!(has_visible_label(&panel, "₽15.400"));
+            assert!(!has_visible_label(&panel, "Voltorb"));
             let collection = find_class(view.upcast_ref(), "resumo-collection-cards").unwrap();
             let bounds = |widget: &gtk::Widget| widget.compute_bounds(&view).unwrap();
+            assert!(bounds(&panel).width() <= width as f32);
             if width >= 690 {
                 let cards_bounds = bounds(&collection);
                 let panel_bounds = bounds(&panel);
@@ -2970,9 +3059,11 @@ mod tests {
                     (shiny.width(), shiny.height())
                 );
             }
-            let record = find_class(record_scroll.upcast_ref(), "resumo-protection-tier").unwrap();
-            assert_eq!((record.width(), record.height()), (31, 16));
-            assert!(find_class(&record, "resumo-protection-text").is_some());
+            let record_iv = find_class(record_scroll.upcast_ref(), "resumo-iv-percent")
+                .unwrap()
+                .downcast::<gtk::Label>()
+                .unwrap();
+            assert!(record_iv.text().ends_with('%'));
             assert_eq!(view.has_css_class("resumo-narrow"), width < 620);
             let title = find_class(view.upcast_ref(), "resumo-title")
                 .unwrap()
@@ -3064,6 +3155,21 @@ mod tests {
                         .unwrap();
                 }
                 visible.set_visible(false);
+            }
+            if width == 390 && height == 850 {
+                let first = find_class(view.upcast_ref(), "resumo-species")
+                    .unwrap()
+                    .downcast::<gtk::ToggleButton>()
+                    .unwrap();
+                let legacy = first
+                    .next_sibling()
+                    .unwrap()
+                    .downcast::<gtk::ToggleButton>()
+                    .unwrap();
+                assert_eq!(legacy.tooltip_text().as_deref(), Some("Diglett"));
+                legacy.emit_clicked();
+                assert!(has_visible_label(&panel, "89%"));
+                assert_eq!(visible_label_count(&panel, "—"), 2);
             }
             if let Ok(output) = std::env::var("POKEAFK_RESUMO_CAPTURE_DIR") {
                 let outer = find_class(view.upcast_ref(), "resumo-page-scroll")
@@ -3168,7 +3274,8 @@ mod tests {
             }
             tier.set_active(false);
             settings.set_gtk_enable_animations(animations);
-            assert!(find_class(record_scroll.upcast_ref(), "resumo-iv").is_some());
+            assert!(find_class(record_scroll.upcast_ref(), "resumo-iv-percent").is_some());
+            assert!(find_class(record_scroll.upcast_ref(), "resumo-iv").is_none());
             let info = info.downcast::<gtk::MenuButton>().unwrap();
             let popover = info.popover().unwrap();
             info.first_child()
@@ -3217,6 +3324,69 @@ mod tests {
             }
             assert!(topic.is_none());
             info.popdown();
+            if width == 1024 && height == 770 {
+                let first_account = find_class(view.upcast_ref(), "resumo-account")
+                    .unwrap()
+                    .downcast::<gtk::Button>()
+                    .unwrap();
+                let account_flow = first_account.parent().unwrap().parent().unwrap();
+                let second_account = account_flow
+                    .first_child()
+                    .unwrap()
+                    .next_sibling()
+                    .unwrap()
+                    .first_child()
+                    .unwrap()
+                    .downcast::<gtk::Button>()
+                    .unwrap();
+                second_account.emit_clicked();
+                assert_eq!(current.get(), 2);
+                assert!(has_visible_label(view.upcast_ref(), "Psyduck"));
+
+                let first_period = find_class(view.upcast_ref(), "resumo-period")
+                    .unwrap()
+                    .downcast::<gtk::ToggleButton>()
+                    .unwrap();
+                let period_row = first_period.parent().unwrap();
+                let mut child = period_row.first_child();
+                let mut one_hour = None;
+                let mut eight_hour = None;
+                while let Some(widget) = child {
+                    child = widget.next_sibling();
+                    let Ok(button) = widget.downcast::<gtk::ToggleButton>() else {
+                        continue;
+                    };
+                    match button.label().as_deref() {
+                        Some("1h") => one_hour = Some(button),
+                        Some("8h") => eight_hour = Some(button),
+                        _ => {}
+                    }
+                }
+                let one_hour = one_hour.unwrap();
+                one_hour.set_active(true);
+                assert!(one_hour.is_active());
+                assert!(find_class(view.upcast_ref(), "resumo-species").is_none());
+                let eight_hour = eight_hour.unwrap();
+                eight_hour.set_active(true);
+                assert!(eight_hour.is_active());
+                let psyduck = find_class(view.upcast_ref(), "resumo-species").unwrap();
+                assert_eq!(psyduck.tooltip_text().as_deref(), Some("Psyduck"));
+
+                first_account.emit_clicked();
+                assert_eq!(current.get(), 1);
+                let first_species = find_class(view.upcast_ref(), "resumo-species")
+                    .unwrap()
+                    .downcast::<gtk::ToggleButton>()
+                    .unwrap();
+                let second_species = first_species
+                    .next_sibling()
+                    .unwrap()
+                    .downcast::<gtk::ToggleButton>()
+                    .unwrap();
+                second_species.emit_clicked();
+                assert!(second_species.is_active());
+                assert!(!first_species.is_active());
+            }
             page.close();
         }
         std::fs::remove_dir_all(fixture).unwrap();
@@ -3234,5 +3404,38 @@ mod tests {
             child = candidate.next_sibling();
         }
         None
+    }
+
+    fn has_visible_label(widget: &gtk::Widget, text: &str) -> bool {
+        if let Some(label) = widget.downcast_ref::<gtk::Label>()
+            && label.is_visible()
+            && label.text().as_str() == text
+        {
+            return true;
+        }
+        let mut child = widget.first_child();
+        while let Some(candidate) = child {
+            if has_visible_label(&candidate, text) {
+                return true;
+            }
+            child = candidate.next_sibling();
+        }
+        false
+    }
+
+    fn visible_label_count(widget: &gtk::Widget, text: &str) -> usize {
+        let mut count = 0;
+        if let Some(label) = widget.downcast_ref::<gtk::Label>()
+            && label.is_visible()
+            && label.text().as_str() == text
+        {
+            count += 1;
+        }
+        let mut child = widget.first_child();
+        while let Some(candidate) = child {
+            count += visible_label_count(&candidate, text);
+            child = candidate.next_sibling();
+        }
+        count
     }
 }

@@ -331,6 +331,48 @@ async function* protectInPc({ origin, settings }) {
     return { message: pcProtection.favorites + " protegidos · " + added + " novos favoritos", in_pc: inPc };
 }
 
+async function* readTierCounts(origin, snapshot, tiers) {
+    if (!snapshot.total) return tiers.map(() => 0);
+    const counts = [];
+    yield* clearPcFilters(origin);
+    for (const tier of tiers) {
+        yield* openPcFilters(origin);
+        yield* setPcFilter(origin, "tier", tier);
+        const count = pcFilterCount();
+        if (count === null || count > snapshot.total) throw new Error(filtersError);
+        counts.push(count);
+        yield* clearPcFilters(origin);
+    }
+    verifyPc(snapshot, pcSnapshot());
+    return counts;
+}
+
+async function* readAdditionalTiers(origin, snapshot, firstTiers) {
+    try {
+        const additional = yield* readTierCounts(origin, snapshot, [3, 4, 5]);
+        const total = firstTiers.concat(additional).reduce((sum, count) => sum + count, 0);
+        return total <= snapshot.total ? additional : [];
+    } catch (error) {
+        if (error.message !== filtersError) throw error;
+        // Older layouts may lack these options. Resume only with the box and filters verified.
+        yield* clearPcFilters(origin);
+        verifyPc(snapshot, pcSnapshot());
+        return [];
+    }
+}
+
+function soldTierRemainder(before, after, detailed, sold, soldTierOne) {
+    const known = after.map((count, index) => before[index] - count);
+    if (known[0] !== soldTierOne) return;
+    for (const length of known.length === 5 ? [5, 2] : [2]) {
+        const measured = known.slice(0, length);
+        const accounted = measured.concat(detailed.slice(length)).reduce((total, count) => total + count, 0);
+        if (accounted <= sold && measured.every((count, index) => int(count) && count >= detailed[index])) {
+            return measured.map((count, index) => count - detailed[index]);
+        }
+    }
+}
+
 async function* readPcCollection(origin) {
     if (!pcProtection) throw new Error(protectionError);
     const snapshot = pcSnapshot();
@@ -339,24 +381,16 @@ async function* readPcCollection(origin) {
     for (let start = 0; start < extra.length; start += 64) {
         yield { pokemon: extra.slice(start, start + 64) };
     }
-    const counts = [0, 0];
-    if (snapshot.total) {
-        yield* clearPcFilters(origin);
-        for (const tier of [1, 2]) {
-            yield* openPcFilters(origin);
-            yield* setPcFilter(origin, "tier", tier);
-            const count = pcFilterCount();
-            if (count === null || count > snapshot.total) throw new Error(filtersError);
-            counts[tier - 1] = count;
-            yield* clearPcFilters(origin);
-        }
+    const counts = yield* readTierCounts(origin, snapshot, [1, 2]);
+    const additional = pcProtection.additionalTiers.length
+        ? yield* readAdditionalTiers(origin, snapshot, counts) : [];
+    const detailed = pcProtection.detailedTiers.slice();
+    for (const { tier } of extra) {
+        detailed[tier - 1]++;
     }
-    verifyPc(snapshot, pcSnapshot());
-    const sold = pcProtection.inPc.map((before, index) => before - counts[index]);
-    const trusted = sold[0] === pcProtection.soldTierOne && sold.every(int)
-        && sold[0] + sold[1] <= pcProtection.sold;
-    return { in_pc: counts, sold_without_details: trusted
-        ? [sold[0] - pcProtection.detailedTierOne - extra.length, sold[1]] : undefined };
+    return { in_pc: counts, sold_without_details: soldTierRemainder(
+        pcProtection.inPc.concat(pcProtection.additionalTiers), counts.concat(additional),
+        detailed, pcProtection.sold, pcProtection.soldTierOne) };
 }
 
 
@@ -377,6 +411,7 @@ async function* preparePokemon(origin, preview) {
     verifyPc(pcProtection, pcSnapshot());
     if (!pcProtection.total || pcProtection.total === pcProtection.favorites) return { count: 0 };
     if (pcActiveFilters() || pcFiltersOpen() || pcSelecting()) throw new Error(selectionError);
+    if (!preview) pcProtection.additionalTiers = yield* readAdditionalTiers(origin, pcProtection, pcProtection.inPc);
     yield* selectPc(origin, pcProtection);
     yield* selectFiltered(origin, pcProtection.total);
     verifyPc(pcProtection, pcSnapshot());
@@ -385,8 +420,22 @@ async function* preparePokemon(origin, preview) {
     if (!enabled(button)) return { count: 0 };
     const { count, amount } = saleQuote(button.textContent);
     if (count > pcProtection.total - pcProtection.favorites) throw new Error(quoteError);
-    pcOrder = { count, amount };
-    return preview ? { count } : { count, pointer: pointFor(button, origin) };
+    if (preview) return { count };
+    let visible = [];
+    try {
+        visible = boxCards()
+            .filter(card => card.getAttribute("aria-pressed") === "true")
+            .map(saleRoster)
+            .filter(mon => !mon.favorite && !mon.shiny);
+        if (visible.length > count || new Set(visible.map(mon => mon.id)).size !== visible.length) {
+            visible = [];
+        }
+    } catch {
+        // Older PC cards may lack metadata. The verified sale can still go through.
+        visible = [];
+    }
+    pcOrder = { count, amount, visible };
+    return { count, pointer: pointFor(button, origin) };
 }
 
 async function confirmPokemon(origin, special = false) {
@@ -451,6 +500,21 @@ async function confirmPokemon(origin, special = false) {
     return { pointer: pointFor(saleControl('[data-mart-batch="all-in"]', dialog), origin) };
 }
 
+function visibleSoldDetails(order) {
+    const { visible, lines, count } = order;
+    return visible.filter(mon => mon.tier > 1).map(mon => {
+        const detail = pokemonDetail(mon);
+        if (visible.length === count && mon.level && lines) {
+            const matchingCards = visible.filter(card => uiText(card.name) === uiText(mon.name) && card.level === mon.level);
+            const matchingLines = lines.filter(line => uiText(line.name) === uiText(mon.name) && line.level === mon.level);
+            if (matchingCards.length === matchingLines.length && matchingLines.every(line => line.price === matchingLines[0]?.price)) {
+                detail.price = matchingLines[0].price;
+            }
+        }
+        return detail;
+    });
+}
+
 async function pokemonResult() {
     if (!pcOrder || !pcProtection) throw new Error(quoteError);
     return until(() => {
@@ -469,10 +533,13 @@ async function pokemonResult() {
         const remaining = pcProtection.total - count;
         if (current.total > remaining && current.total <= pcProtection.total) return false;
         verifyPc(pcProtection, current, remaining);
-        const pokemon = partial ? undefined : pcOrder.tierOne;
+        const ordinary = partial ? [] : visibleSoldDetails(pcOrder);
+        const pokemon = partial ? undefined : [...(pcOrder.tierOne ?? []), ...ordinary];
         const lines = partial ? undefined : pcOrder.lines;
+        const detailedTiers = [0, 0, 0, 0, 0];
+        for (const { tier } of pokemon ?? []) detailedTiers[tier - 1]++;
         pcProtection = { ...pcProtection, total: remaining, sold: count,
-            soldTierOne: pcOrder.special, detailedTierOne: pokemon?.length ?? 0, extra: pcOrder.extra };
+            soldTierOne: pcOrder.special, detailedTiers, extra: pcOrder.extra };
         pcOrder = null;
         return { message: count + " Pokémon vendidos", quantity: count, amount, pokemon, lines,
             partial: partial || undefined };

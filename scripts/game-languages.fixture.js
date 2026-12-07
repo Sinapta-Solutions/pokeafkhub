@@ -123,7 +123,8 @@ function renderPc(mode = "normal") {
             (mon.shiny ? ' shiny' : '') + '" data-pc="' + mon.id + '" aria-pressed="' + selected.has(mon.id) +
             '"><span class="pcx-top"><strong>' + mon.name + '</strong></span><span class="pcx-iv"><b>' +
             group(mon.iv) + '%</b></span><span class="pcx-lv">Nv. 5</span><span class="pcx-nat">Calma</span></button>';
-        const filterPanel = expanded ? '<div id="pc-filters">' + select('tier', ['',1,2,3,4,5]) +
+        const filterPanel = expanded ? '<div id="pc-filters">' +
+            select('tier', mode === "limited-tiers" ? ['', 1, 2] : ['', 1, 2, 3, 4, 5]) +
             select('iv', ['',50,60,70,80,90,100]) + ['shiny','fav'].map(key => button(
                 'data-pc-' + key + ' aria-pressed="' + Boolean(filters[key]) + '"', key)).join('') +
             (activeCount ? button('data-pc-clear','Limpar filtros') : '') +
@@ -477,6 +478,7 @@ const confirmInDocument = (documentToken, character) => new Promise(resolve => {
                 [["Shiny", 3, true]], "history survived a failure after confirmation");
             box.push(...Array.from({length: 2272}, (_, i) => i < 9
                 ? ["special" + i, "T1 elegível", 1, 94] : ["common" + i, "Comum", 5, 50]));
+            box.push(["late-t3", "Machop", 3, 50], ["late-t4", "Doduo", 4, 50]);
         }
         const preview = renderPc();
         const historyFavorites = [];
@@ -495,6 +497,8 @@ const confirmInDocument = (documentToken, character) => new Promise(resolve => {
 
         const pc = renderPc(locale === "pt-BR" ? "wrong-iv" : "normal");
         await sale("protect", protectSettings);
+        const expectedByTier = [1, 2, 3, 4, 5].map(tier => pc.mons.filter(mon =>
+            mon.tier === tier && !mon.favorite && !mon.shiny).length);
         const saleAnnouncements = locale === "pt-BR" ? showAnnouncements(true) : null;
         const prepared = await sale("pokemon_prepare");
         saleAnnouncements?.();
@@ -525,22 +529,47 @@ const confirmInDocument = (documentToken, character) => new Promise(resolve => {
         const pokemon = await sale("pokemon_result");
         equal([pokemon.quantity, pokemon.amount], [sellable, sellable * 50], "PC receipt totals");
         const t1 = {name:"Évoli", iv:94, tier:1, shiny:false, level:5, nature:"Calma", price:50};
-        equal(pokemon.pokemon, locale === "pt-BR"
+        equal(pokemon.pokemon.filter(row => row.tier === 1), locale === "pt-BR"
             ? [t1, ...Array.from({length: 7}, () => ({...t1, name:"T1 elegível"}))]
             : [t1], "T1 record uses the card nature and confirmation price");
         equal(pokemon.lines[0], {name:"Évoli", quantity:1, level:5, price:50}, "regular sale quote lines");
         const extra = [];
-        equal(await sale("pc_collection", {}, ({pokemon}) => extra.push(...pokemon)), {
-            in_pc: [3, 1], sold_without_details: [0, 1],
-        }, "confirmed sale refreshes both tier totals and counts rows outside the detail list");
-        equal(extra.length, locale === "pt-BR" ? 2 : 0, "T1 omitted by the quote come from the verified roster");
-        expect(extra.every(row => row.name === "T1 elegível" && row.iv === 94 && !("price" in row)),
+        const collection = await sale("pc_collection", {}, ({pokemon}) => extra.push(...pokemon));
+        const detailed = [...pokemon.pokemon, ...extra];
+        equal(collection, {
+            in_pc: [3, 1],
+            sold_without_details: expectedByTier.map((count, index) =>
+                count - detailed.filter(row => row.tier === index + 1).length),
+        }, "all tiers are counted, excluding fichas already recorded");
+        if (locale === "pt-BR") {
+            equal(collection.sold_without_details.slice(2, 4), [1, 1], "off-page T3 and T4 are counted");
+            expect(collection.sold_without_details[4] > 2000, "off-page T5 counts were lost");
+        }
+        equal(extra.filter(row => row.tier === 1).length, locale === "pt-BR" ? 2 : 0,
+            "T1 omitted by the quote come from the verified roster");
+        const t2 = pokemon.pokemon.filter(row => row.tier === 2);
+        equal(t2, [{name:"T2 abaixo do limite", iv:93, tier:2, shiny:false, nature:"Calma",
+            level:5, ...(locale !== "pt-BR" ? {price:50} : {})}], "confirmed T2 sale stores nature and a verified price");
+        expect(pokemon.pokemon.some(row => row.name === "Comum") === (locale === "pt-BR"),
+            "ordinary sold Pokémon on the selected page are recorded without walking unfiltered pages");
+        expect([...extra, ...pokemon.pokemon.filter(row => row.tier > 2)].every(row => !("price" in row)),
             "no invented individual price");
         equal(pc.mons.map(mon => mon.id).sort(), favorites, "only the protected Pokémon remain");
         equal([preview.moves.length, pc.moves.length], [0, 0], "no unfiltered PC pagination even with 57 pages");
         at(await sale("pc_cleanup"), ".close").click();
         await sale("pc_closed");
         if (locale === "pt-BR") {
+            box = [["limited", "Comum", 5, 50]];
+            renderPc("limited-tiers");
+            await sale("protect", protectSettings);
+            at(await sale("pokemon_prepare"), '[data-pcs="sell"]').click();
+            at(await sale("pokemon_confirm"), '[data-mart-batch="yes"]').click();
+            equal((await sale("pokemon_result")).quantity, 1, "unavailable extra filters do not block a verified sale");
+            equal(await sale("pc_collection"), {
+                in_pc: [0, 0], sold_without_details: [0, 0],
+            }, "unavailable tiers are not emitted as zero additional sales");
+            at(await sale("pc_cleanup"), ".close").click();
+            await sale("pc_closed");
             box = [["one", "Comum", 5, 50], ["two", "Comum", 5, 50]];
             const partial = renderPc("partial-sale");
             await sale("protect", protectSettings);
@@ -566,7 +595,7 @@ const confirmInDocument = (documentToken, character) => new Promise(resolve => {
         lootQuote.textContent = lootText;
         at(await sale("loot_confirm"), "[data-loot-yes]").click();
         const loot = await sale("loot_result");
-        equal([loot.quantity, loot.amount, soldCount], [12345, 24690, locale === "pt-BR" ? 3 : 2], "loot receipt");
+        equal([loot.quantity, loot.amount, soldCount], [12345, 24690, locale === "pt-BR" ? 4 : 2], "loot receipt");
         equal(loot.lines, [{name:"Pó de Estrela", quantity:12344}, {name:"Pepita", quantity:1}], "loot breakdown");
         output.textContent += locale + " PASS\n";
     }

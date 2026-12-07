@@ -32,7 +32,7 @@ test("seven game languages in a disposable Chromium document", () => {
             "--headless", "--disable-gpu", "--disable-background-networking",
             "--host-resolver-rules=MAP * ~NOTFOUND", "--no-first-run", "--no-default-browser-check",
             `--user-data-dir=${path.join(tmp, "profile")}`,
-            "--virtual-time-budget=600000", "--dump-dom", pathToFileURL(html).href,
+            "--virtual-time-budget=900000", "--dump-dom", pathToFileURL(html).href,
         ], { encoding: "utf8", timeout: 45000, maxBuffer: 8 * 1024 * 1024 });
         assert.ifError(result.error);
         assert.equal(result.status, 0, result.stderr);
