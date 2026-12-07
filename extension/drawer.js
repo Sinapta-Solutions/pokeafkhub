@@ -316,7 +316,10 @@ button:disabled{opacity:.55;cursor:default}
   overflow:clip;container-type:inline-size
 }
 .restock-surface.left ~ .toast-slot{left:auto;right:12px}
-.drawer .toast-slot{position:relative;inset:auto;width:auto;flex:none}
+.restock-surface:has(.drawer.open) ~ .toast-slot{
+  width:clamp(0px,calc(100% - var(--drawer-width) - var(--handle-width) - 24px),368px)
+}
+.toast-slot[data-no-room]{visibility:hidden}
 .error-toast{
   --corner-size:12px;
   position:relative;display:grid;grid-template-columns:34px minmax(0,1fr) 24px;align-items:center;gap:9px;
@@ -450,7 +453,9 @@ button:disabled{opacity:.55;cursor:default}
 
         function syncCountdown() {
             if (!countdown || slot.inert) return;
-            if (drag || card.matches(":hover, :focus-within")) countdown.pause();
+            const noRoom = slot.clientWidth < 96;
+            slot.toggleAttribute("data-no-room", noRoom);
+            if (noRoom || drag || card.matches(":hover, :focus-within")) countdown.pause();
             else if (countdown.playState === "paused") countdown.play();
         }
 
@@ -502,7 +507,8 @@ button:disabled{opacity:.55;cursor:default}
         });
         slot.querySelector(".toast-close").addEventListener("click", close);
 
-        function show(message) {
+        new ResizeObserver(syncCountdown).observe(slot);
+        return message => {
             countdown?.cancel();
             if (drag && card.hasPointerCapture(drag.id)) card.releasePointerCapture(drag.id);
             drag = null;
@@ -516,8 +522,7 @@ button:disabled{opacity:.55;cursor:default}
                 {duration:6000, easing:`steps(${segments}, end)`, fill:"forwards"});
             countdown.onfinish = close;
             syncCountdown();
-        }
-        return {slot, show};
+        };
     }
 
     globalThis.mountHubDrawer = (request, reportLocalError = () => {}) => {
@@ -687,9 +692,7 @@ button:disabled{opacity:.55;cursor:default}
             <button type="button" class="confirm-start">Ativar</button></footer>`;
         const confirmationButtons = [...confirmation.querySelectorAll("button")];
         root.append(surface, confirmation);
-        const {slot: errorToast, show: showErrorToast} = mountErrorToast(root, reducedMotion);
-        const actions = drawer.querySelector(".actions");
-        const compactToast = matchMedia("(max-width: 649px)");
+        const showErrorToast = mountErrorToast(root, reducedMotion);
         const updateTooltip = mountTooltips(root, surface, drawer);
         document.documentElement.append(host);
 
@@ -722,15 +725,6 @@ button:disabled{opacity:.55;cursor:default}
         let autoPending = false;
         let sideMove = null;
         const fieldValue = field => field === "sales_hours" ? state.sales_hours : state.prefs[field];
-
-        function placeErrorToast() {
-            const inline = compactToast.matches && !drawer.inert;
-            const parent = inline ? drawer : root;
-            if (errorToast.parentNode === parent) return;
-            const focused = root.activeElement;
-            parent.insertBefore(errorToast, inline ? actions : null);
-            if (errorToast.contains(focused)) focused.focus();
-        }
 
         function feedback() {
             const failure = error || connectionError || (state?.failed ? state.message : "");
@@ -1020,7 +1014,6 @@ button:disabled{opacity:.55;cursor:default}
             if (drawer.inert === !open) return;
             const animate = Boolean(generation && !reducedMotion.matches);
             drawer.inert = !open;
-            placeErrorToast();
             drawer.classList.toggle("building", animate);
             if (open || !animate) drawer.classList.toggle("open", open);
             handle.setAttribute("aria-expanded", String(open));
@@ -1083,7 +1076,6 @@ button:disabled{opacity:.55;cursor:default}
         window.addEventListener("blur", closeFromOutside);
         window.addEventListener("resize", () => {
             build?.cancel();
-            placeErrorToast();
             updateTooltip();
         });
         reducedMotion.addEventListener("change", () => build?.cancel());
