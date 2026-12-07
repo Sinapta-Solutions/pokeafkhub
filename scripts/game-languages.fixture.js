@@ -33,6 +33,27 @@ const at = (reply, selector) => {
 
 let item, group, money, current, activity, finishText, boughtCount, soldCount, restoreCount;
 let box, modal, banner, hud;
+function showAnnouncements(coverScreen = false) {
+    const position = coverScreen ? "inset:0;z-index:9999" : "right:0;bottom:0";
+    root.insertAdjacentHTML("beforeend", `<aside class="social-toasts" style="position:fixed;right:0;top:0">
+      <article class="st-card is-shiny" role="status">Shiny visto
+        <button data-st>Ver Shiny</button><button data-st-close>×</button></article></aside>
+      <aside id="coliseum-live" style="position:fixed;${position}">Torneio ao vivo
+        <button class="coliseum-watch-action">Assistir</button><button class="coliseum-close">×</button></aside>`);
+    const all = [$(".social-toasts .st-card"), $("#coliseum-live")];
+    const clicks = [0, 0, 0];
+    for (const [index, notice] of all.entries()) {
+        notice.lastElementChild.onclick = () => {
+            clicks[index]++;
+            setTimeout(() => notice.remove(), 180);
+        };
+        notice.firstElementChild.onclick = () => clicks[2]++;
+    }
+    return () => {
+        equal(clicks, [1, 1, 0], "only the two close buttons were clicked");
+        expect(all.every(notice => !notice.isConnected), "announcements stayed on screen");
+    };
+}
 const renderHud = () => {
     hud.innerHTML = `<div class="hud-player"><button class="hud-trainer-name" data-act="trainer">Évoli训练</button>
       <span class="hud-trainer-level">${current[0] === "zh-CN" ? "１２级" : "Lv. 12"}</span></div>
@@ -210,7 +231,9 @@ const confirmInDocument = (documentToken, character) => new Promise(resolve => {
         const summary = messages.findLast(message => message.type.endsWith("summary")).summary;
         equal([summary.hunt.shiny_seen, summary.hunt.shiny_caught, summary.hunt_target.level], [12345, 2345, 50], "summary");
 
+        const initialAnnouncements = showAnnouncements();
         const open = await ok("open", { desktop: "locate" });
+        initialAnnouncements();
         equal(open.resume, "hunt", "activity before Mart");
         at(open, "[data-act=shop]").click();
         const observed = await ok("open", { desktop: "wait" });
@@ -225,7 +248,9 @@ const confirmInDocument = (documentToken, character) => new Promise(resolve => {
         equal([boughtCount, soldCount], [0, 0], "checking stock is read-only");
         const order = { name: "Poção", before: 12345, quantity: 1234, total: 2468 };
         at(await ok("buy", { ...order, desktop: "item" }), "[data-mart-sel]").click();
+        const cartAnnouncements = locale === "pt-BR" ? showAnnouncements(true) : null;
         at(await ok("buy", { ...order, desktop: "cart" }), "[data-mart-buy]").click();
+        cartAnnouncements?.();
         const quote = $(".mart-buy-confirm p");
         const original = quote.textContent;
         quote.textContent = original.replace(item, item + " X");
@@ -234,6 +259,17 @@ const confirmInDocument = (documentToken, character) => new Promise(resolve => {
         expect((await ask("buy", { ...order, desktop: "confirm" })).error, "wrong price quote accepted");
         quote.textContent = original;
         if (locale === "pt-BR") {
+            root.insertAdjacentHTML("beforeend", '<div class="zk" data-zk style="position:fixed;inset:0;z-index:9999">Aviso sem X</div>');
+            const blocker = $(".zk");
+            equal((await ask("buy", { ...order, desktop: "confirm" })).error,
+                "O aviso do jogo ainda está cobrindo a tela.", "announcement physically blocks confirmation");
+            equal(boughtCount, 0, "no purchase while covered");
+            setTimeout(() => {
+                quote.textContent = original.replace(money(2468), money(2469));
+                blocker.style.cssText = "position:fixed;right:0;bottom:0";
+            }, 480);
+            expect((await ask("buy", { ...order, desktop: "confirm" })).error.includes("outro item, quantidade ou valor"),
+                "quote change during wait was accepted");
             current = locales[1];
             document.documentElement.lang = "en";
             item = current[1];
@@ -299,7 +335,9 @@ const confirmInDocument = (documentToken, character) => new Promise(resolve => {
         at(await sale("pokemon_checked"), "[data-mart-batch=clear]").click();
         await sale("pokemon_preview_done");
         equal(soldCount, 0, "preview caused a sale");
+        const saleAnnouncements = locale === "pt-BR" ? showAnnouncements(true) : null;
         at(await sale("pokemon_prepare"), "[data-mart-batch=all]").click();
+        saleAnnouncements?.();
         at(await sale("pokemon_checked"), "[data-mart-batch=ask]").click();
         const sellQuote = $(".mart-batch-confirm strong");
         const saleText = sellQuote.textContent;

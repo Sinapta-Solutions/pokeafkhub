@@ -51,11 +51,22 @@ const sameOrigin = origin => {
     if (location.origin !== origin) throw new Error("O painel saiu do PokéAFK.");
 };
 const screenCovered = "A tela do jogo está cobrindo o controle esperado.";
+const noticeCovered = "O aviso do jogo ainda está cobrindo a tela.";
+const eventNotices = "aside:is(#coliseum-live, #tournament-call, #tournament-wo, #tournament-entries, #moltres-call)";
+const gameNotice = ".win-toast.show, .zk[data-zk], aside.social-toasts, " + eventNotices;
+const noticeClose = [
+    "aside.social-toasts article.st-card button[data-st-close]",
+    "aside:is(#coliseum-live, #tournament-call, #tournament-wo) > button.coliseum-close",
+    "aside#tournament-entries button.coliseum-watch-action.is-on",
+    "aside#moltres-call .mc-head > button.mc-x",
+].join(", ");
 class CoveredControl extends Error {}
+class NoticeCovered extends CoveredControl {}
 const pointFor = (element, origin) => {
     checkHubCharacter?.();
     sameOrigin(origin);
     if (!shown(element) || !enabled(element)) throw new Error("O controle esperado está indisponível.");
+    let noticeHit = false;
     for (const block of ["nearest", "center"]) {
         element.scrollIntoView({ block, inline: "nearest", behavior: "instant" });
         const bounds = element.getBoundingClientRect();
@@ -70,15 +81,19 @@ const pointFor = (element, origin) => {
                 const x = left + (right - left) * dx;
                 const y = top + (bottom - top) * dy;
                 const hit = document.elementFromPoint(x, y);
-                if (!element.contains(hit)) continue;
+                if (!element.contains(hit)) {
+                    noticeHit ||= Boolean(hit?.closest(gameNotice));
+                    continue;
+                }
                 const control = hit.closest('button,input,select,textarea,a[href],[role="button"],[role="tab"],[role="checkbox"]');
                 if (control && control !== element && element.contains(control)) continue;
                 return { x, y, width: innerWidth, height: innerHeight };
             }
         }
     }
+    const Obstruction = noticeHit ? NoticeCovered : CoveredControl;
     const name = label(element);
-    throw new CoveredControl(name
+    throw new Obstruction(name
         ? "Outro elemento está cobrindo “" + name.slice(0, 48) + "”."
         : screenCovered);
 };
@@ -182,8 +197,6 @@ function requireNoPendingMarket() {
     if (marketHasPending()) throw new Error(screenPending);
 }
 const screenPanels = () => textElements('.modal.open, .hud-settings-panel.open, dialog[open], [aria-modal="true"]');
-const screenNotices = () => textElements('.win-toast.show, .zk[data-zk], .social-toasts [role="status"]',
-    element => getComputedStyle(element).pointerEvents !== "none");
 let marketClosedForPc = false;
 
 async function observeScreen(check, failure, milliseconds = 1800) {
@@ -204,16 +217,46 @@ async function observeScreen(check, failure, milliseconds = 1800) {
     }
 }
 
-async function waitForGameNotices() {
-    if (!screenNotices().length) return;
-    const panels = screenPanels();
+async function dismissGameNotices(origin) {
+    const controls = () => textElements(noticeClose, enabled);
+    if (!controls().length) return;
+    const sent = new Set();
+    const deadline = performance.now() + 1200;
     await observeScreen(() => {
-        const current = screenPanels();
-        if (current.length !== panels.length || current.some((panel, index) => panel !== panels[index])) {
-            throw new Error(screenChanged);
+        for (const button of controls()) {
+            if (sent.has(button) || !shown(button) || !enabled(button)) continue;
+            try {
+                click(button, origin);
+                sent.add(button);
+            } catch (error) {
+                if (!(error instanceof CoveredControl)) throw error;
+            }
         }
-        return !screenNotices().length;
-    }, "O aviso do jogo ainda está cobrindo a tela.", 4500);
+        return !controls().length || performance.now() >= deadline;
+    }, noticeCovered);
+}
+
+async function reachableControl(origin, read, waitForUnknown = false) {
+    try {
+        return read();
+    } catch (error) {
+        const notice = error instanceof NoticeCovered;
+        if (!notice && !(waitForUnknown && error instanceof CoveredControl)) throw error;
+        const panels = screenPanels();
+        if (notice) await dismissGameNotices(origin);
+        return observeScreen(() => {
+            const current = screenPanels();
+            if (current.length !== panels.length || current.some((panel, index) => panel !== panels[index])) {
+                throw new Error(screenChanged);
+            }
+            try {
+                return read();
+            } catch (blocked) {
+                if (notice ? !(blocked instanceof NoticeCovered) : !(blocked instanceof CoveredControl)) throw blocked;
+                return false;
+            }
+        }, notice ? noticeCovered : screenCovered, notice ? 4500 : 1800);
+    }
 }
 
 const screenDidNotClose = "O painel do jogo continuou aberto após clicar em Fechar.";
@@ -226,7 +269,6 @@ async function prepareMarketScreen({ origin, desktop }) {
         }, screenDidNotClose);
         return;
     }
-    await waitForGameNotices();
     requireNoPendingMarket();
 
     const market = heading()?.closest(".modal.open");
@@ -251,7 +293,12 @@ async function prepareMarketScreen({ origin, desktop }) {
         : panel.matches(".hud-settings-panel.open") ? "button.hs-close[data-act=settings]" : null;
     if (!closeSelector || textElements(marketControl, enabled).length !== 1) throw new Error(screenPanel);
     const close = exactly(textElements(closeSelector, enabled, panel), screenPanel);
-    if (desktop === "locate") return { close_panel: pointFor(close, origin) };
+    const closePoint = () => {
+        requireNoPendingMarket();
+        return pointFor(close, origin);
+    };
+    if (desktop === "locate") return { close_panel: await reachableControl(origin, closePoint) };
+    await reachableControl(origin, closePoint);
 
     let sent = false;
     await observeScreen(() => {
@@ -271,18 +318,12 @@ async function prepareMarketScreen({ origin, desktop }) {
 }
 
 async function marketEntry(origin) {
-    const read = () => {
+    return reachableControl(origin, () => {
         requireNoPendingMarket();
         if (screenPanels().length) throw new Error(screenChanged);
         const target = exactly(textElements(marketControl, enabled), "O controle de ida ao Poké Mart não está disponível.");
-        try {
-            return { target, pointer: pointFor(target, origin), resume: activeActivity(), return_to: returnToGame() };
-        } catch (error) {
-            if (!(error instanceof CoveredControl)) throw error;
-            return false;
-        }
-    };
-    return read() || observeScreen(read, screenCovered);
+        return { target, pointer: pointFor(target, origin), resume: activeActivity(), return_to: returnToGame() };
+    }, true);
 }
 
 async function openMart(request) {
@@ -292,17 +333,16 @@ async function openMart(request) {
         return readMartStock(request.items);
     }
     if (request.desktop === "buy_tab") {
-        await waitForGameNotices();
-        requireNoPendingMarket();
         requireMarketIdle();
-        const tab = await until(() => {
-            const tabs = buyTabs();
-            return tabs.length === 1 && tabs[0];
-        }, "O Poké Mart não mostrou a aba Comprar.");
-        requireMarketIdle();
-        return tab.getAttribute("aria-selected") === "true"
-            ? { selected: true }
-            : { pointer: pointFor(tab, request.origin) };
+        await until(() => buyTabs().length === 1, "O Poké Mart não mostrou a aba Comprar.");
+        return reachableControl(request.origin, () => {
+            requireNoPendingMarket();
+            requireMarketIdle();
+            const tab = exactly(buyTabs(), "O Poké Mart não mostrou a aba Comprar.");
+            return tab.getAttribute("aria-selected") === "true"
+                ? { selected: true }
+                : { pointer: pointFor(tab, request.origin) };
+        });
     }
     if (request.desktop === "wait") {
         await until(marketOpen, "O Poké Mart ainda não está disponível.");
@@ -325,7 +365,13 @@ async function openMart(request) {
     await until(marketOpen, "O Poké Mart ainda não está disponível.");
     await until(() => marketOpen() && marketIdle(), marketActivityError);
     if (request.items.length && !buyPane()) {
-        const tab = exactly(buyTabs(), "O Poké Mart não mostrou a aba Comprar.");
+        const tab = await reachableControl(request.origin, () => {
+            requireNoPendingMarket();
+            requireMarketIdle();
+            const button = exactly(buyTabs(), "O Poké Mart não mostrou a aba Comprar.");
+            pointFor(button, request.origin);
+            return button;
+        });
         if (tab.getAttribute("aria-selected") !== "true") click(tab, request.origin);
     }
     const returnTarget = resume
@@ -428,39 +474,52 @@ async function preparePurchase(request) {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, String(quantity));
     input.dispatchEvent(new Event("input", { bubbles: true }));
     if (uiInteger(input.value) !== quantity) throw new Error("A loja ajustou a quantidade.");
-    const purchase = await until(() => {
+    const cart = () => {
         const matches = purchaseControls("data-mart-buy", name);
         return matches.length === 1 && enabled(matches[0])
             && priceAtEnd(matches[0].textContent)?.amount === total && matches[0];
-    }, "O botão de compra não confirma o valor esperado.");
-    if (textElements(".mart-buy-confirm").length) throw new Error("Há outra confirmação de compra aberta.");
-    requireMarketIdle();
-    checkedItem(request);
-    return purchase;
+    };
+    await until(cart, "O botão de compra não confirma o valor esperado.");
+    return reachableControl(request.origin, () => {
+        requireNoPendingMarket();
+        requireMarketIdle();
+        checkedItem(request);
+        const field = exactly(purchaseControls("data-mart-qty", name), "O campo de quantidade não foi identificado.");
+        if (uiInteger(field.value) !== quantity) throw new Error("A loja ajustou a quantidade.");
+        const button = cart();
+        if (!button) throw new Error("O botão de compra não confirma o valor esperado.");
+        return { button, pointer: pointFor(button, request.origin) };
+    });
 }
 
 async function confirmation(request) {
     const { name, quantity, total } = request;
-    const next = await until(() => {
+    const currentConfirmation = () => {
         const dialogs = textElements(".mart-buy-confirm");
-        if (dialogs.length) {
-            const dialog = exactly(dialogs, "Há mais de uma confirmação de compra aberta.");
-            return exactly(purchaseControls("data-mart-buy-yes", name).filter(button => dialog.contains(button)),
-                "A confirmação da loja pertence a outro item.");
-        }
+        if (!dialogs.length) return null;
+        const dialog = exactly(dialogs, "Há mais de uma confirmação de compra aberta.");
+        return exactly(purchaseControls("data-mart-buy-yes", name).filter(button => dialog.contains(button)),
+            "A confirmação da loja pertence a outro item.");
+    };
+    const next = await until(() => {
+        const button = currentConfirmation();
+        if (button) return button;
         const current = itemButtons(name);
         if (current.length === 1 && itemData(current[0]).stock === request.before + quantity
             && hasReceipt(request)) return "receipt";
         return false;
     }, receiptError);
     if (next === "receipt") return null;
-    const quote = next.closest(".mart-buy-confirm").querySelector("p");
-    const summary = quoteReading(quote?.textContent, visibleItemName(name));
-    if (summary?.quantity !== quantity || summary.amount !== total) {
-        throw new Error("A confirmação da loja mostra outro item, quantidade ou valor.");
-    }
-    requireMarketIdle();
-    return next;
+    return reachableControl(request.origin, () => {
+        if (currentConfirmation() !== next) throw new Error("A confirmação da loja mudou.");
+        const quote = next.closest(".mart-buy-confirm").querySelector("p");
+        const summary = quoteReading(quote?.textContent, visibleItemName(name));
+        if (summary?.quantity !== quantity || summary.amount !== total) {
+            throw new Error("A confirmação da loja mostra outro item, quantidade ou valor.");
+        }
+        requireMarketIdle();
+        return { button: next, pointer: pointFor(next, request.origin) };
+    });
 }
 
 async function receivedStock(request) {
@@ -477,25 +536,34 @@ async function buy(request) {
     requireMarketIdle();
     if (!["confirm", "receipt"].includes(request.desktop)) requireNoPendingMarket();
     const { name, origin } = request;
+    const selectItem = () => {
+        requireNoPendingMarket();
+        requireMarketIdle();
+        const button = checkedItem(request);
+        return quantitySlider(name) ? { advance: "cart" } : { button, pointer: pointFor(button, origin) };
+    };
     switch (request.desktop) {
         case "item": {
-            const item = checkedItem(request);
-            return quantitySlider(name) ? { advance: "cart" } : { pointer: pointFor(item, origin) };
+            const item = await reachableControl(origin, selectItem);
+            return item.button ? { pointer: item.pointer } : item;
         }
-        case "cart":
-            return { pointer: pointFor(await preparePurchase(request), origin) };
+        case "cart": {
+            const { pointer } = await preparePurchase(request);
+            return { pointer };
+        }
         case "confirm": {
             const next = await confirmation(request);
-            return next ? { pointer: pointFor(next, origin) } : receivedStock(request);
+            return next ? { pointer: next.pointer } : receivedStock(request);
         }
         case "receipt":
             return receivedStock(request);
     }
-    const item = checkedItem(request);
-    if (!quantitySlider(name)) click(item, origin);
-    click(await preparePurchase(request), origin);
+    const item = await reachableControl(origin, selectItem);
+    if (item.button) click(item.button, origin);
+    const cart = await preparePurchase(request);
+    click(cart.button, origin);
     const next = await confirmation(request);
-    if (next) click(next, origin);
+    if (next) click(next.button, origin);
     return receivedStock(request);
 }
 
@@ -585,18 +653,22 @@ async function openVote(request) {
 async function run(request) {
     try {
         sameOrigin(request.origin);
+        if (request.action === "open" && !["stock", "wait"].includes(request.desktop)
+            || request.action === "buy" && request.desktop !== "receipt"
+            || request.action === "sale" && !["pokemon_result", "loot_result", "pc_closed", "pokemon_preview_done"].includes(request.phase)
+            || request.action === "leave" && request.desktop !== "verify") {
+            await dismissGameNotices(request.origin);
+        }
         if (request.action === "sale") {
-            if (!["pokemon_result", "loot_result", "pc_closed", "pokemon_preview_done"].includes(request.phase)) {
-                await waitForGameNotices();
-            }
             return JSON.stringify({ ok: await runSales(request) });
         }
-        if (request.action === "buy" && request.desktop !== "receipt") await waitForGameNotices();
         if (request.action === "leave") marketClosedForPc = false;
         const action = { open: openMart, buy, leave: leaveMart, vote: openVote }[request.action];
         return JSON.stringify({ ok: await action(request) });
     } catch (error) {
-        const message = error instanceof CoveredControl && request.action !== "vote" ? screenCovered : error.message;
-        return JSON.stringify({ error: message });
+        if (!(error instanceof CoveredControl) || request.action === "vote") {
+            return JSON.stringify({ error: error.message });
+        }
+        return JSON.stringify({ error: error instanceof NoticeCovered ? noticeCovered : screenCovered });
     }
 }

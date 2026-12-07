@@ -230,10 +230,13 @@ async function protectInPc({ origin, settings }) {
 
 async function marketTab(origin, selector) {
     if (!heading()) throw new Error("O Poké Mart precisa estar aberto.");
-    const button = await until(() => saleElements(selector)[0], "O Poké Mart não mostrou a aba da venda.");
-    requireMarketIdle();
-    requireNoPendingMarket();
-    return { pointer: pointFor(button, origin) };
+    await until(() => saleElements(selector).length, "O Poké Mart não mostrou a aba da venda.");
+    return reachableControl(origin, () => {
+        requireMarketIdle();
+        requireNoPendingMarket();
+        const button = saleControl(selector);
+        return { pointer: pointFor(button, origin) };
+    });
 }
 
 async function preparePokemon(origin, preview) {
