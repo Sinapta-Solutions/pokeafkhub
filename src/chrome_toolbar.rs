@@ -26,23 +26,32 @@ const TOOLBAR_CSS: &str = "
     @define-color visor_stroke #090a0c;
     @define-color visor_accent #c9ff47;
 
-    .hub-update-window { background-color: transparent; }
     .hub-update {
-        background-color: @visor_menu;
+        background-color: #2a3726;
         color: #eff0f2;
-        border: 1px solid @visor_edge;
-        border-left: 3px solid @visor_accent;
-        padding: 12px 14px;
+        border-bottom: 1px solid #698747;
+        padding: 4px 10px;
+        font-size: 13px;
+        font-weight: 700;
     }
+    .hub-update-icon { color: @visor_accent; }
     .hub-update button {
         background: @visor_accent;
         color: #18200a;
+        border: 1px solid @visor_accent;
         border-radius: 0;
+        box-shadow: none;
+        min-height: 26px;
+        font-size: 12px;
         font-weight: 700;
-        padding: 6px 12px;
+        padding: 0 9px;
     }
     .hub-update button:hover { background: #e0ff9c; }
-    .hub-update button:disabled { background: @visor_raised; color: #c3c8cf; }
+    .hub-update button:disabled {
+        background: @visor_raised;
+        border-color: @visor_edge;
+        color: #c3c8cf;
+    }
     .hub-update button:focus-visible {
         outline: 1px solid #eff0f2;
         outline-offset: 2px;
@@ -51,7 +60,7 @@ const TOOLBAR_CSS: &str = "
         border: 0;
         border-radius: 0;
         min-height: 8px;
-        min-width: 0;
+        min-width: 2px;
     }
     .hub-update-progress trough {
         background: repeating-linear-gradient(to right, @visor_edge 0px, @visor_edge 10px,
@@ -62,7 +71,8 @@ const TOOLBAR_CSS: &str = "
             @visor_menu 10px, @visor_menu 13px);
     }
     .hub-update-progress text { color: #d8dbe0; }
-    .hub-update-notes {
+    .hub-update-notes > contents {
+        border-radius: 0;
         background-color: @visor_menu;
         color: #eff0f2;
         border: 1px solid @visor_edge;
@@ -1198,59 +1208,77 @@ fn set_release_notes(panel: &gtk::Box, notes: Option<ReleaseNotes>) {
     }
 }
 
-fn update_notice(app: &gtk::Application, dir: &Path, error: &gtk::Label) -> gtk::ApplicationWindow {
-    let window = gtk::ApplicationWindow::new(app);
-    window.set_decorated(false);
-    window.init_layer_shell();
-    window.set_namespace(Some("pokeafk-hub-update"));
-    window.add_css_class("hub-update-window");
-    window.set_layer(Layer::Overlay);
-    window.set_anchor(Edge::Bottom, true);
-    window.set_anchor(Edge::Right, true);
-    window.set_margin(Edge::Right, 16);
-    window.set_margin(Edge::Bottom, 16);
-    window.set_keyboard_mode(KeyboardMode::OnDemand);
-    let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    card.set_valign(gtk::Align::End);
-    let notes = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    notes.add_css_class("hub-update-notes");
-    notes.set_width_request(300);
-    notes.set_visible(false);
-    notes.set_halign(gtk::Align::End);
-    card.append(&notes);
-
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
+fn update_notice(dir: &Path, error: &gtk::Label) -> gtk::Box {
+    let content = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     content.add_css_class("hub-update");
-    content.set_halign(gtk::Align::End);
+    content.set_visible(false);
+
+    let icon = gtk::Image::from_icon_name("go-bottom-symbolic");
+    icon.add_css_class("hub-update-icon");
+    icon.set_pixel_size(18);
     let message = gtk::Label::new(Some("Atualização pronta"));
     message.set_xalign(0.0);
+    message.set_hexpand(true);
+    message.set_wrap(true);
+    message.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     let button = gtk::Button::with_label("Atualizar e reiniciar");
     button.set_cursor_from_name(Some("pointer"));
     let progress = gtk::ProgressBar::new();
     progress.add_css_class("hub-update-progress");
-    progress.set_width_request(180);
+    progress.set_width_request(140);
+    progress.set_valign(gtk::Align::Center);
     progress.set_pulse_step(0.13);
     progress.set_visible(false);
+    content.append(&icon);
     content.append(&message);
     content.append(&progress);
     content.append(&button);
-    card.append(&content);
-    window.set_child(Some(&card));
+
+    let notes = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    notes.set_width_request(280);
+    let popover = gtk::Popover::new();
+    popover.add_css_class("hub-update-notes");
+    popover.set_position(gtk::PositionType::Bottom);
+    popover.set_has_arrow(false);
+    popover.set_autohide(false);
+    popover.set_focusable(false);
+    popover.set_child(Some(&notes));
+    popover.set_parent(&button);
+    popover.connect_map(|popover| {
+        if let Some(surface) = popover.surface() {
+            surface.set_input_region(Some(&cairo::Region::create()));
+        }
+    });
+    let weak_popover = popover.downgrade();
+    button.connect_destroy(move |_| {
+        if let Some(popover) = weak_popover.upgrade() {
+            popover.unparent();
+        }
+    });
 
     let hover = gtk::EventControllerMotion::new();
     button.add_controller(hover.clone());
     let sync_notes = Rc::new({
         let button = button.downgrade();
         let hover = hover.downgrade();
-        let notes = notes.clone();
+        let notes = notes.downgrade();
+        let popover = popover.downgrade();
         move || {
-            if let (Some(button), Some(hover)) = (button.upgrade(), hover.upgrade()) {
-                notes.set_visible(
-                    notes.first_child().is_some()
-                        && button.is_visible()
-                        && button.is_sensitive()
-                        && (button.has_focus() || hover.contains_pointer()),
-                );
+            if let (Some(button), Some(hover), Some(notes), Some(popover)) = (
+                button.upgrade(),
+                hover.upgrade(),
+                notes.upgrade(),
+                popover.upgrade(),
+            ) {
+                let show = notes.first_child().is_some()
+                    && button.is_mapped()
+                    && button.is_sensitive()
+                    && (button.has_focus() || hover.contains_pointer());
+                if show && !popover.is_visible() {
+                    popover.popup();
+                } else if !show && popover.is_visible() {
+                    popover.popdown();
+                }
             }
         }
     });
@@ -1293,7 +1321,7 @@ fn update_notice(app: &gtk::Application, dir: &Path, error: &gtk::Label) -> gtk:
     });
 
     let dir = dir.to_path_buf();
-    let notice = window.downgrade();
+    let notice = content.downgrade();
     let feedback = error.clone();
     let mut last_error = None;
     gtk::glib::timeout_add_local(Duration::from_millis(250), move || {
@@ -1349,11 +1377,11 @@ fn update_notice(app: &gtk::Application, dir: &Path, error: &gtk::Label) -> gtk:
                 progress.pulse();
             }
         }
-        sync_notes();
         notice.set_visible(offer.is_some() || downloading);
+        sync_notes();
         gtk::glib::ControlFlow::Continue
     });
-    window
+    content
 }
 
 fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
@@ -1554,8 +1582,17 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
     let window = gtk::ApplicationWindow::new(app);
     window.set_title(Some("PokéHUB"));
     window.set_decorated(false);
+    window.set_resizable(false);
     window.add_css_class("hub-toolbar");
-    window.set_child(Some(&bar));
+    // Reserve uma área única para a navegação e a faixa de atualização.
+    let chrome = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let navigation = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::External)
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .child(&bar)
+        .build();
+    chrome.append(&navigation);
+    window.set_child(Some(&chrome));
     window.init_layer_shell();
     window.set_namespace(Some("pokeafk-hub-toolbar"));
     window.set_layer(Layer::Top);
@@ -1590,6 +1627,7 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
         .and_then(|item| item.downcast::<gtk::gdk::Monitor>().ok())
     {
         let detail = &toolbar.status_detail.viewport;
+        chrome.set_width_request(monitor.geometry().width());
         fit_toolbar(&bar, &brand, detail, &monitor);
         #[cfg(feature = "dev-logs")]
         log.window
@@ -1599,7 +1637,11 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
         let bar = bar.downgrade();
         let brand = brand.downgrade();
         let detail = detail.downgrade();
+        let chrome = chrome.downgrade();
         monitor.connect_geometry_notify(move |monitor| {
+            if let Some(chrome) = chrome.upgrade() {
+                chrome.set_width_request(monitor.geometry().width());
+            }
             if let (Some(bar), Some(brand), Some(detail)) =
                 (bar.upgrade(), brand.upgrade(), detail.upgrade())
             {
@@ -1615,17 +1657,17 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
     toolbar.refresh_status();
     show_grid_background(app);
     window.present();
-    let update = update_notice(app, dir, &error);
     let input_windows = vec![
         page_window.clone(),
-        update.clone(),
         #[cfg(feature = "dev-logs")]
         log.window.clone(),
     ];
     match PageInput::watch(dir, input_windows) {
-        Ok(()) => show_page("resumo"),
+        Ok(()) => {
+            chrome.append(&update_notice(dir, &error));
+            show_page("resumo");
+        }
         Err(error) => {
-            update.close();
             show_page("jogo");
             for (route, button) in &nav {
                 if *route != "jogo" {

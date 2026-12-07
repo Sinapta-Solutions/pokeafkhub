@@ -100,6 +100,22 @@ button:disabled{opacity:.55;cursor:default}
 .quantity-label{grid-column:2;text-align:center}
 .field .quantity{grid-column:2;grid-row:2}
 .field .picker{grid-column:1;grid-row:2}
+.quantity-presets{
+  grid-column:1 / -1;grid-row:3;display:grid;grid-template-columns:.9fr 1fr 1.25fr 1.25fr 1fr;
+  gap:3px;margin:2px 0 3px;padding-bottom:3px;border-bottom:1px solid #606864
+}
+.quantity-presets button{
+  position:relative;min-width:0;min-height:21px;padding:0 1px;border:0;
+  background:#24272c;color:var(--ink);
+  font:700 11px/1 "Hub Tektur",system-ui,sans-serif;font-variant-numeric:tabular-nums
+}
+.quantity-presets button:enabled:hover{color:var(--lime)}
+.quantity-presets button[aria-pressed=true]{background:#38462a;color:#e1ff9b}
+.quantity-presets button[aria-pressed=true]::after{
+  content:"";position:absolute;bottom:-4px;left:calc(50% - 4px);width:8px;height:5px;
+  background:var(--lime);clip-path:polygon(50% 0,100% 100%,0 100%)
+}
+.quantity-presets button:focus-visible{outline-offset:-1px}
 .fixed-item{
   grid-column:1;grid-row:2;min-height:var(--field-height);padding:0 5px;
   display:flex;align-items:center;gap:4px;font-size:var(--field-font);font-weight:600;
@@ -552,6 +568,10 @@ button:disabled{opacity:.55;cursor:default}
         handle.setAttribute("aria-label", "Abrir automações");
         handle.setAttribute("aria-expanded", "false");
         handle.dataset.tip = "";
+        const presetValues = [[10, "10"], [100, "100"], [1000, "1.000"], [5000, "5.000"], [10000, "10K"]];
+        const quantityPresets = label => `<div class="quantity-presets" role="group" aria-label="Quantidades rápidas de ${label}">
+            ${presetValues.map(([value, caption]) => `<button type="button" value="${value}" aria-pressed="false"${value === 10000 ? ' aria-label="10K, 10.000 unidades"' : ''} disabled>${caption}</button>`).join("")}
+        </div>`;
         const sideSwitch = `<button type="button" class="drawer-side cut-control" aria-label="Mover gaveta para a esquerda" data-tip disabled>
           <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
             <path d="M2 7h10M5 4 2 7l3 3m4-6 3 3-3 3"/>
@@ -584,13 +604,16 @@ button:disabled{opacity:.55;cursor:default}
           <div class="fields">
             <div class="field"><span class="field-label">Bolas</span><span class="field-label quantity-label">qnt.</span>
               <input class="quantity" type="number" inputmode="numeric" data-field="ball_target" aria-label="Meta de bolas" min="0" max="100000">
+              ${quantityPresets("bolas")}
             </div>
             <div class="field"><span class="field-label">Poções</span><span class="field-label quantity-label">qnt.</span>
               <input class="quantity" type="number" inputmode="numeric" data-field="potion_target" aria-label="Meta de poções" min="0" max="100000">
+              ${quantityPresets("poções")}
             </div>
-            <div class="field"><span class="field-label">Meta</span><span class="field-label quantity-label">qnt.</span>
+            <div class="field"><span class="field-label">Reanimação</span><span class="field-label quantity-label">qnt.</span>
               <span class="fixed-item"><img class="sprite" data-sprite="revive" alt="" hidden>REVIVER</span>
               <input class="quantity" type="number" inputmode="numeric" data-field="revive_target" aria-label="Meta de Reviver" min="0" max="100000">
+              ${quantityPresets("Reviver")}
             </div>
           </div>
           </section>
@@ -782,6 +805,15 @@ button:disabled{opacity:.55;cursor:default}
             updateTooltip();
         }
 
+        function syncQuantityPresets(input) {
+            const group = input.parentElement.querySelector(".quantity-presets");
+            if (!group) return;
+            for (const button of group.children) {
+                button.disabled = !state;
+                button.setAttribute("aria-pressed", String(button.value === input.value));
+            }
+        }
+
         function display(next) {
             if (confirmation.open && (!next.connected || next.session !== activation.expected.session)) confirmation.close();
             state = next;
@@ -805,6 +837,7 @@ button:disabled{opacity:.55;cursor:default}
             }
             for (const input of drawer.querySelectorAll("input[data-field]")) {
                 if (root.activeElement !== input) input.value = fieldValue(input.dataset.field);
+                syncQuantityPresets(input);
             }
             for (const [field, { summary, selected, list, label }] of Object.entries(pickers)) {
                 const index = state.prefs[field];
@@ -1119,12 +1152,18 @@ button:disabled{opacity:.55;cursor:default}
                     handle.disabled = false;
                     submit({action});
                 });
+            } else if (button?.matches(".quantity-presets button") && state) {
+                const input = button.closest(".field").querySelector("input[data-field]");
+                submit({action:"set", field:input.dataset.field, value:Number(button.value)});
             } else if (button?.matches(".choice") && state) {
                 const parent = button.closest("details");
                 parent.open = false;
                 parent.querySelector("summary").focus();
                 submit({action:"set",field:parent.dataset.field,value:Number(button.dataset.value)});
             }
+        });
+        root.addEventListener("input", event => {
+            if (event.target.matches(".field input[data-field]")) syncQuantityPresets(event.target);
         });
         root.addEventListener("change", event => {
             event.stopPropagation();
@@ -1150,9 +1189,11 @@ button:disabled{opacity:.55;cursor:default}
                 Math.min(Number(input.max), Math.round(input.valueAsNumber)));
             if (!Number.isSafeInteger(value)) {
                 input.value = fieldValue(input.dataset.field);
+                syncQuantityPresets(input);
                 return;
             }
             input.value = value;
+            syncQuantityPresets(input);
             submit({action:"set",field:input.dataset.field,value});
         });
         root.addEventListener("keydown", event => {
