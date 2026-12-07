@@ -48,11 +48,13 @@ jobs:
         run: |
           cargo +stable test --locked
           cargo +stable test --locked --features dev-logs
+          python3 -m unittest discover -s tests
       - name: Empacotar a versão validada
         env:
           TAG: ${{ steps.version.outputs.tag }}
           CHANNEL: ${{ steps.version.outputs.channel }}
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          POKEAFK_TELEMETRY_URL: ${{ vars.POKEAFK_TELEMETRY_URL }}
         run: |
           features=()
           if [[ "$CHANNEL" == dev ]]; then features=(--features dev-logs); fi
@@ -61,7 +63,7 @@ jobs:
           scripts/release-notes.py "$TAG" "$BASE" "$RUNNER_TEMP/release"
           cat "$RUNNER_TEMP/release/release-notes.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Guardar pacote para publicação
-        if: github.repository == 'Sinapta-Solutions/pokeafkhub' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
+        if: github.repository == 'Sinapta-Solutions/pokeafkhub' && github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref_type == 'tag')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: linux-release
@@ -71,7 +73,7 @@ jobs:
 
   dev:
     name: Publicar pré-release dev
-    if: github.repository == 'Sinapta-Solutions/pokeafkhub' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.repository == 'Sinapta-Solutions/pokeafkhub' && github.event_name == 'push' && github.ref == 'refs/heads/dev' && github.ref_protected && vars.POKEAFK_DEV_RELEASE_ENABLED == 'true'
     needs: check
     runs-on: ubuntu-24.04
     timeout-minutes: 10

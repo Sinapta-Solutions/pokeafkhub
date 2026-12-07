@@ -9,7 +9,7 @@ repo=Sinapta-Solutions/pokeafkhub
 [[ "$commit" == "$(git rev-parse HEAD)" ]]
 flags=()
 if [[ "$channel" == dev ]]; then
-  [[ "$GITHUB_REF" == refs/heads/main && "$tag" == "dev-$GITHUB_RUN_NUMBER-${commit:0:12}" ]]
+  [[ "$GITHUB_REF" == refs/heads/dev && "$GITHUB_REF_PROTECTED" == true && "$tag" == "dev-$GITHUB_RUN_NUMBER-${commit:0:12}" ]]
   flags=(--prerelease --latest=false)
 else
   [[ "$channel" == stable && "$GITHUB_REF" == "refs/tags/$tag" ]]
