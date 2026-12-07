@@ -271,8 +271,13 @@
             return false;
         }
         const requireCharacter = () => {
-            if (!message.character || readCharacter() !== message.character
-                || message.documentToken !== documentToken) {
+            if (!isCurrentDocument() || message.documentToken !== documentToken) {
+                throw new Error("A página do jogo mudou durante o pedido.");
+            }
+            if (message.request.action !== "vote" && document.visibilityState !== "visible") {
+                throw new Error("Deixe a aba do PokéAFK ativa para continuar.");
+            }
+            if (!message.character || readCharacter() !== message.character) {
                 publishIdentity();
                 throw new Error("A conta mudou ou está desconectada.");
             }

@@ -1305,6 +1305,8 @@ struct Bridge<'a, W> {
     output: W,
     replies: Receiver<Reply>,
     sequence: u64,
+    #[cfg(feature = "dev-logs")]
+    screen_failure: Option<(&'static str, &'static str)>,
 }
 
 impl<W: Write> Bridge<'_, W> {
@@ -1341,9 +1343,14 @@ impl<W: Write> Bridge<'_, W> {
             if response.id == id {
                 self.require_identity()?;
                 return response.ok.ok_or_else(|| {
-                    response
+                    let error = response
                         .error
-                        .unwrap_or_else(|| "A loja não retornou um resultado.".into())
+                        .unwrap_or_else(|| "A loja não retornou um resultado.".into());
+                    #[cfg(feature = "dev-logs")]
+                    if self.screen_failure.is_none() {
+                        self.screen_failure = screen_failure(&request, &error);
+                    }
+                    error
                 });
             }
         }
@@ -1930,6 +1937,48 @@ impl Status {
 }
 
 #[cfg(feature = "dev-logs")]
+fn screen_failure(request: &Value, error: &str) -> Option<(&'static str, &'static str)> {
+    let reason = match error {
+        "A tela do jogo está cobrindo o controle esperado." => "Controle coberto",
+        "O aviso do jogo ainda está cobrindo a tela." => "Aviso persistente",
+        "O jogo está com uma confirmação pendente." => "Confirmação pendente",
+        "A tela do jogo tem um painel que precisa ser conferido." => "Painel aberto",
+        "O painel do jogo não fechou com Escape." => "Painel não fechou",
+        "Uma interação mudou a tela durante a preparação." => "Tela mudou durante a preparação",
+        "Deixe a aba do PokéAFK ativa para continuar." => "Aba do jogo inativa",
+        "A página do jogo mudou durante o pedido."
+        | "A página do jogo mudou. Envie o pedido novamente."
+        | "A página do PokéAFK mudou antes do pedido."
+        | "A página do PokéAFK mudou durante o pedido."
+        | "A aba do PokéAFK mudou durante o pedido." => "Aba ou documento mudou",
+        "A conta mudou ou está desconectada." => "Identidade diferente ou desconectada",
+        _ => return None,
+    };
+    let stage = match request["action"].as_str()? {
+        "open" => match request["desktop"].as_str() {
+            Some("buy_tab" | "stock") => "Estoque",
+            _ => "Abrir Poké Mart",
+        },
+        "buy" => match request["desktop"].as_str() {
+            Some("confirm" | "receipt") => "Confirmar compra",
+            _ => "Preparar compra",
+        },
+        "sale" => match request["phase"].as_str() {
+            Some("pc_locate" | "protect" | "pc_closed" | "pc_cleanup") => "Conferir PC",
+            Some("close_mart") => "Fechar Poké Mart",
+            Some(
+                "pokemon_confirm" | "pokemon_special" | "pokemon_result" | "loot_confirm"
+                | "loot_result",
+            ) => "Confirmar venda",
+            _ => "Preparar venda",
+        },
+        "leave" => "Voltar ao jogo",
+        _ => return None,
+    };
+    Some((stage, reason))
+}
+
+#[cfg(feature = "dev-logs")]
 fn automation_failure(message: &str) -> &'static str {
     const PUBLIC_REASONS: &[&str] = &[
         "A extensão foi desconectada.",
@@ -2110,6 +2159,10 @@ fn serve_bridge(
             atomic_write(&path, &status).map_err(|e| e.to_string())?;
             #[cfg(feature = "dev-logs")]
             let log_run = chrome_activity::AutomationRun::new(status.character.as_deref());
+            #[cfg(feature = "dev-logs")]
+            {
+                bridge.screen_failure = None;
+            }
             #[cfg(feature = "dev-logs")]
             log_run.emit(
                 dir,
@@ -2350,13 +2403,17 @@ fn serve_bridge(
             #[cfg(feature = "dev-logs")]
             {
                 let (level, message) = if status.failed {
-                    ("erro", automation_failure(&status.message))
+                    let reason = bridge.screen_failure.map_or_else(
+                        || automation_failure(&status.message).to_owned(),
+                        |(stage, category)| format!("{stage} · {category}"),
+                    );
+                    ("erro", reason)
                 } else if status.message.contains("Saldo insuficiente")
                     || status.message.contains("sem saldo")
                 {
-                    ("aviso", "Saldo insuficiente para concluir.")
+                    ("aviso", "Saldo insuficiente para concluir.".to_owned())
                 } else {
-                    ("sucesso", "Operação concluída.")
+                    ("sucesso", "Operação concluída.".to_owned())
                 };
                 log_run.emit(
                     dir,
@@ -2565,6 +2622,8 @@ pub fn native_main(origin: &str) -> Result<(), String> {
             output: io::stdout(),
             replies,
             sequence: 0,
+            #[cfg(feature = "dev-logs")]
+            screen_failure: None,
         },
     );
     if result.is_err() {

@@ -405,6 +405,9 @@ async function sendToGame(id, character, request) {
         || documentSessions.get(tab.id) !== session) {
         throw new Error("A página do PokéAFK mudou antes do pedido.");
     }
+    if (request.action !== "vote" && current.active !== true) {
+        throw new Error("Deixe a aba do PokéAFK ativa para continuar.");
+    }
     const target = session.documentId ? { documentId: session.documentId } : { frameId: 0 };
     const reply = await chrome.tabs.sendMessage(tab.id, {
         type: REQUEST_TYPE,
@@ -420,6 +423,9 @@ async function sendToGame(id, character, request) {
     const latest = await uniqueGameTab();
     if (latest.id !== tab.id || latest.url !== session.href) {
         throw new Error("A página do PokéAFK mudou durante o pedido.");
+    }
+    if (request.action !== "vote" && latest.active !== true) {
+        throw new Error("Deixe a aba do PokéAFK ativa para continuar.");
     }
     const result = validContentReply(reply, id);
     if (!result) throw new Error("A página do jogo retornou uma resposta inválida.");

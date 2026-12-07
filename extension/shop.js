@@ -50,7 +50,10 @@ const until = async (predicate, message, milliseconds = 6000) => {
 const sameOrigin = origin => {
     if (location.origin !== origin) throw new Error("O painel saiu do PokéAFK.");
 };
+const screenCovered = "A tela do jogo está cobrindo o controle esperado.";
+class CoveredControl extends Error {}
 const pointFor = (element, origin) => {
+    checkHubCharacter?.();
     sameOrigin(origin);
     if (!shown(element) || !enabled(element)) throw new Error("O controle esperado está indisponível.");
     for (const block of ["nearest", "center"]) {
@@ -75,9 +78,9 @@ const pointFor = (element, origin) => {
         }
     }
     const name = label(element);
-    throw new Error(name
+    throw new CoveredControl(name
         ? "Outro elemento está cobrindo “" + name.slice(0, 48) + "”."
-        : "Outro elemento está cobrindo o controle esperado.");
+        : screenCovered);
 };
 let checkHubCharacter;
 const click = (element, origin) => {
@@ -172,12 +175,109 @@ function requireMarketIdle(atMarket = true) {
     if (!marketIdle()) throw new Error(marketActivityError);
 }
 
+const screenPending = "O jogo está com uma confirmação pendente.";
+const screenChanged = "Uma interação mudou a tela durante a preparação.";
+const screenPanel = "A tela do jogo tem um painel que precisa ser conferido.";
+function requireNoPendingMarket() {
+    if (marketHasPending()) throw new Error(screenPending);
+}
+const screenPanels = () => textElements('.modal.open, .hud-settings-panel.open, dialog[open], [aria-modal="true"]');
+const screenNotices = () => textElements('.win-toast.show, .zk[data-zk], .social-toasts [role="status"]',
+    element => getComputedStyle(element).pointerEvents !== "none");
+let marketClosedForPc = false;
+
+async function observeScreen(check, failure, milliseconds = 1800) {
+    const listener = new AbortController();
+    let interrupted = false;
+    const interrupt = event => { interrupted ||= event.isTrusted; };
+    const options = { capture: true, signal: listener.signal };
+    window.addEventListener("pointerdown", interrupt, options);
+    window.addEventListener("keydown", interrupt, options);
+    try {
+        return await until(() => {
+            checkHubCharacter?.();
+            if (interrupted) throw new Error(screenChanged);
+            return check();
+        }, failure, milliseconds);
+    } finally {
+        listener.abort();
+    }
+}
+
+async function waitForGameNotices() {
+    if (!screenNotices().length) return;
+    const panels = screenPanels();
+    await observeScreen(() => {
+        const current = screenPanels();
+        if (current.length !== panels.length || current.some((panel, index) => panel !== panels[index])) {
+            throw new Error(screenChanged);
+        }
+        return !screenNotices().length;
+    }, "O aviso do jogo ainda está cobrindo a tela.", 4500);
+}
+
+async function prepareMarketScreen(origin) {
+    await waitForGameNotices();
+    requireNoPendingMarket();
+
+    const market = heading()?.closest(".modal.open");
+    const panels = screenPanels();
+    const [panel] = panels.filter(candidate => candidate !== market);
+    if (!panel) return;
+    if (panels.length !== 1 || marketClosedForPc
+        || document.activeElement?.matches('input, select, textarea, [contenteditable]:not([contenteditable="false"])')) {
+        throw new Error(screenPanel);
+    }
+    const map = panel.matches(".modal.open.mapa-open") && panel.querySelector('[data-win="map"]');
+    const pc = panel.matches(".modal.open") && panel.querySelector(".t5-pc");
+    const settings = panel.matches(".hud-settings-panel.open") && panel.querySelector("button.hs-close[data-act=settings]");
+    const idlePc = pc && pc.querySelector('[data-pc-zone="box"]') && pc.querySelector('[data-pc-zone="party"]')
+        && !textElements('[data-pc-select][aria-pressed="true"], .t5-pick, .pcx-swapband, [data-pc-swap-cancel]', undefined, pc).length;
+    const target = map || (idlePc && pc) || (settings && panel);
+    if (!target || textElements(marketControl, enabled).length !== 1) throw new Error(screenPanel);
+
+    pointFor(target, origin);
+    let sent = false;
+    await observeScreen(() => {
+        requireNoPendingMarket();
+        const current = screenPanels();
+        if (sent) {
+            if (current.some(candidate => candidate !== panel)) throw new Error(screenChanged);
+            return current.length === 0;
+        }
+        if (current.length !== 1 || current[0] !== panel || !panel.contains(target)) {
+            throw new Error(screenChanged);
+        }
+        sent = true;
+        target.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
+        return false;
+    }, "O painel do jogo não fechou com Escape.");
+}
+
+async function marketEntry(origin) {
+    const read = () => {
+        requireNoPendingMarket();
+        if (screenPanels().length) throw new Error(screenChanged);
+        const target = exactly(textElements(marketControl, enabled), "O controle de ida ao Poké Mart não está disponível.");
+        try {
+            return { target, pointer: pointFor(target, origin), resume: activeActivity(), return_to: returnToGame() };
+        } catch (error) {
+            if (!(error instanceof CoveredControl)) throw error;
+            return false;
+        }
+    };
+    return read() || observeScreen(read, screenCovered);
+}
+
 async function openMart(request) {
+    requireNoPendingMarket();
     if (request.desktop === "stock") {
         requireMarketIdle();
         return readMartStock(request.items);
     }
     if (request.desktop === "buy_tab") {
+        await waitForGameNotices();
+        requireNoPendingMarket();
         requireMarketIdle();
         const tab = await until(() => {
             const tabs = buyTabs();
@@ -193,15 +293,15 @@ async function openMart(request) {
         await until(() => marketOpen() && marketIdle(), marketActivityError);
         return { return_to: returnToGame(), stock: {} };
     }
+    await prepareMarketScreen(request.origin);
+    marketClosedForPc = false;
     const opened = !heading();
     let resume = null;
     if (opened) {
-        const market = exactly(textElements(marketControl, enabled), "Entre no jogo ou abra o Poké Mart para consultar o estoque.");
-        resume = activeActivity();
-        if (request.desktop === "locate") {
-            return { pointer: pointFor(market, request.origin), resume, return_to: returnToGame() };
-        }
-        click(market, request.origin);
+        const { target, ...entry } = await marketEntry(request.origin);
+        resume = entry.resume;
+        if (request.desktop === "locate") return entry;
+        click(target, request.origin);
     }
     if (request.desktop === "locate") return { opened: false };
     await until(marketOpen, "O Poké Mart ainda não está disponível.");
@@ -305,6 +405,8 @@ async function preparePurchase(request) {
     const max = Number(slider.getAttribute("aria-valuemax") || slider.getAttribute("max") || NaN);
     if (!int(max) || max < quantity) throw new Error("O limite da loja é " + (int(max) ? max : "desconhecido") + ".");
     const input = exactly(purchaseControls("data-mart-qty", name), "O campo de quantidade não foi identificado.");
+    checkHubCharacter?.();
+    requireNoPendingMarket();
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, String(quantity));
     input.dispatchEvent(new Event("input", { bubbles: true }));
     if (uiInteger(input.value) !== quantity) throw new Error("A loja ajustou a quantidade.");
@@ -355,6 +457,7 @@ async function receivedStock(request) {
 
 async function buy(request) {
     requireMarketIdle();
+    if (!["confirm", "receipt"].includes(request.desktop)) requireNoPendingMarket();
     const { name, origin } = request;
     switch (request.desktop) {
         case "item": {
@@ -406,7 +509,7 @@ async function leaveMart(request) {
     }
     const title = heading();
     if (title && request.desktop !== "after_close") {
-        if (marketHasPending()) throw new Error("Conclua a operação aberta no Poké Mart antes de fechar.");
+        requireNoPendingMarket();
         const close = exactly(textElements("button.close", undefined, title.closest(".sheet.mart-dock")),
             "Feche o Poké Mart pelo próprio jogo.");
         if (request.desktop === "locate") return { pointer: pointFor(close, request.origin) };
@@ -464,10 +567,18 @@ async function openVote(request) {
 async function run(request) {
     try {
         sameOrigin(request.origin);
-        if (request.action === "sale") return JSON.stringify({ ok: await runSales(request) });
+        if (request.action === "sale") {
+            if (!["pokemon_result", "loot_result", "pc_closed", "pokemon_preview_done"].includes(request.phase)) {
+                await waitForGameNotices();
+            }
+            return JSON.stringify({ ok: await runSales(request) });
+        }
+        if (request.action === "buy" && request.desktop !== "receipt") await waitForGameNotices();
+        if (request.action === "leave") marketClosedForPc = false;
         const action = { open: openMart, buy, leave: leaveMart, vote: openVote }[request.action];
         return JSON.stringify({ ok: await action(request) });
     } catch (error) {
-        return JSON.stringify({ error: error.message });
+        const message = error instanceof CoveredControl && request.action !== "vote" ? screenCovered : error.message;
+        return JSON.stringify({ error: message });
     }
 }

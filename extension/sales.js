@@ -232,6 +232,7 @@ async function marketTab(origin, selector) {
     if (!heading()) throw new Error("O Poké Mart precisa estar aberto.");
     const button = await until(() => saleElements(selector)[0], "O Poké Mart não mostrou a aba da venda.");
     requireMarketIdle();
+    requireNoPendingMarket();
     return { pointer: pointFor(button, origin) };
 }
 
@@ -242,6 +243,7 @@ async function preparePokemon(origin, preview) {
     await until(() => saleElements('.mart-mw .mart-sub [data-mart="mons"][aria-pressed="true"]').length === 1,
         "A aba de Pokémon não abriu.");
     requireMarketIdle();
+    requireNoPendingMarket();
     const clearFilters = saleElements(".mart-mw [data-mart-fclear]")[0];
     if (clearFilters) click(clearFilters, origin);
     const mark = saleElements('.mart-mw [data-mart-batch="all"]');
@@ -288,6 +290,7 @@ async function checkedPokemon(origin) {
     await until(() => setMatches(saleChecks().filter(row => row.checked).map(row => row.dataset.martSelect), ids),
         "A seleção do jogo mudou.");
     requireMarketIdle();
+    requireNoPendingMarket();
     if (!preview) pokemonSale = ids;
     return { pointer: pointFor(saleControl(preview ? '.mart-mw [data-mart-batch="clear"]'
         : '.mart-mw [data-mart-batch="ask"]'), origin) };
@@ -347,6 +350,7 @@ const lootCount = () => {
 };
 
 function prepareLoot(origin) {
+    requireNoPendingMarket();
     lootSale = null;
     lootSalePrice = null;
     const count = lootCount();
@@ -379,11 +383,15 @@ async function runSales(request) {
     const pcPhase = ["pc_locate", "protect", "pc_closed"].includes(request.phase);
     if (request.phase !== "pc_cleanup") requireMarketIdle(!pcPhase);
     switch (request.phase) {
-        case "close_mart": return leaveMart({ origin: request.origin, desktop: "locate" });
+        case "close_mart": {
+            const result = await leaveMart({ origin: request.origin, desktop: "locate" });
+            marketClosedForPc = true;
+            return result;
+        }
         case "pc_locate":
             await until(() => !heading(), "O Poké Mart não fechou antes de abrir o PC.");
             requireMarketIdle(false);
-            if (saleElements(".modal.open").length) throw new Error("Feche o painel aberto no jogo para conferir a proteção.");
+            if (screenPanels().length) throw new Error(screenChanged);
             return { pointer: pointFor(saleControl('.hud-topbar button[data-act="pc"]'), request.origin) };
         case "pc_cleanup": {
             const pc = saleElements(".modal.open").filter(modal =>
