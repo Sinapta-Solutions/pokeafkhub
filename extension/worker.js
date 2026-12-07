@@ -77,17 +77,27 @@ const loadedGameTab = tab => tab
     && tab.status === "complete"
     && !tab.pendingUrl;
 
+class GameTabError extends Error {
+    constructor(code, message) {
+        super(message);
+        this.code = code;
+    }
+}
+
 async function uniqueGameTab() {
     const tabs = await chrome.tabs.query({ url: GAME_MATCH });
     const matches = tabs.filter(tab => isGameUrl(tab.url));
     if (matches.length !== 1 || !Number.isInteger(matches[0]?.id)) {
-        throw new Error(matches.length > 1
-            ? "Mantenha apenas uma aba do PokéAFK aberta."
-            : "Abra o PokéAFK em uma aba antes de usar a loja.");
+        if (matches.length > 1) {
+            throw new GameTabError("drawer_tabs_multiple", "Mantenha apenas uma aba do PokéAFK aberta.");
+        }
+        throw new GameTabError("drawer_tab_missing", "Abra o PokéAFK em uma aba antes de usar a loja.");
     }
 
     const tab = await chrome.tabs.get(matches[0].id);
-    if (!loadedGameTab(tab)) throw new Error("A aba do PokéAFK ainda está carregando.");
+    if (!loadedGameTab(tab)) {
+        throw new GameTabError("drawer_tab_loading", "A aba do PokéAFK ainda está carregando.");
+    }
     const current = await chrome.tabs.query({ url: GAME_MATCH });
     const currentMatches = current.filter(candidate => isGameUrl(candidate.url));
     if (currentMatches.length !== 1 || currentMatches[0].id !== tab.id
@@ -160,15 +170,6 @@ function reportDrawerActivity(code, { poll = false } = {}) {
 function reportDrawerRequestActivity(code, request) {
     if (request?.action === "asset") return;
     reportDrawerActivity(code, { poll: request?.action === "state" });
-}
-
-function drawerTabFailureCode(error) {
-    switch (error?.message) {
-        case "Mantenha apenas uma aba do PokéAFK aberta.": return "drawer_tabs_multiple";
-        case "Abra o PokéAFK em uma aba antes de usar a loja.": return "drawer_tab_missing";
-        case "A aba do PokéAFK ainda está carregando.": return "drawer_tab_loading";
-        default: return "drawer_request_failed";
-    }
 }
 
 async function acceptDrawerLocalError(message, sender) {
@@ -541,7 +542,8 @@ async function requestDrawer(message, sender) {
     try {
         tab = await uniqueGameTab();
     } catch (error) {
-        reportDrawerRequestActivity(drawerTabFailureCode(error), request);
+        const code = error instanceof GameTabError ? error.code : "drawer_request_failed";
+        reportDrawerRequestActivity(code, request);
         throw error;
     }
     if (tab.id !== sender.tab.id || tab.url !== message.href) {

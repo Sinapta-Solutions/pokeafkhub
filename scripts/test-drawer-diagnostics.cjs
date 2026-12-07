@@ -65,12 +65,20 @@ function createHarness() {
         tabs: {
             query: async () => {
                 if (tabMode === "query_error") throw new Error("simulated tabs query failure");
+                if (tabMode === "query_error_same_message") {
+                    throw Object.assign(new Error("Abra o PokéAFK em uma aba antes de usar a loja."),
+                        { code: "drawer_tab_missing" });
+                }
                 if (tabMode === "missing") return [];
                 const matches = [{ ...tab, status: tabMode === "loading" ? "loading" : tab.status }];
                 if (tabMode === "multiple") matches.push({ id: 8, url: GAME_URL, status: "complete" });
                 return matches;
             },
-            get: async () => ({ ...tab, status: tabMode === "loading" ? "loading" : tab.status }),
+            get: async () => ({
+                ...tab,
+                status: tabMode === "loading" ? "loading" : tab.status,
+                url: tabMode === "changed" ? GAME_URL + "jogo" : tab.url,
+            }),
             sendMessage: async (_tabId, message) => ({
                 type: "pokeafk.hub.content.pong",
                 nonce: message.nonce,
@@ -263,24 +271,28 @@ async function main() {
     }
 
     harness.setTabMode("missing");
-    assert.match((await stateFailure()).error, /Abra o PokéAFK/u);
+    assert.deepEqual(await stateFailure(), { error: "Abra o PokéAFK em uma aba antes de usar a loja." });
     assert.equal(activityCodes(port).at(-1), "drawer_tab_missing");
     await stateFailure();
     assert.equal(activityCodes(port).filter(code => code === "drawer_tab_missing").length, 1,
         "the same poll failure reason is reported once until recovery");
 
     harness.setTabMode("multiple");
-    assert.match((await stateFailure()).error, /Mantenha apenas uma aba/u);
+    assert.deepEqual(await stateFailure(), { error: "Mantenha apenas uma aba do PokéAFK aberta." });
     assert.equal(activityCodes(port).at(-1), "drawer_tabs_multiple",
         "a different reason in the same failure period is reported");
 
     harness.setTabMode("loading");
-    assert.match((await stateFailure()).error, /ainda está carregando/u);
+    assert.deepEqual(await stateFailure(), { error: "A aba do PokéAFK ainda está carregando." });
     assert.equal(activityCodes(port).at(-1), "drawer_tab_loading");
 
-    harness.setTabMode("query_error");
-    assert.match((await stateFailure()).error, /simulated tabs query failure/u);
+    harness.setTabMode("changed");
+    assert.deepEqual(await stateFailure(), { error: "A aba do PokéAFK mudou durante o pedido." });
     assert.equal(activityCodes(port).at(-1), "drawer_request_failed");
+
+    harness.setTabMode("query_error");
+    assert.deepEqual(await stateFailure(), { error: "simulated tabs query failure" });
+    assert.equal(activityCodes(port).filter(code => code === "drawer_request_failed").length, 1);
     harness.setTabMode("normal");
 
     async function invalidPoll() {
@@ -331,12 +343,21 @@ async function main() {
 
     port.receive({ type: DEV_ACTIVITY_TYPE, enabled: false });
     const beforePublicClick = activityCodes(port).length;
+    harness.setTabMode("missing");
+    assert.deepEqual(await stateFailure(), { error: "Abra o PokéAFK em uma aba antes de usar a loja." });
+    harness.setTabMode("normal");
     const publicClick = await startControl(harness, port, { action: "inspect" });
     port.receive({ type: CONTROL_TYPE, id: publicClick.frame.id, ok: true });
     assert.deepEqual(await publicClick.response, { ok: true });
     assert.equal(activityCodes(port).length, beforePublicClick, "public mode sends no diagnostics");
 
     port.receive({ type: DEV_ACTIVITY_TYPE, enabled: true });
+    harness.setTabMode("query_error_same_message");
+    assert.deepEqual(await stateFailure(), { error: "Abra o PokéAFK em uma aba antes de usar a loja." });
+    assert.equal(activityCodes(port).at(-1), "drawer_request_failed",
+        "a browser exception cannot impersonate a classified tab failure by copying its text and code");
+    harness.setTabMode("normal");
+
     const timeout = await startControl(harness, port, { action: "inspect" });
     harness.runTimer(7000);
     assert.match((await timeout.response).error, /não respondeu/u);
