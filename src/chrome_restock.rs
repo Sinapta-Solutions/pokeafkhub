@@ -1302,9 +1302,36 @@ fn shop_action(
         return Err("Ação da loja desconhecida.".into());
     }
     let phases = ["item", "cart", "confirm", "receipt"];
+    let mut adjusted = None;
     for (index, phase) in phases.iter().enumerate() {
         request["desktop"] = json!(phase);
         let mut reply = bridge.send(request.clone())?;
+        if *phase == "cart"
+            && let Some(quantity) = reply.get("quantity")
+        {
+            let requested = request["quantity"]
+                .as_u64()
+                .filter(|&quantity| quantity > 0)
+                .ok_or("Quantidade de compra inválida.")?;
+            let quantity = quantity
+                .as_u64()
+                .filter(|&quantity| quantity <= requested)
+                .ok_or("O limite de compra retornado pela loja é inválido.")?;
+            if quantity == 0 && reply.get("pointer").is_none() {
+                return Ok(json!({"stock": request["before"], "quantity": 0}));
+            }
+            if quantity == 0 || reply.get("pointer").is_none() {
+                return Err("A loja não confirmou a quantidade antes do clique.".into());
+            }
+            if quantity < requested {
+                let total = request["total"]
+                    .as_u64()
+                    .ok_or("Valor de compra inválido.")?;
+                request["quantity"] = json!(quantity);
+                request["total"] = json!(total / requested * quantity);
+                adjusted = Some(quantity);
+            }
+        }
         if let Some(pointer) = reply
             .as_object_mut()
             .and_then(|data| data.remove("pointer"))
@@ -1325,6 +1352,12 @@ fn shop_action(
             .get(index + 1)
             .is_some_and(|next| reply["advance"].as_str() == Some(*next))
         {
+            if let Some(fields) = reply.as_object_mut() {
+                fields.remove("quantity");
+                if let Some(quantity) = adjusted {
+                    fields.insert("quantity".into(), json!(quantity));
+                }
+            }
             return Ok(reply);
         }
     }
@@ -1426,7 +1459,10 @@ struct Mart {
 #[derive(Deserialize)]
 struct Purchase {
     stock: u32,
+    quantity: Option<u32>,
 }
+
+const LIMITED_AT_CHECKOUT: &str = "Reposição limitada pelo saldo disponível";
 
 fn run_cycle(
     prefs: Preferences,
@@ -1488,6 +1524,8 @@ fn run_cycle(
         }
     }
     let mut results = Vec::new();
+    let mut limited_at_checkout = false;
+    let mut bought_items = false;
     if partial {
         results.push(format!(
             "Saldo insuficiente · ₽{balance} disponíveis para ₽{total_requested} em metas"
@@ -1516,24 +1554,36 @@ fn run_cycle(
             .map_err(failure)?;
             let received: Purchase = serde_json::from_value(response)
                 .map_err(|_| failure("O estoque após a compra não pôde ser validado.".into()))?;
-            if received.stock != item.stock + quantity {
+            let purchased = received.quantity.unwrap_or(quantity);
+            if purchased > quantity || received.stock != item.stock + purchased {
                 return Err(failure(
                     "O estoque após a compra não corresponde ao recibo.".into(),
                 ));
             }
+            limited_at_checkout |= purchased < quantity;
+            if purchased == 0 {
+                results.push(format!(
+                    "{name}: {} (meta {}, sem saldo)",
+                    localized(item.stock),
+                    localized(target),
+                ));
+                continue;
+            }
+            let total = u64::from(item.price) * u64::from(purchased);
             record_purchase(OrderEntry {
                 ts: 0,
                 kind: "compra".into(),
                 name: name.into(),
-                quantity,
+                quantity: purchased,
                 amount: Some(total),
                 iv: None,
                 minimum_iv: None,
                 pokemon: None,
             });
+            bought_items = true;
             results.push(format!(
                 "{name}: +{} → {} (meta {}, ₽{total})",
-                localized(quantity),
+                localized(purchased),
                 localized(received.stock),
                 localized(target),
             ));
@@ -1546,6 +1596,17 @@ fn run_cycle(
         } else {
             results.push(format!("{name}: {}", localized(item.stock)));
         }
+    }
+    if partial || limited_at_checkout {
+        let outcome = if bought_items {
+            "Reposição parcial concluída com o saldo disponível."
+        } else {
+            "O saldo não cobriu uma unidade dos itens pendentes. Nenhuma compra realizada."
+        };
+        if !partial {
+            results.insert(0, LIMITED_AT_CHECKOUT.into());
+        }
+        results.push(outcome.into());
     }
     if mart.opened
         && let Err(error) = ask(json!({"action": "leave", "return_to": mart.return_to}))
@@ -1997,7 +2058,7 @@ fn serve_bridge(
                                 status.quotes = serde_json::from_value(stock.clone())
                                     .map_err(|_| "A cotação do estoque não pôde ser validada.")?;
                             }
-                            if quoted.is_some() {
+                            if quoted.is_some() && result["quantity"] != 0 {
                                 spent = quoted;
                             }
                             Ok(result)
@@ -2031,7 +2092,9 @@ fn serve_bridge(
             atomic_write(&path, &status).map_err(|e| e.to_string())?;
             let level = if status.failed {
                 "erro"
-            } else if status.message.contains("Saldo insuficiente") {
+            } else if status.message.contains("Saldo insuficiente")
+                || status.message.starts_with(LIMITED_AT_CHECKOUT)
+            {
                 "aviso"
             } else {
                 "sucesso"
@@ -2975,5 +3038,42 @@ mod tests {
             assert!(left);
             assert!(result.contains("Saldo insuficiente"));
         }
+    }
+
+    #[test]
+    fn lower_checkout_balance_records_only_the_confirmed_quantity() {
+        let prefs = Preferences {
+            ball_target: 8,
+            potion_target: 4,
+            ..Preferences::default()
+        };
+        let mut recorded = Vec::new();
+        let mut left = false;
+        let result = run_cycle(
+            prefs,
+            true,
+            |request| match request["action"].as_str().unwrap() {
+                "open" => Ok(json!({"opened": true, "balance": 160, "stock": {
+                    "Poké Ball": {"stock": 0, "price": 10, "available": true},
+                    "Poção": {"stock": 0, "price": 20, "available": true}
+                }})),
+                "buy" if request["name"] == "Poké Ball" => Ok(json!({"stock": 3, "quantity": 3})),
+                "buy" if request["name"] == "Poção" => Ok(json!({"stock": 0, "quantity": 0})),
+                "leave" => {
+                    left = true;
+                    Ok(json!({}))
+                }
+                _ => panic!("Pedido inesperado: {request}"),
+            },
+            || true,
+            |entry| recorded.push(entry),
+        )
+        .unwrap();
+        assert!(result.starts_with(LIMITED_AT_CHECKOUT));
+        assert!(result.contains("Poção: 0 (meta 4, sem saldo)"));
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].quantity, 3);
+        assert_eq!(recorded[0].amount, Some(30));
+        assert!(left);
     }
 }
