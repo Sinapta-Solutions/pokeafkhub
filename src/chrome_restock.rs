@@ -371,6 +371,22 @@ impl Sales {
     fn active(self) -> bool {
         self.pokemon || self.loot
     }
+
+    fn normalized(mut self) -> Self {
+        self.shiny = true;
+        self.minimum_iv[2..].fill(None);
+        self
+    }
+
+    fn validate_drawer_change(self) -> Result<Self, &'static str> {
+        if self.minimum_iv.iter().flatten().any(|&value| value > 100) {
+            return Err("O IV mínimo deve estar entre 0 e 100.");
+        }
+        if self.minimum_iv[2..].iter().any(Option::is_some) {
+            return Err("Escolha um IV mínimo para T1 ou T2.");
+        }
+        Ok(self.normalized())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -590,8 +606,7 @@ fn control_for(dir: &Path, account: u8, saved: Option<&Control>) -> Control {
         ..Control::default()
     });
     control.prefs = control.prefs.normalized();
-    control.sales.shiny = true;
-    control.sales.minimum_iv[2..].fill(None);
+    control.sales = control.sales.normalized();
     control.sales_enabled = Some(saved.is_some() && control.sales_enabled());
     control.sales_hours = Some(control.sales_hours());
     control
@@ -847,21 +862,7 @@ fn drawer_request(
                 DrawerRequest::Inspect {} => *manual = Some(Job::Inspect),
                 DrawerRequest::SalePreview {} => *manual = Some(Job::SalePreview),
                 DrawerRequest::Sales { settings } => {
-                    if settings
-                        .minimum_iv
-                        .iter()
-                        .flatten()
-                        .any(|&value| value > 100)
-                    {
-                        return Err("O IV mínimo deve estar entre 0 e 100.".into());
-                    }
-                    if settings.minimum_iv[2..].iter().any(Option::is_some) {
-                        return Err("Escolha um IV mínimo para T1 ou T2.".into());
-                    }
-                    control.sales = Sales {
-                        shiny: true,
-                        ..settings
-                    };
+                    control.sales = settings.validate_drawer_change()?;
                 }
                 DrawerRequest::State {} | DrawerRequest::Asset { .. } => unreachable!(),
             }

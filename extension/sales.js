@@ -54,8 +54,8 @@ function saleRoster(card) {
     };
 }
 
-function needsFavorite(mon, settings) {
-    const minimum = settings.minimum_iv[mon.tier - 1];
+function needsFavorite(mon, minimumIv) {
+    const minimum = minimumIv[mon.tier - 1] ?? null;
     return mon.team || mon.perfect || mon.iv === 100 || mon.shiny
         || (minimum !== null && mon.iv >= minimum);
 }
@@ -137,6 +137,7 @@ function pcCoverageIssue(page, seen) {
 }
 
 async function protectInPc({ origin, settings }) {
+    const minimumIv = settings.minimum_iv.slice(0, 2);
     roster = null;
     pokemonSelection = null;
     pokemonSale = null;
@@ -168,12 +169,12 @@ async function protectInPc({ origin, settings }) {
             seen.add(mon.id);
             pokemon.set(mon.id, mon);
             if (!mon.shiny && mon.tier <= 2) inPc[mon.tier - 1]++;
-            if (needsFavorite(mon, settings)) matchedInBox.push(mon.name + " T" + mon.tier + " " + mon.iv + "%");
+            if (needsFavorite(mon, minimumIv)) matchedInBox.push(mon.name + " T" + mon.tier + " " + mon.iv + "%");
         }
         for (const mon of all) {
-            if (mon.favorite || needsFavorite(mon, settings)) protectedIds.add(mon.id);
+            if (mon.favorite || needsFavorite(mon, minimumIv)) protectedIds.add(mon.id);
         }
-        const candidates = all.filter(mon => !mon.favorite && needsFavorite(mon, settings));
+        const candidates = all.filter(mon => !mon.favorite && needsFavorite(mon, minimumIv));
         const candidateIds = new Set(candidates.map(mon => mon.id));
         const favoritesIssue = current => current.all.some(mon => candidateIds.has(mon.id) && !mon.favorite)
             && "O jogo não confirmou todas as estrelas.";
@@ -201,7 +202,7 @@ async function protectInPc({ origin, settings }) {
                 pageIssue(current, "A página do PC mudou ao confirmar os favoritos.") || favoritesIssue(current));
             newly.push(...candidates.map(mon => mon.name + " T" + mon.tier + " " + mon.iv + "%"));
             newlyT1.push(...candidates.filter(mon => mon.tier === 1)
-                .map(mon => ({ name: mon.name, iv: mon.iv, minimum_iv: settings.minimum_iv[0] })));
+                .map(mon => ({ name: mon.name, iv: mon.iv, minimum_iv: minimumIv[0] })));
             const finish = saleControl("[data-pc-select]", modal());
             if (finish.getAttribute("aria-pressed") === "true") click(finish, origin);
         }
