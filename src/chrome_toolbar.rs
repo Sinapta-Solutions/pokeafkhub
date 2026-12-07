@@ -6,7 +6,7 @@ use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use serde::{Deserialize, de::DeserializeOwned};
 use std::{
     cell::{Cell, RefCell},
-    fs::File,
+    fs::{File, OpenOptions},
     io::Read,
     path::{Path, PathBuf},
     rc::Rc,
@@ -83,9 +83,18 @@ const TOOLBAR_CSS: &str = "
         font-size: 22px;
         font-weight: 400;
     }
+    .hub-nav button.nav-tab {
+        background: transparent;
+        border: 0;
+        border-radius: 0;
+        box-shadow: none;
+    }
+    .hub-nav button.nav-tab:hover { background: #363a42; }
+    .hub-nav button.nav-tab:focus-visible { outline: 1px solid @visor_accent; }
     .hub-compact-brand .hub-nav .nav-tab { padding: 0 10px; }
     .hub-nav .nav-tab + .nav-tab { border-left: 1px solid #2e3137; }
     .hub-nav .current-page { background-color: #1d1f24; color: @visor_accent; }
+    .hub-nav button.current-page { background-color: #1d1f24; }
     .hub-extensions {
         background: @visor_raised;
         color: #eff0f2;
@@ -309,7 +318,7 @@ impl StatusDetail {
 
 struct Toolbar {
     dir: PathBuf,
-    account: Cell<u8>,
+    account: Rc<Cell<u8>>,
     extensions: gtk::Button,
     status: gtk::Box,
     status_state: gtk::Label,
@@ -817,93 +826,151 @@ fn show_grid_background(app: &gtk::Application) {
     window.present();
 }
 
-fn watch_update_input(dir: &Path, window: &gtk::ApplicationWindow) -> std::io::Result<()> {
-    let pointer = File::options()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join("ponteiro.lock"))?;
-    let access = Rc::new(chrome_update::notice_access(dir)?);
-    let held = Rc::new(Cell::new(false));
-    let pending = Rc::new(Cell::new(false));
-    window.connect_realize({
-        let access = access.clone();
-        let held = held.clone();
-        let pending = pending.clone();
-        move |window| {
-            let Some(surface) = window.surface() else {
-                return;
-            };
-            surface.set_input_region(Some(&cairo::Region::create()));
-            let access = access.clone();
-            let held = held.clone();
-            let pending = pending.clone();
-            let clock = surface.frame_clock();
-            let surface = surface.downgrade();
-            clock.connect_after_paint(move |_| {
-                if pending.replace(false)
-                    && let Some(surface) = surface.upgrade()
+struct PageInput {
+    windows: Vec<gtk::ApplicationWindow>,
+    pointer: File,
+    overlay: File,
+    held: Cell<bool>,
+    pending_frames: Cell<Option<u8>>,
+}
+
+impl PageInput {
+    fn watch(dir: &Path, windows: Vec<gtk::ApplicationWindow>) -> std::io::Result<()> {
+        let pointer = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(dir.join("ponteiro.lock"))?;
+        let gate = Rc::new(Self {
+            windows,
+            pointer,
+            overlay: chrome_update::notice_access(dir)?,
+            held: Cell::new(false),
+            pending_frames: Cell::new(None),
+        });
+        for (index, window) in gate.windows.iter().enumerate() {
+            let input = Rc::downgrade(&gate);
+            window.connect_map(move |window| {
+                if let Some(gate) = input.upgrade()
+                    && let Some(surface) = window.surface()
                 {
-                    surface.display().sync();
-                    match access.unlock() {
-                        Ok(()) => held.set(false),
-                        Err(error) => eprintln!("Entrada do aviso: {error}"),
-                    }
+                    let empty = cairo::Region::create();
+                    let region =
+                        (!gate.held.get() || gate.pending_frames.get().is_some()).then_some(&empty);
+                    surface.set_input_region(region);
+                    surface.queue_render();
                 }
             });
-        }
-    });
-    let window = window.downgrade();
-    gtk::glib::timeout_add_local(Duration::from_millis(30), move || {
-        let Some(window) = window.upgrade() else {
-            return gtk::glib::ControlFlow::Break;
-        };
-        let result = (|| -> std::io::Result<()> {
-            if !window.is_mapped() {
-                if held.get() {
-                    if let Some(surface) = window.surface() {
-                        surface.set_input_region(Some(&cairo::Region::create()));
+            let gate = Rc::downgrade(&gate);
+            window.connect_realize(move |window| {
+                let Some(gate) = gate.upgrade() else { return };
+                let Some(surface) = window.surface() else {
+                    return;
+                };
+                if !gate.held.get() || gate.pending_frames.get().is_some() {
+                    surface.set_input_region(Some(&cairo::Region::create()));
+                }
+                let gate = Rc::downgrade(&gate);
+                surface.frame_clock().connect_after_paint(move |_| {
+                    if let Some(gate) = gate.upgrade() {
+                        gate.pending_frames.set(
+                            gate.pending_frames
+                                .get()
+                                .map(|pending| pending & !(1 << index)),
+                        );
                     }
-                    gtk::prelude::WidgetExt::display(&window).sync();
-                    access.unlock()?;
-                    held.set(false);
-                    pending.set(false);
-                }
-                return Ok(());
+                });
+            });
+        }
+        gtk::glib::timeout_add_local(Duration::from_millis(30), move || {
+            if !gate.windows[0]
+                .application()
+                .is_some_and(|app| !app.windows().is_empty())
+            {
+                return gtk::glib::ControlFlow::Break;
             }
-            let Some(surface) = window.surface() else {
-                return Ok(());
-            };
-            let pointer_busy = match pointer.try_lock_shared() {
-                Ok(()) => {
-                    pointer.unlock()?;
-                    false
+            gate.update();
+            gtk::glib::ControlFlow::Continue
+        });
+        Ok(())
+    }
+
+    fn update(&self) {
+        let mapped = self
+            .windows
+            .iter()
+            .enumerate()
+            .fold(0, |mask, (index, window)| {
+                if window.is_mapped() {
+                    mask | (1 << index)
+                } else {
+                    mask
                 }
-                Err(std::fs::TryLockError::WouldBlock) => true,
-                Err(std::fs::TryLockError::Error(error)) => return Err(error),
-            };
-            if pointer_busy && held.get() && !pending.replace(true) {
-                surface.set_input_region(Some(&cairo::Region::create()));
-                surface.queue_render();
-            } else if !pointer_busy && !held.get() {
-                match access.try_lock_shared() {
+            });
+        if self.held.get() && (self.pending_frames.get().is_some() || mapped == 0) {
+            let pending = self.pending_frames.get().unwrap_or(0) & mapped;
+            self.pending_frames.set(Some(pending));
+            if pending == 0 {
+                gtk::prelude::WidgetExt::display(&self.windows[0]).sync();
+                match self.overlay.unlock() {
                     Ok(()) => {
-                        held.set(true);
-                        surface.set_input_region(None);
-                        surface.queue_render();
+                        self.held.set(false);
+                        self.pending_frames.set(None);
                     }
-                    Err(std::fs::TryLockError::WouldBlock) => {}
-                    Err(std::fs::TryLockError::Error(error)) => return Err(error),
+                    Err(error) => eprintln!("Entrada das páginas do Hub: {error}"),
                 }
             }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            eprintln!("Entrada do aviso: {error}");
+            return;
         }
-        gtk::glib::ControlFlow::Continue
-    });
-    Ok(())
+        if mapped == 0 {
+            return;
+        }
+
+        let pointer_busy = match self.pointer.try_lock_shared() {
+            Ok(()) => {
+                if let Err(error) = self.pointer.unlock() {
+                    eprintln!("Ponteiro do Hub: {error}");
+                    return;
+                }
+                false
+            }
+            Err(std::fs::TryLockError::WouldBlock) => true,
+            Err(std::fs::TryLockError::Error(error)) => {
+                eprintln!("Ponteiro do Hub: {error}");
+                return;
+            }
+        };
+        if pointer_busy && self.held.get() {
+            // Keep the painted page. Only yield pointer input during a validated game click.
+            self.pending_frames.set(Some(mapped));
+            let empty = cairo::Region::create();
+            for window in &self.windows {
+                if window.is_mapped()
+                    && let Some(surface) = window.surface()
+                {
+                    surface.set_input_region(Some(&empty));
+                    surface.queue_render();
+                }
+            }
+            // The shared lock is released after all mapped surface commits have been painted.
+        } else if !pointer_busy && !self.held.get() {
+            match self.overlay.try_lock_shared() {
+                Ok(()) => {
+                    self.held.set(true);
+                    for window in &self.windows {
+                        if let Some(surface) = window.surface() {
+                            surface.set_input_region(None);
+                            surface.queue_render();
+                        }
+                    }
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(error)) => {
+                    eprintln!("Entrada das páginas do Hub: {error}")
+                }
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1220,7 +1287,7 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
 
     let toolbar = Rc::new(Toolbar {
         dir: dir.to_path_buf(),
-        account: Cell::new(1),
+        account: Rc::new(Cell::new(1)),
         extensions: extensions.clone(),
         status: status.clone(),
         status_state,
@@ -1235,16 +1302,72 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
     row.add_css_class("hub-nav");
     row.set_halign(gtk::Align::Center);
     row.set_valign(gtk::Align::Fill);
-    for label in ["JOGO", "LIVES", "ALERTAS", "AJUSTES"] {
+    let summary_tab = gtk::Button::with_label("RESUMO");
+    let game_tab = gtk::Button::with_label("JOGO");
+    for tab in [&summary_tab, &game_tab] {
+        tab.add_css_class("nav-tab");
+        tab.set_cursor_from_name(Some("pointer"));
+        row.append(tab);
+    }
+    for label in ["LIVES", "ALERTAS", "AJUSTES"] {
         let tab = gtk::Label::new(Some(label));
         tab.add_css_class("nav-tab");
-        if label == "JOGO" {
-            tab.add_css_class("current-page");
-        } else {
-            tab.set_tooltip_text(Some("Em breve"));
-        }
+        tab.set_tooltip_text(Some("Em breve"));
         row.append(&tab);
     }
+
+    let page = gtk::ApplicationWindow::new(app);
+    page.set_decorated(false);
+    page.init_layer_shell();
+    page.set_namespace(Some("pokeafk-hub-page"));
+    page.set_layer(Layer::Top);
+    for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
+        page.set_anchor(edge, true);
+    }
+    page.set_keyboard_mode(KeyboardMode::OnDemand);
+    let show_summary = {
+        let (page, summary_tab, game_tab) = (
+            page.downgrade(),
+            summary_tab.downgrade(),
+            game_tab.downgrade(),
+        );
+        Rc::new(move |visible| {
+            if let (Some(page), Some(summary_tab), Some(game_tab)) =
+                (page.upgrade(), summary_tab.upgrade(), game_tab.upgrade())
+            {
+                if visible {
+                    summary_tab.add_css_class("current-page");
+                    game_tab.remove_css_class("current-page");
+                } else {
+                    summary_tab.remove_css_class("current-page");
+                    game_tab.add_css_class("current-page");
+                }
+                page.set_visible(visible);
+            }
+        })
+    };
+    for (tab, visible) in [(&summary_tab, true), (&game_tab, false)] {
+        let show_summary = show_summary.clone();
+        tab.connect_clicked(move |_| show_summary(visible));
+    }
+    page.set_child(Some(&crate::chrome_summary::build(
+        dir,
+        toolbar.account.clone(),
+        {
+            let toolbar = toolbar.clone();
+            let profiles = profiles.clone();
+            Rc::new(move |account| {
+                toolbar.account.set(account);
+                toolbar.refresh_status();
+                profiles.refresh(&toolbar);
+            })
+        },
+        {
+            let show_summary = show_summary.clone();
+            Rc::new(move || show_summary(false))
+        },
+    )));
+
     let brand = gtk::Stack::builder().hhomogeneous(false).build();
     brand.add_named(
         &brand_image(include_bytes!("../runtime/brand/assinatura.svg")),
@@ -1314,12 +1437,16 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
     }
 
     let extensions_toolbar = toolbar.clone();
-    extensions.connect_clicked(move |_| {
-        match crate::chrome_restock::open_extension_settings(
+    extensions.connect_clicked({
+        let show_summary = show_summary.clone();
+        move |_| match crate::chrome_restock::open_extension_settings(
             &extensions_toolbar.dir,
             extensions_toolbar.account.get(),
         ) {
-            Ok(()) => extensions_toolbar.error.set_text(""),
+            Ok(()) => {
+                extensions_toolbar.error.set_text("");
+                show_summary(false);
+            }
             Err(error) => extensions_toolbar
                 .error
                 .set_text(&format!("Falha ao abrir extensões: {error}")),
@@ -1330,11 +1457,16 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
     show_grid_background(app);
     window.present();
     let notice = update_notice(app, dir, &error);
-    if let Err(problem) = watch_update_input(dir, &notice) {
-        notice.close();
-        let message = format!("Falha ao preparar o aviso de atualização: {problem}");
-        error.set_text(&message);
-        error.set_tooltip_text(Some(&message));
+    match PageInput::watch(dir, vec![page, notice.clone()]) {
+        Ok(()) => show_summary(true),
+        Err(problem) => {
+            notice.close();
+            show_summary(false);
+            summary_tab.set_sensitive(false);
+            let message = format!("Falha ao preparar a entrada do Hub: {problem}");
+            error.set_text(&message);
+            error.set_tooltip_text(Some(&message));
+        }
     }
     let refresh_toolbar = toolbar.clone();
     gtk::glib::timeout_add_seconds_local(2, move || {

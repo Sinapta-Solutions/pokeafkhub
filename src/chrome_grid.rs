@@ -1,4 +1,7 @@
+mod chrome_dashboard;
 mod chrome_restock;
+#[cfg(feature = "toolbar")]
+mod chrome_summary;
 #[cfg(feature = "toolbar")]
 mod chrome_toolbar;
 mod chrome_update;

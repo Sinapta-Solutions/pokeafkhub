@@ -1,3 +1,4 @@
+use crate::chrome_dashboard::{self, OrderEntry, PokemonSale, Telemetry};
 use crate::restock::{BALLS, ItemStock, POTIONS, Preferences, REVIVER, order};
 use crate::{APP_ID, HostWindow, Node, Runtime, chrome_update};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -17,9 +18,109 @@ pub const EXTENSION_ORIGIN: &str = "chrome-extension://nfhekdjmacjhgnpdjmafikiji
 const HOST: &str = "io.pokeafk.hub";
 const GAME: &str = "https://pokeafk.io";
 const IDENTITY_TYPE: &str = "pokeafk.hub.account.identity";
+const SUMMARY_TYPE: &str = "pokeafk.hub.account.summary";
 const CONTROL_TYPE: &str = "pokeafk.hub.control";
 const MAX_FRAME: usize = 256 * 1024;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(35);
+
+fn save_order(dir: &Path, account: u8, entry: OrderEntry) {
+    if let Err(error) = chrome_dashboard::record(dir, account, entry) {
+        eprintln!("Conta {account}: falha ao guardar a operação do Resumo: {error}");
+    }
+}
+
+fn save_sale(dir: &Path, account: u8, phase: &str, result: &Value) {
+    let (kind, rows) = match phase {
+        "protect" => ("favorito", "favorites"),
+        "pokemon_result" if result["pokemon"].is_array() => ("venda", "pokemon"),
+        "pokemon_result" => ("venda", "tier_one"),
+        "loot_result" => ("venda", ""),
+        _ => return,
+    };
+    let mut orders = Vec::new();
+    if kind == "venda"
+        && let Some(quantity) = result["quantity"]
+            .as_u64()
+            .and_then(|count| u32::try_from(count).ok())
+            .filter(|count| *count > 0)
+    {
+        orders.push(OrderEntry {
+            ts: 0,
+            kind: kind.into(),
+            name: if phase == "loot_result" {
+                "Loot"
+            } else {
+                "Pokémon"
+            }
+            .into(),
+            quantity,
+            amount: result["amount"].as_u64(),
+            iv: None,
+            minimum_iv: None,
+            pokemon: None,
+        });
+    }
+    let bounded_text = |value: &Value, max| {
+        value
+            .as_str()
+            .filter(|text| {
+                !text.is_empty() && text.len() <= max && !text.chars().any(char::is_control)
+            })
+            .map(str::to_owned)
+    };
+    if let Some(entries) = result.get(rows).and_then(Value::as_array) {
+        for entry in entries {
+            let Some(name) = bounded_text(&entry["name"], 96) else {
+                continue;
+            };
+            let Some(iv) = entry["iv"].as_u64().filter(|iv| *iv <= 100) else {
+                continue;
+            };
+            let pokemon = if rows == "pokemon" {
+                let Some(tier) = entry["tier"].as_u64().filter(|tier| (1..=5).contains(tier))
+                else {
+                    continue;
+                };
+                let Some(shiny) = entry["shiny"].as_bool() else {
+                    continue;
+                };
+                Some(PokemonSale {
+                    tier: tier as u8,
+                    shiny,
+                    nature: bounded_text(&entry["nature"], 64),
+                    sprite: entry["sprite"]
+                        .as_str()
+                        .filter(|path| chrome_dashboard::sprite_path(path))
+                        .map(str::to_owned),
+                    price: entry["price"].as_u64(),
+                })
+            } else {
+                None
+            };
+            orders.push(OrderEntry {
+                ts: 0,
+                kind: kind.into(),
+                name,
+                quantity: 1,
+                amount: None,
+                iv: Some(iv as u8),
+                minimum_iv: entry["minimum_iv"]
+                    .as_u64()
+                    .filter(|iv| *iv <= 100)
+                    .map(|iv| iv as u8),
+                pokemon,
+            });
+        }
+    }
+    if let Err(error) = chrome_dashboard::record_orders(dir, account, orders) {
+        eprintln!("Conta {account}: falha ao guardar a venda no Resumo: {error}");
+    }
+    if let Ok(counts) = serde_json::from_value::<[u64; 2]>(result["in_pc"].clone())
+        && let Err(error) = chrome_dashboard::record_collection(dir, account, counts)
+    {
+        eprintln!("Conta {account}: falha ao guardar a coleção no Resumo: {error}");
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -34,6 +135,7 @@ pub struct Control {
     #[serde(skip_serializing_if = "Option::is_none")]
     sales_hours: Option<u32>,
     sale_preview: u64,
+    vote: u64,
 }
 
 impl Control {
@@ -41,7 +143,7 @@ impl Control {
         self.sales_enabled.unwrap_or(self.sales.active())
     }
 
-    fn runs_sales(self) -> bool {
+    pub(crate) fn runs_sales(self) -> bool {
         self.sales_enabled() && self.sales.active()
     }
 
@@ -89,6 +191,8 @@ pub struct Status {
     pub failed: bool,
     pub message: String,
     pub next: Option<u64>,
+    pub purchase_next: Option<u64>,
+    pub sale_next: Option<u64>,
     pub character: Option<String>,
     pub email: Option<String>,
     pub level: Option<u32>,
@@ -107,6 +211,8 @@ impl Default for Status {
             failed: false,
             message: "Extensão desconectada".into(),
             next: None,
+            purchase_next: None,
+            sale_next: None,
             character: None,
             email: None,
             level: None,
@@ -277,6 +383,21 @@ pub fn save_control(dir: &Path, account: u8, control: Control) -> io::Result<()>
 
 pub fn load_status(dir: &Path, account: u8) -> Status {
     read(&status_file(dir, account))
+}
+
+#[cfg(feature = "toolbar")]
+pub(crate) fn open_topidle(dir: &Path, account: u8) -> io::Result<()> {
+    let _admission = chrome_update::admit(dir)?;
+    let status = load_status(dir, account);
+    if !status.connected || status.character.is_none() || status.busy {
+        return Err(io::Error::other(
+            "A conta precisa estar no jogo e disponível para votar.",
+        ));
+    }
+    let _lock = lock_control(dir, account)?;
+    let mut control = load_control(dir, account);
+    control.vote = control.vote.saturating_add(1);
+    save_control(dir, account, control)
 }
 
 #[derive(Deserialize)]
@@ -899,6 +1020,7 @@ fn run_cycle(
     refill: bool,
     mut ask: impl FnMut(Value) -> Result<Value, String>,
     can_buy: impl Fn() -> bool,
+    mut record_purchase: impl FnMut(OrderEntry),
 ) -> Result<String, String> {
     let items: Vec<_> = prefs
         .items()
@@ -931,6 +1053,16 @@ fn run_cycle(
                     "Estoque de {name} após a compra está diferente da meta."
                 ));
             }
+            record_purchase(OrderEntry {
+                ts: 0,
+                kind: "compra".into(),
+                name: name.into(),
+                quantity: plan.quantity,
+                amount: Some(plan.total),
+                iv: None,
+                minimum_iv: None,
+                pokemon: None,
+            });
             results.push(format!(
                 "{name}: +{} → {}",
                 localized(plan.quantity),
@@ -1059,9 +1191,11 @@ enum Job {
     SaleAndRefill,
     TestPurchase,
     SalePreview,
+    Vote,
 }
 
 enum CycleStage {
+    Vote,
     Sales,
     Purchase,
 }
@@ -1070,6 +1204,9 @@ fn run_job(
     job: Job,
     mut run: impl FnMut(CycleStage) -> Result<String, String>,
 ) -> Result<String, String> {
+    if job == Job::Vote {
+        return run(CycleStage::Vote);
+    }
     let mut messages = Vec::new();
     if matches!(job, Job::SalePreview | Job::Sale | Job::SaleAndRefill) {
         messages.push(run(CycleStage::Sales)?);
@@ -1129,11 +1266,14 @@ impl Schedule {
         }
         let inspect = self.previous.inspect != control.inspect;
         let sale_preview = self.previous.sale_preview != control.sale_preview;
+        let vote = self.previous.vote != control.vote;
         self.previous = control;
         if sale_preview {
             Some(Job::SalePreview)
         } else if inspect {
             Some(Job::Inspect)
+        } else if vote {
+            Some(Job::Vote)
         } else {
             match (
                 self.sale_due.is_some_and(|due| due <= now),
@@ -1171,13 +1311,24 @@ impl Schedule {
     }
 
     fn next_time(&self) -> Option<u64> {
-        let duration = self.next_due()?.saturating_duration_since(Instant::now());
+        Self::timestamp(self.next_due())
+    }
+
+    fn timestamp(due: Option<Instant>) -> Option<u64> {
+        let duration = due?.saturating_duration_since(Instant::now());
         Some(
             (SystemTime::now() + duration)
                 .duration_since(UNIX_EPOCH)
                 .ok()?
                 .as_secs(),
         )
+    }
+
+    fn publish(&self, status: &mut Status) {
+        status.next = self.next_time();
+        status.sale_next = Self::timestamp(self.sale_due);
+        status.purchase_next = Self::timestamp(self.purchase_due);
+        status.paused = self.paused;
     }
 }
 
@@ -1205,6 +1356,9 @@ fn serve_bridge(
         ..Status::default()
     };
     atomic_write(&path, &status).map_err(|e| e.to_string())?;
+    if let Err(error) = chrome_dashboard::begin(dir, account) {
+        eprintln!("Conta {account}: falha ao iniciar o histórico do Resumo: {error}");
+    }
     loop {
         let identity_update = identity.lock().map_err(|e| e.to_string())?.take();
         if let Some(next) = identity_update {
@@ -1215,7 +1369,7 @@ fn serve_bridge(
             atomic_write(&path, &status).map_err(|e| e.to_string())?;
         }
         let control = load_control(dir, account);
-        let due_before = schedule.next_due();
+        let due_before = (schedule.purchase_due, schedule.sale_due);
         let paused_before = schedule.paused;
         let admission = chrome_update::try_job(dir).map_err(|e| e.to_string())?;
         let (test, job) = if admission.is_some() {
@@ -1225,9 +1379,10 @@ fn serve_bridge(
         } else {
             (None, None)
         };
-        if due_before != schedule.next_due() || paused_before != schedule.paused {
-            status.next = schedule.next_time();
-            status.paused = schedule.paused;
+        if due_before != (schedule.purchase_due, schedule.sale_due)
+            || paused_before != schedule.paused
+        {
+            schedule.publish(&mut status);
             atomic_write(&path, &status).map_err(|e| e.to_string())?;
         }
         if let Some(job) = job {
@@ -1240,6 +1395,7 @@ fn serve_bridge(
                 Job::Refill => "Verificando reposição…",
                 Job::TestPurchase => "Testando a compra de uma unidade…",
                 Job::SalePreview => "Conferindo proteção e favoritos…",
+                Job::Vote => "Abrindo a tela de votação…",
             }
             .into();
             atomic_write(&path, &status).map_err(|e| e.to_string())?;
@@ -1264,18 +1420,32 @@ fn serve_bridge(
             }
             let mut spent = None;
             let answer = run_job(job, |stage| match stage {
+                CycleStage::Vote => {
+                    let menu = bridge.send(json!({"action":"vote", "desktop":"menu"}))?;
+                    if menu["ready"] != true {
+                        if !menu["pointer"].is_null() {
+                            click_inside_hub(dir, account, menu["pointer"].clone())?;
+                        }
+                        let entry = bridge.send(json!({"action":"vote", "desktop":"open"}))?;
+                        if entry["ready"] != true {
+                            click_inside_hub(dir, account, entry["pointer"].clone())?;
+                        }
+                    }
+                    bridge.send(json!({"action":"vote", "desktop":"verify"}))?;
+                    Ok("Tela do TopIdle aberta para confirmação no jogo.".to_owned())
+                }
                 CycleStage::Sales => run_sales(control.sales, job == Job::SalePreview, |request| {
                     if request["action"] == "sale" {
                         if !sales_unchanged() {
                             return Err("A configuração de vendas mudou durante o ciclo.".into());
                         }
-                        let phase = request["phase"].as_str().unwrap_or_default();
+                        let phase = request["phase"].as_str().unwrap_or_default().to_owned();
                         let optional_click = matches!(
-                            phase,
+                            phase.as_str(),
                             "pokemon_preview" | "pokemon_prepare" | "loot_prepare"
                         );
                         let required_click = matches!(
-                            phase,
+                            phase.as_str(),
                             "pc_locate"
                                 | "preview_pc_locate"
                                 | "protect"
@@ -1304,6 +1474,7 @@ fn serve_bridge(
                                 .ok_or("O painel não localizou o controle pedido.")?;
                             click_inside_hub(dir, account, pointer)?;
                         }
+                        save_sale(dir, account, &phase, &result);
                         Ok(result)
                     } else {
                         shop_action(bridge, dir, account, &mut resume, &|| false, request)
@@ -1346,13 +1517,13 @@ fn serve_bridge(
                         Ok(result)
                     },
                     &can_buy,
+                    |entry| save_order(dir, account, entry),
                 ),
             });
             status.failed = answer.is_err();
             schedule.finished(Instant::now(), job, status.failed);
             status.busy = false;
-            status.paused = schedule.paused;
-            status.next = schedule.next_time();
+            schedule.publish(&mut status);
             if status.failed {
                 status.quotes.clear();
             }
@@ -1368,6 +1539,8 @@ fn serve_bridge(
         {
             status.connected = false;
             status.next = None;
+            status.purchase_next = None;
+            status.sale_next = None;
             status.character = None;
             status.email = None;
             status.avatar = None;
@@ -1435,6 +1608,20 @@ pub fn native_main(origin: &str) -> Result<(), String> {
                     && let Ok(mut current) = reader_identity.lock()
                 {
                     *current = Some(update);
+                }
+                continue;
+            }
+            if frame["type"] == SUMMARY_TYPE {
+                match serde_json::from_value::<Telemetry>(frame["summary"].clone()) {
+                    Ok(data) if data.valid() => {
+                        if let Err(error) = chrome_dashboard::telemetry(&reader_dir, account, data)
+                        {
+                            eprintln!(
+                                "Conta {account}: falha ao guardar a leitura do Resumo: {error}"
+                            );
+                        }
+                    }
+                    _ => eprintln!("Conta {account}: leitura do Resumo inválida."),
                 }
                 continue;
             }
@@ -1725,8 +1912,9 @@ mod tests {
             }
         };
         let result = run_job(Job::SaleAndRefill, |stage| match stage {
+            CycleStage::Vote => unreachable!(),
             CycleStage::Sales => run_sales(control.sales, false, &mut ask),
-            CycleStage::Purchase => run_cycle(control.prefs, true, &mut ask, || true),
+            CycleStage::Purchase => run_cycle(control.prefs, true, &mut ask, || true, |_| {}),
         });
         assert_eq!(
             result.as_deref(),
@@ -1755,6 +1943,7 @@ mod tests {
         );
 
         let result = run_job(Job::SaleAndRefill, |stage| match stage {
+            CycleStage::Vote => unreachable!(),
             CycleStage::Sales => Err("Venda não confirmada".into()),
             CycleStage::Purchase => panic!("A reposição não pode começar após uma falha na venda."),
         });
@@ -1836,9 +2025,10 @@ mod tests {
                 requests.push(request.clone());
                 match request["phase"].as_str() {
                     Some("preview_close_mart") => Ok(json!({"opened":mart_was_open})),
-                    Some("pc_locate" | "preview_pc_locate" | "pc_closed" | "sell_tab" | "pokemon_tab") => {
-                        Ok(json!({}))
-                    }
+                    Some(
+                        "pc_locate" | "preview_pc_locate" | "pc_closed" | "sell_tab"
+                        | "pokemon_tab",
+                    ) => Ok(json!({})),
                     Some("protect") => Ok(json!({"message":"Abra T1 94% protegido"})),
                     Some("pokemon_preview") => Ok(json!({"count":12})),
                     Some("pokemon_checked" | "pokemon_preview_done") => Ok(json!({})),
@@ -1855,7 +2045,11 @@ mod tests {
             assert_eq!(requests[0]["phase"], "preview_close_mart");
             assert_eq!(
                 requests[1]["phase"],
-                if mart_was_open { "preview_pc_locate" } else { "pc_locate" },
+                if mart_was_open {
+                    "preview_pc_locate"
+                } else {
+                    "pc_locate"
+                },
             );
             assert_eq!(
                 requests[2]["settings"]["minimum_iv"],
@@ -1930,6 +2124,7 @@ mod tests {
                 action => panic!("Ação inesperada: {action}"),
             },
             || true,
+            |_| {},
         )
         .unwrap();
         assert_eq!(purchases, [json!("Poké Ball"), json!("Poção")]);
@@ -1970,6 +2165,7 @@ mod tests {
                 action => panic!("Ação inesperada: {action}"),
             },
             || true,
+            |_| {},
         );
         assert_eq!(result.as_deref(), Ok("Reviver: +1 → 201"));
     }
@@ -2006,6 +2202,7 @@ mod tests {
                     _ => unreachable!(),
                 },
                 || true,
+                |_| {},
             )
             .unwrap();
             assert_eq!(purchases, u32::from(refill));
@@ -2020,6 +2217,7 @@ mod tests {
                 Ok(stocks())
             },
             || true,
+            |_| {},
         )
         .unwrap();
     }

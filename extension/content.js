@@ -9,6 +9,7 @@
     const PONG_TYPE = "pokeafk.hub.content.pong";
     const REQUEST_TYPE = "pokeafk.hub.shop.request";
     const IDENTITY_TYPE = "pokeafk.hub.account.identity";
+    const SUMMARY_TYPE = "pokeafk.hub.account.summary";
     const CONTROL_TYPE = "pokeafk.hub.control";
 
     if (globalThis[STATE_KEY] === "ready" || window.top !== window || location.origin !== ORIGIN) return;
@@ -21,6 +22,8 @@
     let lastIdentity = null;
     let publishingIdentity = false;
     let portrait = null;
+    let lastSummary = null;
+    let publishedSummaryAt = 0;
 
     const isRecord = value => value !== null && typeof value === "object" && !Array.isArray(value);
     const hasExactKeys = (value, keys) => isRecord(value)
@@ -120,12 +123,69 @@
             if (retry) publishIdentity();
         });
     };
+    const publishSummary = () => {
+        if (!isCurrentDocument()) return;
+        const text = element => normalize(element?.innerText || element?.textContent).slice(0, 300);
+        const effects = [...document.querySelectorAll(".mc-mults .mc-mult")].filter(isVisible).slice(0, 5).map(item => ({
+            label: text(item.querySelector("small")),
+            value: text(item.querySelector("b")),
+            source: text(item.querySelector(".mc-mult-sum")),
+        }));
+        const boosts = effects.length ? [...document.querySelectorAll(".mc-boost.is-on")].slice(0, 32).map(item => ({
+            label: text(item.querySelector("h4")),
+            description: text(item.querySelector(".mc-boost-x p")),
+            time: text(item.querySelector(".mc-boost-t b")),
+        })) : [];
+        const analyzer = document.querySelector(".ha-widget .ha-body");
+        const shiny = isVisible(analyzer) ? analyzer.querySelector(".ha-tiles .ha-shiny") : null;
+        const total = (value, regex) => {
+            const digits = value.match(regex)?.[1]?.replaceAll(".", "");
+            const number = digits === undefined ? NaN : Number(digits);
+            return Number.isSafeInteger(number) ? number : null;
+        };
+        const details = shiny ? [...analyzer.querySelectorAll(
+            ".ha-profit-t, .ha-profit-rate, .ha-metric-pair .ha-metric, .ha-tiles .ha-kills, .ha-tiles .ha-catches",
+        )].slice(0, 6).map(item => {
+            const label = text(item.querySelector(".ha-label"));
+            const value = text(item.querySelector("strong, b"));
+            const rate = item.matches(".ha-metric") ? /₽\s*[\d.]+\/h/u.exec(item.title)?.[0] : null;
+            const displayed = item.matches(".ha-profit-rate") && value !== "—" ? `${value}/h` : value;
+            return label && value ? [label, displayed, rate].filter(Boolean).join(" · ") : "";
+        }).filter(Boolean) : [];
+        const shinyText = normalize(shiny?.title || text(shiny));
+        const hunt = shiny && /\bvistos?\b/i.test(shinyText) ? {
+            shiny_seen: total(shinyText, /([\d.]+)\s+vistos?/i),
+            shiny_caught: total(shinyText, /([\d.]+)\s+capturados?/i),
+            details,
+        } : null;
+        const opponent = document.querySelector(".target.opponent:not([data-gw-totem=true])");
+        const name = isVisible(opponent) ? normalize(opponent.querySelector(".name")?.title).slice(0, 80) : "";
+        const level = Number(normalize(opponent?.querySelector(".lv")?.textContent).match(/\d+$/)?.[0]);
+        const target = name && Number.isInteger(level) && level > 0 && level <= 0xffffffff
+            ? { name, level, sprite: null } : null;
+        if (effects.length !== 5 && !hunt && !target) return;
+        const latest = { effects: effects.length === 5 ? effects : [], boosts, hunt, hunt_target: target };
+        const serialized = JSON.stringify(latest);
+        if (serialized === lastSummary && Date.now() - publishedSummaryAt < 60_000) return;
+        chrome.runtime.sendMessage({
+            type: SUMMARY_TYPE, token: documentToken, href: documentHref, summary: latest,
+        }).then(reply => {
+            if (reply?.ok) {
+                lastSummary = serialized;
+                publishedSummaryAt = Date.now();
+            }
+        }).catch(() => {});
+    };
     const validReturnTarget = value => value === null || (hasExactKeys(value, ["name", "title"])
         && ["VOLTAR À HUNT", "VOLTAR À PESCA"].includes(value.name)
         && typeof value.title === "string"
         && value.title.startsWith("Voltar para "));
     const validRequest = request => {
         if (!isRecord(request) || request.origin !== ORIGIN) return false;
+        if (request.action === "vote") {
+            return hasExactKeys(request, ["action", "origin", "desktop"])
+                && ["menu", "open", "verify"].includes(request.desktop);
+        }
         if (request.action === "sale") {
             return typeof validSalesRequest === "function" && validSalesRequest(request);
         }
@@ -226,6 +286,7 @@
     });
 
     setInterval(publishIdentity, 1500);
+    setInterval(publishSummary, 5000);
     document.addEventListener("visibilitychange", publishIdentity);
     chrome.runtime.sendMessage({ type: READY_TYPE, token: documentToken, href: documentHref }).then(reply => {
         if (!isRecord(reply) || reply.ok !== true) return;

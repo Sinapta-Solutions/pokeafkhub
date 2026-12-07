@@ -255,11 +255,39 @@ async function leaveMart(request) {
     return {};
 }
 
+async function openVote(request) {
+    const pane = () => textElements(".vt[data-vt-state]", () => true)[0];
+    if (request.desktop === "verify") {
+        await until(pane, "A tela de votação do TopIdle não abriu.");
+        return {};
+    }
+    if (pane()) return { ready: true };
+    if (heading() || textElements(".modal.open", () => true).length) {
+        throw new Error("Feche a janela aberta no jogo para votar.");
+    }
+    if (request.desktop === "menu") {
+        const menu = await until(() => textElements('.hud-player button[data-act="playerMenu"]', enabled)[0],
+            "O menu do treinador não está disponível.");
+        return { pointer: menu.getAttribute("aria-expanded") === "true" ? null : pointFor(menu, request.origin) };
+    }
+    const pointer = await until(() => {
+        const vote = textElements('#hud-pmenu.open button[data-act="vote"]', enabled)[0];
+        if (!vote) return null;
+        try {
+            return pointFor(vote, request.origin);
+        } catch {
+            // The expanding menu can expose the button before it receives pointer input.
+            return null;
+        }
+    }, "O botão do TopIdle não ficou disponível para clicar.", 2200);
+    return { pointer };
+}
+
 async function run(request) {
     try {
         sameOrigin(request.origin);
         if (request.action === "sale") return JSON.stringify({ ok: await runSales(request) });
-        const action = { open: openMart, buy, leave: leaveMart }[request.action];
+        const action = { open: openMart, buy, leave: leaveMart, vote: openVote }[request.action];
         return JSON.stringify({ ok: await action(request) });
     } catch (error) {
         return JSON.stringify({ error: error.message });

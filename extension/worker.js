@@ -8,6 +8,7 @@ const PING_TYPE = "pokeafk.hub.content.ping";
 const PONG_TYPE = "pokeafk.hub.content.pong";
 const REQUEST_TYPE = "pokeafk.hub.shop.request";
 const IDENTITY_TYPE = "pokeafk.hub.account.identity";
+const SUMMARY_TYPE = "pokeafk.hub.account.summary";
 const CONTROL_TYPE = "pokeafk.hub.control";
 const CONTENT_STATE_KEY = "__pokeafkHubContentState";
 const RECONNECT_BASE_MS = 250;
@@ -289,7 +290,7 @@ function connectNative() {
 function validRequestEnvelope(message) {
     return hasExactKeys(message, ["id", "request"])
         && isRecord(message.request)
-        && ["open", "buy", "leave", "sale"].includes(message.request.action)
+        && ["open", "buy", "leave", "sale", "vote"].includes(message.request.action)
         && message.request.origin === GAME_ORIGIN;
 }
 
@@ -451,6 +452,24 @@ async function requestDrawer(message, sender) {
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!isRecord(message)) return false;
+    if (message.type === SUMMARY_TYPE) {
+        const session = documentSessions.get(sender.tab?.id);
+        if (!isContentSender(sender) || !session || session.token !== message.token
+            || session.href !== message.href || session.href !== sender.url
+            || (session.documentId && session.documentId !== sender.documentId)
+            || !isRecord(message.summary) || JSON.stringify(message.summary).length > 16_384) {
+            sendResponse({ error: "Leitura do Resumo não autorizada." });
+            return false;
+        }
+        try {
+            if (!nativePort) throw new Error("Hub desconectado.");
+            nativePort.postMessage({ type: SUMMARY_TYPE, summary: message.summary });
+            sendResponse({ ok: true });
+        } catch (error) {
+            sendResponse({ error: error.message });
+        }
+        return false;
+    }
     if (message.type === CONTROL_TYPE) {
         void requestDrawer(message, sender).then(ok => {
             sendResponse({ ok });
