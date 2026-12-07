@@ -228,15 +228,21 @@ async function prepareMarketScreen(origin) {
         || document.activeElement?.matches('input, select, textarea, [contenteditable]:not([contenteditable="false"])')) {
         throw new Error(screenPanel);
     }
-    const map = panel.matches(".modal.open.mapa-open") && panel.querySelector('[data-win="map"]');
+    const map = panel.matches(".modal.open.mapa-open");
     const pc = panel.matches(".modal.open") && panel.querySelector(".t5-pc");
-    const settings = panel.matches(".hud-settings-panel.open") && panel.querySelector("button.hs-close[data-act=settings]");
     const idlePc = pc && pc.querySelector('[data-pc-zone="box"]') && pc.querySelector('[data-pc-zone="party"]')
-        && !textElements('[data-pc-select][aria-pressed="true"], .t5-pick, .pcx-swapband, [data-pc-swap-cancel]', undefined, pc).length;
-    const target = map || (idlePc && pc) || (settings && panel);
-    if (!target || textElements(marketControl, enabled).length !== 1) throw new Error(screenPanel);
+        && !pc.matches(".choosing, .swapping")
+        && !textElements(
+            '[data-pc-select][aria-pressed="true"], .t5-pick, .pcx-swapband, [data-pc-swap-cancel], '
+                + '.mart-confirm, .mart-batch-confirm, .mart-special, [data-mart-batch="stop"]',
+            undefined, panel
+        ).length;
+    const closeSelector = map ? '[data-win="map"] > .band > button.close'
+        : idlePc ? "button.close"
+        : panel.matches(".hud-settings-panel.open") ? "button.hs-close[data-act=settings]" : null;
+    if (!closeSelector || textElements(marketControl, enabled).length !== 1) throw new Error(screenPanel);
+    const close = exactly(textElements(closeSelector, enabled, panel), screenPanel);
 
-    pointFor(target, origin);
     let sent = false;
     await observeScreen(() => {
         requireNoPendingMarket();
@@ -245,13 +251,13 @@ async function prepareMarketScreen(origin) {
             if (current.some(candidate => candidate !== panel)) throw new Error(screenChanged);
             return current.length === 0;
         }
-        if (current.length !== 1 || current[0] !== panel || !panel.contains(target)) {
+        if (current.length !== 1 || current[0] !== panel || !panel.contains(close)) {
             throw new Error(screenChanged);
         }
         sent = true;
-        target.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
+        click(close, origin);
         return false;
-    }, "O painel do jogo não fechou com Escape.");
+    }, "O painel do jogo continuou aberto após clicar em Fechar.");
 }
 
 async function marketEntry(origin) {

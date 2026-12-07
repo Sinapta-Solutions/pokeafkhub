@@ -1943,7 +1943,8 @@ fn screen_failure(request: &Value, error: &str) -> Option<(&'static str, &'stati
         "O aviso do jogo ainda está cobrindo a tela." => "Aviso persistente",
         "O jogo está com uma confirmação pendente." => "Confirmação pendente",
         "A tela do jogo tem um painel que precisa ser conferido." => "Painel aberto",
-        "O painel do jogo não fechou com Escape." => "Painel não fechou",
+        "O painel do jogo não fechou com Escape."
+        | "O painel do jogo continuou aberto após clicar em Fechar." => "Painel não fechou",
         "Uma interação mudou a tela durante a preparação." => "Tela mudou durante a preparação",
         "Deixe a aba do PokéAFK ativa para continuar." => "Aba do jogo inativa",
         "A página do jogo mudou durante o pedido."
