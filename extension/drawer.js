@@ -526,7 +526,7 @@ button:disabled{opacity:.55;cursor:default}
             <div class="sale-group" role="group" aria-labelledby="protect-heading">
               <header>
                 <div class="section-heading"><h3 class="section-title" id="protect-heading">Proteção</h3>${sideSwitch}</div>
-                <p class="section-note">Escolha quais Pokémon manter.</p>
+                <p class="section-note" id="protect-note">Escolha quais Pokémon manter.</p>
               </header>
               <div class="protection">
                 <div class="protect-option">
@@ -617,6 +617,7 @@ button:disabled{opacity:.55;cursor:default}
         const salesHours = drawer.querySelector('[data-field="sales_hours"]');
         const purchaseHours = drawer.querySelector('[data-field="hours"]');
         const shiny = sales.querySelector("[data-protect-shiny]");
+        const protectionNote = root.getElementById("protect-note");
         const tierButtons = [...sales.querySelectorAll("[data-protect-tier]")];
         const minimums = [...sales.querySelectorAll("[data-minimum]")];
         const saleOptions = [...sales.querySelectorAll("input[data-sale]")];
@@ -636,8 +637,7 @@ button:disabled{opacity:.55;cursor:default}
         const fieldValue = field => field === "sales_hours" ? state.sales_hours : state.prefs[field];
 
         function feedback() {
-            const disconnected = state?.connected === false && !drawer.inert;
-            const failure = error || connectionError || (state?.failed || disconnected ? state.message : "");
+            const failure = error || connectionError || (state?.failed ? state.message : "");
             if (!host.hidden && failure !== lastFailure) {
                 lastFailure = failure;
                 if (failure) showErrorToast(failure);
@@ -653,6 +653,10 @@ button:disabled{opacity:.55;cursor:default}
         function syncActions() {
             const preview = !sales.hidden;
             const protectionReady = state?.connected && Boolean(state.sales) && !connectionError;
+            const note = state?.connected === false
+                ? "Entre no jogo para ajustar a proteção."
+                : "Escolha quais Pokémon manter.";
+            if (protectionNote.textContent !== note) protectionNote.textContent = note;
             for (const control of [...sideSwitches, shiny, ...tierButtons, ...saleOptions]) {
                 control.disabled = !protectionReady;
             }
