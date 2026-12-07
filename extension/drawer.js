@@ -312,13 +312,11 @@ button:disabled{opacity:.55;cursor:default}
   .sales-controls input:checked::before{content:none}
 }
 .toast-slot{
-  position:absolute;z-index:4;left:12px;bottom:12px;width:min(368px,calc(100% - 24px));overflow:clip
+  position:absolute;z-index:4;left:12px;bottom:12px;width:min(368px,calc(100% - var(--handle-width) - 24px));
+  overflow:clip;container-type:inline-size
 }
 .restock-surface.left ~ .toast-slot{left:auto;right:12px}
 .drawer .toast-slot{position:relative;inset:auto;width:auto;flex:none}
-.drawer .error-toast{grid-template-columns:minmax(0,1fr) 24px;gap:4px;padding-inline:6px;touch-action:pan-y}
-.drawer .toast-icon{display:none}
-.drawer .error-toast [role=alert]{max-height:min(5rem,24vh);overflow:auto;scrollbar-width:none}
 .error-toast{
   --corner-size:12px;
   position:relative;display:grid;grid-template-columns:34px minmax(0,1fr) 24px;align-items:center;gap:9px;
@@ -332,6 +330,11 @@ button:disabled{opacity:.55;cursor:default}
 .toast-close:focus-visible{outline-color:currentColor;outline-offset:-2px}
 .toast-title{display:block;margin:0 0 2px;font-size:11px;font-weight:700;letter-spacing:.06em}
 .toast-detail{display:block;font-size:12px;line-height:1.35;overflow-wrap:anywhere}
+@container(max-width:240px){
+  .error-toast{grid-template-columns:minmax(0,1fr) 24px;gap:4px;padding-inline:6px;touch-action:pan-y}
+  .toast-icon{display:none}
+  .error-toast [role=alert]{max-height:min(5rem,24vh);overflow:auto;scrollbar-width:none}
+}
 .toast-fuse{
   position:absolute;inset:auto 12px 4px;height:5px;display:grid;
   grid-template-columns:repeat(var(--segments),minmax(0,1fr));place-items:center;pointer-events:none
