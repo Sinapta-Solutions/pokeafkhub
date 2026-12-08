@@ -142,6 +142,8 @@
 .resumo-record-cell .resumo-record-title { font-weight: 700; }
 .resumo-record-cell.resumo-narrow { font-size: 11px; }
 .resumo-record-scroll { background: #202824; }
+.resumo-record-list,
+.resumo-record-list > row { color: @resumo_text; background: transparent; padding: 0; }
 .hub-summary scrollbar.vertical { background: #242e26; }
 .hub-summary scrollbar.vertical slider { background: #6a7d6d; min-width: 6px; border: 0; border-radius: 0; }
 .hub-summary button:focus-visible { outline: 1px solid @resumo_violet; outline-offset: -2px; }

@@ -1017,16 +1017,21 @@ struct SoldPanel {
     cards: gtk::Box,
     previous: gtk::Button,
     next: gtk::Button,
-    records: gtk::Box,
+    records: gtk::ListView,
+    record_model: gtk::gio::ListStore,
     scroll: gtk::ScrolledWindow,
     empty: gtk::Label,
     record_header: gtk::Box,
-    widths: [gtk::SizeGroup; 6],
     header_cells: [gtk::Box; 6],
     groups: RefCell<Vec<SpeciesSales>>,
     tier_counts: RefCell<Vec<OrderEntry>>,
     selection: RefCell<SaleSelection>,
     capacity: Cell<usize>,
+}
+
+struct SoldRecord {
+    cells: [String; 6],
+    hint: String,
 }
 
 impl SoldPanel {
@@ -1074,18 +1079,50 @@ impl SoldPanel {
             cell
         });
         panel.append(&header);
-        let records = column(0);
-        let scroll = scroller(&records, 3);
-        scroll.set_vexpand(true);
-        scroll.add_css_class("resumo-record-scroll");
-        scroll.update_property(&[gtk::accessible::Property::Label("Vendas individuais")]);
-        panel.append(&scroll);
+        let factory = gtk::SignalListItemFactory::new();
+        factory.connect_setup(move |_, item| {
+            let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+            let entry = row(0);
+            entry.add_css_class("resumo-record");
+            for index in 0..6 {
+                let class = if index == 3 { "resumo-iv-percent" } else { "resumo-record-value" };
+                entry.append(&Self::record_cell(&widths, index, &label("", class)));
+            }
+            item.set_child(Some(&entry));
+        });
+        factory.connect_bind(|_, item| {
+            let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+            let data = item.item().and_downcast::<gtk::glib::BoxedAnyObject>().unwrap();
+            let record = data.borrow::<SoldRecord>();
+            let entry = item.child().unwrap();
+            let mut cell = entry.first_child();
+            for text in &record.cells {
+                let widget = cell.unwrap();
+                widget.last_child().and_downcast::<gtk::Label>().unwrap().set_text(text);
+                cell = widget.next_sibling();
+            }
+            entry.set_tooltip_text(Some(&record.hint));
+        });
+        let record_model = gtk::gio::ListStore::new::<gtk::glib::BoxedAnyObject>();
+        let records = gtk::ListView::new(
+            Some(gtk::NoSelection::new(Some(record_model.clone()))),
+            Some(factory),
+        );
+        records.add_css_class("resumo-record-list");
         let empty = label(
             "Nenhum registro por espécie ou tier neste recorte.",
             "resumo-minor",
         );
         empty.set_wrap(true);
-        records.append(&empty);
+        let scroll = scroller(&records, 3);
+        scroll.set_vexpand(true);
+        scroll.add_css_class("resumo-record-scroll");
+        scroll.update_property(&[gtk::accessible::Property::Label("Vendas individuais")]);
+        let table = gtk::Overlay::new();
+        table.set_child(Some(&scroll));
+        empty.set_valign(gtk::Align::Start);
+        table.add_overlay(&empty);
+        panel.append(&table);
         root.append(&panel);
 
         let sold = Rc::new(Self {
@@ -1097,10 +1134,10 @@ impl SoldPanel {
             previous,
             next,
             records,
+            record_model,
             scroll,
             empty,
             record_header: header,
-            widths,
             header_cells,
             groups: RefCell::new(Vec::new()),
             tier_counts: RefCell::new(Vec::new()),
@@ -1327,7 +1364,6 @@ impl SoldPanel {
         let groups = self.groups.borrow();
         let tier_counts = self.tier_counts.borrow();
         let selection = self.selection.borrow();
-        clear_box(&self.records);
         self.scroll.vadjustment().set_value(0.0);
         let mut rows = groups.iter()
             .filter(|group| selection.selected.as_ref().is_none_or(|name| *name == group.name))
@@ -1340,14 +1376,10 @@ impl SoldPanel {
             }).map(|order| (None, order)));
         }
         self.record_header.set_visible(!rows.is_empty());
-        if rows.is_empty() {
-            self.records.append(&self.empty);
-            return;
-        }
+        self.empty.set_visible(rows.is_empty());
+        self.records.set_visible(!rows.is_empty());
         rows.sort_by_key(|(_, order)| std::cmp::Reverse(order.ts));
-        for (species, order) in rows {
-            let entry = row(0);
-            entry.add_css_class("resumo-record");
+        let records = rows.into_iter().map(|(species, order)| {
             let pokemon = order.pokemon.as_ref();
             let texts = [
                 species.unwrap_or("Sem ficha").to_owned(),
@@ -1365,25 +1397,14 @@ impl SoldPanel {
                     .and_then(|pokemon| pokemon.price)
                     .map_or_else(|| "—".into(), |price| money(i128::from(price))),
             ];
-            for (index, text) in texts.iter().enumerate() {
-                let display: gtk::Widget = label(
-                    text,
-                    if index == 3 {
-                        "resumo-iv-percent"
-                    } else {
-                        "resumo-record-value"
-                    },
-                )
-                .upcast();
-                entry.append(&Self::record_cell(&self.widths, index, &display));
-            }
-            match (species, pokemon.and_then(|pokemon| pokemon.level)) {
-                (Some(name), Some(level)) => entry.set_tooltip_text(Some(&format!("{name} · Nível {level}"))),
-                (Some(name), None) => entry.set_tooltip_text(Some(name)),
-                (None, _) => entry.set_tooltip_text(Some("Quantidade confirmada por tier, sem ficha individual")),
-            }
-            self.records.append(&entry);
-        }
+            let hint = match (species, pokemon.and_then(|pokemon| pokemon.level)) {
+                (Some(name), Some(level)) => format!("{name} · Nível {level}"),
+                (Some(name), None) => name.to_owned(),
+                (None, _) => "Quantidade confirmada por tier, sem ficha individual".to_owned(),
+            };
+            gtk::glib::BoxedAnyObject::new(SoldRecord { cells: texts, hint })
+        }).collect::<Vec<_>>();
+        self.record_model.splice(0, self.record_model.n_items(), &records);
     }
 }
 
@@ -2473,6 +2494,50 @@ mod tests {
 
     #[test]
     #[ignore = "requires a GTK display"]
+    fn sold_panel_large_history_stays_responsive() {
+        gtk::init().unwrap();
+        let orders: Vec<OrderEntry> = (0..713)
+            .map(|index| serde_json::from_value(serde_json::json!({
+                "ts": 2000 - index, "kind": "venda", "name": "Voltorb", "quantity": 1,
+                "iv": 81, "pokemon": {"tier": index % 5 + 1, "shiny": false,
+                    "nature": "Calma", "price": 450 + index, "level": 13}
+            })).unwrap())
+            .collect();
+        let panel = SoldPanel::new();
+        super::install_css(&panel.root);
+        let paint = || while gtk::glib::MainContext::default().iteration(false) {};
+        let window = gtk::Window::builder().default_width(780).default_height(360)
+            .child(&panel.root).build();
+        window.present();
+        paint();
+        let started = std::time::Instant::now();
+        panel.render(&orders, true);
+        paint();
+        let opening = started.elapsed();
+        let tier = panel.filters.first_child().unwrap().downcast::<gtk::ToggleButton>().unwrap();
+        tier.set_active(true);
+        paint();
+        let started = std::time::Instant::now();
+        tier.set_active(false);
+        paint();
+        let clearing = started.elapsed();
+        let row_count = panel.records.observe_children().n_items();
+        eprintln!("713 sales: open={opening:?}, clear={clearing:?}, mounted rows={row_count}");
+        assert!(row_count <= 256, "the general view mounted {row_count} rows at once");
+        assert_eq!(panel.record_model.n_items(), 713);
+        let scroll = panel.scroll.vadjustment();
+        scroll.set_value(scroll.upper() - scroll.page_size());
+        let frames = gtk::glib::MainLoop::new(None, false);
+        let quit = frames.clone();
+        gtk::glib::timeout_add_local_once(Duration::from_millis(100), move || quit.quit());
+        frames.run();
+        assert!(has_visible_label(panel.records.upcast_ref(), "₽1.162"));
+        assert!(panel.scroll.vadjustment().value() > 0.0);
+        window.close();
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
     fn sold_panel_distinguishes_verified_fields_and_tier_only_sales_from_receipt_samples() {
         gtk::init().unwrap();
         let mut orders: Vec<OrderEntry> = serde_json::from_value(serde_json::json!([
@@ -2498,8 +2563,12 @@ mod tests {
             }
         }
         let panel = SoldPanel::new();
+        let window = gtk::Window::builder().default_width(780).default_height(360)
+            .child(&panel.root).build();
+        window.present();
         panel.render(&orders, true);
         let displayed = || {
+            while gtk::glib::MainContext::default().iteration(false) {}
             let mut texts = Vec::new();
             labels(panel.root.upcast_ref(), &mut texts);
             texts.join("\n")
@@ -2566,6 +2635,7 @@ mod tests {
         let (_strip, metrics) = Metrics::new();
         metrics.render(&orders, 3600, true);
         assert_eq!(metrics.totals[0].text(), "₽291.552");
+        window.close();
     }
 
     #[test]
@@ -2594,7 +2664,7 @@ mod tests {
         panel.render(&[order("Diglett", 1), order("Pikachu", 2)], true);
         assert_eq!(panel.groups.borrow().len(), 2);
         assert!(panel.selection.borrow().selected.is_none());
-        assert_eq!(panel.records.observe_children().n_items(), 2);
+        assert_eq!(panel.record_model.n_items(), 2);
 
         let diglett = panel
             .cards
@@ -2613,15 +2683,15 @@ mod tests {
             panel.selection.borrow().selected.as_deref(),
             Some("Pikachu")
         );
-        assert_eq!(panel.records.observe_children().n_items(), 1);
+        assert_eq!(panel.record_model.n_items(), 1);
         pikachu.emit_clicked();
         assert!(!pikachu.is_active() && !diglett.is_active());
-        assert_eq!(panel.records.observe_children().n_items(), 2);
+        assert_eq!(panel.record_model.n_items(), 2);
         diglett.emit_clicked();
         assert!(diglett.is_active());
         panel.select_species(None, None);
         assert!(!diglett.is_active());
-        assert_eq!(panel.records.observe_children().n_items(), 2);
+        assert_eq!(panel.record_model.n_items(), 2);
 
         panel
             .filters
@@ -3032,10 +3102,8 @@ mod tests {
             );
             let before = record_header.compute_bounds(&panel).unwrap().y();
             assert!(!record_header.is_ancestor(&record_scroll));
-            assert_eq!(
-                record_header.next_sibling().as_ref(),
-                Some(record_scroll.upcast_ref())
-            );
+            let table = record_header.next_sibling().unwrap();
+            assert!(record_scroll.is_ancestor(&table));
             let shiny = find_class(view.upcast_ref(), "resumo-protection-shiny").unwrap();
             assert_eq!((shiny.width(), shiny.height()), (57, 22));
             let settings = shiny.settings();
