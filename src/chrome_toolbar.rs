@@ -180,7 +180,6 @@ const TOOLBAR_CSS: &str = "
     .hub-schedule-icon.sale { color: #e9daee; }
     .hub-schedule-label { font-size: 10px; font-weight: 650; color: #c6cbd0; }
     .hub-schedule-time { font-family: 'Quantico', monospace; font-size: 16px; font-weight: 700; }
-    .hub-schedule-unit { font-size: 11px; font-weight: 650; }
     .hub-schedule-time.waiting { font-family: 'Tektur', sans-serif; font-size: 13px; }
     .hub-chrome-stacked .hub-nav { border-top: 1px solid #393c42; }
     .hub-chrome-stacked .hub-nav .nav-tab { font-size: 16px; padding: 0 12px; }
@@ -654,7 +653,7 @@ fn toolbar_polygon(cr: &cairo::Context, points: &[(f64, f64)]) {
 struct ScheduleReadout {
     row: gtk::Box,
     time: gtk::Label,
-    unit: gtk::Label,
+    schedule: Cell<(bool, Option<u64>)>,
 }
 
 impl ScheduleReadout {
@@ -772,28 +771,29 @@ impl ScheduleReadout {
         title.add_css_class("hub-schedule-label");
         title.set_xalign(0.0);
         readout.append(&title);
-        let line = gtk::Box::new(gtk::Orientation::Horizontal, 3);
         let time = gtk::Label::new(None);
         time.add_css_class("hub-schedule-time");
-        let unit = gtk::Label::new(Some("min"));
-        unit.add_css_class("hub-schedule-unit");
-        for label in [&time, &unit] {
-            label.set_valign(gtk::Align::Baseline);
-            line.append(label);
-        }
-        readout.append(&line);
+        time.set_xalign(0.0);
+        readout.append(&time);
         row.append(&readout);
-        Self { row, time, unit }
+        Self {
+            row,
+            time,
+            schedule: Cell::new((false, None)),
+        }
     }
 
-    fn update(&self, enabled: bool, paused: bool, due: Option<u64>, now: u64) {
+    fn update(&self, enabled: bool, paused: bool, due: Option<u64>) {
+        self.schedule.set((paused, due));
         self.row.set_visible(enabled);
-        if !enabled {
+    }
+
+    fn tick(&self, now: u64) {
+        if !self.row.is_visible() {
             return;
         }
-        let (text, minutes) = schedule_time(paused, due, now);
-        self.time.set_text(&text);
-        self.unit.set_visible(minutes);
+        let (paused, due) = self.schedule.get();
+        self.time.set_text(&schedule_time(paused, due, now));
         if paused || due.is_none_or(|due| due <= now) {
             self.time.add_css_class("waiting");
         } else {
@@ -802,17 +802,18 @@ impl ScheduleReadout {
     }
 }
 
-fn schedule_time(paused: bool, due: Option<u64>, now: u64) -> (String, bool) {
+fn schedule_time(paused: bool, due: Option<u64>, now: u64) -> String {
     if paused {
-        return ("Pausada".into(), false);
+        return "Pausada".into();
     }
     match due.map(|due| due.saturating_sub(now)) {
-        None => ("Sem horário".into(), false),
-        Some(0) => ("Agora".into(), false),
-        Some(seconds) if seconds < 3600 => (seconds.div_ceil(60).to_string(), true),
-        Some(seconds) => (
-            format!("{}h{:02}", seconds / 3600, seconds / 60 % 60),
-            false,
+        None => "Sem horário".into(),
+        Some(0) => "Agora".into(),
+        Some(seconds) => format!(
+            "{:02}:{:02}:{:02}",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
         ),
     }
 }
@@ -836,14 +837,20 @@ impl Toolbar {
         } else {
             (false, false)
         };
+        self.purchase
+            .update(purchase, status.paused, status.purchase_next);
+        self.sale.update(sale, status.paused, status.sale_next);
+        self.agenda.set_visible(purchase || sale);
+        self.tick_schedules();
+    }
+
+    fn tick_schedules(&self) {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        self.purchase
-            .update(purchase, status.paused, status.purchase_next, now);
-        self.sale.update(sale, status.paused, status.sale_next, now);
-        self.agenda.set_visible(purchase || sale);
+        self.purchase.tick(now);
+        self.sale.tick(now);
     }
 }
 
@@ -2540,6 +2547,14 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
     let auto_profiles = profiles.clone();
     let auto_syncing_tick = auto_syncing.clone();
     let auto_work_tick = auto_work.clone();
+    let schedule_toolbar = Rc::downgrade(&toolbar);
+    gtk::glib::timeout_add_seconds_local(1, move || {
+        let Some(toolbar) = schedule_toolbar.upgrade() else {
+            return gtk::glib::ControlFlow::Break;
+        };
+        toolbar.tick_schedules();
+        gtk::glib::ControlFlow::Continue
+    });
     let auto_toolbar = toolbar.clone();
     gtk::glib::timeout_add_seconds_local(2, move || {
         profiles.refresh(&toolbar);
@@ -2817,22 +2832,24 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn schedule_counts_down_without_using_the_time_of_day() {
+    fn schedule_counts_down_in_hours_minutes_and_seconds() {
         let now = 100;
-        assert_eq!(schedule_time(false, Some(1121), now), ("18".into(), true));
-        assert_eq!(
-            schedule_time(false, Some(5500), now),
-            ("1h30".into(), false)
-        );
-        assert_eq!(schedule_time(false, Some(99), now), ("Agora".into(), false));
-        assert_eq!(
-            schedule_time(false, None, now),
-            ("Sem horário".into(), false)
-        );
-        assert_eq!(
-            schedule_time(true, Some(600), now),
-            ("Pausada".into(), false)
-        );
+        for (seconds, display) in [
+            (1, "00:00:01"),
+            (59, "00:00:59"),
+            (60, "00:01:00"),
+            (1021, "00:17:01"),
+            (3599, "00:59:59"),
+            (3600, "01:00:00"),
+            (5400, "01:30:00"),
+            (168 * 3600, "168:00:00"),
+        ] {
+            assert_eq!(schedule_time(false, Some(now + seconds), now), display);
+        }
+        assert_eq!(schedule_time(false, Some(now), now), "Agora");
+        assert_eq!(schedule_time(false, Some(now - 1), now), "Agora");
+        assert_eq!(schedule_time(false, None, now), "Sem horário");
+        assert_eq!(schedule_time(true, Some(600), now), "Pausada");
     }
 
     #[test]
