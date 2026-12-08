@@ -3,7 +3,9 @@ use crate::chrome_dashboard::{
     self, OrderEntry, PokemonSale, ReceiptDetails, ReceiptLine, Telemetry,
 };
 use crate::chrome_telemetry::{self, Diagnostic};
-use crate::restock::{BALLS, ItemStock, POTIONS, Preferences, REVIVER, order};
+use crate::restock::{
+    BALLS, ItemStock, POTIONS, Preferences, REVIVER, limit_order_to_budget, order,
+};
 use crate::{APP_ID, HostWindow, Node, Runtime, chrome_update};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -1979,7 +1981,7 @@ fn run_cycle(
         .map_err(|_| "A leitura do estoque não pôde ser validada.")?;
     let result = (|| {
         let mut plans = Vec::with_capacity(items.len());
-        let mut total_requested = 0;
+        let mut total_requested = 0_u128;
         for (name, target) in items {
             let item = mart
                 .stock
@@ -1990,11 +1992,10 @@ fn run_cycle(
             } else {
                 None
             };
-            let quantity = plan.map_or(0, |plan| {
-                total_requested += plan.total;
-                plan.quantity
-            });
-            plans.push((name, target, item, quantity));
+            if let Some(plan) = &plan {
+                total_requested += u128::from(plan.total);
+            }
+            plans.push((name, target, item, plan));
         }
         let balance = if total_requested > 0 {
             mart.balance
@@ -2002,21 +2003,16 @@ fn run_cycle(
         } else {
             0
         };
-        let partial = balance < total_requested;
+        let partial = u128::from(balance) < total_requested;
         if partial {
-            let mut remaining = balance;
-            // Give every item the same fraction of its deficit before spending the remainder.
-            for (_, _, item, quantity) in &mut plans {
-                *quantity = (u128::from(*quantity) * u128::from(balance)
-                    / u128::from(total_requested)) as u32;
-                remaining -= u64::from(*quantity) * u64::from(item.price);
-            }
-            for (_, target, item, quantity) in &mut plans {
-                let deficit = target.saturating_sub(item.stock + *quantity);
-                if deficit > 0 {
-                    let extra = u64::from(deficit).min(remaining / u64::from(item.price));
-                    *quantity += extra as u32;
-                    remaining -= extra * u64::from(item.price);
+            let item_count = plans
+                .iter()
+                .filter(|(_, _, _, plan)| plan.is_some())
+                .count() as u64;
+            let item_budget = balance / item_count;
+            for (_, _, item, plan) in &mut plans {
+                if let Some(order) = plan.take() {
+                    *plan = limit_order_to_budget(order, item.price, item_budget);
                 }
             }
         }
@@ -2025,13 +2021,12 @@ fn run_cycle(
         let mut confirmed = false;
         let mut receipts_validated = true;
         if partial {
-            results.push(format!(
-                "Saldo insuficiente · ₽{balance} disponíveis para ₽{total_requested} em metas"
-            ));
+            results.push("Saldo insuficiente para completar a compra".into());
         } else if !refill && let Some(balance) = mart.balance {
             results.push(format!("Saldo: ₽{balance}"));
         }
-        for (name, target, item, quantity) in plans {
+        for (name, target, item, plan) in plans {
+            let quantity = plan.map_or(0, |plan| plan.quantity);
             if quantity > 0 {
                 let failure = |error| {
                     let detail = format!("{name}: {error}");
@@ -4098,7 +4093,7 @@ mod tests {
                 .is_err()
         );
         DrawerField::ReviveTarget
-            .set(&mut control, json!(201))
+            .set(&mut control, json!(202))
             .unwrap();
         let result = run_cycle(
             control.prefs,
@@ -4116,17 +4111,19 @@ mod tests {
                         json!({"action": "buy", "name": "Reviver",
                         "before": 200, "quantity": 1, "total": 2500})
                     );
-                    Ok(json!({"stock": 201}))
+                    Ok(json!({"stock": 201, "quantity": 1}))
                 }
                 action => panic!("Ação inesperada: {action}"),
             },
             || true,
             |_| {},
         );
+        let result = result.unwrap();
         assert_eq!(
-            result.unwrap().message,
-            "Reviver: +1 → 201 (meta 201, ₽2500)"
+            result.message,
+            "Saldo insuficiente para completar a compra · Reviver: +1 → 201 (meta 202, ₽2500)"
         );
+        assert_eq!(result.toast.unwrap().variant, ToastVariant::Partial);
     }
 
     #[test]
@@ -4190,7 +4187,7 @@ mod tests {
             revive_target: 2,
             ..Preferences::default()
         };
-        for (balance, expected) in [(139, vec![5, 2, 1]), (0, vec![])] {
+        for (balance, expected) in [(139, vec![4, 2, 1]), (0, vec![])] {
             let mut quantities = Vec::new();
             let mut recorded = Vec::new();
             let mut spent = 0;
@@ -4235,9 +4232,13 @@ mod tests {
                     .sum::<u64>(),
                 spent,
             );
-            assert!(balance - spent < 10);
+            assert_eq!(balance - spent, if balance == 139 { 19 } else { 0 });
             assert!(left);
-            assert!(result.message.contains("Saldo insuficiente"));
+            assert!(
+                result
+                    .message
+                    .starts_with("Saldo insuficiente para completar a compra")
+            );
             if expected.is_empty() {
                 assert!(result.toast.is_none());
             } else {
@@ -4249,6 +4250,141 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn equal_budgets_ignore_satisfied_items_and_keep_unspent_shares() {
+        let prefs = Preferences {
+            ball_target: 2,
+            potion_target: 1,
+            revive_target: 4,
+            ..Preferences::default()
+        };
+        let mut purchases = Vec::new();
+        let mut recorded = Vec::new();
+        let mut left = false;
+        let result = run_cycle(
+            prefs,
+            true,
+            |request| match request["action"].as_str().unwrap() {
+                "open" => Ok(json!({"opened": true, "balance": 100, "stock": {
+                    "Poké Ball": {"stock": 2, "price": 60, "available": true},
+                    "Poção": {"stock": 0, "price": 10, "available": true},
+                    "Reviver": {"stock": 0, "price": 30, "available": true}
+                }})),
+                "buy" => {
+                    let name = request["name"].as_str().unwrap();
+                    let quantity = request["quantity"].as_u64().unwrap();
+                    let total = request["total"].as_u64().unwrap();
+                    purchases.push((name.to_owned(), quantity, total));
+                    Ok(json!({"stock": quantity, "quantity": quantity}))
+                }
+                "leave" => {
+                    left = true;
+                    Ok(json!({}))
+                }
+                action => panic!("Ação inesperada: {action}"),
+            },
+            || true,
+            |entry| recorded.push(entry),
+        )
+        .unwrap();
+
+        assert_eq!(
+            purchases,
+            [("Poção".into(), 1, 10), ("Reviver".into(), 1, 30)]
+        );
+        assert_eq!(
+            recorded
+                .iter()
+                .map(|entry| entry.amount)
+                .collect::<Vec<_>>(),
+            [Some(10), Some(30)]
+        );
+        assert_eq!(
+            100 - purchases.iter().map(|(_, _, total)| total).sum::<u64>(),
+            60
+        );
+        assert!(
+            result
+                .message
+                .starts_with("Saldo insuficiente para completar a compra")
+        );
+        let toast = result.toast.unwrap();
+        assert_eq!(toast.variant, ToastVariant::Partial);
+        assert_eq!(
+            toast.detail.as_deref(),
+            Some("Saldo insuficiente para completar a compra")
+        );
+        assert!(left);
+    }
+
+    #[test]
+    fn insufficient_balance_buys_equal_currency_shares_at_unequal_prices() {
+        let prefs = Preferences {
+            ball_target: 8,
+            potion_target: 4,
+            ..Preferences::default()
+        };
+        let mut purchases = Vec::new();
+        let mut recorded = Vec::new();
+        let mut left = false;
+        let result = run_cycle(
+            prefs,
+            true,
+            |request| match request["action"].as_str().unwrap() {
+                "open" => {
+                    assert_eq!(request["items"], json!(["Poké Ball", "Poção"]));
+                    Ok(
+                        json!({"opened": true, "return_to": {"title": "Hunt original"},
+                            "balance": 121, "stock": {
+                            "Poké Ball": {"stock": 0, "price": 10, "available": true},
+                            "Poção": {"stock": 0, "price": 30, "available": true}
+                        }}),
+                    )
+                }
+                "buy" => {
+                    let name = request["name"].as_str().unwrap();
+                    let quantity = request["quantity"].as_u64().unwrap();
+                    let total = request["total"].as_u64().unwrap();
+                    assert_eq!(total, 60);
+                    purchases.push((name.to_owned(), quantity, total));
+                    Ok(json!({"stock": quantity, "quantity": quantity}))
+                }
+                "leave" => {
+                    assert_eq!(request["return_to"], json!({"title": "Hunt original"}));
+                    left = true;
+                    Ok(json!({}))
+                }
+                action => panic!("Ação inesperada: {action}"),
+            },
+            || true,
+            |entry| recorded.push(entry),
+        )
+        .unwrap();
+
+        assert_eq!(
+            purchases,
+            [("Poké Ball".into(), 6, 60), ("Poção".into(), 2, 60)]
+        );
+        assert_eq!(
+            recorded
+                .iter()
+                .map(|entry| entry.amount)
+                .collect::<Vec<_>>(),
+            [Some(60), Some(60)]
+        );
+        assert_eq!(
+            121 - purchases.iter().map(|(_, _, total)| total).sum::<u64>(),
+            1
+        );
+        assert!(
+            result
+                .message
+                .starts_with("Saldo insuficiente para completar a compra")
+        );
+        assert_eq!(result.toast.unwrap().variant, ToastVariant::Partial);
+        assert!(left);
     }
 
     #[test]

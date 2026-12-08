@@ -101,6 +101,20 @@ pub fn order(target: u32, item: &ItemStock) -> Result<Option<Order>, &'static st
     }))
 }
 
+pub fn limit_order_to_budget(mut order: Order, price: u32, budget: u64) -> Option<Order> {
+    if price == 0 {
+        return None;
+    }
+    order.quantity = order
+        .quantity
+        .min((budget / u64::from(price)).min(u64::from(u32::MAX)) as u32);
+    if order.quantity == 0 {
+        return None;
+    }
+    order.total = u64::from(order.quantity) * u64::from(price);
+    Some(order)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,6 +157,81 @@ mod tests {
         assert_eq!(order(3200, &item), Ok(None));
         assert_eq!(order(1000, &item), Ok(None));
         assert_eq!(order(0, &item), Ok(None));
+    }
+
+    #[test]
+    fn limits_orders_to_whole_units_within_each_equal_budget() {
+        for (quantity, price, budget, expected) in [
+            (
+                8,
+                10,
+                60,
+                Some(Order {
+                    quantity: 6,
+                    total: 60,
+                }),
+            ),
+            (
+                4,
+                30,
+                60,
+                Some(Order {
+                    quantity: 2,
+                    total: 60,
+                }),
+            ),
+            (
+                8,
+                10,
+                46,
+                Some(Order {
+                    quantity: 4,
+                    total: 40,
+                }),
+            ),
+            (
+                4,
+                20,
+                46,
+                Some(Order {
+                    quantity: 2,
+                    total: 40,
+                }),
+            ),
+            (
+                2,
+                40,
+                46,
+                Some(Order {
+                    quantity: 1,
+                    total: 40,
+                }),
+            ),
+            (
+                1,
+                10,
+                60,
+                Some(Order {
+                    quantity: 1,
+                    total: 10,
+                }),
+            ),
+            (2, 50, 49, None),
+            (2, 50, 0, None),
+            (2, 0, 50, None),
+        ] {
+            assert_eq!(
+                limit_order_to_budget(
+                    Order {
+                        quantity,
+                        total: u64::from(quantity) * u64::from(price),
+                    },
+                    price,
+                    budget,
+                ),
+                expected,
+            );
+        }
     }
 
     #[test]
