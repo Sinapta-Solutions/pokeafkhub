@@ -648,7 +648,7 @@ async function leaveMart(request) {
         }
         await until(returned, "O retorno à atividade não foi confirmado.");
         returnTransition = null;
-        return {};
+        return { restored: true, activity: resume, market_open: false, return_visible: false };
     }
     const title = heading();
     if (title && request.desktop !== "after_close") {

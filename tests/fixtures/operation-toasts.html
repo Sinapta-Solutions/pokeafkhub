@@ -45,7 +45,10 @@
     prefs:{ball_kind:0,ball_target:5,potion_kind:0,potion_target:0,revive_target:0,hours:1},
     sales:{pokemon:false,loot:false,shiny:true,minimum_iv:[null,null,null,null,null]}, results:[],
   };
-  let nextId=1;
+  let nextId=1, stateReads=0;
+  const initial=new URLSearchParams(location.search).get("variant");
+  globalThis.fixtureHasCharacter = !["welcome", "login-then-offline"].includes(initial);
+  if (initial === "login-then-offline") setTimeout(() => { fixtureHasCharacter = true; }, 5000);
   globalThis.fixtureFailure=notice=>{
     fixtureStatus.failed=true;
     fixtureStatus.failure_notice=notice;
@@ -63,11 +66,17 @@
     document.getElementById("fixture-result").textContent=`Repetição do ID ${fixtureStatus.results[0]?.id ?? "—"}`;
   };
   globalThis.fixtureRequest=async request=>{
-    if(request.action==="state") return structuredClone(fixtureStatus);
+    if(request.action==="state") {
+      stateReads++;
+      if (["offline", "welcome", "login-then-offline"].includes(initial)
+          || (initial === "reconnecting" && stateReads < 3)) {
+        throw new Error("O Hub foi desconectado.");
+      }
+      return structuredClone(fixtureStatus);
+    }
     if(request.action==="asset") return request.name==="images" ? {} : [];
     return structuredClone(fixtureStatus);
   };
-  const initial=new URLSearchParams(location.search).get("variant");
   if(initial==="buy") setTimeout(() => fixtureSet("success","Compra concluída"), 200);
   if(initial==="sale") setTimeout(() => fixtureSet("success","Venda concluída"), 200);
   if(initial==="partial") setTimeout(() => fixtureSet("partial","Compra parcial","Saldo insuficiente para completar a compra"), 200);
@@ -78,7 +87,7 @@
 </script>
 <script src="../../extension/drawer.js"></script>
 <script>
-  mountHubDrawer(fixtureRequest);
+  mountHubDrawer(fixtureRequest, undefined, () => fixtureHasCharacter);
   globalThis.fixtureReadToast=()=>{
     const root=globalThis.fixtureShadow;
     const card=root?.querySelector(".error-toast");
@@ -98,7 +107,11 @@
       report.id = "fixture-report";
       report.textContent = JSON.stringify(toast);
       document.body.append(report);
-    }, 1500);
+    }, initial === "login-then-offline" ? 9500 :
+      ["reconnecting", "offline", "welcome"].includes(initial) ? 4500 : 1500);
+    if (initial === "login-then-offline") setTimeout(() => {
+      document.body.dataset.earlyToast = JSON.stringify(fixtureReadToast());
+    }, 6000);
   }
 </script>
 </html>

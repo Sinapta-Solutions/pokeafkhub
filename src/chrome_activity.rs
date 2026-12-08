@@ -169,6 +169,7 @@ mod local {
         );
     }
 
+    #[derive(Clone)]
     pub(crate) struct AutomationRun {
         id: String,
         character: Option<String>,
@@ -189,6 +190,10 @@ mod local {
                 ),
                 character: character.and_then(self::character),
             }
+        }
+
+        pub(crate) fn id(&self) -> &str {
+            &self.id
         }
 
         pub(crate) fn emit(&self, dir: &Path, account: u8, level: &str, code: &str, message: &str) {

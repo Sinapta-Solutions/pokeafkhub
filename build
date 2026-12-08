@@ -48,5 +48,6 @@ fi
 exe=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "pokeafk-hub"
   and .executable != null and (.profile.test | not) and (.features | index("toolbar"))) | .executable' "$report")
 if [[ -n "$exe" ]]; then
+  "$project/scripts/test-drawer" "$exe"
   "$exe" --stage-local "$state" "$project/extension"
 fi

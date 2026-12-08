@@ -40,7 +40,7 @@ Em uma instalação configurada para receber relatos, rode `./run --telemetria a
 ```sh
 ./build test
 ./build test --features dev-logs
-node scripts/test-drawer-diagnostics.cjs
+node --test scripts/test-drawer-diagnostics.cjs scripts/test-drawer-connection.cjs
 ```
 
 ### Erros da interface e Log dev

@@ -4,7 +4,8 @@
 // pokeafk-drawer-protocol: 2
 
     const ORIGIN = "https://pokeafk.io";
-    const WORKER_URL = chrome.runtime.getURL("worker.js");
+    const WORKER_URL = chrome.runtime.getURL(chrome.runtime.getManifest().background.service_worker);
+    const PREVIOUS_WORKER_URL = chrome.runtime.getURL("worker.js");
     const STATE_KEY = "__pokeafkHubContentState";
     const READY_TYPE = "pokeafk.hub.content.ready";
     const PING_TYPE = "pokeafk.hub.content.ping";
@@ -24,14 +25,48 @@
     let localWorkerFailureActive = false;
     let drawer = null;
     let lastIdentity = null;
+    let workerSupportsLives = false;
     let publishingIdentity = false;
     let portrait = null;
     let lastSummary = null;
     let publishedSummaryAt = 0;
+    const liveDiscovery = globalThis.PokeafkLiveDiscovery?.create() ?? null;
 
     const isRecord = value => value !== null && typeof value === "object" && !Array.isArray(value);
     const hasExactKeys = (value, keys) => isRecord(value)
         && Object.keys(value).sort().join("\u0000") === [...keys].sort().join("\u0000");
+    const validGameHref = value => {
+        if (typeof value !== "string" || value.length > 2048) return false;
+        try {
+            const url = new URL(value);
+            return url.protocol === "https:" && url.hostname === "pokeafk.io"
+                && !url.username && !url.password && !url.port;
+        } catch {
+            return false;
+        }
+    };
+    const validLiveDiscoveryRequest = request => {
+        const base = ["action", "origin", "step", "scan_id"];
+        if (request.origin !== ORIGIN || typeof request.scan_id !== "string"
+            || !/^[A-Za-z0-9-]{1,64}$/u.test(request.scan_id)) return false;
+        if (request.step === "start") {
+            if (hasExactKeys(request, base)) return true;
+            const fields = [...base, "platforms"];
+            return hasExactKeys(request, fields) && Array.isArray(request.platforms)
+                && request.platforms.length >= 1 && request.platforms.length <= 2
+                && request.platforms.every((platform, index) =>
+                    ["twitch", "kick"].includes(platform)
+                    && request.platforms.indexOf(platform) === index);
+        }
+        const documents = ["document_href", "document_token"];
+        if (!validGameHref(request.document_href)
+            || typeof request.document_token !== "string"
+            || request.document_token.length === 0 || request.document_token.length > 128) return false;
+        if (request.step === "finish") return hasExactKeys(request, [...base, ...documents]);
+        return ["verify_target", "read", "verify_close", "next"].includes(request.step)
+            && ["twitch", "kick"].includes(request.platform)
+            && hasExactKeys(request, [...base, "platform", ...documents]);
+    };
     const validId = id => Number.isSafeInteger(id) && id > 0;
     const isCurrentDocument = () => {
         if (window.top !== window || location.origin !== ORIGIN) return false;
@@ -46,7 +81,7 @@
         return true;
     };
     const isWorker = sender => sender.id === chrome.runtime.id
-        && sender.url === WORKER_URL;
+        && (sender.url === WORKER_URL || sender.url === PREVIOUS_WORKER_URL);
     const isVisible = element => {
         if (!(element instanceof HTMLElement) || !element.isConnected || element.getClientRects().length === 0) return false;
         const style = getComputedStyle(element);
@@ -120,9 +155,18 @@
             level: Number.isInteger(level) && level > 0 && level <= 0xffffffff ? level : null,
         };
     };
+    const announcedIdentity = () => {
+        const identity = readIdentity();
+        if (workerSupportsLives) {
+            identity.lives = identity.character && liveDiscovery
+                ? liveDiscovery.readHudSignal({ document, href: documentHref, location, isVisible, isCurrentDocument })
+                : { twitch: "unknown", kick: "unknown" };
+        }
+        return identity;
+    };
     const publishIdentity = () => {
         if (!isCurrentDocument()) return;
-        const identity = readIdentity();
+        const identity = announcedIdentity();
         const serialized = JSON.stringify(identity);
         if (serialized === lastIdentity || publishingIdentity) return;
         publishingIdentity = true;
@@ -134,10 +178,13 @@
             href: documentHref,
             ...identity,
         }).then(reply => {
-            const current = JSON.stringify(readIdentity());
-            const accepted = isRecord(reply) && reply.ok === true && isCurrentDocument();
-            if (accepted && token === documentToken && current === serialized) lastIdentity = serialized;
-            retry = token !== documentToken || (accepted && current !== serialized);
+            const accepted = reply?.ok === true && isCurrentDocument();
+            if (accepted && token === documentToken) {
+                workerSupportsLives = reply.liveHud === true;
+                retry = JSON.stringify(announcedIdentity()) !== serialized;
+                if (!retry) lastIdentity = serialized;
+            }
+            retry ||= token !== documentToken;
         }).catch(() => {}).finally(() => {
             publishingIdentity = false;
             if (retry) publishIdentity();
@@ -197,6 +244,7 @@
     };
     const validRequest = request => {
         if (!isRecord(request) || request.origin !== ORIGIN) return false;
+        if (request.action === "live_discovery") return validLiveDiscoveryRequest(request);
         if (request.action === "vote") {
             return hasExactKeys(request, ["action", "origin", "desktop"])
                 && ["menu", "open", "verify"].includes(request.desktop);
@@ -300,8 +348,26 @@
         handlingRequest = true;
         Promise.resolve().then(() => {
             requireCharacter();
-            if (typeof run !== "function") throw new Error("O adaptador da loja não está disponível.");
             checkHubCharacter = requireCharacter;
+            if (message.request.action === "live_discovery") {
+                if (!liveDiscovery) throw new Error("A busca de lives não está disponível.");
+                const href = documentHref;
+                const token = documentToken;
+                return JSON.stringify({ok: liveDiscovery.handle(message.request, {
+                    document,
+                    href,
+                    location,
+                    token,
+                    character: message.character,
+                    viewport: {width: window.innerWidth, height: window.innerHeight},
+                    isVisible,
+                    isCurrentDocument,
+                    readCharacter,
+                    hubDrawerOpen: () => drawer?.isOpen?.() === true,
+                    now: () => Date.now(),
+                })});
+            }
+            if (typeof run !== "function") throw new Error("O adaptador da loja não está disponível.");
             drawer?.suspend();
             return run(message.request);
         }).then(result => {
@@ -315,6 +381,7 @@
                 sendResponse({ id: message.id, error: "O adaptador retornou uma resposta inválida." });
             }
         }).catch(error => {
+            if (message.request.action === "live_discovery") liveDiscovery?.reset();
             sendResponse({
                 id: message.id,
                 error: error instanceof Error ? error.message : "Não foi possível concluir o pedido da loja.",
@@ -332,7 +399,10 @@
     function announcePage() {
         const token = documentToken;
         chrome.runtime.sendMessage({ type: READY_TYPE, token, href: documentHref }).then(reply => {
-            if (reply?.ok === true && token === documentToken) publishIdentity();
+            if (reply?.ok === true && token === documentToken) {
+                workerSupportsLives = reply.liveHud === true;
+                publishIdentity();
+            }
         }).catch(() => {});
     }
     announcePage();
@@ -388,7 +458,7 @@
                 throw new Error("A conta mudou ou está desconectada.");
             }
             return response.ok;
-        }, reportDrawerLocalError);
+        }, reportDrawerLocalError, () => readCharacter() !== null);
     }
     publishIdentity();
 })();

@@ -69,6 +69,24 @@ const boxCards = () => saleElements('[data-pc-zone="box"] .t5-mon[data-pc]', pcM
 const protectionError = "A proteção do PC precisa ser verificada antes da seleção.";
 const boxChanged = "A caixa, a equipe ou os favoritos mudaram durante a venda.";
 const filtersError = "O PC não confirmou os filtros de proteção.";
+const filterCodes = Object.freeze({
+    count: "PH-SALE-PC-FILTER-COUNT",
+    panelOpen: "PH-SALE-PC-FILTER-PANEL-OPEN",
+    panelClose: "PH-SALE-PC-FILTER-PANEL-CLOSE",
+    clear: "PH-SALE-PC-FILTER-CLEAR",
+    control: "PH-SALE-PC-FILTER-CONTROL",
+    option: "PH-SALE-PC-FILTER-OPTION",
+    tier: "PH-SALE-PC-FILTER-TIER",
+    iv: "PH-SALE-PC-FILTER-IV",
+    shiny: "PH-SALE-PC-FILTER-SHINY",
+    fav: "PH-SALE-PC-FILTER-FAVORITE",
+    pagination: "PH-SALE-PC-PAGINATION",
+    roster: "PH-SALE-PC-ROSTER",
+    rosterSize: "PH-SALE-PC-ROSTER-SIZE",
+});
+const filterMessage = code => filtersError + " [" + code + "]";
+const filterFailure = code => new Error(filterMessage(code));
+const filterMessageFor = name => filterMessage(filterCodes[name] || filterCodes.control);
 const selectionError = "A seleção do PC não corresponde ao lote esperado.";
 const quoteError = "O PC não confirmou a quantidade e o valor da venda.";
 const receiptErrorPc = "O PC não confirmou toda a venda. Confira o resultado antes de repetir.";
@@ -108,7 +126,7 @@ function readActiveFilters(button) {
     const badge = button.querySelector(".t5-pc-fn");
     if (!badge) return 0;
     const count = uiInteger(badge.textContent);
-    if (!count) throw new Error(filtersError);
+    if (!count) throw filterFailure(filterCodes.count);
     return count;
 }
 
@@ -117,19 +135,19 @@ const pcFilterPanelReady = open => pcFiltersOpen() === open
 
 async function* openPcFilters(origin) {
     if (!pcFiltersOpen()) yield { pc_click: await pointAfterNotice(pcFilterButton(), origin) };
-    await observeStableScreen(() => pcFilterPanelReady(true), filtersError, 240);
+    await observeStableScreen(() => pcFilterPanelReady(true), filterMessage(filterCodes.panelOpen), 240);
 }
 
 async function* closePcFilters(origin) {
     if (pcFiltersOpen()) yield { pc_click: await pointAfterNotice(pcControl("#pc-filters [data-pc-filters-done]"), origin) };
-    await observeStableScreen(() => pcFilterPanelReady(false), filtersError, 240);
+    await observeStableScreen(() => pcFilterPanelReady(false), filterMessage(filterCodes.panelClose), 240);
 }
 
 async function* clearPcFilters(origin) {
     if (pcActiveFilters()) {
         yield* openPcFilters(origin);
         yield { pc_click: await pointAfterNotice(pcControl("#pc-filters [data-pc-clear]"), origin) };
-        await observeStableScreen(() => !pcActiveFilters(), filtersError, 240);
+        await observeStableScreen(() => !pcActiveFilters(), filterMessage(filterCodes.clear), 240);
     }
     yield* closePcFilters(origin);
 }
@@ -139,14 +157,14 @@ async function* setPcFilter(origin, name, value) {
     const selector = '#pc-filters ' + (toggle ? 'button' : 'select') + '[data-pc-' + name + ']';
     // The game's visible dropdown wraps the underlying select and sets aria-hidden on it.
     const read = () => toggle ? saleElements(selector, pcModal()) : [...pcModal().querySelectorAll(selector)];
-    const field = exactly(read(), filtersError);
+    const field = exactly(read(), filterMessage(filterCodes.control));
     const applied = input => toggle ? input?.getAttribute("aria-pressed") === String(value)
         : input?.value === String(value);
     if (!applied(field)) {
         if (toggle) yield { pc_click: await pointAfterNotice(field, origin) };
         else {
             if (field.disabled || ![...field.options].some(option => !option.disabled && option.value === String(value))) {
-                throw new Error(filtersError);
+                throw filterFailure(filterCodes.option);
             }
             checkHubCharacter?.();
             sameOrigin(origin);
@@ -160,11 +178,11 @@ async function* setPcFilter(origin, name, value) {
         const chip = pcModal().querySelector('[data-pc-rmf="' + name + '"]');
         return fields.length === 1 && applied(fields[0]) && Boolean(chip) === Boolean(value)
             && pcFilterCount() !== null;
-    }, filtersError, 240);
+    }, filterMessageFor(name), 240);
 }
 
 async function* selectPc(origin, snapshot) {
-    await observeStableScreen(() => pcFilterPanelReady(false), filtersError, 2000);
+    await observeStableScreen(() => pcFilterPanelReady(false), filterMessage(filterCodes.panelClose), 2000);
     if (pcSelecting()) throw new Error(selectionError);
     requireMarketIdle(false);
     verifyPc(snapshot, pcSnapshot());
@@ -194,12 +212,12 @@ function pcPageInfo(total) {
     });
     if (!statuses.length) {
         if (pages === 1) return { page: 1, pages };
-        throw new Error(filtersError);
+        throw filterFailure(filterCodes.pagination);
     }
     const current = statuses[0];
     if (!current || current.pages !== pages || current.page < 1 || current.page > pages
         || statuses.some(status => !status || status.page !== current.page || status.pages !== current.pages)) {
-        throw new Error(filtersError);
+        throw filterFailure(filterCodes.pagination);
     }
     return current;
 }
@@ -208,7 +226,7 @@ function pcPageButton(direction, info) {
     const canMove = direction < 0 ? info.page > 1 : info.page < info.pages;
     const buttons = saleElements('[data-pc-page="' + direction + '"]', pcModal());
     if (buttons.length > 2 || (canMove && !buttons.length)
-        || buttons.some(button => enabled(button) !== canMove)) throw new Error(filtersError);
+        || buttons.some(button => enabled(button) !== canMove)) throw filterFailure(filterCodes.pagination);
     return canMove ? buttons[0] : null;
 }
 
@@ -226,9 +244,9 @@ function verifySelectedBox(snapshot) {
 
 async function* movePcPage(origin, snapshot, direction, target, expectedIds, previousIds = null, selecting = true) {
     const info = pcPageInfo(snapshot.total);
-    if (target !== info.page + direction) throw new Error(filtersError);
+    if (target !== info.page + direction) throw filterFailure(filterCodes.pagination);
     const button = pcPageButton(direction, info);
-    if (!button) throw new Error(filtersError);
+    if (!button) throw filterFailure(filterCodes.pagination);
     yield { pc_click: await pointAfterNotice(button, origin) };
     await observeScreen(() => {
         try {
@@ -245,7 +263,7 @@ async function* movePcPage(origin, snapshot, direction, target, expectedIds, pre
         } catch {
             return false;
         }
-    }, filtersError, 6000);
+    }, filterMessage(filterCodes.pagination), 6000);
     verifyBoxView(snapshot, selecting);
 }
 
@@ -264,15 +282,15 @@ async function* scanBox(origin, snapshot, { selecting, quotedCount, natures }) {
         yield* movePcPage(origin, transitionSnapshot, -1, info.page - 1, null, oldIds, selecting);
         info = pcPageInfo(snapshot.total);
     }
-    if (info.pages !== pages) throw new Error(filtersError);
+    if (info.pages !== pages) throw filterFailure(filterCodes.pagination);
     for (let page = 1; page <= pages; page++) {
-        if (info.page !== page || info.pages !== pages) throw new Error(filtersError);
+        if (info.page !== page || info.pages !== pages) throw filterFailure(filterCodes.pagination);
         pcPageButton(-1, info);
         pcPageButton(1, info);
         verifyBoxView(snapshot, selecting);
         const cards = boxCards();
         const expected = Math.min(pcPageSize, snapshot.total - (page - 1) * pcPageSize);
-        if (cards.length !== expected) throw new Error(filtersError);
+        if (cards.length !== expected) throw filterFailure(filterCodes.roster);
         const ids = [];
         for (const card of cards) {
             const id = card.dataset.pc;
@@ -303,7 +321,7 @@ async function* scanBox(origin, snapshot, { selecting, quotedCount, natures }) {
             info = pcPageInfo(snapshot.total);
         }
     }
-    if (seen.size !== snapshot.total) throw new Error(filtersError);
+    if (seen.size !== snapshot.total) throw filterFailure(filterCodes.roster);
     if (selecting && roster.length !== quotedCount) throw new Error(quoteError);
     while (info.page > startPage) {
         const target = info.page - 1;
@@ -321,10 +339,10 @@ async function* scanTier(origin, tier, count, minimum = null) {
     const chosen = [];
     let page = boxCards();
     while (seen.size < count) {
-        if (!page.length || seen.size + page.length > count) throw new Error(filtersError);
+        if (!page.length || seen.size + page.length > count) throw filterFailure(filterCodes.roster);
         for (const card of page) {
             const mon = saleRoster(card);
-            if ((tier && mon.tier !== tier) || seen.has(mon.id)) throw new Error(filtersError);
+            if ((tier && mon.tier !== tier) || seen.has(mon.id)) throw filterFailure(filterCodes.roster);
             seen.add(mon.id);
             if (minimum === null) {
                 roster.push(mon);
@@ -341,12 +359,12 @@ async function* scanTier(origin, tier, count, minimum = null) {
         }
         if (seen.size < count) {
             const next = saleElements('[data-pc-page="1"]', pcModal()).find(enabled);
-            if (!next) throw new Error(filtersError);
+            if (!next) throw filterFailure(filterCodes.pagination);
             yield { pc_click: await pointAfterNotice(next, origin) };
             page = await observeScreen(() => {
                 const cards = boxCards();
                 return cards.length && cards.every(card => !seen.has(card.dataset.pc)) && cards;
-            }, filtersError, 6000);
+            }, filterMessage(filterCodes.pagination), 6000);
         }
     }
     if (minimum === null) return roster;
@@ -361,7 +379,7 @@ async function* protectFilter(origin, snapshot, { tier, minimum, shiny }) {
     else yield* setPcFilter(origin, "iv", 100);
     const exact = !tier;
     const count = pcFilterCount();
-    if (count === null || count > snapshot.total) throw new Error(filtersError);
+    if (count === null || count > snapshot.total) throw filterFailure(filterCodes.count);
     verifyPc(snapshot, pcSnapshot());
     if (count === 0) {
         yield* clearPcFilters(origin);
@@ -381,7 +399,7 @@ async function* protectFilter(origin, snapshot, { tier, minimum, shiny }) {
         yield* openPcFilters(origin);
         yield* setPcFilter(origin, "tier", "");
         yield* setPcFilter(origin, "tier", tier);
-        if (pcFilterCount() !== count) throw new Error(filtersError);
+        if (pcFilterCount() !== count) throw filterFailure(filterCodes.tier);
     }
 
     let details = [];
@@ -389,14 +407,14 @@ async function* protectFilter(origin, snapshot, { tier, minimum, shiny }) {
     if (exact) {
         yield* setPcFilter(origin, "fav", true);
         const existing = pcFilterCount();
-        if (existing === null || existing > count) throw new Error(filtersError);
+        if (existing === null || existing > count) throw filterFailure(filterCodes.count);
         added = count - existing;
         if (!added) {
             yield* clearPcFilters(origin);
             return { count, added: 0 };
         }
         yield* setPcFilter(origin, "fav", false);
-        if (!pcFiltersOpen() || pcFilterCount() !== count) throw new Error(filtersError);
+        if (!pcFiltersOpen() || pcFilterCount() !== count) throw filterFailure(filterCodes.fav);
     }
     yield* closePcFilters(origin);
     if (exact) {
@@ -481,7 +499,7 @@ async function* readTierCounts(origin, snapshot, tiers) {
         yield* openPcFilters(origin);
         yield* setPcFilter(origin, "tier", tier);
         const count = pcFilterCount();
-        if (count === null || count > snapshot.total) throw new Error(filtersError);
+        if (count === null || count > snapshot.total) throw filterFailure(filterCodes.count);
         counts.push(count);
         yield* clearPcFilters(origin);
     }
@@ -495,7 +513,7 @@ async function* readAdditionalTiers(origin, snapshot, firstTiers) {
         const total = firstTiers.concat(additional).reduce((sum, count) => sum + count, 0);
         return total <= snapshot.total ? additional : [];
     } catch (error) {
-        if (error.message !== filtersError) throw error;
+        if (!error.message?.startsWith(filtersError + " [PH-SALE-PC-")) throw error;
         // Older layouts may lack these options. Resume only with the box and filters verified.
         yield* clearPcFilters(origin);
         verifyPc(snapshot, pcSnapshot());
@@ -578,7 +596,7 @@ async function* preparePokemon(origin, preview) {
         const pokemon_roster = visible.slice(start, start + pokemonRosterChunk)
             .map(mon => ({ id: mon.id, ...pokemonDetail(mon) }));
         if (encoder.encode(JSON.stringify({ pokemon_roster })).byteLength >= 128 * 1024) {
-            throw new Error(filtersError);
+            throw filterFailure(filterCodes.rosterSize);
         }
         yield { pokemon_roster };
     }

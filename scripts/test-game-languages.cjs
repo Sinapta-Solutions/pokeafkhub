@@ -19,6 +19,7 @@ test("seven game languages in a disposable Chromium document", () => {
             const messages = [], pulses = new Map();
             let receive;
             const chrome = { runtime: { id: "fake", getURL: file => "mock://" + file,
+                getManifest: () => ({background:{service_worker:"worker.js"}}),
                 sendMessage: async message => { messages.push(message); return { ok: true }; },
                 onMessage: { addListener: callback => { receive = callback; } } } };
             window.setInterval = (callback, delay) => { pulses.set(delay, callback); };

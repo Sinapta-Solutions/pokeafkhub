@@ -572,7 +572,9 @@ button:disabled{opacity:.55;cursor:default}
         };
     }
 
-    globalThis.mountHubDrawer = (request, reportLocalError = () => {}) => {
+    const CONNECTION_NOTICE_DELAY_MS = 3000;
+
+    globalThis.mountHubDrawer = (request, reportLocalError = () => {}, hasGameCharacter = () => true) => {
         // Live extension reloads can leave the old controls on the page.
         for (const child of [...document.documentElement.children]) {
             if (!(child instanceof HTMLDivElement)) continue;
@@ -766,7 +768,7 @@ button:disabled{opacity:.55;cursor:default}
         const saleOptions = [...sales.querySelectorAll("input[data-sale]")];
         let state = null;
         let error = false;
-        let connectionError = false;
+        let connectionFailedAt = null;
         let lastFailure = "";
         let localStateErrorActive = false;
         let pending = Promise.resolve();
@@ -783,7 +785,10 @@ button:disabled{opacity:.55;cursor:default}
         const fieldValue = field => field === "sales_hours" ? state.sales_hours : state.prefs[field];
 
         function feedback() {
-            const failure = connectionError ? "connection"
+            // A native reconnect can briefly outlast the first state poll after an update.
+            const failure = connectionFailedAt !== null
+                ? (hasGameCharacter() && performance.now() - connectionFailedAt >= CONNECTION_NOTICE_DELAY_MS
+                    ? "connection" : "")
                 : state?.failed ? state.failure_notice || "operation" : error ? "request" : "";
             if (host.hidden || failure === lastFailure) return;
             lastFailure = failure;
@@ -808,7 +813,8 @@ button:disabled{opacity:.55;cursor:default}
 
         function syncActions() {
             const preview = !sales.hidden;
-            const protectionReady = state?.connected && Boolean(state.sales) && !connectionError;
+            const connected = state?.connected && hasGameCharacter() && connectionFailedAt === null;
+            const protectionReady = connected && Boolean(state.sales);
             const note = state?.connected === false
                 ? "Entre no jogo para ajustar a proteção."
                 : "Ative T1 ou T2 para proteger a partir do IV mínimo.";
@@ -824,13 +830,13 @@ button:disabled{opacity:.55;cursor:default}
             purchaseHours.hidden = preview;
             const clockText = `Intervalo entre ${preview ? "vendas" : "compras"} automáticas, em horas.`;
             if (clockTip.textContent !== clockText) clockTip.textContent = clockText;
-            check.disabled = !state?.connected || state.busy || (preview && !state.sales);
+            check.disabled = !connected || state.busy || (preview && !state.sales);
             const text = preview
                 ? "Favorita os protegidos e confere o lote sem vender."
                 : "Consultar o estoque agora, sem comprar.";
             if (checkTip.textContent !== text) checkTip.textContent = text;
             const enabled = preview ? state?.sales_enabled : state?.enabled;
-            auto.disabled = !state?.connected || Boolean(connectionError) || autoPending
+            auto.disabled = !connected || autoPending
                 || (!enabled && (state.busy || state.paused));
             auto.setAttribute("aria-pressed", String(enabled === true));
             auto.toggleAttribute("data-paused", state?.paused === true);
@@ -954,7 +960,7 @@ button:disabled{opacity:.55;cursor:default}
                     throw new Error("O Hub retornou um estado inválido.");
                 }
                 if (suspendedUntil && !next.busy && Date.now() >= suspendedUntil) suspendedUntil = 0;
-                connectionError = false;
+                connectionFailedAt = null;
                 host.hidden = Boolean(suspendedUntil);
                 display(next);
                 localStateErrorActive = false;
@@ -962,7 +968,7 @@ button:disabled{opacity:.55;cursor:default}
             } catch {
                 if (currentVersion !== version) return;
                 if (requestSucceeded && next !== false) reportLocalStateError();
-                connectionError = true;
+                connectionFailedAt = hasGameCharacter() ? connectionFailedAt ?? performance.now() : null;
                 if (confirmation.open) confirmation.close();
                 syncActions();
                 if (suspendedUntil && Date.now() >= suspendedUntil) {
@@ -975,7 +981,9 @@ button:disabled{opacity:.55;cursor:default}
                 reopenAfterCheck = false;
                 setOpen(true, false);
             }
-            if (currentVersion === version && (!state || !drawer.inert || suspendedUntil || state.enabled || state.sales_enabled)) {
+            if (currentVersion === version && (!state || !drawer.inert || suspendedUntil
+                || connectionFailedAt !== null || state.enabled || state.sales_enabled
+                || (state.connected && !hasGameCharacter()))) {
                 schedule(suspendedUntil ? 240 : 1000);
             }
         }
@@ -1137,7 +1145,7 @@ button:disabled{opacity:.55;cursor:default}
             const move = {reopen: true};
             sideMove = move;
             const animate = Boolean(generation && !reducedMotion.matches);
-            const keepMoving = () => move.reopen && !host.hidden && !connectionError
+            const keepMoving = () => move.reopen && !host.hidden && connectionFailedAt === null
                 && state?.connected && state.session === expected.session && state.character === expected.character;
             try {
                 if (animate) await setOpen(false);
@@ -1289,6 +1297,6 @@ button:disabled{opacity:.55;cursor:default}
         }
         syncActions();
         void refresh();
-        return { suspend };
+        return { suspend, isOpen: () => !host.hidden && (!drawer.inert || confirmation.open) };
     };
 })();

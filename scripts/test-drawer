@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "$0")/.."
+exe=${1:?Informe o executável pokeafk-hub para validar a gaveta.}
+node --test scripts/test-drawer-connection.cjs scripts/test-drawer-diagnostics.cjs
+node scripts/test-drawer-upgrade.cjs "$exe"

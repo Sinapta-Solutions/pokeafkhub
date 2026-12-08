@@ -54,11 +54,15 @@ const validAvatar = value => value === null || (typeof value === "string"
     && value.length <= 8192
     && value.length % 4 === 0
     && /^iVBORw0KGgoAAAANSUhEUgAAACAAAAAg[A-Za-z0-9+/]*={0,2}$/u.test(value));
+const validLiveHud = value => hasExactKeys(value, ["twitch", "kick"])
+    && [value.twitch, value.kick].every(state =>
+        ["unknown", "not_eligible", "eligible"].includes(state));
 const validIdentity = value => isRecord(value)
-    && Object.keys(value).every(key => ["character", "email", "avatar", "level"].includes(key))
+    && Object.keys(value).every(key => ["character", "email", "avatar", "level", "lives"].includes(key))
     && validHudText(value.character)
     && validEmail(value.email)
     && validAvatar(value.avatar ?? null)
+    && (value.lives === undefined || validLiveHud(value.lives))
     && (value.level == null || (Number.isInteger(value.level) && value.level > 0 && value.level <= 0xffffffff))
     && (value.character !== null || (value.email === null && value.avatar == null
         && value.level == null));
@@ -126,10 +130,13 @@ function sendIdentity(port, value) {
     try {
         port.postMessage({
             type: IDENTITY_TYPE,
+            href: value?.href ?? null,
+            token: value?.token ?? null,
             character: value?.character ?? null,
             email: value?.email ?? null,
             avatar: value?.avatar ?? null,
             level: value?.level ?? null,
+            lives: value?.lives ?? { twitch: "unknown", kick: "unknown" },
         });
     } catch {
         // onDisconnect owns reconnecting; identity is replayed on the next connection.
@@ -190,15 +197,16 @@ async function acceptDrawerLocalError(message, sender) {
     }
 }
 
-function updateIdentity(tabId, token, href, { character, email, avatar = null, level = null }) {
-    const next = { tabId, token, href, character, email, avatar, level };
-    if (identity?.tabId === next.tabId
-        && identity.token === next.token
-        && identity.href === next.href
-        && identity.character === next.character
+function updateIdentity(tabId, token, href, { character, email, avatar = null, level = null, lives }) {
+    const sameDocument = identity?.tabId === tabId && identity.token === token
+        && identity.href === href && identity.character === character;
+    const next = { tabId, token, href, character, email, avatar, level,
+        lives: lives ?? (sameDocument ? identity.lives : { twitch: "unknown", kick: "unknown" }) };
+    if (sameDocument
         && identity.email === next.email
         && identity.avatar === next.avatar
-        && identity.level === next.level) return;
+        && identity.level === next.level
+        && JSON.stringify(identity.lives) === JSON.stringify(next.lives)) return;
     identity = next;
     if (nativePort) sendIdentity(nativePort, identity);
 }
@@ -250,7 +258,7 @@ async function prepareContent(tab) {
 
         await chrome.scripting.executeScript({
             target: { tabId: current.id, frameIds: [0] },
-            files: ["shop.js", "sales.js", "vendor/transitions-ui-generation.js", "drawer.js", "content.js"],
+            files: ["shop.js", "sales.js", "vendor/transitions-ui-generation.js", "drawer.js", "live-discovery.js", "content.js"],
         });
         current = await uniqueGameTab();
         if (current.id !== tab.id || current.url !== tab.url) {
@@ -375,11 +383,35 @@ function connectNative() {
 }
 
 function validRequestEnvelope(message) {
+    const request = message?.request;
+    const validLiveDiscovery = request => {
+        const base = ["action", "origin", "step", "scan_id"];
+        if (request.origin !== GAME_ORIGIN || typeof request.scan_id !== "string"
+            || !/^[A-Za-z0-9-]{1,64}$/u.test(request.scan_id)) return false;
+        if (request.step === "start") {
+            if (hasExactKeys(request, base)) return true;
+            const fields = [...base, "platforms"];
+            return hasExactKeys(request, fields) && Array.isArray(request.platforms)
+                && request.platforms.length >= 1 && request.platforms.length <= 2
+                && request.platforms.every((platform, index) =>
+                    ["twitch", "kick"].includes(platform)
+                    && request.platforms.indexOf(platform) === index);
+        }
+        const documents = ["document_href", "document_token"];
+        if (!isGameUrl(request.document_href) || typeof request.document_token !== "string"
+            || request.document_token.length === 0 || request.document_token.length > 128) return false;
+        if (request.step === "finish") return hasExactKeys(request, [...base, ...documents]);
+        return ["verify_target", "read", "verify_close", "next"].includes(request.step)
+            && ["twitch", "kick"].includes(request.platform)
+            && hasExactKeys(request, [...base, "platform", ...documents]);
+    };
     return hasExactKeys(message, ["id", "character", "request"])
         && typeof message.character === "string" && validHudText(message.character)
-        && isRecord(message.request)
-        && ["open", "buy", "leave", "sale", "vote"].includes(message.request.action)
-        && message.request.origin === GAME_ORIGIN;
+        && isRecord(request)
+        && (request.action === "live_discovery"
+            ? validLiveDiscovery(request)
+            : ["open", "buy", "leave", "sale", "vote"].includes(request.action)
+                && request.origin === GAME_ORIGIN);
 }
 
 function validContentReply(reply, id) {
@@ -651,7 +683,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             return false;
         }
         void acceptIdentity(message, sender).then(accepted => {
-            sendResponse(accepted ? { ok: true } : { error: "A página do PokéAFK mudou." });
+            sendResponse(accepted ? { ok: true, liveHud: true } : { error: "A página do PokéAFK mudou." });
         }).catch(() => {
             sendResponse({ error: "Não foi possível validar a identidade da página." });
         });
@@ -670,7 +702,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         && (identity.token !== message.token || identity.href !== message.href)) clearIdentity(sender.tab.id);
     connectNative();
     void registerReadyDocument(message, sender).then(registered => {
-        sendResponse(registered ? { ok: true } : { error: "Não foi possível validar a página do PokéAFK." });
+        sendResponse(registered ? { ok: true, liveHud: true } : { error: "Não foi possível validar a página do PokéAFK." });
     }).catch(() => {
         sendResponse({ error: "Não foi possível validar a página do PokéAFK." });
     });

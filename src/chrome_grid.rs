@@ -118,6 +118,12 @@ struct Node {
     focused: bool,
     pid: Option<u32>,
     app_id: Option<String>,
+    #[cfg_attr(not(feature = "dev-logs"), allow(dead_code))]
+    #[serde(default)]
+    visible: Option<bool>,
+    #[cfg_attr(not(feature = "dev-logs"), allow(dead_code))]
+    #[serde(default)]
+    foreign_toplevel_identifier: Option<String>,
     rect: Rect,
     nodes: Vec<Node>,
     floating_nodes: Vec<Node>,
@@ -781,6 +787,11 @@ fn serve(
             if fonts.is_file() {
                 command.env("FONTCONFIG_FILE", fonts);
             }
+            route_toolbar_to_outer_display(
+                &mut command,
+                parent_display,
+                env::var_os("XDG_RUNTIME_DIR"),
+            );
             toolbar = Some(
                 command
                     .arg("--toolbar")
@@ -852,6 +863,20 @@ fn serve(
         let _ = fs::remove_file(dir.join("status.json"));
     }
     result
+}
+
+#[cfg(feature = "toolbar")]
+fn route_toolbar_to_outer_display(
+    command: &mut Command,
+    parent_display: &Path,
+    runtime_dir: Option<std::ffi::OsString>,
+) {
+    command
+        .env(chrome_toolbar::OUTER_WAYLAND_DISPLAY_ENV, parent_display)
+        .env_remove(chrome_toolbar::OUTER_XDG_RUNTIME_DIR_ENV);
+    if let Some(runtime_dir) = runtime_dir {
+        command.env(chrome_toolbar::OUTER_XDG_RUNTIME_DIR_ENV, runtime_dir);
+    }
 }
 
 fn shell_arg(path: &Path) -> Result<String, String> {
@@ -1233,5 +1258,35 @@ mod tests {
         assert!(layout_is_grid(grid));
         grid.swap(1, 2);
         assert!(!layout_is_grid(grid));
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn toolbar_gets_the_outer_wayland_display_without_changing_nested_route() {
+        let mut command = Command::new("fixture");
+        command.env("WAYLAND_DISPLAY", "wayland-nested");
+        route_toolbar_to_outer_display(
+            &mut command,
+            Path::new("/run/user/1000/wayland-outer"),
+            Some("/run/user/1000".into()),
+        );
+        let value = |name: &str| {
+            command
+                .get_envs()
+                .find(|(key, _)| *key == std::ffi::OsStr::new(name))
+                .and_then(|(_, value)| value.map(std::ffi::OsStr::to_os_string))
+        };
+        assert_eq!(
+            value("WAYLAND_DISPLAY").as_deref(),
+            Some(std::ffi::OsStr::new("wayland-nested"))
+        );
+        assert_eq!(
+            value(chrome_toolbar::OUTER_WAYLAND_DISPLAY_ENV).as_deref(),
+            Some(std::ffi::OsStr::new("/run/user/1000/wayland-outer"))
+        );
+        assert_eq!(
+            value(chrome_toolbar::OUTER_XDG_RUNTIME_DIR_ENV).as_deref(),
+            Some(std::ffi::OsStr::new("/run/user/1000"))
+        );
     }
 }

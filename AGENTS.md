@@ -19,6 +19,10 @@ Antes de alterar a interface, leia `Design e interface.md` no Cérebro. Use as r
 
 - Toda rotina de compra ou venda deve devolver o personagem à Hunt de origem ao terminar, em sucesso, falha, saldo insuficiente, venda parcial ou recibo incerto. Capture o destino antes de abrir o Poké Mart e confirme o retorno no jogo. O retorno à Hunt é independente do bloqueio de revisão da transação. Preserve a conta vinculada e não efetue outra compra ou venda durante a recuperação.
 
+## Regressão obrigatória da gaveta
+
+Antes de aceitar uma mudança na gaveta de Compras e Vendas ou em um caminho compartilhado com ela, execute `scripts/test-drawer caminho/do/pokeafk-hub`. Isso inclui alterações no conteúdo da extensão, identidade, worker, ponte nativa, Chrome, atualização e empacotamento. O teste abre as duas abas, modifica as preferências, reinicia um perfil descartável já usado e confere os valores no Hub. O build local e o empacotamento do CI executam o teste antes de oferecer o pacote. Se falhar, corrija e repita antes de entregar.
+
 ## Encerramento de sessões
 
 - Assim que a entrega cumprir o escopo, confira o resultado, registre o aceite e os limites no dossiê, vincule o responsável por qualquer pendência repassada e atualize o índice e o fechamento no Cérebro. Aplique Settle à sessão concluída e confira o estado no SinaBot. Mantenha abertas as sessões com trabalho próprio restante e as que Yantor reservou explicitamente.

@@ -174,7 +174,7 @@ async function main() {
         token: "document-token",
         href: GAME_URL,
     });
-    assert.deepEqual(ready, { ok: true });
+    assert.deepEqual(ready, { ok: true, liveHud: true });
     const port = harness.ports[0];
     assert.ok(port);
 

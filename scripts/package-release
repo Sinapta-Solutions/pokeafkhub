@@ -13,6 +13,7 @@ ldd "$exe" | tee "$tmp/ldd"
 if grep -q 'not found' "$tmp/ldd"; then
   exit 1
 fi
+scripts/test-drawer "$exe"
 "$exe" --stage-local "$tmp/state" extension
 bundle="$tmp/state/hub-update/active"
 archive="$out/pokeafk-hub-linux-x86_64.tar.gz"

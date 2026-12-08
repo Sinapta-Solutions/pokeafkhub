@@ -183,17 +183,82 @@ fn path(dir: &Path, account: u8, name: &str) -> PathBuf {
     dir.join(format!("resumo-{account}-{name}"))
 }
 
-fn open(path: &Path) -> io::Result<File> {
+pub(crate) fn overlay_access(dir: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
-        .append(true)
+        .write(true)
         .create(true)
+        .truncate(false)
         .mode(0o600)
-        .open(path)
+        .open(dir.join("painel-do-hub.lock"))
 }
 
-pub(crate) fn overlay_access(dir: &Path) -> io::Result<File> {
-    open(&dir.join("painel-do-hub.lock"))
+#[cfg(all(feature = "dev-logs", any(feature = "toolbar", test)))]
+pub(crate) fn overlay_surface_code(page: Option<&str>, log_open: bool) -> u8 {
+    let page = match page {
+        Some("resumo") => 1,
+        Some("lives") => 2,
+        Some("alertas") => 3,
+        Some("ajustes") => 4,
+        _ => 0,
+    };
+    page | if log_open { 8 } else { 0 }
+}
+
+#[cfg(feature = "dev-logs")]
+fn overlay_capture_reason(code: u8) -> &'static str {
+    match code {
+        1 => "a página Resumo está aberta",
+        2 => "a página Lives está aberta",
+        3 => "a página Alertas está aberta",
+        4 => "a página Ajustes está aberta",
+        8 => "o Log dev está aberto",
+        9 => "as telas Resumo e Log dev estão abertas",
+        10 => "as telas Lives e Log dev estão abertas",
+        11 => "as telas Alertas e Log dev estão abertas",
+        12 => "as telas Ajustes e Log dev estão abertas",
+        _ => "uma tela do Hub está aberta",
+    }
+}
+
+#[cfg(feature = "dev-logs")]
+pub(crate) fn overlay_capture_blocked(file: &File) -> &'static str {
+    use std::os::unix::fs::FileExt;
+
+    let mut value = [0];
+    let code = file
+        .read_exact_at(&mut value, 0)
+        .map_or(0, |()| value[0]);
+    overlay_capture_reason(code)
+}
+
+#[cfg(all(feature = "dev-logs", feature = "toolbar"))]
+pub(crate) fn update_overlay_surface(file: &File, code: u8) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+
+    file.write_all_at(&[code], 0)
+}
+
+#[cfg(all(test, feature = "dev-logs"))]
+#[test]
+fn blocked_capture_names_only_the_mapped_hub_surfaces() {
+    assert_eq!(
+        overlay_capture_reason(overlay_surface_code(Some("resumo"), false)),
+        "a página Resumo está aberta"
+    );
+    assert_eq!(
+        overlay_capture_reason(overlay_surface_code(Some("resumo"), true)),
+        "as telas Resumo e Log dev estão abertas"
+    );
+    assert_eq!(
+        overlay_capture_reason(overlay_surface_code(None, true)),
+        "o Log dev está aberto"
+    );
+    assert_eq!(
+        overlay_capture_reason(overlay_surface_code(Some("invalid"), false)),
+        "uma tela do Hub está aberta"
+    );
+    assert_eq!(overlay_capture_reason(255), "uma tela do Hub está aberta");
 }
 
 fn write(path: &Path, data: &impl Serialize) -> io::Result<()> {

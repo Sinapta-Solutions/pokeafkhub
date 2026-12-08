@@ -504,6 +504,24 @@ const confirmInDocument = (documentToken, character,
 
         activity = "hunt";
         renderHud();
+        const recoveryProbe = { resume: "hunt", return_to: null, desktop: "verify" };
+        equal(await ok("leave", recoveryProbe), {
+            restored: true, activity: "hunt", market_open: false, return_visible: false,
+        }, "reconnect probe confirms Hunt without clicking");
+        const returnsBeforeProbe = restoreCount;
+        activity = "return";
+        renderHud();
+        expect((await ask("leave", recoveryProbe)).error, "Hunt probe accepted a visible return button");
+        equal(restoreCount, returnsBeforeProbe, "Hunt probe did not click the return button");
+        activity = "hunt";
+        renderHud();
+        $("[data-act=shop]").click();
+        expect((await ask("leave", recoveryProbe)).error, "Hunt probe accepted an open Mart");
+        expect(heading(), "Hunt probe did not close the Mart");
+        equal(restoreCount, returnsBeforeProbe, "Hunt probe did not click while the Mart was open");
+        $("button.close").click();
+        activity = "hunt";
+        renderHud();
         expect((await ask("sale", { phase: "pc_locate" })).error.includes("saída da caça"),
             "PC accepted a character still hunting");
         const saleVisit = await ok("open", { desktop: "locate" });
@@ -580,12 +598,21 @@ const confirmInDocument = (documentToken, character,
                 "unprotected box must never authorize a sale");
             const afterStar = [];
             const changed = renderPc("later-protection-fails");
+            const beforeBlockedSale = soldCount;
             const failed = await ask("sale", { phase: "protect", ...protectSettings },
                 checkpoint => afterStar.push(...checkpoint.favorites));
-            expect(failed.error?.includes("filtros"), "later filter did not fail");
+            expect(failed.error?.includes("filtros")
+                && failed.error.includes("[PH-SALE-PC-FILTER-IV]"),
+                "failed IV confirmation has a fixed diagnostic code");
             expect(changed.mons.find(mon => mon.id === "shiny").favorite, "Shiny was not favorited");
             equal(afterStar.map(({name, tier, shiny}) => [name, tier, shiny]),
                 [["Shiny", 3, true]], "history survived a failure after confirmation");
+            const rejectedAfterPartialProtection = await ask("sale", {phase:"pokemon_prepare"});
+            expect(rejectedAfterPartialProtection.error?.includes("proteção"),
+                "an inconclusive filter cannot authorize a sale");
+            equal(soldCount, beforeBlockedSale, "inconclusive filter did not confirm a sale");
+            at(await sale("pc_cleanup"), ".close").click();
+            await sale("pc_closed");
             box.push(...Array.from({length: 2272}, (_, i) => i < 9
                 ? ["special" + i, "T1 elegível", 1, 94] : ["common" + i, "Comum", 5, 50]));
             box.push(["late-t3", "Machop", 3, 50], ["late-t4", "Doduo", 4, 50]);

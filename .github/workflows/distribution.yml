@@ -48,10 +48,15 @@ jobs:
         run: |
           cargo +stable test --locked
           cargo +stable test --locked --features dev-logs
+          node scripts/test-live-discovery.cjs
           python3 -m unittest discover -s tests
+      - name: Instalar Chrome para o teste da gaveta
+        id: drawer-chrome
+        uses: browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4 # v2.2.0
       - name: Empacotar a versão validada
         env:
           TAG: ${{ steps.version.outputs.tag }}
+          POKEHUB_TEST_CHROMIUM: ${{ steps.drawer-chrome.outputs.chrome-path }}
           CHANNEL: ${{ steps.version.outputs.channel }}
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           POKEAFK_TELEMETRY_URL: ${{ vars.POKEAFK_TELEMETRY_URL }}
