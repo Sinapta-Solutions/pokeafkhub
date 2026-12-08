@@ -1202,6 +1202,7 @@ impl SoldPanel {
             child.set_hexpand(index != 5);
             if index == 5 {
                 child.set_halign(gtk::Align::End);
+                child.set_margin_end(8);
                 let space = row(0);
                 space.set_hexpand(true);
                 cell.append(&space);
@@ -3007,6 +3008,17 @@ mod tests {
             let collection = find_class(view.upcast_ref(), "resumo-collection-cards").unwrap();
             let bounds = |widget: &gtk::Widget| widget.compute_bounds(&view).unwrap();
             assert!(bounds(&panel).width() <= width as f32);
+            let scrollbar = bounds(&record_scroll.vscrollbar());
+            let price_header = record_header.last_child().unwrap().last_child().unwrap();
+            let record = find_class(record_scroll.upcast_ref(), "resumo-record").unwrap();
+            let price = record.last_child().unwrap().last_child().unwrap();
+            for label in [price_header, price] {
+                let label_bounds = bounds(&label);
+                assert!(
+                    scrollbar.x() - label_bounds.x() - label_bounds.width() >= 10.0,
+                    "price at {width}x{height}: label {label_bounds:?}, scrollbar {scrollbar:?}"
+                );
+            }
             if width >= 690 {
                 let cards_bounds = bounds(&collection);
                 let panel_bounds = bounds(&panel);
