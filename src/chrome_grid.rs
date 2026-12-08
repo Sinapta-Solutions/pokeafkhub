@@ -25,7 +25,6 @@ use std::process::{Child, Command, ExitCode, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const AREA: i32 = 4;
 const CHROME: &str = "/usr/bin/google-chrome-stable";
 const APP_ID: &str = "chrome-pokeafk.io__-Default";
 const GAME: &str = "https://pokeafk.io/#play";
@@ -61,6 +60,29 @@ struct HostWindow {
     at: [i32; 2],
     size: [i32; 2],
     monitor: i32,
+    workspace: Workspace,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+struct Workspace {
+    id: i32,
+    name: String,
+}
+
+impl Workspace {
+    fn selector(&self) -> Result<String, String> {
+        if self.id > 0 {
+            return Ok(self.id.to_string());
+        }
+        if self.name.is_empty() || self.name.chars().any(char::is_control) {
+            return Err("Área de trabalho inválida.".into());
+        }
+        if self.name.starts_with("special:") {
+            Ok(self.name.clone())
+        } else {
+            Ok(format!("name:{}", self.name))
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -216,6 +238,31 @@ fn host_dispatch(action: &str) -> Result<(), String> {
     }
 }
 
+fn active_workspace() -> Result<Workspace, String> {
+    serde_json::from_str(&hypr(&["-j", "activeworkspace"])?)
+        .map_err(|e| format!("Não foi possível identificar a área de trabalho atual: {e}"))
+}
+
+fn show_host_on(target: &HostWindow, workspace: &Workspace) -> Result<(), String> {
+    for action in show_host_actions(target, workspace)? {
+        host_dispatch(&action)?;
+    }
+    Ok(())
+}
+
+fn show_host_actions(target: &HostWindow, workspace: &Workspace) -> Result<Vec<String>, String> {
+    let address = &target.address;
+    let mut actions = Vec::with_capacity(2);
+    if target.workspace != *workspace {
+        let workspace = serde_json::to_string(&workspace.selector()?).map_err(|e| e.to_string())?;
+        actions.push(format!(
+            "hl.dsp.window.move({{window='address:{address}', workspace={workspace}, follow=false}})"
+        ));
+    }
+    actions.push(format!("hl.dsp.focus({{window='address:{address}'}})"));
+    Ok(actions)
+}
+
 fn host_window(pid: u32) -> Result<Option<HostWindow>, String> {
     let clients: Vec<HostWindow> = serde_json::from_str(&hypr(&["-j", "clients"])?)
         .map_err(|e| format!("Hyprland retornou uma lista de janelas inválida: {e}"))?;
@@ -279,6 +326,7 @@ fn sync_output(runtime: &Runtime, socket: &Path, host: &HostWindow) -> Result<()
 
 struct Restart {
     id: String,
+    workspace: Workspace,
     _launch: File,
     _drained: File,
 }
@@ -350,6 +398,7 @@ fn watch_output(
                         );
                         return Ok(Some(Restart {
                             id,
+                            workspace: host.workspace.clone(),
                             _launch: launch,
                             _drained: drained,
                         }));
@@ -710,13 +759,7 @@ fn serve(
     let mut toolbar: Option<Child> = None;
     let result = (|| {
         let host = wait_for("a janela do Hub", 8, || host_window(pid))?;
-        let address = host.address;
-        host_dispatch(&format!(
-            "hl.dsp.window.move({{window='address:{address}', workspace='{AREA}', follow=false}})"
-        ))?;
-        if let Some(host) = host_window(pid)?
-            && let Err(error) = sync_output(&runtime, &socket, &host)
-        {
+        if let Err(error) = sync_output(&runtime, &socket, &host) {
             eprintln!("Resolução do Hub: {error}");
         }
         let display = wait_for("o socket Wayland interno", 5, || {
@@ -963,15 +1006,13 @@ fn restart(
         }
     };
     if let Some(target) = host_window(ready.pid)? {
-        host_dispatch(&format!(
-            "hl.dsp.focus({{window='address:{}'}})",
-            target.address
-        ))?;
+        show_host_on(&target, &restart.workspace)?;
     }
     Ok(())
 }
 
 fn open(dir: &Path, profiles: &Path, background: bool) -> Result<(), String> {
+    let workspace = if background { None } else { Some(active_workspace()?) };
     let _launch = file_lock(&dir.join("launch.lock"))?;
     let existing = match read_status(dir)? {
         Some(Ok(ready)) if host_window(ready.pid)?.is_some() => Some(ready),
@@ -1020,11 +1061,10 @@ fn open(dir: &Path, profiles: &Path, background: bool) -> Result<(), String> {
     }
     let target =
         host_window(ready.pid)?.ok_or("A janela do Hub foi fechada durante a abertura.")?;
-    if !background {
-        let address = target.address;
-        host_dispatch(&format!("hl.dsp.focus({{window='address:{address}'}})"))?;
+    if let Some(workspace) = workspace {
+        show_host_on(&target, &workspace)?;
     }
-    println!("PokéHUB · uma janela com quatro perfis na área {AREA}.");
+    println!("PokéHUB · uma janela com quatro perfis.");
     Ok(())
 }
 
@@ -1148,6 +1188,24 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shows_the_hub_in_the_requested_workspace() {
+        let target: HostWindow = serde_json::from_value(serde_json::json!({
+            "address": "0xabcd", "pid": 21, "class": "wlroots", "mapped": true,
+            "at": [0, 0], "size": [1920, 1080], "monitor": 0,
+            "workspace": {"id": 4, "name": "4"}
+        })).unwrap();
+        let current = Workspace { id: 2, name: "2".into() };
+        let actions = show_host_actions(&target, &current).unwrap();
+        assert_eq!(actions, [
+            "hl.dsp.window.move({window='address:0xabcd', workspace=\"2\", follow=false})",
+            "hl.dsp.focus({window='address:0xabcd'})",
+        ]);
+        assert_eq!(show_host_actions(&target, &target.workspace).unwrap(), &actions[1..]);
+        let named = Workspace { id: -1337, name: "Estudos \"PK\"".into() };
+        assert!(show_host_actions(&target, &named).unwrap()[0].contains(r#"workspace="name:Estudos \"PK\"""#));
+    }
 
     #[test]
     fn renders_at_physical_resolution_for_the_host_window() {
