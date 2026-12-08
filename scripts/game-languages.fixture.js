@@ -508,11 +508,34 @@ const confirmInDocument = (documentToken, character,
             "PC accepted a character still hunting");
         const saleVisit = await ok("open", { desktop: "locate" });
         equal(saleVisit.resume, "hunt", "activity before selling");
-        at(saleVisit, "[data-act=shop]").click();
+        const marketButton = at(saleVisit, "[data-act=shop]");
+        if (locale === "pt-BR") {
+            const openMarket = marketButton.onclick;
+            marketButton.onclick = () => setTimeout(openMarket, 13000);
+        }
+        marketButton.click();
         await ok("open", { desktop: "wait" });
         at(await sale("close_mart"), ".close").click();
         at(await sale("pc_locate"), "[data-act=pc]");
         if (locale === "pt-BR") {
+            const noticeOverPc = closeButton => {
+                const { left, top, width, height } = $("[data-act=pc]").getBoundingClientRect();
+                root.insertAdjacentHTML("beforeend", `<aside class="social-toasts" style="position:fixed;z-index:9999;left:${left}px;top:${top}px;width:${width}px;height:${height}px">
+                    <article class="st-card is-shiny" style="width:100%;height:100%">${closeButton ? "<button data-st-close>×</button>" : ""}</article></aside>`);
+                return root.lastElementChild;
+            };
+            const transient = noticeOverPc(false);
+            setTimeout(() => transient.remove(), 5000);
+            at(await sale("pc_locate"), "[data-act=pc]");
+            expect(!transient.isConnected, "the flow waited for the blocking shiny notice to expire");
+            const dismissible = noticeOverPc(true);
+            let closes = 0;
+            const dismiss = dismissible.querySelector("[data-st-close]");
+            dismiss.style.cssText = "position:absolute;inset:0";
+            dismiss.onclick = () => { closes++; dismissible.remove(); };
+            at(await sale("pc_locate"), "[data-act=pc]");
+            equal(closes, 1, "the close button is the only action taken on an overlapping notice");
+
             const originalBox = box;
             box = [
                 ["watch", "Shiny", 2, 5, "shiny"],

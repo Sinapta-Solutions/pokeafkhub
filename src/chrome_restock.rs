@@ -29,6 +29,9 @@ const ACTIVITY_TYPE: &str = "pokeafk.hub.dev.activity";
 const MAX_FRAME: usize = 256 * 1024;
 const MAX_POKEMON_ROSTER_ROWS: usize = 64;
 const MAX_SAFE_JS_INTEGER: u64 = 9_007_199_254_740_991;
+const MARKET_UNAVAILABLE: &str = "O Poké Mart ainda não está disponível.";
+const NOTICE_COVERED: &str = "O aviso do jogo ainda está cobrindo a tela.";
+const AUTO_RETRY_DELAY: u64 = 5 * 60;
 const CHECKOUT_DIAGNOSTIC: &str =
     "A confirmação da compra não apareceu. Confira o estoque antes de repetir.";
 const REPLY_TIMEOUT: Duration = Duration::from_secs(35);
@@ -416,6 +419,7 @@ impl Control {
         job: Job,
         failed: Option<Routine>,
         unconfirmed: bool,
+        retry: bool,
     ) {
         if job.auto_routine().is_none() {
             let checked = match job {
@@ -434,7 +438,19 @@ impl Control {
         self.review = failed.filter(|_| unconfirmed).map(Review::from);
         self.paused = self.review.is_some();
         if let Some(routine) = failed {
-            self.stop_auto(routine);
+            if retry && !unconfirmed {
+                match routine {
+                    Routine::Purchase if self.enabled && self.purchase_due == started.purchase_due => {
+                        self.purchase_due = Some(now + AUTO_RETRY_DELAY);
+                    }
+                    Routine::Sale if self.runs_sales() && self.sale_due == started.sale_due => {
+                        self.sale_due = Some(now + AUTO_RETRY_DELAY);
+                    }
+                    _ => {}
+                }
+            } else {
+                self.stop_auto(routine);
+            }
         }
         if matches!(job, Job::Sale | Job::SaleAndRefill)
             && failed != Some(Routine::Sale)
@@ -1618,17 +1634,6 @@ impl<W: Write> Bridge<'_, W> {
     fn send(&mut self, mut request: Value) -> Result<Value, String> {
         request["origin"] = json!(GAME);
         let result = self.exchange(&request);
-        let result = if request["action"] == "open"
-            && request["desktop"] == "wait"
-            && result
-                .as_ref()
-                .is_err_and(|error| error == "O Poké Mart ainda não está disponível.")
-        {
-            // This request only observes the market. The original click is never sent again.
-            self.exchange(&request)
-        } else {
-            result
-        };
         #[cfg(feature = "dev-logs")]
         if let Some(stage) = automation_stage(&request) {
             if request["action"] != "leave"
@@ -2645,6 +2650,7 @@ fn serve_bridge(
             let mut visit = MarketVisit::default();
             let unconfirmed = Cell::new(false);
             let history_error = Cell::new(false);
+            let confirmed_transaction = Cell::new(false);
             let mut current_routine = None;
             let can_buy = || {
                 let Ok(controls) = read_controls(dir) else {
@@ -2837,6 +2843,11 @@ fn serve_bridge(
                                     prepared_count = None;
                                     prepared_amount = None;
                                 }
+                                if matches!(phase, "pokemon_result" | "loot_result")
+                                    && result["quantity"].as_u64().is_some_and(|quantity| quantity > 0)
+                                {
+                                    confirmed_transaction.set(true);
+                                }
                                 if save_sale(dir, account, phase, &result).is_err() {
                                     history_error.set(true);
                                 }
@@ -2971,6 +2982,7 @@ fn serve_bridge(
                         &can_buy,
                         |entry| {
                             unconfirmed.set(false);
+                            confirmed_transaction.set(true);
                             if chrome_dashboard::record(dir, account, entry).is_err() {
                                 history_error.set(true);
                             }
@@ -2987,6 +2999,7 @@ fn serve_bridge(
                         CycleStage::Purchase => Routine::Purchase,
                     };
                     current_routine = Some(routine);
+                    confirmed_transaction.set(false);
                     if job == Job::SaleAndRefill && routine == Routine::Purchase {
                         edit_control(dir, account, &character, |current| {
                             current.review = Some(routine.into());
@@ -3017,9 +3030,18 @@ fn serve_bridge(
                 ));
             }
             status.failed = answer.is_err();
+            let defer_auto = job.auto_routine().is_some()
+                && !unconfirmed.get()
+                && !confirmed_transaction.get()
+                && answer.as_ref().is_err_and(|error| {
+                    !error.contains("Falha ao voltar ao jogo")
+                        && (error.ends_with(MARKET_UNAVAILABLE) || error.ends_with(NOTICE_COVERED))
+                });
             let (current, ()) = edit_control(dir, account, &character, |current| {
                 let failed = current_routine.filter(|_| status.failed);
-                current.finished(control, epoch_seconds(), job, failed, unconfirmed.get());
+                current.finished(
+                    control, epoch_seconds(), job, failed, unconfirmed.get(), defer_auto,
+                );
                 Ok(())
             })?;
             status.busy = false;
@@ -3648,17 +3670,51 @@ mod tests {
         control.set_auto(Routine::Purchase, true, now + 1).unwrap();
         assert_eq!(control.purchase_due, Some(now));
         assert_eq!(control.scheduled(now), Some(Job::Refill));
-        control.finished(control, now + 5, Job::Refill, None, false);
+        control.finished(control, now + 5, Job::Refill, None, false, false);
         let due = now + 5 + 7200;
         assert_eq!(control.purchase_due, Some(due));
         assert_eq!(control.scheduled(due - 1), None);
         assert_eq!(control.scheduled(due), Some(Job::Refill));
-        control.finished(control, due, Job::Refill, Some(Routine::Purchase), true);
+        control.finished(control, due, Job::Refill, Some(Routine::Purchase), true, false);
         assert_eq!(control.scheduled(due + 7200), None);
         assert!(control.paused);
         assert_eq!(control.review, Some(Review::Purchase));
         assert!(!control.enabled);
         assert_eq!(control.purchase_due, None);
+    }
+
+    #[test]
+    fn temporary_pre_transaction_failure_keeps_the_auto_and_its_retry() {
+        let now = 100;
+        let both = Control {
+            enabled: true,
+            sales: Sales { loot: true, ..Sales::default() },
+            sales_enabled: Some(true),
+            purchase_due: Some(now),
+            sale_due: Some(now + 30),
+            ..Control::default()
+        };
+        let mut control = both;
+        control.finished(both, now, Job::Refill, Some(Routine::Purchase), false, true);
+        assert!(control.enabled && control.runs_sales() && !control.paused);
+        assert_eq!(control.scheduled(now), None);
+        assert_eq!(control.purchase_due, Some(now + AUTO_RETRY_DELAY));
+        assert_eq!(control.sale_due, both.sale_due);
+
+        let started = control;
+        let failed_at = now + 30;
+        control.finished(started, failed_at, Job::Sale, Some(Routine::Sale), false, true);
+        assert_eq!(control.scheduled(failed_at + AUTO_RETRY_DELAY - 1), Some(Job::Refill));
+        assert_eq!(control.sale_due, Some(failed_at + AUTO_RETRY_DELAY));
+        control.finished(started, failed_at, Job::Sale, Some(Routine::Sale), true, true);
+        assert!(!control.runs_sales() && control.paused);
+        assert_eq!(control.review, Some(Review::Sale));
+        assert_eq!(control.scheduled(failed_at + AUTO_RETRY_DELAY), None);
+
+        let mut disabled = both;
+        disabled.set_auto(Routine::Purchase, false, now).unwrap();
+        disabled.finished(both, now, Job::Refill, Some(Routine::Purchase), false, true);
+        assert!(!disabled.enabled && disabled.purchase_due.is_none());
     }
 
     #[test]
@@ -3676,23 +3732,23 @@ mod tests {
             ..Control::default()
         };
         let mut control = both;
-        control.finished(both, now, Job::SaleAndRefill, Some(Routine::Sale), false);
+        control.finished(both, now, Job::SaleAndRefill, Some(Routine::Sale), false, false);
         assert!(!control.sales_enabled() && control.enabled && !control.paused);
         assert_eq!(control.sale_due, None);
         assert_eq!(control.scheduled(now), Some(Job::Refill));
 
         let mut control = both;
-        control.finished(both, now, Job::SaleAndRefill, Some(Routine::Purchase), true);
+        control.finished(both, now, Job::SaleAndRefill, Some(Routine::Purchase), true, false);
         assert!(!control.enabled && control.sales_enabled() && control.paused);
         assert_eq!(control.purchase_due, None);
         let sale_due = Some(now + control.sales_interval().as_secs());
         assert_eq!(control.sale_due, sale_due);
         assert_eq!(control.next(), None);
-        control.finished(control, now, Job::SalePreview, None, false);
+        control.finished(control, now, Job::SalePreview, None, false, false);
         assert!(control.paused);
-        control.finished(control, now, Job::Inspect, Some(Routine::Purchase), false);
+        control.finished(control, now, Job::Inspect, Some(Routine::Purchase), false, false);
         assert!(control.paused);
-        control.finished(control, now + 1, Job::Inspect, None, false);
+        control.finished(control, now + 1, Job::Inspect, None, false, false);
         assert!(!control.enabled && !control.paused);
         assert_eq!(control.next(), sale_due);
     }
@@ -3713,7 +3769,7 @@ mod tests {
             control.sales_hours = Some(3);
             control.set_auto(Routine::Sale, true, 100)?;
             control.set_auto(Routine::Purchase, true, 100)?;
-            control.finished(*control, 110, Job::SaleAndRefill, None, false);
+            control.finished(*control, 110, Job::SaleAndRefill, None, false, false);
             Ok(())
         })
         .unwrap();
@@ -3757,11 +3813,11 @@ mod tests {
         for elapsed in 1..=2 {
             let due = now + hour * elapsed;
             assert_eq!(control.scheduled(due), Some(Job::Refill));
-            control.finished(control, due, Job::Refill, None, false);
+            control.finished(control, due, Job::Refill, None, false, false);
             assert_eq!(control.sale_due, Some(now + hour * 3));
         }
         assert_eq!(control.scheduled(now + hour * 3), Some(Job::SaleAndRefill));
-        control.finished(control, now + hour * 3, Job::SaleAndRefill, None, false);
+        control.finished(control, now + hour * 3, Job::SaleAndRefill, None, false, false);
         assert_eq!(control.purchase_due, Some(now + hour * 4));
         assert_eq!(control.sale_due, Some(now + hour * 6));
 
@@ -4029,7 +4085,7 @@ mod tests {
             "Poké Ball: +1 → 2 (meta 2, ₽5) · Poção: +1 → 613 (meta 613, ₽30)"
         );
         assert!(result.toast.is_none());
-        control.finished(control, now, Job::Refill, None, false);
+        control.finished(control, now, Job::Refill, None, false, false);
         assert_eq!(control.scheduled(now + 1), None);
     }
 

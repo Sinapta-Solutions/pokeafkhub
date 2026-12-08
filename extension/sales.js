@@ -116,19 +116,19 @@ const pcFilterPanelReady = open => pcFiltersOpen() === open
     && saleElements("#pc-filters", pcModal()).length === Number(open);
 
 async function* openPcFilters(origin) {
-    if (!pcFiltersOpen()) yield { pc_click: pointFor(pcFilterButton(), origin) };
+    if (!pcFiltersOpen()) yield { pc_click: await pointAfterNotice(pcFilterButton(), origin) };
     await observeStableScreen(() => pcFilterPanelReady(true), filtersError, 240);
 }
 
 async function* closePcFilters(origin) {
-    if (pcFiltersOpen()) yield { pc_click: pointFor(pcControl("#pc-filters [data-pc-filters-done]"), origin) };
+    if (pcFiltersOpen()) yield { pc_click: await pointAfterNotice(pcControl("#pc-filters [data-pc-filters-done]"), origin) };
     await observeStableScreen(() => pcFilterPanelReady(false), filtersError, 240);
 }
 
 async function* clearPcFilters(origin) {
     if (pcActiveFilters()) {
         yield* openPcFilters(origin);
-        yield { pc_click: pointFor(pcControl("#pc-filters [data-pc-clear]"), origin) };
+        yield { pc_click: await pointAfterNotice(pcControl("#pc-filters [data-pc-clear]"), origin) };
         await observeStableScreen(() => !pcActiveFilters(), filtersError, 240);
     }
     yield* closePcFilters(origin);
@@ -143,7 +143,7 @@ async function* setPcFilter(origin, name, value) {
     const applied = input => toggle ? input?.getAttribute("aria-pressed") === String(value)
         : input?.value === String(value);
     if (!applied(field)) {
-        if (toggle) yield { pc_click: pointFor(field, origin) };
+        if (toggle) yield { pc_click: await pointAfterNotice(field, origin) };
         else {
             if (field.disabled || ![...field.options].some(option => !option.disabled && option.value === String(value))) {
                 throw new Error(filtersError);
@@ -168,7 +168,7 @@ async function* selectPc(origin, snapshot) {
     if (pcSelecting()) throw new Error(selectionError);
     requireMarketIdle(false);
     verifyPc(snapshot, pcSnapshot());
-    yield { pc_click: pointFor(pcControl("[data-pc-select]"), origin) };
+    yield { pc_click: await pointAfterNotice(pcControl("[data-pc-select]"), origin) };
     await observeStableScreen(() => pcSelecting() && pcSelected() === 0,
         "O PC não confirmou o início da seleção.", 1000);
 }
@@ -178,7 +178,7 @@ async function* selectFiltered(origin, count) {
     if (onlyUiInteger(button.textContent) !== count) {
         throw new Error("A contagem de Marcar filtrados difere do lote esperado.");
     }
-    yield { pc_click: pointFor(button, origin) };
+    yield { pc_click: await pointAfterNotice(button, origin) };
     await observeStableScreen(() => pcSelecting() && pcSelected() === count,
         "O PC não confirmou a quantidade selecionada por Marcar filtrados.", 1000);
 }
@@ -229,7 +229,7 @@ async function* movePcPage(origin, snapshot, direction, target, expectedIds, pre
     if (target !== info.page + direction) throw new Error(filtersError);
     const button = pcPageButton(direction, info);
     if (!button) throw new Error(filtersError);
-    yield { pc_click: pointFor(button, origin) };
+    yield { pc_click: await pointAfterNotice(button, origin) };
     await observeScreen(() => {
         try {
             const next = pcPageInfo(snapshot.total);
@@ -334,7 +334,7 @@ async function* scanTier(origin, tier, count, minimum = null) {
             const live = exactly(boxCards().filter(candidate => candidate.dataset.pc === mon.id), selectionError);
             const pressed = live.getAttribute("aria-pressed");
             if (pressed !== null && pressed !== "false") throw new Error(selectionError);
-            yield { pc_click: pointFor(live, origin) };
+            yield { pc_click: await pointAfterNotice(live, origin) };
             await observeScreen(() => boxCards().some(candidate => candidate.dataset.pc === mon.id
                 && candidate.getAttribute("aria-pressed") === "true"), selectionError);
             chosen.push(mon);
@@ -342,7 +342,7 @@ async function* scanTier(origin, tier, count, minimum = null) {
         if (seen.size < count) {
             const next = saleElements('[data-pc-page="1"]', pcModal()).find(enabled);
             if (!next) throw new Error(filtersError);
-            yield { pc_click: pointFor(next, origin) };
+            yield { pc_click: await pointAfterNotice(next, origin) };
             page = await observeScreen(() => {
                 const cards = boxCards();
                 return cards.length && cards.every(card => !seen.has(card.dataset.pc)) && cards;
@@ -412,7 +412,7 @@ async function* protectFilter(origin, snapshot, { tier, minimum, shiny }) {
     }
     if (added) {
         verifyPc(snapshot, pcSnapshot());
-        yield { pc_click: pointFor(pcControl('[data-pcs="fav"]'), origin) };
+        yield { pc_click: await pointAfterNotice(pcControl('[data-pcs="fav"]'), origin) };
         await observeScreen(() => {
             requireMarketIdle(false);
             const current = pcSnapshot();
@@ -427,7 +427,7 @@ async function* protectFilter(origin, snapshot, { tier, minimum, shiny }) {
             })) };
         }
     }
-    yield { pc_click: pointFor(pcControl("[data-pc-select]"), origin) };
+    yield { pc_click: await pointAfterNotice(pcControl("[data-pc-select]"), origin) };
     await observeScreen(() => !pcSelecting(), "O PC não confirmou o fim da seleção.");
     if (exact) {
         yield* openPcFilters(origin);
@@ -582,19 +582,25 @@ async function* preparePokemon(origin, preview) {
         }
         yield { pokemon_roster };
     }
-    verifySelectedBox(pcProtection);
-    const sellButton = pcControl('[data-pcs=\"sell\"]');
-    const finalQuote = saleQuote(sellButton.textContent);
-    if (!enabled(sellButton) || finalQuote.count !== count || finalQuote.amount !== amount) {
-        throw new Error(quoteError);
-    }
-    return { count, amount, pointer: pointFor(sellButton, origin) };
+    return reachableControl(origin, () => {
+        verifySelectedBox(pcProtection);
+        const sellButton = pcControl('[data-pcs="sell"]');
+        const finalQuote = saleQuote(sellButton.textContent);
+        if (!enabled(sellButton) || finalQuote.count !== count || finalQuote.amount !== amount) {
+            throw new Error(quoteError);
+        }
+        return { count, amount, pointer: pointFor(sellButton, origin) };
+    });
 }
 
 async function confirmPokemon(origin, special = false) {
     if (!pcOrder || !pcProtection) throw new Error(quoteError);
     const selector = special ? ".pcx-sale .mart-special" : ".pcx-sale .mart-batch-confirm:not(.mart-special)";
     await observeScreen(() => saleElements(selector, pcModal()).length === 1, quoteError, 6000);
+    return reachableControl(origin, () => pokemonConfirmation(origin, special));
+}
+
+function pokemonConfirmation(origin, special) {
     verifyPc(pcProtection, pcSnapshot());
     const selected = pcSelected();
     if (selected !== null && selected !== pcProtection.total) throw new Error(selectionError);
@@ -656,9 +662,10 @@ async function confirmPokemon(origin, special = false) {
             price: candidate && positivePrice(price) ? price : undefined };
     });
     if (!rosterMatches) throw new Error(protectionError);
+    const pointer = pointFor(saleControl('[data-mart-batch="all-in"]', dialog), origin);
     pcOrder.tierOne = tierOne;
     pcOrder.specialAccepted = true;
-    return { pointer: pointFor(saleControl('[data-mart-batch="all-in"]', dialog), origin) };
+    return { pointer };
 }
 
 function visibleSoldPriceHints(order) {
@@ -737,19 +744,23 @@ const lootCount = () => {
     return count;
 };
 
-function prepareLoot(origin) {
+async function prepareLoot(origin) {
     requireNoPendingMarket();
     lootSale = null;
     const count = lootCount();
     if (count === 0) return { count };
     lootSale = { count };
-    return { count, pointer: pointFor(saleControl('[data-loot="loot"]', lootBatch()), origin) };
+    return { count, pointer: await pointAfterNotice(saleControl('[data-loot="loot"]', lootBatch()), origin) };
 }
 
 async function confirmLoot(origin) {
-    const count = lootSale?.count;
     await observeStableScreen(() => saleElements("[data-loot-yes]", lootBatch()).length === 1,
         "O jogo não mostrou o resumo do lote de loot.", 240);
+    return reachableControl(origin, () => lootConfirmation(origin));
+}
+
+function lootConfirmation(origin) {
+    const count = lootSale?.count;
     const quote = priceAtEnd(saleControl(".mart-confirm > p:first-of-type", lootBatch()).textContent);
     if (!count || !quote || onlyUiInteger(quote.beforePrice) !== count) {
         throw new Error("O jogo não mostrou o resumo do lote de loot.");
@@ -797,14 +808,14 @@ async function runSales(request) {
             await until(() => !heading(), "O Poké Mart não fechou antes de abrir o PC.");
             requireMarketIdle(false);
             if (screenPanels().length) throw new Error(screenChanged);
-            return { pointer: pointFor(saleControl('.hud-topbar button[data-act="pc"]'), request.origin) };
+            return { pointer: await pointAfterNotice(saleControl('.hud-topbar button[data-act="pc"]'), request.origin) };
         case "pc_cleanup": {
             pcFlow = null;
             const pc = saleElements(".modal.open").filter(modal =>
                 modal.querySelector('[data-pc-zone="box"]') && modal.querySelector('[data-pc-zone="party"]'));
             if (pc.length) await until(() => !saleElements(".pcx-sale .mart-run", pc[0]).length,
                 "O PC ainda está processando a venda.", 16000);
-            return pc.length ? { pointer: pointFor(saleControl("button.close",
+            return pc.length ? { pointer: await pointAfterNotice(saleControl("button.close",
                 exactly(pc, "O PC não mostrou uma janela legível.")),
                 request.origin) } : {};
         }

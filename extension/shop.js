@@ -52,6 +52,7 @@ const sameOrigin = origin => {
 };
 const screenCovered = "A tela do jogo está cobrindo o controle esperado.";
 const noticeCovered = "O aviso do jogo ainda está cobrindo a tela.";
+const marketUnavailable = "O Poké Mart ainda não está disponível.";
 const eventNotices = "aside:is(#coliseum-live, #tournament-call, #tournament-wo, #tournament-entries, #moltres-call)";
 const gameNotice = ".win-toast.show, .zk[data-zk], aside.social-toasts, " + eventNotices;
 const noticeClose = [
@@ -186,7 +187,7 @@ const marketIdle = () => textElements(marketControl, enabled).length === 1
     && !activeActivity();
 const marketOpen = () => heading() && textElements(".mart-mw", () => true).length === 1;
 function requireMarketIdle(atMarket = true) {
-    if (atMarket && !marketOpen()) throw new Error("O Poké Mart ainda não está disponível.");
+    if (atMarket && !marketOpen()) throw new Error(marketUnavailable);
     if (!marketIdle()) throw new Error(marketActivityError);
 }
 
@@ -266,9 +267,11 @@ async function reachableControl(origin, read, waitForUnknown = false) {
                 if (notice ? !(blocked instanceof NoticeCovered) : !(blocked instanceof CoveredControl)) throw blocked;
                 return false;
             }
-        }, notice ? noticeCovered : screenCovered, notice ? 4500 : 1800);
+        }, notice ? noticeCovered : screenCovered, notice ? 6500 : 1800);
     }
 }
+
+const pointAfterNotice = (element, origin) => reachableControl(origin, () => pointFor(element, origin));
 
 const screenDidNotClose = "O painel do jogo continuou aberto após clicar em Fechar.";
 
@@ -356,7 +359,7 @@ async function openMart(request) {
         });
     }
     if (request.desktop === "wait") {
-        await until(marketOpen, "O Poké Mart ainda não está disponível.");
+        await observeScreen(marketOpen, marketUnavailable, 18000);
         await until(() => marketOpen() && marketIdle(), marketActivityError);
         return { return_to: returnToGame(), stock: {} };
     }
@@ -373,7 +376,7 @@ async function openMart(request) {
         click(target, request.origin);
     }
     if (locate) return { opened: false };
-    await until(marketOpen, "O Poké Mart ainda não está disponível.");
+    await observeScreen(marketOpen, marketUnavailable, 18000);
     await until(() => marketOpen() && marketIdle(), marketActivityError);
     if (request.items.length && !buyPane()) {
         const tab = await reachableControl(request.origin, () => {
@@ -653,7 +656,7 @@ async function leaveMart(request) {
         else requireNoPendingMarket();
         const close = exactly(textElements("button.close", undefined, title.closest(".sheet.mart-dock")),
             "Feche o Poké Mart pelo próprio jogo.");
-        if (request.desktop === "locate") return { pointer: pointFor(close, request.origin) };
+        if (request.desktop === "locate") return { pointer: await pointAfterNotice(close, request.origin) };
         click(close, request.origin);
         await until(() => !heading(), "A loja permaneceu aberta.");
     }
@@ -668,7 +671,7 @@ async function leaveMart(request) {
         }
         const button = await until(resumeButton, "O botão de retorno à atividade ficou indisponível.", 16000);
         returnTransition = request.return_to ?? { name: resume, title: returnDestination(button) };
-        return { pointer: pointFor(button, request.origin) };
+        return { pointer: await pointAfterNotice(button, request.origin) };
     }
     if (resume) {
         const back = await until(resumeButton, "O botão de retorno não reapareceu.");
