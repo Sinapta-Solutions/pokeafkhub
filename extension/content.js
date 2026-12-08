@@ -229,11 +229,22 @@
         }
         if (request.action === "leave") {
             const fields = ["action", "origin"];
-            const desktop = ["locate", "after_close", "verify"].includes(request.desktop)
+            const desktop = ["locate", "probe", "after_close", "verify"].includes(request.desktop)
                 && [null, "hunt", "fish"].includes(request.resume);
+            const pending = request.pending === undefined || (isRecord(request.pending)
+                && hasExactKeys(request.pending, ["name", "quantity", "total", "origin"])
+                && typeof request.pending.name === "string"
+                && request.pending.name.trim() === request.pending.name
+                && request.pending.name.length > 0 && request.pending.name.length <= 96
+                && Number.isSafeInteger(request.pending.quantity) && request.pending.quantity > 0
+                && Number.isSafeInteger(request.pending.total) && request.pending.total > 0
+                && request.pending.origin === ORIGIN);
             return (hasExactKeys(request, fields)
                 || hasExactKeys(request, [...fields, "return_to"])
-                || (desktop && hasExactKeys(request, [...fields, "desktop", "resume", "return_to"])))
+                || (desktop && (hasExactKeys(request, [...fields, "desktop", "resume", "return_to"])
+                    || (request.desktop === "locate"
+                        && hasExactKeys(request, [...fields, "desktop", "resume", "return_to", "pending"])))))
+                && pending
                 && (request.return_to === undefined || validReturnTarget(request.return_to));
         }
         return false;

@@ -80,6 +80,20 @@ class IntakeHTTPTests(unittest.TestCase):
                 response = client.recv(128)
         self.assertIn(response, (b"",))
 
+    def test_accepts_only_sanitized_purchase_and_sale_diagnostics(self):
+        purchase = {**EVENT, "code": "purchase_checkout_failed", "component": "purchase", "stage": "checkout"}
+        sale = {**EVENT, "code": "sale_receipt_unconfirmed", "component": "sale", "stage": "receipt"}
+        for event in (purchase, sale):
+            with self.subTest(event=event["code"]):
+                self.assertEqual(self.post(json.dumps(event).encode()), 202)
+                self.assertEqual(self.post(json.dumps({**event, "account": 1}).encode()), 400)
+                self.assertEqual(self.post(json.dumps({**event, "message": "dados privados"}).encode()), 400)
+                self.assertEqual(self.post(json.dumps({**event, "stage": ["checkout"]}).encode()), 400)
+                self.assertEqual(self.post(json.dumps({**event, "stage": "success"}).encode()), 400)
+        with contextlib.closing(intake["open_database"](self.database)) as connection:
+            stored = {json.loads(payload)["code"] for (payload,) in connection.execute("SELECT payload FROM events")}
+        self.assertEqual(stored, {purchase["code"], sale["code"]})
+
 
 class QueueDrainTests(unittest.TestCase):
     def setUp(self):

@@ -765,8 +765,8 @@ button:disabled{opacity:.55;cursor:default}
         const minimums = [...sales.querySelectorAll("[data-minimum]")];
         const saleOptions = [...sales.querySelectorAll("input[data-sale]")];
         let state = null;
-        let error = "";
-        let connectionError = "";
+        let error = false;
+        let connectionError = false;
         let lastFailure = "";
         let localStateErrorActive = false;
         let pending = Promise.resolve();
@@ -783,11 +783,21 @@ button:disabled{opacity:.55;cursor:default}
         const fieldValue = field => field === "sales_hours" ? state.sales_hours : state.prefs[field];
 
         function feedback() {
-            const failure = error || connectionError || (state?.failed ? state.message : "");
-            if (!host.hidden && failure !== lastFailure) {
-                lastFailure = failure;
-                if (failure) showToast({variant:"error", title:"ERRO NO HUB", detail:failure});
-            }
+            const failure = connectionError ? "connection"
+                : state?.failed ? state.failure_notice || "operation" : error ? "request" : "";
+            if (host.hidden || failure === lastFailure) return;
+            lastFailure = failure;
+            if (!failure) return;
+            const messages = {
+                connection: ["Não foi possível conectar ao Hub"],
+                purchase: ["Compra não concluída"],
+                purchase_review: ["Compra sem confirmação", "Use Checar em Compras antes de reativar o Auto."],
+                sale: ["Venda não concluída"],
+                sale_review: ["Venda sem confirmação", "Use Checar em Vendas antes de reativar o Auto."],
+                request: ["Não foi possível aplicar a alteração"],
+            };
+            const [title, detail] = Object.hasOwn(messages, failure) ? messages[failure] : ["Operação não concluída"];
+            showToast({variant:"error", title, detail});
         }
 
         function reportLocalStateError() {
@@ -893,6 +903,7 @@ button:disabled{opacity:.55;cursor:default}
                 }
                 for (const result of state.results ?? []) {
                     if (!Number.isSafeInteger(result?.id) || result.id <= lastResultId) continue;
+                    if (result.variant !== "success" && result.variant !== "partial") continue;
                     lastResultId = result.id;
                     if (currentSession) showToast(result);
                 }
@@ -943,15 +954,15 @@ button:disabled{opacity:.55;cursor:default}
                     throw new Error("O Hub retornou um estado inválido.");
                 }
                 if (suspendedUntil && !next.busy && Date.now() >= suspendedUntil) suspendedUntil = 0;
-                connectionError = "";
+                connectionError = false;
                 host.hidden = Boolean(suspendedUntil);
                 display(next);
                 localStateErrorActive = false;
                 if (!assetsRequested) loadAssets();
-            } catch (failure) {
+            } catch {
                 if (currentVersion !== version) return;
                 if (requestSucceeded && next !== false) reportLocalStateError();
-                connectionError = failure.message;
+                connectionError = true;
                 if (confirmation.open) confirmation.close();
                 syncActions();
                 if (suspendedUntil && Date.now() >= suspendedUntil) {
@@ -980,7 +991,7 @@ button:disabled{opacity:.55;cursor:default}
         function submit(payload, expected = state) {
             pending = pending.then(async () => {
                 version++;
-                error = "";
+                error = false;
                 let requestSucceeded = false;
                 let next;
                 try {
@@ -988,9 +999,9 @@ button:disabled{opacity:.55;cursor:default}
                     requestSucceeded = true;
                     display(next);
                     localStateErrorActive = false;
-                } catch (failure) {
+                } catch {
                     if (requestSucceeded && next !== false) reportLocalError();
-                    error = failure.message;
+                    error = true;
                     lastFailure = "";
                     feedback();
                 }

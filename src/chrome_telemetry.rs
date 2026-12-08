@@ -8,6 +8,29 @@ use std::process::{Command, Stdio};
 const CONSENT: &str = "telemetria-ativada";
 const ENDPOINT: Option<&str> = option_env!("POKEAFK_TELEMETRY_URL");
 
+#[derive(Clone, Copy)]
+pub(crate) enum Diagnostic {
+    UpdateCheck,
+    Purchase,
+    PurchaseCheckout,
+    PurchaseReceipt,
+    Sale,
+    SaleReceipt,
+}
+
+impl Diagnostic {
+    fn fields(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::UpdateCheck => ("update_check_failed", "updater", "check"),
+            Self::Purchase => ("purchase_failed", "purchase", "run"),
+            Self::PurchaseCheckout => ("purchase_checkout_failed", "purchase", "checkout"),
+            Self::PurchaseReceipt => ("purchase_receipt_unconfirmed", "purchase", "receipt"),
+            Self::Sale => ("sale_failed", "sale", "run"),
+            Self::SaleReceipt => ("sale_receipt_unconfirmed", "sale", "receipt"),
+        }
+    }
+}
+
 fn enabled(state: &Path) -> bool {
     fs::symlink_metadata(state.join(CONSENT)).is_ok_and(|info| info.is_file())
 }
@@ -60,10 +83,29 @@ pub fn configure(state: &Path, choice: &OsStr) -> Result<(), String> {
 }
 
 pub fn report_update_check(state: &Path, build: &str) -> io::Result<()> {
+    report(state, build, Diagnostic::UpdateCheck)
+}
+
+pub(crate) fn report_automation_failure(state: &Path, diagnostic: Diagnostic) {
+    let Some(build) = option_env!("POKEAFK_HUB_RELEASE") else {
+        return;
+    };
+    if endpoint().is_none() || !enabled(state) || std::env::consts::ARCH != "x86_64" {
+        return;
+    }
+    let state = state.to_path_buf();
+    let _ = std::thread::Builder::new()
+        .name("pokehub-telemetria".into())
+        .spawn(move || {
+            let _ = report(&state, build, diagnostic);
+        });
+}
+
+fn report(state: &Path, build: &str, diagnostic: Diagnostic) -> io::Result<()> {
     if let Some(url) = endpoint()
         && std::env::consts::ARCH == "x86_64"
     {
-        report_if_enabled(state, build, |body| {
+        report_if_enabled(state, build, diagnostic, |body| {
             let status = Command::new("/usr/bin/curl")
                 .args([
                     "--disable",
@@ -98,15 +140,17 @@ pub fn report_update_check(state: &Path, build: &str) -> io::Result<()> {
 fn report_if_enabled(
     state: &Path,
     build: &str,
+    diagnostic: Diagnostic,
     send: impl FnOnce(&str) -> io::Result<()>,
 ) -> io::Result<()> {
     if enabled(state) {
+        let (code, component, stage) = diagnostic.fields();
         send(
             &json!({
                 "schema": 1,
-                "code": "update_check_failed",
-                "component": "updater",
-                "stage": "check",
+                "code": code,
+                "component": component,
+                "stage": stage,
                 "build": build,
                 "platform": "linux-x86_64",
             })
@@ -131,14 +175,31 @@ mod tests {
             sent.push(serde_json::from_str::<serde_json::Value>(body)?);
             Ok(())
         };
-        report_if_enabled(&state, build, &mut capture)?;
+        report_if_enabled(&state, build, Diagnostic::PurchaseReceipt, &mut capture)?;
         fs::write(state.join(CONSENT), "")?;
-        report_if_enabled(&state, build, &mut capture)?;
+        report_if_enabled(&state, build, Diagnostic::UpdateCheck, &mut capture)?;
+        report_if_enabled(&state, build, Diagnostic::PurchaseCheckout, &mut capture)?;
+        report_if_enabled(&state, build, Diagnostic::SaleReceipt, &mut capture)?;
         configure(&state, OsStr::new("desativar")).unwrap();
-        report_if_enabled(&state, build, &mut capture)?;
+        report_if_enabled(&state, build, Diagnostic::SaleReceipt, &mut capture)?;
         fs::remove_dir(&state)?;
+        assert_eq!(sent.len(), 3);
         assert_eq!(
-            sent,
+            sent[1],
+            json!({
+                "schema": 1, "code": "purchase_checkout_failed", "component": "purchase", "stage": "checkout",
+                "build": build, "platform": "linux-x86_64",
+            })
+        );
+        assert_eq!(
+            sent[2],
+            json!({
+                "schema": 1, "code": "sale_receipt_unconfirmed", "component": "sale", "stage": "receipt",
+                "build": build, "platform": "linux-x86_64",
+            })
+        );
+        assert_eq!(
+            &sent[..1],
             [json!({
                 "schema": 1, "code": "update_check_failed", "component": "updater",
                 "stage": "check", "build": build, "platform": "linux-x86_64",

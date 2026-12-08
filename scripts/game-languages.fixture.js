@@ -49,7 +49,7 @@ const at = (reply, selector) => {
 };
 
 let item, group, money, current, activity, finishText, boughtCount, soldCount, restoreCount;
-let box, modal, banner, hud, deferCartSlider = false;
+let box, modal, banner, hud, deferCartSlider = false, directCart = false, delayedPurchase = 0, hidePurchaseReceipt = false;
 function showAnnouncements(coverScreen = false) {
     const position = coverScreen ? "inset:0;z-index:9999" : "right:0;bottom:0";
     root.insertAdjacentHTML("beforeend", `<aside class="social-toasts" style="position:fixed;right:0;top:0">
@@ -77,7 +77,7 @@ const renderHud = () => {
       <nav class="hud-topbar"><button data-act="pc">电脑</button></nav>
       <div class="hud-quick"><button class="mart" data-act="shop">M</button>
       <button class="hunt ${activity === "hunt" ? "on" : activity === "return" ? "back" : ""}" data-act="hunt"
-        ${activity === "fish" ? "hidden" : ""} title="${current[7]}Route A"><span class="hud-act-rod" hidden>⌇</span>H</button>
+        ${activity === "fish" ? "hidden" : ""} title="${activity === "hunt" ? "Iniciar ou parar a caça" : current[7] + "Route A"}"><span class="hud-act-rod" hidden>⌇</span>H</button>
       <button class="fish ${activity === "fish" ? "on" : ""}" data-act="fish" ${activity === "fish" ? "" : "hidden"}>F</button></div>
       <div class="ha-widget"><div class="ha-body"><div class="ha-tiles"><div class="ha-shiny"
         title="✦: ${group(12345)} ${current[8]} · ${group(2345)} ${current[9]}"><strong>12k</strong></div></div></div></div>
@@ -98,21 +98,22 @@ function openModal(html, mart = false) {
     modal.querySelector(".close").onclick = close;
 }
 function renderPc(mode = "normal") {
-    const mons = box.map(([id, name, tier, iv, classes = "", rawIv = iv]) => ({
+    const mons = box.map(([id, name, tier, iv, classes = "", rawIv = iv, price = 50, nature = "Calma"]) => ({
         id, name, tier, iv, rawIv, shiny: classes.includes("shiny"), favorite: classes.includes("fav"),
         staff: classes.includes("staff"), tradeHold: classes.includes("trade"), zeroBid: classes.includes("zero-bid"),
+        price, nature,
     }));
     const team = {id:"team", name:"Inicial", tier:1, iv:100, shiny:false, favorite:true};
     const selected = new Set();
     let filters = {}, expanded = false, selecting = false, page = 0, quote = null, receipt = "";
-    const moves = [], pageMoves = [];
+    const moves = [], pageMoves = [], modeStates = [];
     let marks = 0, closedAt = performance.now(), selectedAt = 0;
     const matches = () => mons.filter(mon => (!filters.tier || mon.tier === filters.tier)
         && (!filters.iv || mon.rawIv >= filters.iv) && (!filters.shiny || mon.shiny)
         && (!filters.fav || mon.favorite));
     const eligible = () => mons.filter(mon => selected.has(mon.id) && !mon.favorite && !mon.shiny
         && !mon.staff && !mon.tradeHold && !mon.zeroBid);
-    const value = count => 50 * count;
+    const value = rows => rows.reduce((sum, mon) => sum + mon.price, 0);
     const button = (attrs, label, on = true) => '<button ' + attrs + (on ? '' : ' disabled') + '>' + label + '</button>';
     function select(filter, values) {
         return '<select aria-hidden="true" hidden data-pc-' + filter + '>' + values.map(n => '<option value="' + n + '"'
@@ -124,11 +125,13 @@ function renderPc(mode = "normal") {
         const pages = Math.ceil(results.length / 40);
         const activeCount = Object.values(filters).filter(Boolean).length;
         const card = mon => '<button class="t5-mon t' + mon.tier + (mon.favorite ? ' fav' : '') +
-            (mon.shiny ? ' shiny' : '') + '" data-pc="' + mon.id + '" aria-pressed="' + selected.has(mon.id) +
-            '"><span class="pcx-top"><strong>' + mon.name + '</strong></span><span class="pcx-iv"><b>' +
+            (mon.shiny ? ' shiny' : '') + '" data-pc="' + mon.id + '"' +
+            (selecting ? ' aria-pressed="' + selected.has(mon.id) + '"' : '') +
+            '><span class="pcx-top"><strong>' + mon.name + '</strong></span><span class="pcx-iv"><b>' +
             group(mon.iv) + '%</b></span><span class="pcx-lv">Nv. 5</span>' +
-            (mode === "market-price" && mon.tier > 2
-                ? '<span class="pcx-price">₽50</span>' : '<span class="pcx-nat">Calma</span>') +
+            (selecting && !mon.shiny && !mon.favorite
+                ? '<span class="pcx-price">' + money(mon.price + (mode === "wrong-card-price" ? 1 : 0)) + '</span>'
+                : '<span class="pcx-nat">' + mon.nature + '</span>') +
             (mon.staff ? '<span class="pcx-held pcx-staff">Bloqueado</span>' : '') +
             (mon.tradeHold ? '<span class="pcx-held">Trava</span>' : '') +
             '</button>';
@@ -146,19 +149,19 @@ function renderPc(mode = "normal") {
             (quote.warned ? ' mart-special' : '') + '">' + (quote.warned ?
                 '<strong>Atenção: ' + specials.length + ' Pokémon especiais nesta venda</strong><ul>' +
                 specials.slice(0,8).map(mon => '<li><span></span>' + mon.name + ' · Nv. 5 · IV ' +
-                    (mode === "wrong-iv" ? 100 : mon.iv) + '%<b>' + money(50) + '</b></li>').join('') +
+                    (mode === "wrong-iv" ? 100 : mon.iv) + '%<b>' + money(mon.price) + '</b></li>').join('') +
                 (specials.length > 8 ? '<li class="mart-more-li">e mais ' + (specials.length - 8) + '</li>' : '') +
                 '</ul>' + button('data-mart-batch="all-in"','Vender todos') :
-                '<strong>Vender ' + group(quote.sold.length) + ' Pokémon por ' + money(value(quote.sold.length) + (mode === "wrong-quote" ? 1 : 0)) +
+                '<strong>Vender ' + group(quote.sold.length) + ' Pokémon por ' + money(value(quote.sold) + (mode === "wrong-quote" ? 1 : 0)) +
                 '?</strong><p><span>Até 1 hora.</span>' + (specials.length ? '<span>Inclui ' + specials.length + ' especiais (IV Tier 1).</span>' : '') +
                 '</p><ul>' + quote.sold.slice(0, 6).map(mon =>
-                    '<li>' + mon.name + ' · Nv. 5<b>' + money(50) + '</b></li>').join('') +
+                    '<li>' + mon.name + ' · Nv. 5<b>' + money(mon.price) + '</b></li>').join('') +
                 '</ul>' + button('data-mart-batch="yes"','Confirmar venda')) + '</section></section>';
         const sellable = eligible().length;
         const selection = selecting && !quote ? '<div class="pcx-selbar"><span class="pcx-count"><b>' + group(selected.size) +
             '</b></span>' + button('data-pcs="found"', 'Marcar filtrados (' + results.filter(mon => !selected.has(mon.id)).length + ')') +
             button('data-pcs="fav"', 'Favoritar') + button('data-pcs="sell"', sellable ?
-                'Vender no Market (' + group(sellable) + ') por ' + money(value(sellable)) : 'Vender no Market', !!sellable) + '</div>' : '';
+                'Vender no Market (' + group(sellable) + ') por ' + money(value(eligible())) : 'Vender no Market', !!sellable) + '</div>' : '';
         openModal('<section class="t5-pc"><section data-pc-zone="party"><span class="t5-count">1/6</span>' + card(team) +
             '</section><section data-pc-zone="box"><span class="t5-count">' + group(mons.length) +
             '</span><div class="pcx-sum-c fav"><b>' + group(1 + mons.filter(mon => mon.favorite).length) + '</b></div>' +
@@ -168,6 +171,13 @@ function renderPc(mode = "normal") {
             pager +
             '</section>' + button('data-pc-select aria-pressed="' + selecting + '"', 'Selecionar') + selection + quotePanel +
             (receipt ? '<p class="pcx-sale-note"><span>' + receipt + '</span></p>' : '') + '</section>');
+        const eligibleSlots = [...modal.querySelectorAll('[data-pc-zone="box"] .t5-mon')]
+            .filter(card => !card.classList.contains("fav") && !card.classList.contains("shiny"));
+        modeStates.push({selecting,
+            nature: eligibleSlots.length > 0 && eligibleSlots.every(card => Boolean(card.querySelector(".pcx-nat"))),
+            price: eligibleSlots.length > 0 && eligibleSlots.every(card => Boolean(card.querySelector(".pcx-price"))),
+            ariaAbsent: !selecting && [...modal.querySelectorAll('[data-pc-zone="box"] .t5-mon')]
+                .every(card => !card.hasAttribute("aria-pressed"))});
         for (const key of ["tier", "iv"]) {
             const field = $("[data-pc-" + key + "]");
             if (field) field.onchange = () => {
@@ -233,7 +243,7 @@ function renderPc(mode = "normal") {
         const sell = () => {
             const sold = mode === "partial-sale" ? quote.sold.slice(0, 1) : quote.sold;
             for (const mon of sold) mons.splice(mons.indexOf(mon), 1);
-            receipt = "Vendeu " + group(sold.length) + " Pokémon por " + money(value(sold.length)) + ".";
+            receipt = "Vendeu " + group(sold.length) + " Pokémon por " + money(value(sold)) + ".";
             soldCount++;
             quote = null;
         };
@@ -241,7 +251,7 @@ function renderPc(mode = "normal") {
         bind('[data-mart-batch="all-in"]', sell);
     };
     show();
-    return { moves, pageMoves, mons, currentPage: () => page + 1, marks: () => marks };
+    return { moves, pageMoves, mons, modeStates, currentPage: () => page + 1, marks: () => marks };
 }
 
 
@@ -257,6 +267,7 @@ function renderMart(tab, pane = "") {
     if (tab === "buy") renderStock(12345);
 }
 function renderStock(stock) {
+    banner.textContent = "";
     $(".mart-pane").innerHTML = `<article class="mart-item"><button data-mart-sel="potion">
        <span class="mart-item-x"><b>${item}</b></span><span class="mart-item-tags"><span class="mw-sub">${current[0] === "zh-CN" ? "持有" : "· "}${group(stock)}</span></span>
        <span class="mart-price">${money(2)}</span></button><div class="controls"></div></article>`;
@@ -271,13 +282,25 @@ function renderStock(stock) {
             else slider.value = String(count);
             button.textContent = current[3] + " " + money(count * 2);
             button.onclick = () => {
-                $(".controls").insertAdjacentHTML("beforeend", `<div class="mart-buy-confirm"><p>${current[3]} ${group(count)}× ${item} ${current[4]} <b>${money(count * 2)}</b>?</p>
-                  <button data-mart-buy-yes="potion">Y</button></div>`);
-                $("[data-mart-buy-yes]").onclick = () => {
+                const finish = () => {
+                    if (hidePurchaseReceipt) return;
                     boughtCount++;
                     renderStock(stock + count);
                     banner.textContent = finishText(count);
                 };
+                if (directCart) {
+                    if (delayedPurchase) setTimeout(finish, delayedPurchase);
+                    else finish();
+                    return;
+                }
+                $(".controls").insertAdjacentHTML("beforeend", `<div class="mart-buy-confirm"><p>${current[3]} ${group(count)}× ${item} ${current[4]} <b>${money(count * 2)}</b>?</p>
+                  <button data-mart-buy-yes="potion">Y</button><button data-mart-buy-no>N</button></div>`);
+                $("[data-mart-buy-yes]").onclick = () => {
+                    $(".mart-buy-confirm").remove();
+                    if (delayedPurchase) setTimeout(finish, delayedPurchase);
+                    else finish();
+                };
+                $("[data-mart-buy-no]").onclick = () => $(".mart-buy-confirm").remove();
             };
         };
     };
@@ -420,6 +443,42 @@ const confirmInDocument = (documentToken, character,
             at(await ok("buy", { ...partial, desktop: "confirm" }), "[data-mart-buy-yes]").click();
             equal(await ok("buy", { ...partial, desktop: "receipt" }), { stock: 12348 }, "partial receipt");
             equal(boughtCount, 2, "partial purchase count");
+
+            const direct = { ...order, quantity: 1, total: 2 };
+            directCart = true;
+            delayedPurchase = 6500;
+            renderStock(order.before);
+            at(await ok("buy", { ...direct, desktop: "item" }), "[data-mart-sel]").click();
+            at(await ok("buy", { ...direct, desktop: "cart" }), "[data-mart-buy]").click();
+            equal(await ok("buy", { ...direct, desktop: "confirm" }), { stock: 12346 },
+                "a delayed direct purchase is confirmed without another click");
+            equal(boughtCount, 3, "direct checkout sends exactly once");
+            directCart = false;
+            delayedPurchase = 0;
+
+            renderStock(order.before);
+            at(await ok("buy", { ...order, desktop: "item" }), "[data-mart-sel]").click();
+            at(await ok("buy", { ...order, desktop: "cart" }), "[data-mart-buy]").click();
+            const leave = { resume:"hunt", return_to:observed.return_to };
+            equal(await ok("leave", { ...leave, desktop:"probe" }), { ready:false },
+                "checking the market leaves an open confirmation untouched");
+            expect($(".mart-buy-confirm"), "probe did not cancel the player's quote");
+            const pending = { name:order.name, quantity:order.quantity, total:order.total, origin:location.origin };
+            expect((await ask("leave", { ...leave, pending:{...pending, total:1}, desktop:"locate" })).error,
+                "a quote with different terms is never cancelled");
+            expect($(".mart-buy-confirm"), "mismatched checkout remains untouched");
+            at(await ok("leave", { ...leave, pending, desktop:"locate" }), ".close");
+            expect(!$(".mart-buy-confirm"), "the routine can cancel its own matching quote before leaving");
+            equal(boughtCount, 3, "recovery did not buy again");
+
+            hidePurchaseReceipt = true;
+            renderStock(order.before);
+            at(await ok("buy", { ...order, desktop: "item" }), "[data-mart-sel]").click();
+            at(await ok("buy", { ...order, desktop: "cart" }), "[data-mart-buy]").click();
+            at(await ok("buy", { ...order, desktop: "confirm" }), "[data-mart-buy-yes]").click();
+            expect((await ask("buy", { ...order, desktop: "receipt" })).error?.includes("o recibo não apareceu"),
+                "a separate submit without receipt remains uncertain");
+            hidePurchaseReceipt = false;
         }
 
         const leave = { resume: "hunt", return_to: observed.return_to };
@@ -516,7 +575,9 @@ const confirmInDocument = (documentToken, character,
         equal(protection.in_pc, [locale === "pt-BR" ? 13 : 4, 2], "tier totals before sale");
         equal(historyFavorites.map(({tier}) => tier), [3, 1, 4, 1, 2],
             "favorite history includes mandatory protection and tier thresholds");
-        expect(historyFavorites.every(row => row.level === 5 && row.nature === "Calma"), "favorite card metadata");
+        expect(historyFavorites.every(row => row.level === 5
+            && (row.nature === undefined || row.nature === "Calma")),
+            "favorites do not gain inferred or mismatched nature");
         const sellable = box.length - favorites.length;
         equal(await sale("pokemon_preview"), {count: sellable}, "read-only sale preview");
         equal(soldCount, 0, "preview caused a sale");
@@ -541,7 +602,11 @@ const confirmInDocument = (documentToken, character,
         equal(new Set(preparedRoster.map(mon => mon.id)).size, sellable,
             "repeated species do not duplicate card IDs");
         expect(preparedRoster.every(mon => !mon.favorite && !mon.shiny && !mon.staff
-            && !Object.hasOwn(mon, "price")), "protected cards and unverified quote prices are excluded");
+            && mon.price === 50 && (mon.nature === undefined || mon.nature === "Calma")),
+        "prepared cards retain only observed nature and positive per-card price");
+        expect(pc.modeStates.some(state => !state.selecting && state.nature && !state.price && state.ariaAbsent)
+            && pc.modeStates.some(state => state.selecting && state.price && !state.nature),
+        "the mutually exclusive card fields follow the real selection modes");
         expect(pc.currentPage() === 1, "the visible PC page is restored after scanning");
         at(prepared, '[data-pcs="sell"]').click();
         expect(!$(".pcx-selbar"), "the game hides its selection bar while a quote is open");
@@ -571,9 +636,12 @@ const confirmInDocument = (documentToken, character,
         const pokemon = await sale("pokemon_result");
         equal([pokemon.quantity, pokemon.amount], [sellable, sellable * 50], "PC receipt totals");
         const t1 = {name:"Évoli", iv:94, tier:1, shiny:false, level:5, nature:"Calma", price:50};
+        const ambiguousT1 = {name:"T1 elegível", iv:94, tier:1, shiny:false, level:5};
         equal(pokemon.pokemon.filter(row => row.tier === 1).map(({id, ...row}) => row), locale === "pt-BR"
-            ? [t1, ...Array.from({length: 7}, () => ({...t1, name:"T1 elegível"}))]
-            : [t1], "T1 record uses the card nature and confirmation price");
+            ? [t1, ...Array.from({length: 7}, () => ambiguousT1)]
+            : [t1], "only unambiguous T1 samples retain nature and price");
+        expect(pokemon.pokemon.filter(row => row.name === ambiguousT1.name).every(row => !row.id),
+            "ambiguous samples cannot assign a price to an individual card");
         equal(pokemon.lines[0], {name:"Évoli", quantity:1, level:5, price:50}, "regular sale quote lines");
         equal(pokemon.pokemon_price_hints, [{id:"t2-below", name:"T2 abaixo do limite", tier:2,
             iv:93, level:5, price:50}], "confirmed T2 price is preserved only for an exact roster match");
@@ -596,13 +664,13 @@ const confirmInDocument = (documentToken, character,
             "all T1 cards, including quote rows hidden after the eighth, are scanned once");
         const t2 = preparedRoster.filter(row => row.tier === 2).map(({id, ...row}) => row);
         equal(t2, [{name:"T2 abaixo do limite", iv:93, tier:2, shiny:false, nature:"Calma",
-            level:5}], "the full roster stores known card details without quote prices");
+            level:5, price:50}], "the full roster stores the observed per-card price");
         expect(preparedRoster.filter(row => row.tier > 2).length === expectedByTier.slice(2).reduce((sum, n) => sum + n, 0),
             "ordinary records are captured from every visible page");
         equal(pc.mons.map(mon => mon.id).sort(), favorites, "only the protected Pokémon remain");
         equal(preview.pageMoves.length, 0, "preview does not walk PC pages");
-        equal(pc.pageMoves.length, 2 * (fullPageCount - 1),
-            "confirmed roster scan walks every page and restores the starting page");
+        equal(pc.pageMoves.length, 4 * (fullPageCount - 1),
+            "both nature and price scans walk every page and restore the starting page");
         at(await sale("pc_cleanup"), ".close").click();
         await sale("pc_closed");
         if (locale === "pt-BR") {
@@ -641,13 +709,15 @@ const confirmInDocument = (documentToken, character,
             await sale("pc_closed");
 
             box = [["price-only", "Preço", 5, 70]];
-            renderPc("market-price");
+            renderPc("wrong-card-price");
             await sale("protect", protectSettings);
             const priceRoster = [];
-            await sale("pokemon_prepare", {}, ({pokemon_roster}) => priceRoster.push(...pokemon_roster));
+            const pricePrepared = await sale("pokemon_prepare", {}, ({pokemon_roster}) =>
+                priceRoster.push(...pokemon_roster));
             equal(priceRoster, [{
-                id:"price-only", name:"Preço", iv:70, tier:5, shiny:false, level:5,
-            }], "market price does not become nature or a verified sale price");
+                id:"price-only", name:"Preço", iv:70, tier:5, shiny:false, nature:"Calma", level:5, price:51,
+            }], "the two modes expose nature and a candidate price independently");
+            equal(pricePrepared.amount, 50, "the card price is independent of the quoted total");
             at(await sale("pc_cleanup"), ".close").click();
             await sale("pc_closed");
 

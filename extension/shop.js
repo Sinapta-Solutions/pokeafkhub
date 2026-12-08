@@ -198,6 +198,7 @@ function requireNoPendingMarket() {
 }
 const screenPanels = () => textElements('.modal.open, .hud-settings-panel.open, dialog[open], [aria-modal="true"]');
 let marketClosedForPc = false;
+let returnTransition = null;
 
 async function observeScreen(check, failure, milliseconds = 1800) {
     const listener = new AbortController();
@@ -470,7 +471,8 @@ const hasReceipt = ({ name, quantity }) => {
         });
     }).length > 0;
 };
-const receiptError = "Compra enviada. O recibo não apareceu. Confira o estoque antes de repetir.";
+const checkoutError = "A confirmação da compra não apareceu. Confira o estoque antes de repetir.";
+const receiptError = "A compra pode ter sido aceita, mas o recibo não apareceu. Confira o estoque antes de repetir.";
 
 async function preparePurchase(request) {
     const { name } = request;
@@ -526,7 +528,7 @@ async function confirmation(request) {
         if (current.length === 1 && itemData(current[0]).stock === request.before + quantity
             && hasReceipt(request)) return "receipt";
         return false;
-    }, receiptError);
+    }, checkoutError, 16000);
     if (next === "receipt") return null;
     return reachableControl(request.origin, () => {
         if (currentConfirmation() !== next) throw new Error("A confirmação da loja mudou.");
@@ -542,7 +544,7 @@ async function confirmation(request) {
 
 async function receivedStock(request) {
     const { name, before, quantity } = request;
-    await until(() => hasReceipt(request), receiptError);
+    await until(() => hasReceipt(request), receiptError, 16000);
     await until(() => {
         const current = itemButtons(name);
         return current.length === 1 && itemData(current[0]).stock === before + quantity;
@@ -591,8 +593,30 @@ const marketHasPending = () => textElements(
     () => true
 ).length;
 
+async function finishPendingMarket(request) {
+    const buyDialogs = textElements(".mart-mw .mart-buy-confirm");
+    const saleDialogs = textElements(".mart-mw .mart-batch-confirm");
+    if (buyDialogs.length + saleDialogs.length > 1) throw new Error("Há mais de uma confirmação de loja aberta.");
+    if (buyDialogs.length && request.pending
+        && request.pending.origin === request.origin) {
+        const dialog = buyDialogs[0];
+        const yes = exactly([...dialog.querySelectorAll("[data-mart-buy-yes]")].filter(shown),
+            "A cotação da compra não mostrou o item esperado.");
+        const quote = quoteReading(dialog.querySelector("p")?.textContent, visibleItemName(request.pending.name));
+        if (yes.dataset.martBuyYes !== itemKeys.get(request.pending.name) || quote?.quantity !== request.pending.quantity
+            || quote.amount !== request.pending.total) {
+            throw new Error("A confirmação pendente não corresponde a esta compra.");
+        }
+        const cancel = exactly([...dialog.querySelectorAll("[data-mart-buy-no]")].filter(shown),
+            "A cotação da compra não mostrou o botão para cancelar.");
+        click(cancel, request.origin);
+    }
+    await until(() => !marketHasPending(), "A loja ainda está processando a operação.", 16000);
+}
+
 async function leaveMart(request) {
     const resume = request.resume ?? request.return_to?.name;
+    const returning = Object.hasOwn(request, "return_to") || Object.hasOwn(request, "resume");
     if (resume && request.return_to && request.return_to.name !== resume) {
         throw new Error("A atividade de retorno é diferente da atividade interrompida.");
     }
@@ -605,16 +629,28 @@ async function leaveMart(request) {
         }
         return button && enabled(button) && button;
     };
-    const expectedActivity = request.desktop ? request.resume ?? null : resume;
-    const returned = () => !heading() && !returnToGame() && activeActivity() === expectedActivity;
+    const expectedActivity = resume;
+    const returned = () => !heading() && !returnToGame() && activeActivity() === expectedActivity
+        && (!request.return_to || (returnTransition?.name === resume
+            && returnTransition.title === request.return_to.title));
+    if (request.desktop === "probe") {
+        return { ready: Boolean(heading()) && !marketHasPending() };
+    }
+    if (request.desktop === "locate" && returning) returnTransition = null;
     if (request.desktop === "verify") {
         if (!resume) throw new Error("A atividade que deve ser retomada não foi identificada.");
+        if (request.return_to && (returnTransition?.name !== resume
+            || returnTransition.title !== request.return_to.title)) {
+            throw new Error("O destino não foi validado antes do retorno à atividade.");
+        }
         await until(returned, "O retorno à atividade não foi confirmado.");
+        returnTransition = null;
         return {};
     }
     const title = heading();
     if (title && request.desktop !== "after_close") {
-        requireNoPendingMarket();
+        if (returning) await finishPendingMarket(request);
+        else requireNoPendingMarket();
         const close = exactly(textElements("button.close", undefined, title.closest(".sheet.mart-dock")),
             "Feche o Poké Mart pelo próprio jogo.");
         if (request.desktop === "locate") return { pointer: pointFor(close, request.origin) };
@@ -627,16 +663,19 @@ async function leaveMart(request) {
         if (!resume) return { restored: true };
         const activity = activeActivity();
         if (activity) {
-            if (!request.return_to && activity === resume) return { restored: true };
+            if (resume && activity === resume && !request.return_to) return { restored: true };
             throw new Error("Uma atividade já estava ativa antes do retorno.");
         }
         const button = await until(resumeButton, "O botão de retorno à atividade ficou indisponível.", 16000);
+        returnTransition = request.return_to ?? { name: resume, title: returnDestination(button) };
         return { pointer: pointFor(button, request.origin) };
     }
     if (resume) {
         const back = await until(resumeButton, "O botão de retorno não reapareceu.");
+        returnTransition = request.return_to ?? { name: resume, title: returnDestination(back) };
         click(back, request.origin);
         await until(returned, "O retorno à atividade não foi confirmado.");
+        returnTransition = null;
     }
     return {};
 }
@@ -675,13 +714,13 @@ async function run(request) {
         if (request.action === "open" && !["stock", "wait"].includes(request.desktop)
             || request.action === "buy" && request.desktop !== "receipt"
             || request.action === "sale" && !["pokemon_result", "loot_result", "pc_closed"].includes(request.phase)
-            || request.action === "leave" && request.desktop !== "verify") {
+            || request.action === "leave" && !["probe", "verify"].includes(request.desktop)) {
             await dismissGameNotices(request.origin);
         }
         if (request.action === "sale") {
             return JSON.stringify({ ok: await runSales(request) });
         }
-        if (request.action === "leave") marketClosedForPc = false;
+        if (request.action === "leave" && request.desktop !== "probe") marketClosedForPc = false;
         const action = { open: openMart, buy, leave: leaveMart, vote: openVote }[request.action];
         return JSON.stringify({ ok: await action(request) });
     } catch (error) {

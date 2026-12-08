@@ -2,6 +2,7 @@ use crate::chrome_activity;
 use crate::chrome_dashboard::{
     self, OrderEntry, PokemonSale, ReceiptDetails, ReceiptLine, Telemetry,
 };
+use crate::chrome_telemetry::{self, Diagnostic};
 use crate::restock::{BALLS, ItemStock, POTIONS, Preferences, REVIVER, order};
 use crate::{APP_ID, HostWindow, Node, Runtime, chrome_update};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -27,6 +28,9 @@ const CONTROL_TYPE: &str = "pokeafk.hub.control";
 const ACTIVITY_TYPE: &str = "pokeafk.hub.dev.activity";
 const MAX_FRAME: usize = 256 * 1024;
 const MAX_POKEMON_ROSTER_ROWS: usize = 64;
+const MAX_SAFE_JS_INTEGER: u64 = 9_007_199_254_740_991;
+const CHECKOUT_DIAGNOSTIC: &str =
+    "A confirmação da compra não apareceu. Confira o estoque antes de repetir.";
 const REPLY_TIMEOUT: Duration = Duration::from_secs(35);
 
 fn activity(dir: &Path, account: u8, level: &str, event: &str, message: &str) {
@@ -214,7 +218,7 @@ fn collect_pokemon_roster_chunk(
         };
         if fields.keys().any(|key| {
             ![
-                "id", "name", "iv", "tier", "shiny", "nature", "level", "sprite",
+                "id", "name", "iv", "tier", "shiny", "nature", "level", "sprite", "price",
             ]
             .contains(&key.as_str())
         }) {
@@ -256,7 +260,17 @@ fn collect_pokemon_roster_chunk(
         if !valid || !seen.insert(id.to_owned()) {
             return Err("O roster do PC contém uma ficha inválida ou duplicada.".into());
         }
-        roster.push(row.clone());
+        let price = row
+            .get("price")
+            .and_then(Value::as_u64)
+            .filter(|price| (1..=MAX_SAFE_JS_INTEGER).contains(price));
+        let mut row = row.clone();
+        if let Some(price) = price {
+            row["price"] = json!(price);
+        } else if let Some(fields) = row.as_object_mut() {
+            fields.remove("price");
+        }
+        roster.push(row);
     }
     Ok(())
 }
@@ -265,6 +279,7 @@ fn attach_prepared_pokemon(
     result: &mut Value,
     roster: &mut Vec<Value>,
     expected: Option<u64>,
+    expected_amount: Option<u64>,
 ) -> bool {
     let Some(quantity) = result["quantity"].as_u64() else {
         return false;
@@ -275,6 +290,19 @@ fn attach_prepared_pokemon(
         || !result["pokemon"].is_array()
     {
         return false;
+    }
+    let prices_total = roster.iter().try_fold(0_u64, |total, pokemon| {
+        total.checked_add(pokemon["price"].as_u64()?)
+    });
+    let card_prices_valid = expected_amount.is_some_and(|amount| amount > 0)
+        && result["amount"].as_u64() == expected_amount
+        && prices_total == expected_amount;
+    if !card_prices_valid {
+        for pokemon in roster.iter_mut() {
+            if let Some(fields) = pokemon.as_object_mut() {
+                fields.remove("price");
+            }
+        }
     }
     let specials = result["pokemon"].as_array().cloned().unwrap_or_default();
     let hints = result["pokemon_price_hints"]
@@ -300,10 +328,12 @@ fn attach_prepared_pokemon(
                 && row
                     .get("level")
                     .is_some_and(|level| level.as_u64().is_some() && level == &pokemon["level"])
-                && row["price"].as_u64().is_some()
+                && row["price"].as_u64().is_some_and(|price| price > 0)
         }) && priced.insert(id.to_owned())
         {
-            pokemon["price"] = sample["price"].clone();
+            if !card_prices_valid {
+                pokemon["price"] = sample["price"].clone();
+            }
         }
         if let Some(fields) = pokemon.as_object_mut() {
             fields.remove("id");
@@ -568,6 +598,8 @@ pub struct Status {
     pub busy: bool,
     pub paused: bool,
     pub failed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure_notice: Option<FailureNotice>,
     pub message: String,
     pub next: Option<u64>,
     pub purchase_next: Option<u64>,
@@ -591,6 +623,7 @@ impl Default for Status {
             busy: false,
             paused: false,
             failed: false,
+            failure_notice: None,
             message: "Extensão desconectada".into(),
             next: None,
             purchase_next: None,
@@ -932,6 +965,47 @@ impl From<Routine> for Review {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum FailureNotice {
+    Purchase,
+    PurchaseReview,
+    Sale,
+    SaleReview,
+}
+
+impl FailureNotice {
+    fn for_routine(routine: Routine, review: Option<Review>) -> Self {
+        match (routine, review) {
+            (Routine::Purchase, Some(Review::Purchase)) => Self::PurchaseReview,
+            (Routine::Sale, Some(Review::Sale)) => Self::SaleReview,
+            (Routine::Purchase, _) => Self::Purchase,
+            (Routine::Sale, _) => Self::Sale,
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Purchase => "Compra não concluída",
+            Self::PurchaseReview => "Compra sem confirmação",
+            Self::Sale => "Venda não concluída",
+            Self::SaleReview => "Venda sem confirmação",
+        }
+    }
+
+    fn diagnostic(self, checkout_failed: bool) -> Diagnostic {
+        match self {
+            Self::Purchase | Self::PurchaseReview if checkout_failed => {
+                Diagnostic::PurchaseCheckout
+            }
+            Self::Purchase => Diagnostic::Purchase,
+            Self::PurchaseReview => Diagnostic::PurchaseReceipt,
+            Self::Sale => Diagnostic::Sale,
+            Self::SaleReview => Diagnostic::SaleReceipt,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum DrawerField {
@@ -1130,6 +1204,7 @@ fn drawer_request(
         "sales_enabled": control.sales_enabled(), "sales_hours": control.sales_hours(),
         "drawer_left": control.drawer_left, "connected": connected, "busy": connected && status.busy,
         "paused": connected && control.paused && !status.busy, "failed": connected && status.failed,
+        "failure_notice": if connected { status.failure_notice } else { None },
         "message": if connected { status.message } else { "Conta desconectada".into() },
         "results": if connected { status.results } else { Vec::new() },
         "next": connected.then(|| control.next()).flatten()
@@ -1610,8 +1685,8 @@ impl<W: Write> Bridge<'_, W> {
 #[derive(Default)]
 struct MarketVisit {
     resume: Value,
-    opened: bool,
     return_to: Value,
+    pending: Value,
 }
 
 fn shop_action(
@@ -1644,8 +1719,8 @@ fn shop_action(
         if !temporary {
             *visit = MarketVisit {
                 resume,
-                opened: reply["opened"] == true,
-                return_to: reply["restore_to"].clone(),
+                return_to: reply["return_to"].clone(),
+                pending: Value::Null,
             };
         }
         return Ok(reply);
@@ -1654,18 +1729,22 @@ fn shop_action(
         request["desktop"] = json!("locate");
         request["resume"] = visit.resume.clone();
         request["return_to"] = visit.return_to.clone();
+        if !visit.pending.is_null() {
+            request["pending"] = visit.pending.clone();
+        }
         leave_shop(
             request,
             |request| bridge.send(request),
             |pointer| click_inside_hub(dir, account, pointer, authorize),
         )?;
+        visit.pending = Value::Null;
         return Ok(json!({}));
     }
     if request["action"] != "buy" {
         return Err("Ação da loja desconhecida.".into());
     }
     let phases = ["item", "cart", "confirm", "receipt"];
-    let result = (|| {
+    (|| {
         let mut cart_quantity = None;
         for (index, phase) in phases.iter().enumerate() {
             request["desktop"] = json!(phase);
@@ -1703,6 +1782,10 @@ fn shop_action(
                 if index + 1 == phases.len() {
                     return Err("O painel pediu um clique fora da etapa esperada.".into());
                 }
+                if *phase == "confirm" {
+                    // A validated, separate confirmation proves the cart has not submitted.
+                    unconfirmed.set(false);
+                }
                 click_inside_hub(dir, account, pointer, || {
                     authorize()?;
                     if !can_buy() {
@@ -1714,6 +1797,16 @@ fn shop_action(
                     // The cart can finalize a purchase without another confirmation.
                     if index >= 1 {
                         unconfirmed.set(true);
+                        if *phase == "cart" {
+                            visit.pending = json!({
+                                "name":request["name"],
+                                "quantity":request["quantity"],
+                                "total":request["total"],
+                                "origin":GAME
+                            });
+                        } else {
+                            visit.pending = Value::Null;
+                        }
                     }
                     Ok(())
                 })?;
@@ -1721,6 +1814,9 @@ fn shop_action(
                 .get(index + 1)
                 .is_some_and(|next| reply["advance"].as_str() == Some(*next))
             {
+                if reply.get("stock").is_some() {
+                    visit.pending = Value::Null;
+                }
                 if let Some(fields) = reply.as_object_mut() {
                     fields.remove("quantity");
                     if let Some(quantity) = cart_quantity {
@@ -1731,16 +1827,7 @@ fn shop_action(
             }
         }
         Err("A loja não confirmou o resultado da operação.".into())
-    })();
-    if result.is_err() && !unconfirmed.get() && visit.opened {
-        let restored = leave_shop(
-            json!({"action":"leave","desktop":"locate","resume":visit.resume,"return_to":visit.return_to}),
-            |request| bridge.send(request),
-            |pointer| click_inside_hub(dir, account, pointer, authorize),
-        );
-        return after_market(result, restored);
-    }
-    result
+    })()
 }
 
 fn after_market<T: std::fmt::Display>(
@@ -1783,20 +1870,14 @@ fn open_shop(
     };
     request["desktop"] = json!("wait");
     let mut return_to = Value::Null;
-    let mut restore_to = Value::Null;
     let stock = (|| {
         let observed = send(request.clone())?;
         return_to = observed["return_to"].clone();
-        if opened && located["return_to"].is_null() {
-            restore_to = return_to.clone();
-        }
         if !resume.is_null() && return_to.is_null() {
             return Err("O retorno original do Poké Mart não foi identificado.".into());
         }
         if request["items"].as_array().is_some_and(Vec::is_empty) {
-            return Ok(
-                json!({"opened": opened, "return_to": return_to, "restore_to": restore_to, "stock": {}}),
-            );
+            return Ok(json!({"opened": opened, "return_to": return_to, "stock": {}}));
         }
         request["desktop"] = json!("buy_tab");
         let tab = send(request.clone())?;
@@ -1812,15 +1893,14 @@ fn open_shop(
             .ok_or("A leitura do estoque não pôde ser validada.")?;
         fields.insert("opened".into(), json!(opened));
         fields.insert("return_to".into(), return_to.clone());
-        fields.insert("restore_to".into(), restore_to.clone());
         serde_json::from_value::<Mart>(response.clone())
             .map_err(|_| "A leitura do estoque não pôde ser validada.")?;
         Ok(response)
     })();
     match stock {
-        Err(error) if opened => {
+        Err(error) if opened || !return_to.is_null() => {
             let close = json!({
-                "action": "leave", "desktop": "locate", "return_to": restore_to, "resume": resume,
+                "action": "leave", "desktop": "locate", "return_to": return_to, "resume": resume,
             });
             match leave_shop(close, send, click) {
                 Ok(()) => Err(error),
@@ -1841,6 +1921,9 @@ fn leave_shop(
         click(pointer.clone())?;
     } else if close["advance"] != "after_close" {
         return Err("O painel não localizou o botão de fechar.".into());
+    }
+    if let Some(fields) = request.as_object_mut() {
+        fields.remove("pending");
     }
     request["desktop"] = json!("after_close");
     let back = send(request.clone())?;
@@ -1889,7 +1972,6 @@ fn run_cycle(
     let names: Vec<_> = items.iter().map(|(name, _)| *name).collect();
     let mart: Mart = serde_json::from_value(ask(json!({"action": "open", "items": names}))?)
         .map_err(|_| "A leitura do estoque não pôde ser validada.")?;
-    let mut uncertain = false;
     let result = (|| {
         let mut plans = Vec::with_capacity(items.len());
         let mut total_requested = 0;
@@ -1960,7 +2042,6 @@ fn run_cycle(
                     ));
                 }
                 let total = u64::from(item.price) * u64::from(quantity);
-                uncertain = true;
                 let response = ask(json!({"action": "buy", "name": name, "before": item.stock,
                 "quantity": quantity, "total": total}))
                 .map_err(failure)?;
@@ -1975,7 +2056,6 @@ fn run_cycle(
                         "O estoque após a compra não corresponde ao recibo.".into(),
                     ));
                 }
-                uncertain = false;
                 limited_at_checkout |= purchased < quantity;
                 if purchased == 0 {
                     results.push(format!(
@@ -2044,7 +2124,12 @@ fn run_cycle(
             toast,
         })
     })();
-    if !uncertain && mart.opened {
+    if mart.opened
+        || mart
+            .return_to
+            .as_ref()
+            .is_some_and(|target| !target.is_null())
+    {
         let restored = ask(json!({"action":"leave","return_to":mart.return_to})).map(|_| ());
         return after_market(result, restored);
     }
@@ -2158,7 +2243,8 @@ fn run_sales(
             }),
         })
     })();
-    if unconfirmed.get() || (!opened && !suspended) {
+    let has_return_target = !mart["return_to"].is_null();
+    if !opened && !has_return_target && !suspended {
         return result;
     }
     let restored = (|| {
@@ -2166,7 +2252,7 @@ fn run_sales(
             ask(json!({"action":"sale", "phase":"pc_cleanup"}))?;
             ask(json!({"action":"sale", "phase":"pc_closed"}))?;
         }
-        if opened {
+        if opened || has_return_target {
             ask(json!({"action":"leave", "return_to":mart["return_to"]}))?;
         } else if suspended {
             let reopened = ask(json!({"action":"reopen", "items":[]}))?;
@@ -2343,6 +2429,11 @@ fn automation_stage(request: &Value) -> Option<&'static str> {
 #[cfg(feature = "dev-logs")]
 fn automation_failure(message: &str) -> Option<&'static str> {
     const PUBLIC_REASONS: &[&str] = &[
+        CHECKOUT_DIAGNOSTIC,
+        "A compra pode ter sido aceita, mas o recibo não apareceu.",
+        "A confirmação pendente não corresponde a esta compra.",
+        "A loja ainda está processando a operação.",
+        "O PC ainda está processando a venda.",
         "Falha ao gravar no Resumo. Confira o resultado no jogo.",
         "Venda parcial de Pokémon",
         "A extensão foi desconectada.",
@@ -2524,6 +2615,7 @@ fn serve_bridge(
         if let Some((character, control, test, job)) = work {
             status.busy = true;
             status.failed = false;
+            status.failure_notice = None;
             status.quotes.clear();
             status.message = match job {
                 Job::Inspect => "Consultando estoque…",
@@ -2607,6 +2699,7 @@ fn serve_bridge(
                         let mut prepared_roster = Vec::new();
                         let mut prepared_ids = HashSet::new();
                         let mut prepared_count = None;
+                        let mut prepared_amount = None;
                         let mut ask = |bridge: &mut Bridge<'_, _>, request: Value| {
                             if request["action"] == "sale" {
                                 let phase = request["phase"].as_str().unwrap_or_default();
@@ -2720,6 +2813,8 @@ fn serve_bridge(
                                         );
                                     }
                                     prepared_count = Some(count);
+                                    prepared_amount =
+                                        result["amount"].as_u64().filter(|amount| *amount > 0);
                                 }
                                 if phase == "pokemon_result"
                                     && result["special"] != true
@@ -2734,11 +2829,13 @@ fn serve_bridge(
                                             &mut result,
                                             &mut prepared_roster,
                                             prepared_count,
+                                            prepared_amount,
                                         );
                                     }
                                     prepared_roster.clear();
                                     prepared_ids.clear();
                                     prepared_count = None;
+                                    prepared_amount = None;
                                 }
                                 if save_sale(dir, account, phase, &result).is_err() {
                                     history_error.set(true);
@@ -2858,11 +2955,11 @@ fn serve_bridge(
                                 }
                             }
                             if quoting && control.review == Some(Review::Purchase) {
-                                // Locate checks for an open confirmation without clicking it.
+                                // Probe checks for an open confirmation without clicking it.
                                 let ready = bridge
-                                    .send(json!({"action":"leave","desktop":"locate",
+                                    .send(json!({"action":"leave","desktop":"probe",
                                     "resume":visit.resume,"return_to":visit.return_to}))?;
-                                if ready["pointer"].is_null() {
+                                if ready["ready"] != true {
                                     return Err("O Poké Mart ainda não está disponível.".into());
                                 }
                             }
@@ -2932,18 +3029,32 @@ fn serve_bridge(
                 status.quotes.clear();
             }
             publish_results(&mut status, pending_toasts);
-            status.message = answer.unwrap_or_else(|error| error);
-            if status.failed && current.review.is_some() {
-                status.message.push_str(" · ");
-                status.message.push_str(current.review_instruction());
-            }
-            if let Some(total) = spent {
-                status.message.push_str(&format!(" · ₽{total}"));
+            let result_message = answer.unwrap_or_else(|error| error);
+            if let Some(routine) = current_routine.filter(|_| status.failed) {
+                let notice = FailureNotice::for_routine(routine, current.review);
+                status.failure_notice = Some(notice);
+                status.message = notice.title().into();
+                if matches!(
+                    job,
+                    Job::Refill | Job::Sale | Job::SaleAndRefill | Job::TestPurchase
+                ) && let Some(state) = dir.parent()
+                {
+                    let checkout_failed = result_message.contains(CHECKOUT_DIAGNOSTIC);
+                    chrome_telemetry::report_automation_failure(
+                        state,
+                        notice.diagnostic(checkout_failed),
+                    );
+                }
+            } else {
+                status.message = result_message.clone();
+                if let Some(total) = spent {
+                    status.message.push_str(&format!(" · ₽{total}"));
+                }
             }
             #[cfg(feature = "dev-logs")]
             {
                 let (level, message) = if status.failed {
-                    let reason = automation_failure(&status.message).unwrap_or(
+                    let reason = automation_failure(&result_message).unwrap_or(
                         "Não foi possível concluir a operação. Confira o estado no jogo.",
                     );
                     let message = match (bridge.failure, bridge.last_stage) {
@@ -3193,6 +3304,24 @@ pub fn native_main(origin: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn purchase_and_sale_failures_serialize_only_the_expected_notice_category() {
+        let mut status = Status::default();
+        assert!(json!(status).get("failure_notice").is_none());
+        status.failure_notice = Some(FailureNotice::for_routine(Routine::Purchase, None));
+        assert_eq!(json!(status)["failure_notice"], "purchase");
+        status.failure_notice = Some(FailureNotice::for_routine(
+            Routine::Purchase,
+            Some(Review::Purchase),
+        ));
+        assert_eq!(json!(status)["failure_notice"], "purchase_review");
+        status.failure_notice = Some(FailureNotice::for_routine(
+            Routine::Sale,
+            Some(Review::Sale),
+        ));
+        assert_eq!(json!(status)["failure_notice"], "sale_review");
+    }
 
     #[test]
     fn migrates_only_the_expected_local_native_host() -> Result<(), String> {
@@ -4152,7 +4281,8 @@ mod tests {
                         "tier": index % 5 + 1,
                         "shiny": false,
                         "nature": nature,
-                        "level": 5
+                        "level": 5,
+                        "price": if index % 2 == 0 { 40 } else { 60 }
                     })
                 })
                 .collect();
@@ -4178,21 +4308,31 @@ mod tests {
             ]
         });
         let receipt_lines = result["lines"].clone();
+        let mut mismatched = result.clone();
+        let mut mismatched_roster = roster.clone();
+        mismatched_roster[46]["price"] = json!(1);
+        assert!(attach_prepared_pokemon(
+            &mut mismatched,
+            &mut mismatched_roster,
+            Some(2_280),
+            Some(114_000),
+        ));
+        assert!(mismatched["pokemon"][46].get("price").is_none());
+        assert_eq!(mismatched["pokemon"][46]["nature"], nature);
+        assert_eq!(mismatched["pokemon"][6]["price"], 42);
         assert!(attach_prepared_pokemon(
             &mut result,
             &mut roster,
-            Some(2_280)
+            Some(2_280),
+            Some(114_000),
         ));
         assert_eq!(result["pokemon"].as_array().unwrap().len(), 2_280);
         assert!(serde_json::to_vec(&result).unwrap().len() > MAX_FRAME);
         assert!(result["pokemon"][0].get("id").is_none());
-        assert_eq!(result["pokemon"][0]["price"], json!(50));
-        assert_eq!(result["pokemon"][6]["price"], json!(42));
-        for index in [1, 2, 3, 4, 9] {
-            assert!(result["pokemon"][index].get("price").is_none());
-        }
+        assert_eq!(result["pokemon"][0]["price"], 40);
+        assert_eq!(result["pokemon"][6]["price"], 40);
+        assert_eq!(result["pokemon"][49]["price"], 60);
         assert_eq!(result["lines"], receipt_lines);
-        assert!(result["pokemon"][1].get("price").is_none());
 
         let dir = env::temp_dir().join(format!("pokehub-full-roster-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
@@ -4214,6 +4354,13 @@ mod tests {
             history.iter().filter(|row| row.pokemon.is_some()).count(),
             2_280
         );
+        let details = history.iter().filter_map(|row| row.pokemon.as_ref());
+        assert!(
+            details
+                .clone()
+                .all(|row| row.nature.as_deref() == Some(&nature))
+        );
+        assert_eq!(details.map(|row| row.price.unwrap()).sum::<u64>(), 114_000);
         assert_eq!(
             history
                 .iter()
@@ -4253,11 +4400,20 @@ mod tests {
             loot: true,
             ..Sales::default()
         };
+        let mut recovery = Vec::new();
         let error = run_sales(sales, false, &unconfirmed, |request| {
             let phase = request["phase"].as_str().unwrap_or_default();
             let result = match phase {
                 "" if request["action"] == "open" => json!({"opened":true}),
+                "" if request["action"] == "leave" => {
+                    recovery.push("leave".to_owned());
+                    json!({})
+                }
                 "close_mart" | "pc_locate" => json!({}),
+                "pc_cleanup" | "pc_closed" => {
+                    recovery.push(phase.to_owned());
+                    json!({})
+                }
                 "protect" => json!({"message":"Sem favoritos novos", "in_pc":[1, 0]}),
                 "pokemon_prepare" => json!({"count":2}),
                 "pokemon_confirm" => {
@@ -4271,6 +4427,7 @@ mod tests {
             Ok(result)
         }).unwrap_err();
         assert!(error.contains("Venda parcial de Pokémon"));
+        assert_eq!(recovery, ["pc_cleanup", "pc_closed", "leave"]);
         assert!(unconfirmed.get());
         let history = chrome_dashboard::read(&dir, 1).unwrap().orders;
         assert_eq!(history.len(), 1);

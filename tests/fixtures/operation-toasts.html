@@ -21,7 +21,8 @@
   <button onclick="fixtureSet('success','Compra concluída')">Compra integral</button>
   <button onclick="fixtureSet('success','Venda concluída')">Venda integral</button>
   <button onclick="fixtureSet('partial','Compra parcial','Saldo insuficiente para completar a compra')">Compra parcial</button>
-  <button onclick="fixtureSet('error','ERRO NO HUB','A confirmação não pôde ser validada.')">Falha rosa</button>
+  <button onclick="fixtureFailure('purchase_review')">Compra sem confirmação</button>
+  <button onclick="fixtureFailure('sale_review')">Venda sem confirmação</button>
   <button onclick="fixtureRepeat()">Repetir mesmo ID</button>
 </nav>
 <div id="fixture-result" aria-live="polite">Aguardando o estado da gaveta…</div>
@@ -45,6 +46,12 @@
     sales:{pokemon:false,loot:false,shiny:true,minimum_iv:[null,null,null,null,null]}, results:[],
   };
   let nextId=1;
+  globalThis.fixtureFailure=notice=>{
+    fixtureStatus.failed=true;
+    fixtureStatus.failure_notice=notice;
+    fixtureStatus.message="Detalhe técnico do recibo · saldo privado ₽444407.";
+    fixtureStatus.results=[];
+  };
   globalThis.fixtureSet=(variant,title,detail="")=>{
     fixtureStatus.failed=false;
     fixtureStatus.message="Resultado local confirmado";
@@ -65,10 +72,9 @@
   if(initial==="sale") setTimeout(() => fixtureSet("success","Venda concluída"), 200);
   if(initial==="partial") setTimeout(() => fixtureSet("partial","Compra parcial","Saldo insuficiente para completar a compra"), 200);
   if(initial==="stale") fixtureSet("success","Compra concluída");
-  if(initial==="error") {
-    fixtureStatus.failed=true;
-    fixtureStatus.message="A confirmação não pôde ser validada.";
-  }
+  if(initial==="error") fixtureFailure("purchase_review");
+  if(initial==="sale-error") fixtureFailure("sale_review");
+  if(initial==="unknown-error") fixtureFailure("Diagnóstico bruto inesperado");
 </script>
 <script src="../../extension/drawer.js"></script>
 <script>
@@ -85,5 +91,14 @@
       width:card?.getBoundingClientRect().width,viewport:innerWidth,titleUpdates:fixtureTitleUpdates,
       hidden:root?.querySelector(".toast-slot")?.hidden};
   };
+  if(new URLSearchParams(location.search).has("verify")) {
+    setTimeout(() => {
+      const toast = fixtureReadToast();
+      const report = document.createElement("pre");
+      report.id = "fixture-report";
+      report.textContent = JSON.stringify(toast);
+      document.body.append(report);
+    }, 1500);
+  }
 </script>
 </html>

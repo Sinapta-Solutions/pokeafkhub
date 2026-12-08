@@ -26,6 +26,14 @@ MAX_DRAIN_BATCH = 100
 MAX_API_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_ISSUE_PAGES = 1_000
 EVENT_KEYS = {"schema", "code", "component", "stage", "build", "platform"}
+ALLOWED_ERRORS = {
+    ("update_check_failed", "updater", "check"),
+    ("purchase_failed", "purchase", "run"),
+    ("purchase_checkout_failed", "purchase", "checkout"),
+    ("purchase_receipt_unconfirmed", "purchase", "receipt"),
+    ("sale_failed", "sale", "run"),
+    ("sale_receipt_unconfirmed", "sale", "receipt"),
+}
 DEV_BUILD = re.compile(r"dev-(0|[1-9][0-9]*)-([0-9a-f]{12})\Z")
 STABLE_BUILD = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")
 GITHUB_LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\Z")
@@ -85,10 +93,11 @@ def _validated_event(value):
         raise InvalidEvent("invalid event fields")
     if type(value["schema"]) is not int or value["schema"] != 1:
         raise InvalidEvent("invalid schema")
-    if value["code"] != "update_check_failed" or value["component"] != "updater" or value["stage"] != "check":
-        raise InvalidEvent("invalid event kind")
     if any(type(value[key]) is not str for key in ("code", "component", "stage", "build", "platform")):
         raise InvalidEvent("invalid event value")
+    code, component, stage = (value[key] for key in ("code", "component", "stage"))
+    if (code, component, stage) not in ALLOWED_ERRORS:
+        raise InvalidEvent("invalid event kind")
     build = value["build"]
     dev_match = DEV_BUILD.fullmatch(build)
     stable_match = STABLE_BUILD.fullmatch(build)
@@ -105,9 +114,9 @@ def _validated_event(value):
         raise InvalidEvent("invalid platform")
     return {
         "schema": 1,
-        "code": "update_check_failed",
-        "component": "updater",
-        "stage": "check",
+        "code": code,
+        "component": component,
+        "stage": stage,
         "build": build,
         "platform": "linux-x86_64",
     }

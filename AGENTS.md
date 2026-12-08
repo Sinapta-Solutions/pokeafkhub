@@ -1,0 +1,24 @@
+# PokéHUB
+
+Comece pelo índice do projeto no Cérebro em `/home/yantor/Projects/cerebro/Cérebro/PokéAFK Hub/Index.md`.
+
+Use o GitHub Spec Kit para novas entregas. Reserve o próximo número da sequência do projeto, crie `Planos/<tipo>/<NNN-assunto>/` e use a pasta absoluta em `SPECIFY_FEATURE_DIRECTORY`. Escreva `spec.md`, `plan.md` e `tasks.md` com `$speckit-specify`, `$speckit-plan` e `$speckit-tasks`. Atualize o índice com o plano e o vínculo da sessão.
+
+Nomeie as sessões do SinaBot como `[TIPO NN] Título curto`, com o mesmo número do plano. Use `FEAT` para recurso, `BUG` para correção, `CHORE` para manutenção e `TEST` para validação com escopo próprio.
+
+Antes de alterar a interface, leia `Design e interface.md` no Cérebro. Use as referências de Marathon, confira a hierarquia e valide os acentos em português na tela renderizada.
+
+## Mensagens de erro, Log dev e telemetria
+
+- Na interface, traduza falhas para mensagens curtas de produto. O toast rosa de compra ou venda identifica a operação, informa que ela falhou ou ficou sem confirmação e, quando necessário, indica uma ação simples. Use textos públicos explícitos, sem reproduzir a mensagem interna ou o conteúdo do log.
+- Para diagnóstico, registre a operação, a etapa e a causa no Log dev, com conteúdo sanitizado. A edição pública usa os mesmos avisos simples.
+- Na telemetria, envie apenas erros da lista prevista pelo contrato, com consentimento ativo e o endpoint configurado. Use códigos e metadados técnicos mínimos. Exclua texto bruto, conta, personagem, saldo, estoque, credenciais e outros dados de jogo.
+- Ao alterar um fluxo de compra ou venda, teste o aviso público e o Log dev em caso de erro, o evento de telemetria permitido e a ausência de envio em caso de sucesso, saldo insuficiente normal ou consentimento desligado. Preserve a revisão antes de repetir uma transação incerta.
+
+## Retorno à Hunt
+
+- Toda rotina de compra ou venda deve devolver o personagem à Hunt de origem ao terminar, em sucesso, falha, saldo insuficiente, venda parcial ou recibo incerto. Capture o destino antes de abrir o Poké Mart e confirme o retorno no jogo. O retorno à Hunt é independente do bloqueio de revisão da transação. Preserve a conta vinculada e não efetue outra compra ou venda durante a recuperação.
+
+## Encerramento de sessões
+
+- Assim que a entrega cumprir o escopo, confira o resultado, registre o aceite e os limites no dossiê, vincule o responsável por qualquer pendência repassada e atualize o índice e o fechamento no Cérebro. Aplique Settle à sessão concluída e confira o estado no SinaBot. Mantenha abertas as sessões com trabalho próprio restante e as que Yantor reservou explicitamente.

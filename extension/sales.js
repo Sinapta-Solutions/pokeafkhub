@@ -8,6 +8,7 @@ const salesPhases = new Set([
 // shortcut: the visible PC pager has 40 cards per page; update if the game changes its layout.
 const pcPageSize = 40;
 const pokemonRosterChunk = 64;
+const positivePrice = value => Number.isSafeInteger(value) && value > 0;
 
 function validSalesRequest(request) {
     const fields = Object.keys(request).sort().join(",");
@@ -211,14 +212,19 @@ function pcPageButton(direction, info) {
     return canMove ? buttons[0] : null;
 }
 
-function verifySelectedBox(snapshot) {
+function verifyBoxView(snapshot, selecting) {
     verifyPc(snapshot, pcSnapshot());
-    if (!pcSelecting() || pcSelected() !== snapshot.total || pcActiveFilters() || pcFiltersOpen()) {
+    if (pcSelecting() !== selecting || (selecting && pcSelected() !== snapshot.total)
+        || pcActiveFilters() || pcFiltersOpen()) {
         throw new Error(selectionError);
     }
 }
 
-async function* movePcPage(origin, snapshot, direction, target, expectedIds, previousIds = null) {
+function verifySelectedBox(snapshot) {
+    verifyBoxView(snapshot, true);
+}
+
+async function* movePcPage(origin, snapshot, direction, target, expectedIds, previousIds = null, selecting = true) {
     const info = pcPageInfo(snapshot.total);
     if (target !== info.page + direction) throw new Error(filtersError);
     const button = pcPageButton(direction, info);
@@ -240,21 +246,22 @@ async function* movePcPage(origin, snapshot, direction, target, expectedIds, pre
             return false;
         }
     }, filtersError, 6000);
-    verifySelectedBox(snapshot);
+    verifyBoxView(snapshot, selecting);
 }
 
-async function* scanSelectedBox(origin, snapshot, quotedCount) {
-    verifySelectedBox(snapshot);
+async function* scanBox(origin, snapshot, { selecting, quotedCount, natures }) {
+    verifyBoxView(snapshot, selecting);
     const pages = Math.ceil(snapshot.total / pcPageSize);
     let info = pcPageInfo(snapshot.total);
     const startPage = info.page;
     const seen = new Set();
     const roster = [];
+    const details = new Map();
     const pageIds = [];
     const transitionSnapshot = { ...snapshot, seenIds: seen };
     while (info.page > 1) {
         const oldIds = boxCards().map(card => card.dataset.pc);
-        yield* movePcPage(origin, transitionSnapshot, -1, info.page - 1, null, oldIds);
+        yield* movePcPage(origin, transitionSnapshot, -1, info.page - 1, null, oldIds, selecting);
         info = pcPageInfo(snapshot.total);
     }
     if (info.pages !== pages) throw new Error(filtersError);
@@ -262,36 +269,49 @@ async function* scanSelectedBox(origin, snapshot, quotedCount) {
         if (info.page !== page || info.pages !== pages) throw new Error(filtersError);
         pcPageButton(-1, info);
         pcPageButton(1, info);
-        verifySelectedBox(snapshot);
+        verifyBoxView(snapshot, selecting);
         const cards = boxCards();
         const expected = Math.min(pcPageSize, snapshot.total - (page - 1) * pcPageSize);
         if (cards.length !== expected) throw new Error(filtersError);
         const ids = [];
         for (const card of cards) {
             const id = card.dataset.pc;
-            if (!id || seen.has(id) || card.getAttribute("aria-pressed") !== "true") {
+            const pressed = card.getAttribute("aria-pressed");
+            if (!id || seen.has(id) || (selecting
+                ? pressed !== "true" : pressed !== null && pressed !== "false")) {
                 throw new Error(selectionError);
             }
             const mon = saleRoster(card);
+            if (selecting) {
+                const nature = natures.get(mon.id);
+                if (!nature || nature.name !== mon.name || nature.tier !== mon.tier || nature.iv !== mon.iv
+                    || nature.level !== mon.level) throw new Error(selectionError);
+                mon.nature = nature.nature;
+                const price = uiAmount(card.querySelector(".pcx-price")?.textContent);
+                if (positivePrice(price)) mon.price = price;
+                if (!mon.favorite && !mon.shiny && !mon.staff) roster.push(mon);
+            } else {
+                details.set(mon.id, mon);
+            }
             seen.add(mon.id);
             ids.push(mon.id);
-            if (!mon.favorite && !mon.shiny && !mon.staff) roster.push(mon);
         }
         pageIds[page - 1] = ids;
-        verifySelectedBox(snapshot);
+        verifyBoxView(snapshot, selecting);
         if (page < pages) {
-            yield* movePcPage(origin, transitionSnapshot, 1, page + 1, null);
+            yield* movePcPage(origin, transitionSnapshot, 1, page + 1, null, null, selecting);
             info = pcPageInfo(snapshot.total);
         }
     }
-    if (seen.size !== snapshot.total || roster.length !== quotedCount) throw new Error(quoteError);
+    if (seen.size !== snapshot.total) throw new Error(filtersError);
+    if (selecting && roster.length !== quotedCount) throw new Error(quoteError);
     while (info.page > startPage) {
         const target = info.page - 1;
-        yield* movePcPage(origin, transitionSnapshot, -1, target, pageIds[target - 1]);
+        yield* movePcPage(origin, transitionSnapshot, -1, target, pageIds[target - 1], null, selecting);
         info = pcPageInfo(snapshot.total);
     }
-    verifySelectedBox(snapshot);
-    return roster;
+    verifyBoxView(snapshot, selecting);
+    return selecting ? roster : details;
 }
 
 // The game's IV filter compares the raw value. Protection uses the IV shown on the card.
@@ -312,7 +332,8 @@ async function* scanTier(origin, tier, count, minimum = null) {
             }
             if (mon.favorite || mon.iv < minimum) continue;
             const live = exactly(boxCards().filter(candidate => candidate.dataset.pc === mon.id), selectionError);
-            if (live.getAttribute("aria-pressed") !== "false") throw new Error(selectionError);
+            const pressed = live.getAttribute("aria-pressed");
+            if (pressed !== null && pressed !== "false") throw new Error(selectionError);
             yield { pc_click: pointFor(live, origin) };
             await observeScreen(() => boxCards().some(candidate => candidate.dataset.pc === mon.id
                 && candidate.getAttribute("aria-pressed") === "true"), selectionError);
@@ -417,8 +438,9 @@ async function* protectFilter(origin, snapshot, { tier, minimum, shiny }) {
     return { count, roster, added };
 }
 
-function pokemonDetail({ name, iv, tier, shiny, nature, level, sprite }) {
-    return { name, iv, tier, shiny, nature, level: level ?? undefined, sprite };
+function pokemonDetail({ name, iv, tier, shiny, nature, level, sprite, price }) {
+    return { name, iv, tier, shiny, nature, level: level ?? undefined, sprite,
+        price: positivePrice(price) ? price : undefined };
 }
 
 async function* protectInPc({ origin, settings }) {
@@ -532,6 +554,8 @@ async function* preparePokemon(origin, preview) {
     if (!pcProtection.total || pcProtection.total === pcProtection.favorites) return { count: 0 };
     if (pcActiveFilters() || pcFiltersOpen() || pcSelecting()) throw new Error(selectionError);
     if (!preview) pcProtection.additionalTiers = yield* readAdditionalTiers(origin, pcProtection, pcProtection.inPc);
+    let natures = null;
+    if (!preview) natures = yield* scanBox(origin, pcProtection, { selecting: false });
     yield* selectPc(origin, pcProtection);
     yield* selectFiltered(origin, pcProtection.total);
     verifyPc(pcProtection, pcSnapshot());
@@ -541,7 +565,7 @@ async function* preparePokemon(origin, preview) {
     const { count, amount } = saleQuote(button.textContent);
     if (count > pcProtection.total - pcProtection.favorites) throw new Error(quoteError);
     if (preview) return { count };
-    const visible = yield* scanSelectedBox(origin, pcProtection, count);
+    const visible = yield* scanBox(origin, pcProtection, { selecting: true, quotedCount: count, natures });
     const currentButton = pcControl('[data-pcs=\"sell\"]');
     const currentQuote = saleQuote(currentButton.textContent);
     if (!enabled(currentButton) || currentQuote.count !== count || currentQuote.amount !== amount) {
@@ -564,7 +588,7 @@ async function* preparePokemon(origin, preview) {
     if (!enabled(sellButton) || finalQuote.count !== count || finalQuote.amount !== amount) {
         throw new Error(quoteError);
     }
-    return { count, pointer: pointFor(sellButton, origin) };
+    return { count, amount, pointer: pointFor(sellButton, origin) };
 }
 
 async function confirmPokemon(origin, special = false) {
@@ -593,7 +617,7 @@ async function confirmPokemon(origin, special = false) {
             const edge = text.lastIndexOf(" · ");
             const level = edge < 0 ? null : onlyUiInteger(text.slice(edge + 3));
             const price = uiAmount(row.querySelector(":scope > b")?.textContent);
-            return level && price !== null ? [{name: text.slice(0, edge), quantity: 1, level, price}] : [];
+            return level && positivePrice(price) ? [{name: text.slice(0, edge), quantity: 1, level, price}] : [];
         });
         return { pointer: pointFor(saleControl('[data-mart-batch="yes"]', dialog), origin) };
     }
@@ -609,7 +633,7 @@ async function confirmPokemon(origin, special = false) {
         || (count > 8 && onlyUiInteger(remaining[0].textContent) !== count - 8)) throw new Error(quoteError);
     const candidates = pcProtection.tierOne.filter(mon => !mon.favorite && !mon.shiny && !mon.staff
         && mon.iv < (pcProtection.minimumIv[0] ?? 100));
-    const remainingCandidates = [...candidates];
+    const sampleCounts = new Map();
     let rosterMatches = candidates.length === count;
     const tierOne = rows.map(row => {
         const text = quoteRowText(row);
@@ -622,17 +646,14 @@ async function confirmPokemon(origin, special = false) {
         const level = onlyUiInteger(match[2]);
         const same = mon => uiText(mon.name) === name && mon.iv === iv && (level === null || mon.level === level);
         const matches = candidates.filter(same);
-        const index = remainingCandidates.findIndex(same);
-        const id = index < 0 || level === null ? undefined : remainingCandidates[index].id;
-        const natures = new Set(matches.map(mon => mon.nature));
-        const sprites = new Set(matches.map(mon => mon.sprite));
-        if (index < 0 || natures.size > 1 || sprites.size > 1) rosterMatches = false;
-        else remainingCandidates.splice(index, 1);
+        const key = JSON.stringify([name, iv, level]);
+        const seen = (sampleCounts.get(key) ?? 0) + 1;
+        if (!matches.length || seen > matches.length) rosterMatches = false;
+        const candidate = matches.length === 1 && level !== null ? matches[0] : null;
+        const price = uiAmount(row.querySelector(":scope > b")?.textContent);
         return { name, iv, tier: 1, shiny: false, level: level ?? undefined,
-            nature: natures.size === 1 ? [...natures][0] : undefined,
-            sprite: sprites.size === 1 ? [...sprites][0] : undefined,
-            id,
-            price: uiAmount(row.querySelector(":scope > b")?.textContent) ?? undefined };
+            nature: candidate?.nature, sprite: candidate?.sprite, id: candidate?.id,
+            price: candidate && positivePrice(price) ? price : undefined };
     });
     if (!rosterMatches) throw new Error(protectionError);
     pcOrder.tierOne = tierOne;
@@ -658,7 +679,7 @@ function visibleSoldPriceHints(order) {
     return [...cards].flatMap(([id, monsters]) => {
         const samples = lines.get(id) ?? [];
         if (samples.length !== monsters.length || !samples.length
-            || samples.some(line => line.price !== samples[0].price)) return [];
+            || samples.some(line => !positivePrice(line.price) || line.price !== samples[0].price)) return [];
         return monsters.filter(mon => mon.tier > 1).map(mon => ({
             id: mon.id, name: mon.name, tier: mon.tier, iv: mon.iv, level: mon.level, price: samples[0].price,
         }));
@@ -781,6 +802,8 @@ async function runSales(request) {
             pcFlow = null;
             const pc = saleElements(".modal.open").filter(modal =>
                 modal.querySelector('[data-pc-zone="box"]') && modal.querySelector('[data-pc-zone="party"]'));
+            if (pc.length) await until(() => !saleElements(".pcx-sale .mart-run", pc[0]).length,
+                "O PC ainda está processando a venda.", 16000);
             return pc.length ? { pointer: pointFor(saleControl("button.close",
                 exactly(pc, "O PC não mostrou uma janela legível.")),
                 request.origin) } : {};
