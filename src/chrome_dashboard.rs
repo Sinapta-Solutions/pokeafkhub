@@ -1,11 +1,14 @@
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, BufRead, BufReader, Seek, SeekFrom, Write},
+    io,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+#[path = "chrome_history.rs"]
+mod history;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct OrderEntry {
@@ -206,19 +209,7 @@ fn write(path: &Path, data: &impl Serialize) -> io::Result<()> {
 }
 
 pub(crate) fn begin(dir: &Path, account: u8) -> io::Result<()> {
-    let ledger = open(&path(dir, account, "historico.jsonl"))?;
-    ledger.lock()?;
-    let window = path(dir, account, "inicio.json");
-    if !window.try_exists()? {
-        write(
-            &window,
-            &Window {
-                since: now(),
-                offset: 0,
-            },
-        )?;
-    }
-    Ok(())
+    history::begin(dir, account, now())
 }
 
 pub(crate) fn record(dir: &Path, account: u8, entry: OrderEntry) -> io::Result<()> {
@@ -226,24 +217,7 @@ pub(crate) fn record(dir: &Path, account: u8, entry: OrderEntry) -> io::Result<(
 }
 
 pub(crate) fn record_orders(dir: &Path, account: u8, entries: Vec<OrderEntry>) -> io::Result<()> {
-    if entries.is_empty() {
-        return Ok(());
-    }
-    let mut ledger = open(&path(dir, account, "historico.jsonl"))?;
-    ledger.lock()?;
-    let timestamp = now();
-    let mut batch = Vec::new();
-    for mut entry in entries {
-        entry.ts = timestamp;
-        serde_json::to_writer(&mut batch, &entry)?;
-        batch.push(b'\n');
-    }
-    let offset = ledger.metadata()?.len();
-    if let Err(error) = ledger.write_all(&batch) {
-        ledger.set_len(offset)?;
-        return Err(error);
-    }
-    ledger.sync_data()
+    history::record_orders(dir, account, entries, now())
 }
 
 fn read_optional<T: serde::de::DeserializeOwned>(file: PathBuf) -> io::Result<Option<T>> {
@@ -298,35 +272,31 @@ pub(crate) fn telemetry(dir: &Path, account: u8, latest: Telemetry) -> io::Resul
 }
 
 pub(crate) fn reset(dir: &Path, account: u8) -> io::Result<()> {
-    let ledger = open(&path(dir, account, "historico.jsonl"))?;
-    ledger.lock()?;
-    write(
-        &path(dir, account, "inicio.json"),
-        &Window {
-            since: now(),
-            offset: ledger.metadata()?.len(),
-        },
-    )
+    history::reset(dir, account, now())
 }
 
+#[cfg(test)]
 pub(crate) fn read(dir: &Path, account: u8) -> io::Result<DashboardData> {
+    read_with_period(dir, account, None)
+}
+
+pub(crate) fn read_period(
+    dir: &Path,
+    account: u8,
+    minimum_timestamp: u64,
+) -> io::Result<DashboardData> {
+    read_with_period(dir, account, Some(minimum_timestamp))
+}
+
+fn read_with_period(
+    dir: &Path,
+    account: u8,
+    minimum_timestamp: Option<u64>,
+) -> io::Result<DashboardData> {
     let mut data = DashboardData::default();
-    let ledger = match File::open(path(dir, account, "historico.jsonl")) {
-        Ok(ledger) => Some(ledger),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
-    };
-    if let Some(mut ledger) = ledger {
-        ledger.lock_shared()?;
-        if let Some(window) = read_optional::<Window>(path(dir, account, "inicio.json"))? {
-            data.elapsed = now().saturating_sub(window.since);
-            ledger.seek(SeekFrom::Start(window.offset))?;
-        }
-        for line in BufReader::new(ledger).lines() {
-            data.orders.push(serde_json::from_str(&line?)?);
-        }
-        data.orders.reverse();
-    }
+    let history = history::read(dir, account, minimum_timestamp)?;
+    data.elapsed = history.elapsed;
+    data.orders = history.orders;
     data.in_pc = read_optional(path(dir, account, "colecao.json"))?;
     if let Some(telemetry) = read_telemetry(dir, account)? {
         data.effects = telemetry.effects;
@@ -368,11 +338,53 @@ mod tests {
         reset(&dir, 1).unwrap();
         assert!(read(&dir, 1).unwrap().orders.is_empty());
         assert_eq!(read(&dir, 2).unwrap().orders.len(), 1);
-        assert!(
-            fs::read_to_string(path(&dir, 1, "historico.jsonl"))
-                .unwrap()
-                .contains("Ultra Ball")
+        let connection = rusqlite::Connection::open(dir.join("historico.sqlite3")).unwrap();
+        let retained: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM history WHERE account = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(retained, 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn first_read_imports_only_the_legacy_window_and_keeps_the_source_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "pokeafk-history-migration-{}-{}",
+            std::process::id(),
+            now()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let history = path(&dir, 1, "historico.jsonl");
+        let marker = path(&dir, 1, "inicio.json");
+        let before = r#"{"ts":10,"kind":"compra","name":"Ultra Ball","quantity":3,"amount":450,"iv":null,"minimum_iv":null,"extra":"kept"}"#;
+        let after = r#"{"ts":10,"kind":"venda","name":"Loot","quantity":2,"amount":900,"iv":null,"minimum_iv":null,"receipt":{"lines":[{"name":"Pedra","quantity":2,"level":null,"price":450}]}}"#;
+        fs::write(&history, format!("{before}\n{after}\n")).unwrap();
+        write(
+            &marker,
+            &Window {
+                since: 5,
+                offset: before.len() as u64 + 1,
+            },
+        )
+        .unwrap();
+        let legacy_history = fs::read(&history).unwrap();
+        let legacy_marker = fs::read(&marker).unwrap();
+
+        let data = read(&dir, 1).unwrap();
+
+        assert_eq!(data.orders.len(), 1);
+        assert_eq!(data.orders[0].name, "Loot");
+        assert_eq!(
+            data.orders[0].receipt.as_ref().unwrap().lines[0].name,
+            "Pedra"
         );
+        assert_eq!(fs::read(history).unwrap(), legacy_history);
+        assert_eq!(fs::read(marker).unwrap(), legacy_marker);
+        assert!(dir.join("historico.sqlite3").is_file());
         fs::remove_dir_all(dir).unwrap();
     }
 }

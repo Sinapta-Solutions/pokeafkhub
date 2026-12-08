@@ -1950,12 +1950,17 @@ impl SummaryState {
                 };
                 card.update(slot, control, &status, hunt, account == slot);
             }
-            let result = chrome_dashboard::read(&self.dir, account);
+            let period = self.hours.get() * 3600;
+            let result = chrome_dashboard::read_period(
+                &self.dir,
+                account,
+                now.saturating_sub(period),
+            );
             let occurrence = crate::chrome_activity::error_episode(
                 &mut self.failed_reads.borrow_mut()[usize::from(account - 1)],
                 result.as_ref().err().map(std::io::Error::kind),
             );
-            let (data, available) = match result {
+            let (mut data, available) = match result {
                 Ok(data) => {
                     if let Some((slot, error)) = control_error {
                         let current = Some((slot, error.kind()));
@@ -1984,14 +1989,8 @@ impl SummaryState {
                     (DashboardData::default(), false)
                 }
             };
-            let period = self.hours.get() * 3600;
-            let orders: Vec<_> = data
-                .orders
-                .iter()
-                .filter(|order| order.ts >= now.saturating_sub(period))
-                .cloned()
-                .collect();
             self.bonuses.render(&data);
+            let orders = std::mem::take(&mut data.orders);
             self.metrics
                 .render(&orders, period.min(data.elapsed), available);
             self.collection.render(&data, &orders);
@@ -2679,6 +2678,30 @@ mod tests {
             std::env::temp_dir().join(format!("pokeafk-resumo-visual-{}", std::process::id()));
         std::fs::create_dir(&fixture).unwrap();
         let now = unix_now();
+        let psyduck = serde_json::to_string(&OrderEntry {
+            ts: now - 2 * 3600,
+            kind: "venda".into(),
+            name: "Psyduck".into(),
+            quantity: 1,
+            amount: None,
+            iv: Some(92),
+            minimum_iv: None,
+            pokemon: Some(crate::chrome_dashboard::PokemonSale {
+                tier: 2,
+                shiny: false,
+                nature: Some("Calma".into()),
+                sprite: species_sprite("Psyduck"),
+                price: Some(16_000),
+                level: None,
+            }),
+            receipt: None,
+        })
+        .unwrap();
+        std::fs::write(
+            fixture.join("resumo-2-historico.jsonl"),
+            format!("{psyduck}\n"),
+        )
+        .unwrap();
         for (index, (name, level, hunt)) in [
             ("Iara", 81, "Electrode"),
             ("Caio", 64, "Dratini"),
@@ -2689,12 +2712,12 @@ mod tests {
         .enumerate()
         {
             let slot = index as u8 + 1;
-            chrome_dashboard::begin(&fixture, slot).unwrap();
             std::fs::write(
                 fixture.join(format!("resumo-{slot}-inicio.json")),
                 format!(r#"{{"since":{},"offset":0}}"#, now - 8 * 3600),
             )
             .unwrap();
+            chrome_dashboard::begin(&fixture, slot).unwrap();
             let mut control = serde_json::to_value(Control::default()).unwrap();
             control["enabled"] = serde_json::json!(true);
             control["sales_enabled"] = serde_json::json!(true);
@@ -2858,38 +2881,14 @@ mod tests {
         }
         orders.reverse();
         chrome_dashboard::record_orders(&fixture, 1, orders).unwrap();
-        let psyduck = serde_json::to_string(&OrderEntry {
-            ts: now - 2 * 3600,
-            kind: "venda".into(),
-            name: "Psyduck".into(),
-            quantity: 1,
-            amount: None,
-            iv: Some(92),
-            minimum_iv: None,
-            pokemon: Some(crate::chrome_dashboard::PokemonSale {
-                tier: 2,
-                shiny: false,
-                nature: Some("Calma".into()),
-                sprite: species_sprite("Psyduck"),
-                price: Some(16_000),
-                level: None,
-            }),
-            receipt: None,
-        })
-        .unwrap();
-        std::fs::write(
-            fixture.join("resumo-2-historico.jsonl"),
-            format!("{psyduck}\n"),
-        )
-        .unwrap();
         chrome_dashboard::record_collection(&fixture, 1, [12, 4]).unwrap();
         let mut collection_height_at_1024 = None;
         for (width, height) in [
-            (1024, 770),
             (1024, 1000),
             (1440, 900),
             (390, 850),
             (360, 850),
+            (1024, 770),
         ] {
             let current = Rc::new(Cell::new(1));
             let view = build(&fixture, current.clone(), Rc::new(|_| {}), Rc::new(|| {}));
@@ -3386,6 +3385,57 @@ mod tests {
                 second_species.emit_clicked();
                 assert!(second_species.is_active());
                 assert!(!first_species.is_active());
+
+                let reset = find_class(view.upcast_ref(), "resumo-reset")
+                    .unwrap()
+                    .downcast::<gtk::MenuButton>()
+                    .unwrap();
+                let popover = reset.popover().unwrap();
+                popover.popup();
+                let quit = loop_.clone();
+                gtk::glib::timeout_add_local_once(Duration::from_millis(100), move || quit.quit());
+                loop_.run();
+                assert_eq!(
+                    find_class(popover.upcast_ref(), "resumo-ledger-title")
+                        .unwrap()
+                        .downcast::<gtk::Label>()
+                        .unwrap()
+                        .text(),
+                    "Zerar o período da conta 1?"
+                );
+                let actions = find_class(popover.upcast_ref(), "resumo-reset-actions").unwrap();
+                actions
+                    .last_child()
+                    .unwrap()
+                    .downcast::<gtk::Button>()
+                    .unwrap()
+                    .emit_clicked();
+                assert!(chrome_dashboard::read(&fixture, 1).unwrap().orders.is_empty());
+                let connection =
+                    rusqlite::Connection::open(fixture.join("historico.sqlite3")).unwrap();
+                let retained: i64 = connection
+                    .query_row(
+                        "SELECT count(*) FROM history WHERE account = 1",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(retained > 0);
+                if let Ok(output) = std::env::var("POKEAFK_RESUMO_CAPTURE_DIR") {
+                    let quit = loop_.clone();
+                    gtk::glib::timeout_add_local_once(Duration::from_millis(100), move || {
+                        quit.quit()
+                    });
+                    loop_.run();
+                    let snapshot = gtk::Snapshot::new();
+                    page.snapshot_child(&view, &snapshot);
+                    let node = snapshot.to_node().unwrap();
+                    page.renderer()
+                        .unwrap()
+                        .render_texture(&node, None)
+                        .save_to_png(Path::new(&output).join("zerado-1024x770.png"))
+                        .unwrap();
+                }
             }
             page.close();
         }

@@ -3949,13 +3949,12 @@ mod tests {
         ).unwrap();
         save_sale(&dir, 2, "pc_collection", &json!({"sold_without_details":[0, 1, 2]})).unwrap();
         for (account, expected) in [(1, vec![(2, 1), (3, 2), (4, 3), (5, 4)]), (2, vec![(1, 1)])] {
-            let rows = fs::read_to_string(dir.join(format!("resumo-{account}-historico.jsonl")))
-                .unwrap();
-            let counts = rows.lines().map(|line| {
-                let row: OrderEntry = serde_json::from_str(line).unwrap();
+            let mut rows = chrome_dashboard::read(&dir, account).unwrap().orders;
+            rows.reverse();
+            let counts = rows.iter().map(|row| {
                 assert_eq!(row.kind, "venda_tier");
                 assert!(row.receipt.is_none() && row.amount.is_none() && row.iv.is_none());
-                (row.pokemon.unwrap().tier, row.quantity)
+                (row.pokemon.as_ref().unwrap().tier, row.quantity)
             }).collect::<Vec<_>>();
             assert_eq!(counts, expected);
         }
