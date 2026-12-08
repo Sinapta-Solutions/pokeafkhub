@@ -5,6 +5,9 @@ const salesPhases = new Set([
     "pokemon_preview", "pokemon_prepare",
     "pokemon_confirm", "pokemon_special", "pokemon_result", "loot_prepare", "loot_confirm", "loot_result",
 ]);
+// shortcut: the visible PC pager has 40 cards per page; update if the game changes its layout.
+const pcPageSize = 40;
+const pokemonRosterChunk = 64;
 
 function validSalesRequest(request) {
     const fields = Object.keys(request).sort().join(",");
@@ -40,16 +43,21 @@ function saleRoster(card) {
     const ivLabel = uiText(card.querySelector(".pcx-iv > b")?.textContent);
     const iv = ivLabel.endsWith("%") ? uiInteger(ivLabel.slice(0, -1)) : null;
     const name = normalize(card.querySelector(".pcx-top strong")?.textContent);
-    if (!id || !name || !Number.isInteger(tier) || tier < 1 || tier > 5 || !int(iv) || iv > 100) {
+    if (!id || id.length > 128 || /\p{Cc}/u.test(id) || !name || name.length > 96
+        || /\p{Cc}/u.test(name) || !Number.isInteger(tier) || tier < 1 || tier > 5 || !int(iv) || iv > 100) {
         throw new Error("O PC não mostrou o tier e o IV de todos os Pokémon.");
     }
+    const nature = normalize(card.querySelector(".pcx-nat")?.textContent);
+    const sprite = card.querySelector("img.pcx-spr")?.getAttribute("src");
     return {
         id, tier, iv, name,
-        level: onlyUiInteger(card.querySelector(".pcx-lv")?.textContent),
-        nature: normalize(card.querySelector(".pcx-nat")?.textContent) || undefined,
-        sprite: card.querySelector("img.pcx-spr")?.getAttribute("src") || undefined,
+        level: onlyUiInteger(card.querySelector(".pcx-lv")?.textContent) || undefined,
+        nature: nature && nature.length <= 64 && !/\p{Cc}/u.test(nature) ? nature : undefined,
+        sprite: sprite && sprite.length <= 512
+            && /^\/v\/[a-f\d]{10}\/assets\/mon\/front\/[a-z\d_-]{1,36}\.png$/iu.test(sprite) ? sprite : undefined,
         shiny: card.classList.contains("shiny"),
         favorite: card.classList.contains("fav"),
+        staff: Boolean(card.querySelector(".pcx-staff")),
     };
 }
 
@@ -172,6 +180,118 @@ async function* selectFiltered(origin, count) {
     yield { pc_click: pointFor(button, origin) };
     await observeStableScreen(() => pcSelecting() && pcSelected() === count,
         "O PC não confirmou a quantidade selecionada por Marcar filtrados.", 1000);
+}
+
+function pcPageInfo(total) {
+    const pages = Math.ceil(total / pcPageSize);
+    const statuses = saleElements(".t5-pc-pages > b", pcModal()).map(status => {
+        const parts = uiText(status.textContent).split(/\s*\/\s*/u);
+        if (parts.length !== 2) return null;
+        const page = onlyUiInteger(parts[0]);
+        const count = onlyUiInteger(parts[1]);
+        return page && count ? { page, pages: count } : null;
+    });
+    if (!statuses.length) {
+        if (pages === 1) return { page: 1, pages };
+        throw new Error(filtersError);
+    }
+    const current = statuses[0];
+    if (!current || current.pages !== pages || current.page < 1 || current.page > pages
+        || statuses.some(status => !status || status.page !== current.page || status.pages !== current.pages)) {
+        throw new Error(filtersError);
+    }
+    return current;
+}
+
+function pcPageButton(direction, info) {
+    const canMove = direction < 0 ? info.page > 1 : info.page < info.pages;
+    const buttons = saleElements('[data-pc-page="' + direction + '"]', pcModal());
+    if (buttons.length > 2 || (canMove && !buttons.length)
+        || buttons.some(button => enabled(button) !== canMove)) throw new Error(filtersError);
+    return canMove ? buttons[0] : null;
+}
+
+function verifySelectedBox(snapshot) {
+    verifyPc(snapshot, pcSnapshot());
+    if (!pcSelecting() || pcSelected() !== snapshot.total || pcActiveFilters() || pcFiltersOpen()) {
+        throw new Error(selectionError);
+    }
+}
+
+async function* movePcPage(origin, snapshot, direction, target, expectedIds, previousIds = null) {
+    const info = pcPageInfo(snapshot.total);
+    if (target !== info.page + direction) throw new Error(filtersError);
+    const button = pcPageButton(direction, info);
+    if (!button) throw new Error(filtersError);
+    yield { pc_click: pointFor(button, origin) };
+    await observeScreen(() => {
+        try {
+            const next = pcPageInfo(snapshot.total);
+            const cards = boxCards();
+            const ids = cards.map(card => card.dataset.pc);
+            const rows = Math.min(pcPageSize, snapshot.total - (target - 1) * pcPageSize);
+            const pageMatches = expectedIds
+                ? JSON.stringify(ids) === JSON.stringify(expectedIds)
+                : previousIds ? JSON.stringify(ids) !== JSON.stringify(previousIds)
+                    : ids.every(id => !snapshot.seenIds.has(id));
+            return next.page === target && next.pages === Math.ceil(snapshot.total / pcPageSize)
+                && cards.length === rows && pageMatches && ids.every(Boolean);
+        } catch {
+            return false;
+        }
+    }, filtersError, 6000);
+    verifySelectedBox(snapshot);
+}
+
+async function* scanSelectedBox(origin, snapshot, quotedCount) {
+    verifySelectedBox(snapshot);
+    const pages = Math.ceil(snapshot.total / pcPageSize);
+    let info = pcPageInfo(snapshot.total);
+    const startPage = info.page;
+    const seen = new Set();
+    const roster = [];
+    const pageIds = [];
+    const transitionSnapshot = { ...snapshot, seenIds: seen };
+    while (info.page > 1) {
+        const oldIds = boxCards().map(card => card.dataset.pc);
+        yield* movePcPage(origin, transitionSnapshot, -1, info.page - 1, null, oldIds);
+        info = pcPageInfo(snapshot.total);
+    }
+    if (info.pages !== pages) throw new Error(filtersError);
+    for (let page = 1; page <= pages; page++) {
+        if (info.page !== page || info.pages !== pages) throw new Error(filtersError);
+        pcPageButton(-1, info);
+        pcPageButton(1, info);
+        verifySelectedBox(snapshot);
+        const cards = boxCards();
+        const expected = Math.min(pcPageSize, snapshot.total - (page - 1) * pcPageSize);
+        if (cards.length !== expected) throw new Error(filtersError);
+        const ids = [];
+        for (const card of cards) {
+            const id = card.dataset.pc;
+            if (!id || seen.has(id) || card.getAttribute("aria-pressed") !== "true") {
+                throw new Error(selectionError);
+            }
+            const mon = saleRoster(card);
+            seen.add(mon.id);
+            ids.push(mon.id);
+            if (!mon.favorite && !mon.shiny && !mon.staff) roster.push(mon);
+        }
+        pageIds[page - 1] = ids;
+        verifySelectedBox(snapshot);
+        if (page < pages) {
+            yield* movePcPage(origin, transitionSnapshot, 1, page + 1, null);
+            info = pcPageInfo(snapshot.total);
+        }
+    }
+    if (seen.size !== snapshot.total || roster.length !== quotedCount) throw new Error(quoteError);
+    while (info.page > startPage) {
+        const target = info.page - 1;
+        yield* movePcPage(origin, transitionSnapshot, -1, target, pageIds[target - 1]);
+        info = pcPageInfo(snapshot.total);
+    }
+    verifySelectedBox(snapshot);
+    return roster;
 }
 
 // The game's IV filter compares the raw value. Protection uses the IV shown on the card.
@@ -421,21 +541,30 @@ async function* preparePokemon(origin, preview) {
     const { count, amount } = saleQuote(button.textContent);
     if (count > pcProtection.total - pcProtection.favorites) throw new Error(quoteError);
     if (preview) return { count };
-    let visible = [];
-    try {
-        visible = boxCards()
-            .filter(card => card.getAttribute("aria-pressed") === "true")
-            .map(saleRoster)
-            .filter(mon => !mon.favorite && !mon.shiny);
-        if (visible.length > count || new Set(visible.map(mon => mon.id)).size !== visible.length) {
-            visible = [];
-        }
-    } catch {
-        // Older PC cards may lack metadata. The verified sale can still go through.
-        visible = [];
+    const visible = yield* scanSelectedBox(origin, pcProtection, count);
+    const currentButton = pcControl('[data-pcs=\"sell\"]');
+    const currentQuote = saleQuote(currentButton.textContent);
+    if (!enabled(currentButton) || currentQuote.count !== count || currentQuote.amount !== amount) {
+        throw new Error(quoteError);
     }
     pcOrder = { count, amount, visible };
-    return { count, pointer: pointFor(button, origin) };
+    const encoder = new TextEncoder();
+    for (let start = 0; start < visible.length; start += pokemonRosterChunk) {
+        verifySelectedBox(pcProtection);
+        const pokemon_roster = visible.slice(start, start + pokemonRosterChunk)
+            .map(mon => ({ id: mon.id, ...pokemonDetail(mon) }));
+        if (encoder.encode(JSON.stringify({ pokemon_roster })).byteLength >= 128 * 1024) {
+            throw new Error(filtersError);
+        }
+        yield { pokemon_roster };
+    }
+    verifySelectedBox(pcProtection);
+    const sellButton = pcControl('[data-pcs=\"sell\"]');
+    const finalQuote = saleQuote(sellButton.textContent);
+    if (!enabled(sellButton) || finalQuote.count !== count || finalQuote.amount !== amount) {
+        throw new Error(quoteError);
+    }
+    return { count, pointer: pointFor(sellButton, origin) };
 }
 
 async function confirmPokemon(origin, special = false) {
@@ -443,6 +572,10 @@ async function confirmPokemon(origin, special = false) {
     const selector = special ? ".pcx-sale .mart-special" : ".pcx-sale .mart-batch-confirm:not(.mart-special)";
     await observeScreen(() => saleElements(selector, pcModal()).length === 1, quoteError, 6000);
     verifyPc(pcProtection, pcSnapshot());
+    const selected = pcSelected();
+    if (selected !== null && selected !== pcProtection.total) throw new Error(selectionError);
+    if (pcOrder.visible.length !== pcOrder.count
+        || new Set(pcOrder.visible.map(mon => mon.id)).size !== pcOrder.count) throw new Error(selectionError);
     if (pcActiveFilters()) throw new Error(selectionError);
     if (!special) {
         const dialog = saleControl(".mart-batch-confirm:not(.mart-special)", pcSalePanel());
@@ -450,7 +583,10 @@ async function confirmPokemon(origin, special = false) {
         if (quote.count !== pcOrder.count || quote.amount !== pcOrder.amount) throw new Error(quoteError);
         const messages = saleElements("p > span", dialog);
         const count = messages.length === 2 ? onlyUiInteger(uiText(messages[1].textContent).replace(/tier\s*1/iu, "")) : 0;
-        if (count === null || count > quote.count || messages.length > 2) throw new Error(quoteError);
+        const scannedTierOne = pcOrder.visible.filter(mon => mon.tier === 1).length;
+        if (count === null || count !== scannedTierOne || count > quote.count || messages.length > 2) {
+            throw new Error(quoteError);
+        }
         pcOrder.special = count;
         pcOrder.lines = saleElements("li:not(.mart-more-li)", dialog).slice(0, 6).flatMap(row => {
             const text = quoteRowText(row);
@@ -466,10 +602,12 @@ async function confirmPokemon(origin, special = false) {
     const count = onlyUiInteger(saleControl("strong", dialog).textContent);
     const rows = saleElements("li:not(.mart-more-li)", dialog);
     const remaining = saleElements(".mart-more-li", dialog);
-    if (!count || count !== pcOrder.special || rows.length !== Math.min(count, 8)
+    if (!count || count !== pcOrder.special
+        || count !== pcOrder.visible.filter(mon => mon.tier === 1).length
+        || rows.length !== Math.min(count, 8)
         || remaining.length !== Number(count > 8)
         || (count > 8 && onlyUiInteger(remaining[0].textContent) !== count - 8)) throw new Error(quoteError);
-    const candidates = pcProtection.tierOne.filter(mon => !mon.favorite && !mon.shiny
+    const candidates = pcProtection.tierOne.filter(mon => !mon.favorite && !mon.shiny && !mon.staff
         && mon.iv < (pcProtection.minimumIv[0] ?? 100));
     const remainingCandidates = [...candidates];
     let rosterMatches = candidates.length === count;
@@ -485,6 +623,7 @@ async function confirmPokemon(origin, special = false) {
         const same = mon => uiText(mon.name) === name && mon.iv === iv && (level === null || mon.level === level);
         const matches = candidates.filter(same);
         const index = remainingCandidates.findIndex(same);
+        const id = index < 0 || level === null ? undefined : remainingCandidates[index].id;
         const natures = new Set(matches.map(mon => mon.nature));
         const sprites = new Set(matches.map(mon => mon.sprite));
         if (index < 0 || natures.size > 1 || sprites.size > 1) rosterMatches = false;
@@ -492,26 +631,37 @@ async function confirmPokemon(origin, special = false) {
         return { name, iv, tier: 1, shiny: false, level: level ?? undefined,
             nature: natures.size === 1 ? [...natures][0] : undefined,
             sprite: sprites.size === 1 ? [...sprites][0] : undefined,
+            id,
             price: uiAmount(row.querySelector(":scope > b")?.textContent) ?? undefined };
     });
+    if (!rosterMatches) throw new Error(protectionError);
     pcOrder.tierOne = tierOne;
-    pcOrder.extra = rosterMatches ? remainingCandidates.map(pokemonDetail) : undefined;
     pcOrder.specialAccepted = true;
     return { pointer: pointFor(saleControl('[data-mart-batch="all-in"]', dialog), origin) };
 }
 
-function visibleSoldDetails(order) {
-    const { visible, lines, count } = order;
-    return visible.filter(mon => mon.tier > 1).map(mon => {
-        const detail = pokemonDetail(mon);
-        if (visible.length === count && mon.level && lines) {
-            const matchingCards = visible.filter(card => uiText(card.name) === uiText(mon.name) && card.level === mon.level);
-            const matchingLines = lines.filter(line => uiText(line.name) === uiText(mon.name) && line.level === mon.level);
-            if (matchingCards.length === matchingLines.length && matchingLines.every(line => line.price === matchingLines[0]?.price)) {
-                detail.price = matchingLines[0].price;
-            }
-        }
-        return detail;
+function visibleSoldPriceHints(order) {
+    if (order.visible.length !== order.count || !order.lines?.length) return [];
+    const cards = new Map();
+    const lines = new Map();
+    const key = (name, level) => uiText(name) + "\u0000" + level;
+    for (const mon of order.visible) {
+        if (!mon.level) continue;
+        const id = key(mon.name, mon.level);
+        cards.set(id, [...(cards.get(id) ?? []), mon]);
+    }
+    for (const line of order.lines) {
+        if (!line.level) continue;
+        const id = key(line.name, line.level);
+        lines.set(id, [...(lines.get(id) ?? []), line]);
+    }
+    return [...cards].flatMap(([id, monsters]) => {
+        const samples = lines.get(id) ?? [];
+        if (samples.length !== monsters.length || !samples.length
+            || samples.some(line => line.price !== samples[0].price)) return [];
+        return monsters.filter(mon => mon.tier > 1).map(mon => ({
+            id: mon.id, name: mon.name, tier: mon.tier, iv: mon.iv, level: mon.level, price: samples[0].price,
+        }));
     });
 }
 
@@ -533,15 +683,16 @@ async function pokemonResult() {
         const remaining = pcProtection.total - count;
         if (current.total > remaining && current.total <= pcProtection.total) return false;
         verifyPc(pcProtection, current, remaining);
-        const ordinary = partial ? [] : visibleSoldDetails(pcOrder);
-        const pokemon = partial ? undefined : [...(pcOrder.tierOne ?? []), ...ordinary];
+        const pokemon = partial ? undefined : (pcOrder.tierOne ?? []);
         const lines = partial ? undefined : pcOrder.lines;
+        const priceHints = partial ? undefined : visibleSoldPriceHints(pcOrder);
         const detailedTiers = [0, 0, 0, 0, 0];
-        for (const { tier } of pokemon ?? []) detailedTiers[tier - 1]++;
+        if (!partial) for (const { tier } of pcOrder.visible) detailedTiers[tier - 1]++;
         pcProtection = { ...pcProtection, total: remaining, sold: count,
-            soldTierOne: pcOrder.special, detailedTiers, extra: pcOrder.extra };
+            soldTierOne: partial ? null : pcOrder.special, detailedTiers, extra: [] };
         pcOrder = null;
         return { message: count + " Pokémon vendidos", quantity: count, amount, pokemon, lines,
+            pokemon_price_hints: priceHints,
             partial: partial || undefined };
     }, receiptErrorPc, 75000);
 }

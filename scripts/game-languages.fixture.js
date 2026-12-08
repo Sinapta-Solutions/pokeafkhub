@@ -20,7 +20,8 @@ const equal = (actual, expected, detail) => expect(
 const ask = async (action, params = {}, progress = () => {}) => {
     const invoke = args => run({ action, origin: location.origin, ...args }).then(JSON.parse);
     let reply = await invoke(params);
-    while (reply.ok?.pc_click || reply.ok?.favorites || (params.phase === "pc_collection" && reply.ok?.pokemon)) {
+    while (reply.ok?.pc_click || reply.ok?.favorites || reply.ok?.pokemon_roster
+        || (params.phase === "pc_collection" && reply.ok?.pokemon)) {
         if (reply.ok.pc_click) {
             const { x, y } = reply.ok.pc_click;
             const button = document.elementFromPoint(x, y)?.closest("button");
@@ -99,16 +100,18 @@ function openModal(html, mart = false) {
 function renderPc(mode = "normal") {
     const mons = box.map(([id, name, tier, iv, classes = "", rawIv = iv]) => ({
         id, name, tier, iv, rawIv, shiny: classes.includes("shiny"), favorite: classes.includes("fav"),
+        staff: classes.includes("staff"), tradeHold: classes.includes("trade"), zeroBid: classes.includes("zero-bid"),
     }));
     const team = {id:"team", name:"Inicial", tier:1, iv:100, shiny:false, favorite:true};
     const selected = new Set();
     let filters = {}, expanded = false, selecting = false, page = 0, quote = null, receipt = "";
-    const moves = [];
+    const moves = [], pageMoves = [];
     let marks = 0, closedAt = performance.now(), selectedAt = 0;
     const matches = () => mons.filter(mon => (!filters.tier || mon.tier === filters.tier)
         && (!filters.iv || mon.rawIv >= filters.iv) && (!filters.shiny || mon.shiny)
         && (!filters.fav || mon.favorite));
-    const eligible = () => mons.filter(mon => selected.has(mon.id) && !mon.favorite && !mon.shiny);
+    const eligible = () => mons.filter(mon => selected.has(mon.id) && !mon.favorite && !mon.shiny
+        && !mon.staff && !mon.tradeHold && !mon.zeroBid);
     const value = count => 50 * count;
     const button = (attrs, label, on = true) => '<button ' + attrs + (on ? '' : ' disabled') + '>' + label + '</button>';
     function select(filter, values) {
@@ -118,11 +121,20 @@ function renderPc(mode = "normal") {
     const show = () => {
         const results = matches();
         const pageRows = results.slice(page * 40, (page + 1) * 40);
+        const pages = Math.ceil(results.length / 40);
         const activeCount = Object.values(filters).filter(Boolean).length;
         const card = mon => '<button class="t5-mon t' + mon.tier + (mon.favorite ? ' fav' : '') +
             (mon.shiny ? ' shiny' : '') + '" data-pc="' + mon.id + '" aria-pressed="' + selected.has(mon.id) +
             '"><span class="pcx-top"><strong>' + mon.name + '</strong></span><span class="pcx-iv"><b>' +
-            group(mon.iv) + '%</b></span><span class="pcx-lv">Nv. 5</span><span class="pcx-nat">Calma</span></button>';
+            group(mon.iv) + '%</b></span><span class="pcx-lv">Nv. 5</span>' +
+            (mode === "market-price" && mon.tier > 2
+                ? '<span class="pcx-price">₽50</span>' : '<span class="pcx-nat">Calma</span>') +
+            (mon.staff ? '<span class="pcx-held pcx-staff">Bloqueado</span>' : '') +
+            (mon.tradeHold ? '<span class="pcx-held">Trava</span>' : '') +
+            '</button>';
+        const pager = pages > 1 ? '<span class="t5-pc-pages">' +
+            button('data-pc-page="-1"', '←', page > 0) + '<b>' + (page + 1) + ' / ' + pages + '</b>' +
+            button('data-pc-page="1"', '→', page + 1 < pages) + '</span>' : '';
         const filterPanel = expanded ? '<div id="pc-filters">' +
             select('tier', mode === "limited-tiers" ? ['', 1, 2] : ['', 1, 2, 3, 4, 5]) +
             select('iv', ['',50,60,70,80,90,100]) + ['shiny','fav'].map(key => button(
@@ -150,10 +162,10 @@ function renderPc(mode = "normal") {
         openModal('<section class="t5-pc"><section data-pc-zone="party"><span class="t5-count">1/6</span>' + card(team) +
             '</section><section data-pc-zone="box"><span class="t5-count">' + group(mons.length) +
             '</span><div class="pcx-sum-c fav"><b>' + group(1 + mons.filter(mon => mon.favorite).length) + '</b></div>' +
-            button('data-pc-filters aria-expanded="' + expanded + '"', 'Filtros' + (activeCount ? '<b class="t5-pc-fn">' + activeCount + '</b>' : '')) +
+            button('data-pc-filters aria-expanded="' + expanded + '"', 'Filtros' + (activeCount ? '<b class="t5-pc-fn">' + activeCount + '</b>' : '')) + pager +
             filterPanel + Object.keys(filters).filter(key => filters[key])
                 .map(key => '<button data-pc-rmf="' + key + '"></button>').join('') + pageRows.map(card).join('') +
-            (results.length > 40 ? button('data-pc-page="1"', 'Próxima', (page + 1) * 40 < results.length) : '') +
+            pager +
             '</section>' + button('data-pc-select aria-pressed="' + selecting + '"', 'Selecionar') + selection + quotePanel +
             (receipt ? '<p class="pcx-sale-note"><span>' + receipt + '</span></p>' : '') + '</section>');
         for (const key of ["tier", "iv"]) {
@@ -199,7 +211,21 @@ function renderPc(mode = "normal") {
             if (mode === "deferred-selection" || mode === "slow-selection") setTimeout(show, 240);
             else show();
         };
-        bind('[data-pc-page="1"]', () => { moves.push({...filters}); page++; });
+        for (const control of root.querySelectorAll('[data-pc-page]')) control.onclick = () => {
+            const direction = Number(control.dataset.pcPage);
+            if (direction === 1) moves.push({...filters});
+            pageMoves.push({from:page + 1, direction});
+            if (mode === "loading-page") return;
+            if (mode === "duplicate-page") {
+                show();
+                return;
+            }
+            if (mode === "growth-on-page" && direction === 1 && !mons.some(mon => mon.id === "late-growth")) {
+                mons.push({id:"late-growth", name:"Novo", tier:5, iv:50, rawIv:50, shiny:false, favorite:false});
+            }
+            page += mode === "wrong-page" && direction === 1 ? 2 : direction;
+            show();
+        };
         bind('[data-pcs="sell"]', () => { quote = {sold: eligible(), warned: false}; });
         for (const mon of pageRows) {
             bind('[data-pc="' + mon.id + '"]', () => { selected.has(mon.id) ? selected.delete(mon.id) : selected.add(mon.id); });
@@ -215,7 +241,7 @@ function renderPc(mode = "normal") {
         bind('[data-mart-batch="all-in"]', sell);
     };
     show();
-    return { moves, mons, marks: () => marks };
+    return { moves, pageMoves, mons, currentPage: () => page + 1, marks: () => marks };
 }
 
 
@@ -284,9 +310,11 @@ const verifyIdentity = async () => {
     equal([result.character, result.level], ["Évoli训练", 12], "identity");
     return result;
 };
-const confirmInDocument = (documentToken, character) => new Promise(resolve => {
+const confirmInDocument = (documentToken, character,
+    request = { action: "open", origin: location.origin, desktop: "stock", items: ["Poção"] }) =>
+    new Promise(resolve => {
     receive({ type: "pokeafk.hub.shop.request", request: {
-        action: "open", origin: location.origin, desktop: "stock", items: ["Poção"],
+        ...request,
     }, documentToken, id: 21, character }, { id: "fake", url: "mock://worker.js" },
     response => setTimeout(() => resolve(response), 0));
 });
@@ -499,11 +527,24 @@ const confirmInDocument = (documentToken, character) => new Promise(resolve => {
         await sale("protect", protectSettings);
         const expectedByTier = [1, 2, 3, 4, 5].map(tier => pc.mons.filter(mon =>
             mon.tier === tier && !mon.favorite && !mon.shiny).length);
+        const fullPageCount = Math.ceil(pc.mons.length / 40);
         const saleAnnouncements = locale === "pt-BR" ? showAnnouncements(true) : null;
-        const prepared = await sale("pokemon_prepare");
+        const preparedRoster = [];
+        const prepared = await sale("pokemon_prepare", {}, ({pokemon_roster}) =>
+            preparedRoster.push(...pokemon_roster));
         saleAnnouncements?.();
         equal(prepared.count, sellable, "full game selection excluding favorites");
+        const expectedIds = pc.mons.filter(mon => !mon.favorite && !mon.shiny && !mon.staff)
+            .map(mon => mon.id).sort();
+        equal(preparedRoster.map(mon => mon.id).sort(), expectedIds,
+            "complete multi-page roster has every eligible ID exactly once");
+        equal(new Set(preparedRoster.map(mon => mon.id)).size, sellable,
+            "repeated species do not duplicate card IDs");
+        expect(preparedRoster.every(mon => !mon.favorite && !mon.shiny && !mon.staff
+            && !Object.hasOwn(mon, "price")), "protected cards and unverified quote prices are excluded");
+        expect(pc.currentPage() === 1, "the visible PC page is restored after scanning");
         at(prepared, '[data-pcs="sell"]').click();
+        expect(!$(".pcx-selbar"), "the game hides its selection bar while a quote is open");
         const sellQuote = $(".mart-batch-confirm strong");
         const saleText = sellQuote.textContent;
         sellQuote.textContent = saleText.normalize("NFKC").replace(/\d/, digit => (Number(digit) + 1) % 10);
@@ -512,6 +553,7 @@ const confirmInDocument = (documentToken, character) => new Promise(resolve => {
         sellQuote.textContent = saleText;
         at(await sale("pokemon_confirm"), '[data-mart-batch="yes"]').click();
         equal(await sale("pokemon_result"), { special: true }, "special sale prompts again");
+        expect(!$(".pcx-selbar"), "the selection bar stays hidden during the T1 special confirmation");
         if (locale === "pt-BR") {
             expect((await ask("sale", { phase: "pokemon_special" })).error?.includes("proteção"),
                 "protected special was accepted");
@@ -529,36 +571,100 @@ const confirmInDocument = (documentToken, character) => new Promise(resolve => {
         const pokemon = await sale("pokemon_result");
         equal([pokemon.quantity, pokemon.amount], [sellable, sellable * 50], "PC receipt totals");
         const t1 = {name:"Évoli", iv:94, tier:1, shiny:false, level:5, nature:"Calma", price:50};
-        equal(pokemon.pokemon.filter(row => row.tier === 1), locale === "pt-BR"
+        equal(pokemon.pokemon.filter(row => row.tier === 1).map(({id, ...row}) => row), locale === "pt-BR"
             ? [t1, ...Array.from({length: 7}, () => ({...t1, name:"T1 elegível"}))]
             : [t1], "T1 record uses the card nature and confirmation price");
         equal(pokemon.lines[0], {name:"Évoli", quantity:1, level:5, price:50}, "regular sale quote lines");
+        equal(pokemon.pokemon_price_hints, [{id:"t2-below", name:"T2 abaixo do limite", tier:2,
+            iv:93, level:5, price:50}], "confirmed T2 price is preserved only for an exact roster match");
+        expect(!pokemon.pokemon_price_hints.some(row => row.name === "Comum"),
+            "a partial confirmation sample does not price indistinguishable common cards");
         const extra = [];
         const collection = await sale("pc_collection", {}, ({pokemon}) => extra.push(...pokemon));
-        const detailed = [...pokemon.pokemon, ...extra];
+        const detailed = preparedRoster;
         equal(collection, {
             in_pc: [3, 1],
             sold_without_details: expectedByTier.map((count, index) =>
                 count - detailed.filter(row => row.tier === index + 1).length),
         }, "all tiers are counted, excluding fichas already recorded");
         if (locale === "pt-BR") {
-            equal(collection.sold_without_details.slice(2, 4), [1, 1], "off-page T3 and T4 are counted");
-            expect(collection.sold_without_details[4] > 2000, "off-page T5 counts were lost");
+            equal(collection.sold_without_details, [0, 0, 0, 0, 0],
+                "the full roster leaves no tier-only remainder to count again");
         }
-        equal(extra.filter(row => row.tier === 1).length, locale === "pt-BR" ? 2 : 0,
-            "T1 omitted by the quote come from the verified roster");
-        const t2 = pokemon.pokemon.filter(row => row.tier === 2);
+        equal(extra, [], "the complete roster is staged for the atomic receipt write");
+        equal(preparedRoster.filter(row => row.tier === 1).length, expectedByTier[0],
+            "all T1 cards, including quote rows hidden after the eighth, are scanned once");
+        const t2 = preparedRoster.filter(row => row.tier === 2).map(({id, ...row}) => row);
         equal(t2, [{name:"T2 abaixo do limite", iv:93, tier:2, shiny:false, nature:"Calma",
-            level:5, ...(locale !== "pt-BR" ? {price:50} : {})}], "confirmed T2 sale stores nature and a verified price");
-        expect(pokemon.pokemon.some(row => row.name === "Comum") === (locale === "pt-BR"),
-            "ordinary sold Pokémon on the selected page are recorded without walking unfiltered pages");
-        expect([...extra, ...pokemon.pokemon.filter(row => row.tier > 2)].every(row => !("price" in row)),
-            "no invented individual price");
+            level:5}], "the full roster stores known card details without quote prices");
+        expect(preparedRoster.filter(row => row.tier > 2).length === expectedByTier.slice(2).reduce((sum, n) => sum + n, 0),
+            "ordinary records are captured from every visible page");
         equal(pc.mons.map(mon => mon.id).sort(), favorites, "only the protected Pokémon remain");
-        equal([preview.moves.length, pc.moves.length], [0, 0], "no unfiltered PC pagination even with 57 pages");
+        equal(preview.pageMoves.length, 0, "preview does not walk PC pages");
+        equal(pc.pageMoves.length, 2 * (fullPageCount - 1),
+            "confirmed roster scan walks every page and restores the starting page");
         at(await sale("pc_cleanup"), ".close").click();
         await sale("pc_closed");
         if (locale === "pt-BR") {
+            box = [["staff-t1", "Bloqueado", 1, 94, "staff"], ["eligible-t1", "T1", 1, 94]];
+            renderPc();
+            await sale("protect", protectSettings);
+            const staffRoster = [];
+            const staffPrepared = await sale("pokemon_prepare", {}, ({pokemon_roster}) =>
+                staffRoster.push(...pokemon_roster));
+            equal([staffPrepared.count, staffRoster.map(mon => mon.id)], [1, ["eligible-t1"]],
+                "staff-locked T1 is excluded from the quote roster");
+            at(staffPrepared, '[data-pcs="sell"]').click();
+            expect(!$(".pcx-selbar"), "selection bar is hidden behind the T1 quote");
+            at(await sale("pokemon_confirm"), '[data-mart-batch="yes"]').click();
+            equal(await sale("pokemon_result"), {special:true}, "staff-locked T1 does not enter the special quote");
+            at(await sale("pokemon_special"), '[data-mart-batch="all-in"]').click();
+            const staffSale = await sale("pokemon_result");
+            equal(staffSale.pokemon, [{
+                name:"T1", iv:94, tier:1, shiny:false, level:5, nature:"Calma", id:"eligible-t1", price:50,
+            }], "the eligible T1 detail and its confirmed special price stay linked once");
+            equal(await sale("pc_collection"), {in_pc:[1,0], sold_without_details:[0,0,0,0,0]},
+                "staff-locked T1 remains in the PC and is not counted as sold");
+            at(await sale("pc_cleanup"), ".close").click();
+            await sale("pc_closed");
+
+            box = [["held", "Trava", 5, 50, "trade"], ["zero", "Sem oferta", 5, 50, "zero-bid"],
+                ["ordinary", "Comum", 5, 50]];
+            renderPc();
+            await sale("protect", protectSettings);
+            const beforeMismatch = soldCount;
+            const mismatched = await ask("sale", {phase:"pokemon_prepare"});
+            expect(mismatched.error?.includes("quantidade e o valor"),
+                "active trade hold or zero bid makes the quote mismatch stop before confirmation");
+            equal(soldCount, beforeMismatch, "eligibility mismatch never sells again");
+            at(await sale("pc_cleanup"), ".close").click();
+            await sale("pc_closed");
+
+            box = [["price-only", "Preço", 5, 70]];
+            renderPc("market-price");
+            await sale("protect", protectSettings);
+            const priceRoster = [];
+            await sale("pokemon_prepare", {}, ({pokemon_roster}) => priceRoster.push(...pokemon_roster));
+            equal(priceRoster, [{
+                id:"price-only", name:"Preço", iv:70, tier:5, shiny:false, level:5,
+            }], "market price does not become nature or a verified sale price");
+            at(await sale("pc_cleanup"), ".close").click();
+            await sale("pc_closed");
+
+            for (const mode of ["loading-page", "duplicate-page", "wrong-page", "growth-on-page"]) {
+                box = Array.from({length:41}, (_, i) => ["page-" + i, "Comum", 5, 50]);
+                const broken = renderPc(mode);
+                await sale("protect", protectSettings);
+                const beforeFailure = soldCount;
+                const failedPage = await ask("sale", {phase:"pokemon_prepare"});
+                expect(failedPage.error, mode + " must stop before the sale pointer");
+                equal([soldCount, broken.mons.length],
+                    [beforeFailure, mode === "growth-on-page" ? 42 : 41],
+                    mode + " never confirms or repeats a sale");
+                at(await sale("pc_cleanup"), ".close").click();
+                await sale("pc_closed");
+            }
+
             box = [["limited", "Comum", 5, 50]];
             renderPc("limited-tiers");
             await sale("protect", protectSettings);
@@ -595,7 +701,7 @@ const confirmInDocument = (documentToken, character) => new Promise(resolve => {
         lootQuote.textContent = lootText;
         at(await sale("loot_confirm"), "[data-loot-yes]").click();
         const loot = await sale("loot_result");
-        equal([loot.quantity, loot.amount, soldCount], [12345, 24690, locale === "pt-BR" ? 4 : 2], "loot receipt");
+        equal([loot.quantity, loot.amount, soldCount], [12345, 24690, locale === "pt-BR" ? 5 : 2], "loot receipt");
         equal(loot.lines, [{name:"Pó de Estrela", quantity:12344}, {name:"Pepita", quantity:1}], "loot breakdown");
         output.textContent += locale + " PASS\n";
     }

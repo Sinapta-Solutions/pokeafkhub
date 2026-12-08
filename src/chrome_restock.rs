@@ -7,7 +7,7 @@ use crate::{APP_ID, HostWindow, Node, Runtime, chrome_update};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -26,6 +26,7 @@ const SUMMARY_TYPE: &str = "pokeafk.hub.account.summary";
 const CONTROL_TYPE: &str = "pokeafk.hub.control";
 const ACTIVITY_TYPE: &str = "pokeafk.hub.dev.activity";
 const MAX_FRAME: usize = 256 * 1024;
+const MAX_POKEMON_ROSTER_ROWS: usize = 64;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(35);
 
 fn activity(dir: &Path, account: u8, level: &str, event: &str, message: &str) {
@@ -190,6 +191,126 @@ fn save_sale(dir: &Path, account: u8, phase: &str, result: &Value) -> io::Result
             chrome_dashboard::record_collection(dir, account, counts)
         });
     history.and(collection)
+}
+
+fn collect_pokemon_roster_chunk(
+    result: &Value,
+    seen: &mut HashSet<String>,
+    roster: &mut Vec<Value>,
+) -> Result<(), String> {
+    let rows = result["pokemon_roster"]
+        .as_array()
+        .filter(|rows| !rows.is_empty() && rows.len() <= MAX_POKEMON_ROSTER_ROWS)
+        .ok_or("O PC enviou um lote de fichas inválido.")?;
+    let size = serde_json::to_vec(rows)
+        .map_err(|_| "Não foi possível conferir o lote de fichas.")?
+        .len();
+    if size >= MAX_FRAME / 2 {
+        return Err("O lote de fichas excedeu o limite seguro de mensagem.".into());
+    }
+    for row in rows {
+        let Some(fields) = row.as_object() else {
+            return Err("O PC enviou uma ficha inválida.".into());
+        };
+        if fields.keys().any(|key| {
+            ![
+                "id", "name", "iv", "tier", "shiny", "nature", "level", "sprite",
+            ]
+            .contains(&key.as_str())
+        }) {
+            return Err("O PC enviou campos de ficha inesperados.".into());
+        }
+        let id = row["id"]
+            .as_str()
+            .filter(|text| {
+                !text.is_empty() && text.len() <= 128 && !text.chars().any(char::is_control)
+            })
+            .ok_or("O PC não mostrou um ID de ficha válido.")?;
+        let name = row["name"].as_str().filter(|text| {
+            !text.is_empty() && text.len() <= 96 && !text.chars().any(char::is_control)
+        });
+        let valid = name.is_some()
+            && row["iv"].as_u64().is_some_and(|iv| iv <= 100)
+            && row["tier"]
+                .as_u64()
+                .is_some_and(|tier| (1..=5).contains(&tier))
+            && row["shiny"] == false
+            && row.get("nature").is_none_or(|value| {
+                value.is_null()
+                    || value.as_str().is_some_and(|text| {
+                        !text.is_empty() && text.len() <= 64 && !text.chars().any(char::is_control)
+                    })
+            })
+            && row.get("level").is_none_or(|value| {
+                value.is_null()
+                    || value
+                        .as_u64()
+                        .is_some_and(|level| level > 0 && u32::try_from(level).is_ok())
+            })
+            && row.get("sprite").is_none_or(|value| {
+                value.is_null()
+                    || value.as_str().is_some_and(|text| {
+                        text.len() <= 512 && chrome_dashboard::sprite_path(text)
+                    })
+            });
+        if !valid || !seen.insert(id.to_owned()) {
+            return Err("O roster do PC contém uma ficha inválida ou duplicada.".into());
+        }
+        roster.push(row.clone());
+    }
+    Ok(())
+}
+
+fn attach_prepared_pokemon(
+    result: &mut Value,
+    roster: &mut Vec<Value>,
+    expected: Option<u64>,
+) -> bool {
+    let Some(quantity) = result["quantity"].as_u64() else {
+        return false;
+    };
+    if result["partial"] == true
+        || expected != Some(quantity)
+        || usize::try_from(quantity).ok() != Some(roster.len())
+        || !result["pokemon"].is_array()
+    {
+        return false;
+    }
+    let specials = result["pokemon"].as_array().cloned().unwrap_or_default();
+    let hints = result["pokemon_price_hints"]
+        .as_array()
+        .filter(|rows| rows.len() <= 6)
+        .cloned()
+        .unwrap_or_default();
+    let mut priced = HashSet::new();
+    for pokemon in roster.iter_mut() {
+        let id = pokemon["id"].as_str().unwrap_or_default();
+        if let Some(sample) = specials.iter().chain(&hints).find(|row| {
+            let tier = row["tier"].as_u64();
+            let correct_tier = if tier == Some(1) {
+                pokemon["tier"] == 1
+            } else {
+                tier.is_some_and(|tier| (2..=5).contains(&tier)) && pokemon["tier"] == row["tier"]
+            };
+            correct_tier
+                && row["id"].as_str() == Some(id)
+                && row["name"] == pokemon["name"]
+                && row["iv"] == pokemon["iv"]
+                && row["tier"] == pokemon["tier"]
+                && row
+                    .get("level")
+                    .is_some_and(|level| level.as_u64().is_some() && level == &pokemon["level"])
+                && row["price"].as_u64().is_some()
+        }) && priced.insert(id.to_owned())
+        {
+            pokemon["price"] = sample["price"].clone();
+        }
+        if let Some(fields) = pokemon.as_object_mut() {
+            fields.remove("id");
+        }
+    }
+    result["pokemon"] = Value::Array(std::mem::take(roster));
+    true
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2483,9 +2604,17 @@ fn serve_bridge(
             } else {
                 let mut perform = |stage| match stage {
                     CycleStage::Sales => {
+                        let mut prepared_roster = Vec::new();
+                        let mut prepared_ids = HashSet::new();
+                        let mut prepared_count = None;
                         let mut ask = |bridge: &mut Bridge<'_, _>, request: Value| {
                             if request["action"] == "sale" {
                                 let phase = request["phase"].as_str().unwrap_or_default();
+                                if phase == "pokemon_prepare"
+                                    && (prepared_count.is_some() || !prepared_roster.is_empty())
+                                {
+                                    return Err("O PC repetiu a preparação do mesmo lote.".into());
+                                }
                                 let cleanup = matches!(phase, "pc_cleanup" | "pc_closed");
                                 if !cleanup && !sales_unchanged() {
                                     return Err(
@@ -2523,6 +2652,11 @@ fn serve_bridge(
                                             "pc_collection" if result["pokemon"].is_array() => {
                                                 Some("pokemon_details")
                                             }
+                                            "pokemon_prepare"
+                                                if result["pokemon_roster"].is_array() =>
+                                            {
+                                                Some("pokemon_roster")
+                                            }
                                             _ => None,
                                         };
                                         let pointer = result.get("pc_click").cloned();
@@ -2538,7 +2672,15 @@ fn serve_bridge(
                                             );
                                         }
                                         if let Some(progress) = progress {
-                                            if save_sale(dir, account, progress, &result).is_err() {
+                                            if progress == "pokemon_roster" {
+                                                collect_pokemon_roster_chunk(
+                                                    &result,
+                                                    &mut prepared_ids,
+                                                    &mut prepared_roster,
+                                                )?;
+                                            } else if save_sale(dir, account, progress, &result)
+                                                .is_err()
+                                            {
                                                 history_error.set(true);
                                             }
                                         } else if let Some(pointer) = pointer {
@@ -2559,11 +2701,44 @@ fn serve_bridge(
                                             && !result["message"].is_string())
                                         || (phase == "pc_collection"
                                             && result.get("pokemon").is_some())
+                                        || (phase == "pokemon_prepare"
+                                            && result.get("pokemon_roster").is_some())
                                     {
                                         return Err(
                                             "O PC não concluiu o roteiro de proteção.".into()
                                         );
                                     }
+                                }
+                                if phase == "pokemon_prepare" {
+                                    let count = result["count"]
+                                        .as_u64()
+                                        .ok_or("A seleção de Pokémon não foi confirmada.")?;
+                                    if usize::try_from(count).ok() != Some(prepared_roster.len()) {
+                                        return Err(
+                                            "O roster completo não corresponde à seleção do PC."
+                                                .into(),
+                                        );
+                                    }
+                                    prepared_count = Some(count);
+                                }
+                                if phase == "pokemon_result"
+                                    && result["special"] != true
+                                    && result["quantity"].is_u64()
+                                {
+                                    if result["partial"] == true {
+                                        result
+                                            .as_object_mut()
+                                            .map(|fields| fields.remove("pokemon"));
+                                    } else {
+                                        attach_prepared_pokemon(
+                                            &mut result,
+                                            &mut prepared_roster,
+                                            prepared_count,
+                                        );
+                                    }
+                                    prepared_roster.clear();
+                                    prepared_ids.clear();
+                                    prepared_count = None;
                                 }
                                 if save_sale(dir, account, phase, &result).is_err() {
                                     history_error.set(true);
@@ -3959,6 +4134,113 @@ mod tests {
             assert_eq!(counts, expected);
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn assembles_a_large_roster_with_its_receipt_in_one_sale_recording() {
+        let mut seen = HashSet::new();
+        let mut roster = Vec::new();
+        let name = "A".repeat(96);
+        let nature = "Calma".repeat(12);
+        for start in (0..2_280).step_by(MAX_POKEMON_ROSTER_ROWS) {
+            let rows: Vec<_> = (start..(start + MAX_POKEMON_ROSTER_ROWS).min(2_280))
+                .map(|index| {
+                    json!({
+                        "id": format!("pokemon-{index}"),
+                        "name": name,
+                        "iv": 50,
+                        "tier": index % 5 + 1,
+                        "shiny": false,
+                        "nature": nature,
+                        "level": 5
+                    })
+                })
+                .collect();
+            let chunk = json!({"pokemon_roster": rows});
+            assert!(serde_json::to_vec(&chunk).unwrap().len() < MAX_FRAME / 2);
+            collect_pokemon_roster_chunk(&chunk, &mut seen, &mut roster).unwrap();
+        }
+        assert_eq!(seen.len(), 2_280);
+
+        let mut result = json!({
+            "quantity": 2_280,
+            "amount": 114_000,
+            "lines": [{"name":"Mesmo Pokémon", "quantity":2_280, "level":5, "price":50}],
+            "pokemon": [{"id":"pokemon-0", "name":name, "iv":50, "tier":1,
+                "shiny":false, "level":5, "price":50}],
+            "pokemon_price_hints": [
+                {"id":"wrong-id", "name":name, "iv":50, "tier":2, "level":5, "price":11},
+                {"id":"pokemon-2", "name":"Wrong", "iv":50, "tier":3, "level":5, "price":12},
+                {"id":"pokemon-3", "name":name, "iv":50, "tier":5, "level":5, "price":13},
+                {"id":"pokemon-4", "name":name, "iv":51, "tier":5, "level":5, "price":14},
+                {"id":"pokemon-9", "name":name, "iv":50, "tier":5, "level":6, "price":15},
+                {"id":"pokemon-6", "name":name, "iv":50, "tier":2, "level":5, "price":42}
+            ]
+        });
+        let receipt_lines = result["lines"].clone();
+        assert!(attach_prepared_pokemon(
+            &mut result,
+            &mut roster,
+            Some(2_280)
+        ));
+        assert_eq!(result["pokemon"].as_array().unwrap().len(), 2_280);
+        assert!(serde_json::to_vec(&result).unwrap().len() > MAX_FRAME);
+        assert!(result["pokemon"][0].get("id").is_none());
+        assert_eq!(result["pokemon"][0]["price"], json!(50));
+        assert_eq!(result["pokemon"][6]["price"], json!(42));
+        for index in [1, 2, 3, 4, 9] {
+            assert!(result["pokemon"][index].get("price").is_none());
+        }
+        assert_eq!(result["lines"], receipt_lines);
+        assert!(result["pokemon"][1].get("price").is_none());
+
+        let dir = env::temp_dir().join(format!("pokehub-full-roster-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        save_sale(&dir, 1, "pokemon_result", &result).unwrap();
+        let history = chrome_dashboard::read(&dir, 1).unwrap().orders;
+        assert_eq!(history.len(), 2_281);
+        assert_eq!(
+            history.iter().filter(|row| row.receipt.is_some()).count(),
+            1
+        );
+        let receipt = history.iter().find(|row| row.receipt.is_some()).unwrap();
+        assert_eq!((receipt.quantity, receipt.amount), (2_280, Some(114_000)));
+        assert_eq!(receipt.receipt.as_ref().unwrap().lines[0].quantity, 2_280);
+        assert_eq!(
+            receipt.receipt.as_ref().unwrap().lines[0].name,
+            "Mesmo Pokémon"
+        );
+        assert_eq!(
+            history.iter().filter(|row| row.pokemon.is_some()).count(),
+            2_280
+        );
+        assert_eq!(
+            history
+                .iter()
+                .filter(|row| row.sold_tier().is_some())
+                .map(|row| row.quantity)
+                .sum::<u32>(),
+            2_280
+        );
+        assert!(chrome_dashboard::read(&dir, 2).unwrap().orders.is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_duplicate_or_oversized_prepared_roster_chunks() {
+        let row = json!({"id":"same", "name":"Pikachu", "iv":50, "tier":5, "shiny":false});
+        let mut seen = HashSet::new();
+        let mut roster = Vec::new();
+        let duplicate = json!({"pokemon_roster":[row.clone(), row]});
+        assert!(collect_pokemon_roster_chunk(&duplicate, &mut seen, &mut roster).is_err());
+        let oversized_row = json!({"id":"x", "name":"Pikachu", "iv":50,
+            "tier":5, "shiny":false});
+        let oversized_rows = vec![oversized_row; MAX_POKEMON_ROSTER_ROWS + 1];
+        let oversized = json!({"pokemon_roster":oversized_rows});
+        assert!(collect_pokemon_roster_chunk(&oversized, &mut seen, &mut roster).is_err());
+        let shiny = json!({"pokemon_roster":[{"id":"shiny", "name":"Pikachu", "iv":50,
+            "tier":5, "shiny":true}]});
+        assert!(collect_pokemon_roster_chunk(&shiny, &mut seen, &mut roster).is_err());
     }
 
     #[test]
