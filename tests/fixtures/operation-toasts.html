@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="pt-BR">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fixture isolada — toasts FEAT 18</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;background:radial-gradient(ellipse at 70% 25%,#424b4b,#24272b 48%,#17191c);color:#eff0f2;font:14px system-ui,sans-serif}
+  header{padding:18px 22px;border-bottom:1px solid #50545d;background:#17191caa}
+  h1{margin:0;font-size:16px;letter-spacing:.12em}
+  p{margin:6px 0 0;color:#c1c6cb;font-size:12px}
+  .terrain{position:fixed;inset:72px 0 0;pointer-events:none;opacity:.45;background:linear-gradient(150deg,transparent 0 48%,#4e5a53 48.2% 49%,transparent 49.2%),linear-gradient(28deg,transparent 0 66%,#68716c 66.2% 66.5%,transparent 66.7%)}
+  .fixture-controls{position:fixed;z-index:10;top:14px;right:14px;display:flex;gap:6px;flex-wrap:wrap;max-width:min(510px,65vw);justify-content:flex-end}
+  .fixture-controls button{border:1px solid #737981;background:#22262a;color:#fff;padding:7px 9px;font:600 11px system-ui;cursor:pointer}
+  .fixture-controls button:focus-visible{outline:2px solid #c9ff47;outline-offset:2px}
+  #fixture-result{position:fixed;top:82px;right:14px;color:#c1c6cb;font:11px ui-monospace,monospace}
+</style>
+<header><h1>POKÉHUB · FIXTURE DE UI</h1><p>Somente dados locais simulados; sem perfil, credenciais ou conta de jogo.</p></header>
+<div class="terrain" aria-hidden="true"></div>
+<nav class="fixture-controls" aria-label="Emitir resultado de teste">
+  <button onclick="fixtureSet('success','Compra concluída')">Compra integral</button>
+  <button onclick="fixtureSet('success','Venda concluída')">Venda integral</button>
+  <button onclick="fixtureSet('partial','Compra parcial','Saldo insuficiente para completar a compra')">Compra parcial</button>
+  <button onclick="fixtureSet('error','ERRO NO HUB','A confirmação não pôde ser validada.')">Falha rosa</button>
+  <button onclick="fixtureRepeat()">Repetir mesmo ID</button>
+</nav>
+<div id="fixture-result" aria-live="polite">Aguardando o estado da gaveta…</div>
+<script>
+  globalThis.fixtureTitleUpdates=0;
+  globalThis.chrome = {dom:{openOrClosedShadowRoot:() => globalThis.fixtureShadow ?? null}};
+  const attachShadow = Element.prototype.attachShadow;
+  Element.prototype.attachShadow = function(options) {
+    const shadow = attachShadow.call(this, options);
+    globalThis.fixtureShadow = shadow;
+    const observer = new MutationObserver(records=>{
+      fixtureTitleUpdates+=records.filter(record=>record.target.classList?.contains("toast-title")).length;
+    });
+    observer.observe(shadow,{subtree:true,childList:true,characterData:true});
+    return shadow;
+  };
+  globalThis.fixtureStatus = {
+    account:1, session:"fixture", connected:true, busy:false, paused:false, failed:false, message:"Pronto para consultar", next:null,
+    enabled:true, sales_enabled:false, sales_hours:1, drawer_left:false,
+    prefs:{ball_kind:0,ball_target:5,potion_kind:0,potion_target:0,revive_target:0,hours:1},
+    sales:{pokemon:false,loot:false,shiny:true,minimum_iv:[null,null,null,null,null]}, results:[],
+  };
+  let nextId=1;
+  globalThis.fixtureSet=(variant,title,detail="")=>{
+    fixtureStatus.failed=false;
+    fixtureStatus.message="Resultado local confirmado";
+    fixtureStatus.results=[{id:nextId++,variant,title,detail}];
+    document.getElementById("fixture-result").textContent=`ID ${fixtureStatus.results[0].id} · ${variant}`;
+  };
+  globalThis.fixtureRepeat=()=>{
+    fixtureStatus.results=fixtureStatus.results.map(result=>({...result}));
+    document.getElementById("fixture-result").textContent=`Repetição do ID ${fixtureStatus.results[0]?.id ?? "—"}`;
+  };
+  globalThis.fixtureRequest=async request=>{
+    if(request.action==="state") return structuredClone(fixtureStatus);
+    if(request.action==="asset") return request.name==="images" ? {} : [];
+    return structuredClone(fixtureStatus);
+  };
+  const initial=new URLSearchParams(location.search).get("variant");
+  if(initial==="buy") setTimeout(() => fixtureSet("success","Compra concluída"), 200);
+  if(initial==="sale") setTimeout(() => fixtureSet("success","Venda concluída"), 200);
+  if(initial==="partial") setTimeout(() => fixtureSet("partial","Compra parcial","Saldo insuficiente para completar a compra"), 200);
+  if(initial==="stale") fixtureSet("success","Compra concluída");
+  if(initial==="error") {
+    fixtureStatus.failed=true;
+    fixtureStatus.message="A confirmação não pôde ser validada.";
+  }
+</script>
+<script src="../../extension/drawer.js"></script>
+<script>
+  mountHubDrawer(fixtureRequest);
+  globalThis.fixtureReadToast=()=>{
+    const root=globalThis.fixtureShadow;
+    const card=root?.querySelector(".error-toast");
+    const announcement=card?.querySelector(".toast-announcement");
+    return {title:card?.querySelector(".toast-title")?.textContent,detail:card?.querySelector(".toast-detail")?.textContent,
+      variant:card?.dataset.variant,role:announcement?.getAttribute("role"),live:announcement?.getAttribute("aria-live"),
+      iconDisplay:card ? getComputedStyle(card.querySelector(".toast-icon")).display : null,
+      iconColor:card ? getComputedStyle(card.querySelector(".toast-icon")).color : null,
+      background:card ? getComputedStyle(card).backgroundColor : null,
+      width:card?.getBoundingClientRect().width,viewport:innerWidth,titleUpdates:fixtureTitleUpdates,
+      hidden:root?.querySelector(".toast-slot")?.hidden};
+  };
+</script>
+</html>

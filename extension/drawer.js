@@ -342,6 +342,9 @@ button:disabled{opacity:.55;cursor:default}
   padding:9px 11px 12px;background:#ff43c5;color:var(--control-text);
   clip-path:var(--cut-corner);pointer-events:auto;touch-action:none;cursor:grab
 }
+.error-toast[data-variant=success]{background:#51d48e}
+.error-toast[data-variant=partial]{background:#ffbf55}
+.error-toast[data-variant=success] .toast-icon,.error-toast[data-variant=partial] .toast-icon{display:block}
 .error-toast[data-dragging]{cursor:grabbing}
 .toast-icon{justify-self:center;width:32px;height:32px}
 .toast-close{display:grid;place-items:center;width:24px;height:24px;padding:0;border:0;background:none;color:inherit}
@@ -367,6 +370,10 @@ button:disabled{opacity:.55;cursor:default}
 .toast-fuse>span:nth-child(4n+1){opacity:.53}
 .toast-fuse>span:nth-child(4n+2){opacity:.73}
 .toast-fuse>span:nth-child(4n){opacity:.67}
+@media(max-width:520px){
+  .error-toast[data-variant=success],.error-toast[data-variant=partial]{grid-template-columns:26px minmax(0,1fr) 24px;gap:5px;padding-inline:6px;touch-action:pan-y}
+  .error-toast[data-variant=success] .toast-icon,.error-toast[data-variant=partial] .toast-icon{width:24px;height:24px}
+}
 `;
 
     const items = {
@@ -434,11 +441,11 @@ button:disabled{opacity:.55;cursor:default}
         const segments = 28;
         slot.hidden = true;
         slot.innerHTML = `
-          <div class="toast-lift"><div class="error-toast">
+          <div class="toast-lift"><div class="error-toast" data-variant="error">
             <svg class="toast-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-              <path d="M6 2h8l4 4v8l-4 4H6l-4-4V6zM10 5.5v6m0 2v2"/>
+              <path class="toast-icon-mark" d="M6 2h8l4 4v8l-4 4H6l-4-4V6zM10 5.5v6m0 2v2"/>
             </svg>
-            <div role="alert"><strong class="toast-title">ERRO NO HUB</strong><span class="toast-detail"></span></div>
+            <div class="toast-announcement" role="alert" aria-live="assertive"><strong class="toast-title">ERRO NO HUB</strong><span class="toast-detail"></span></div>
             <button class="toast-close" type="button" aria-label="Fechar aviso">
               <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                 <path d="m2 2 8 8m0-8-8 8"/>
@@ -449,12 +456,17 @@ button:disabled{opacity:.55;cursor:default}
         root.append(slot);
         const lift = slot.firstElementChild;
         const card = slot.querySelector(".error-toast");
+        const title = slot.querySelector(".toast-title");
+        const announcement = slot.querySelector(".toast-announcement");
+        const iconMark = slot.querySelector(".toast-icon-mark");
         const detail = slot.querySelector(".toast-detail");
         const fuse = slot.querySelector(".toast-fuse");
         const ease = "cubic-bezier(.23,1,.32,1)";
         let motion;
         let countdown;
         let drag;
+        let active = false;
+        const queue = [];
 
         function move(open) {
             const reduced = reducedMotion.matches;
@@ -482,6 +494,8 @@ button:disabled{opacity:.55;cursor:default}
             move(false).onfinish = () => {
                 slot.hidden = true;
                 countdown?.cancel();
+                active = false;
+                if (queue.length) present(queue.shift());
             };
         }
 
@@ -524,20 +538,37 @@ button:disabled{opacity:.55;cursor:default}
         slot.querySelector(".toast-close").addEventListener("click", close);
 
         new ResizeObserver(syncCountdown).observe(slot);
-        return message => {
+        function present(event) {
             countdown?.cancel();
             if (drag && card.hasPointerCapture(drag.id)) card.releasePointerCapture(drag.id);
             drag = null;
             delete card.dataset.dragging;
             card.style.translate = "";
+            active = true;
             slot.hidden = false;
             slot.inert = false;
-            detail.textContent = message;
+            const variant = event.variant === "success" || event.variant === "partial" ? event.variant : "error";
+            const marks = {
+                error:"M6 2h8l4 4v8l-4 4H6l-4-4V6zM10 5.5v6m0 2v2",
+                success:"M10 1.8a8.2 8.2 0 1 0 0 16.4 8.2 8.2 0 0 0 0-16.4zM5.8 10.1l2.8 2.8 5.7-6",
+                partial:"M10 1.8a8.2 8.2 0 1 0 0 16.4 8.2 8.2 0 0 0 0-16.4zM10 5.5v5m0 3v.1",
+            };
+            card.dataset.variant = variant;
+            iconMark.setAttribute("d", marks[variant]);
+            announcement.setAttribute("role", variant === "error" ? "alert" : "status");
+            announcement.setAttribute("aria-live", variant === "error" ? "assertive" : "polite");
+            title.textContent = event.title || "ERRO NO HUB";
+            detail.textContent = typeof event.detail === "string" ? event.detail : "";
             move(true);
             countdown = fuse.animate([{clipPath:"inset(0 0% 0 0)"},{clipPath:"inset(0 100% 0 0)"}],
                 {duration:6000, easing:`steps(${segments}, end)`, fill:"forwards"});
             countdown.onfinish = close;
             syncCountdown();
+        }
+
+        return event => {
+            if (active) queue.push(event);
+            else present(event);
         };
     }
 
@@ -715,7 +746,7 @@ button:disabled{opacity:.55;cursor:default}
             <button type="button" class="confirm-start">Ativar</button></footer>`;
         const confirmationButtons = [...confirmation.querySelectorAll("button")];
         root.append(surface, confirmation);
-        const showErrorToast = mountErrorToast(root, reducedMotion);
+        const showToast = mountErrorToast(root, reducedMotion);
         const updateTooltip = mountTooltips(root, surface, drawer);
         document.documentElement.append(host);
 
@@ -747,13 +778,15 @@ button:disabled{opacity:.55;cursor:default}
         let activation = null;
         let autoPending = false;
         let sideMove = null;
+        let resultScope;
+        let lastResultId = 0;
         const fieldValue = field => field === "sales_hours" ? state.sales_hours : state.prefs[field];
 
         function feedback() {
             const failure = error || connectionError || (state?.failed ? state.message : "");
             if (!host.hidden && failure !== lastFailure) {
                 lastFailure = failure;
-                if (failure) showErrorToast(failure);
+                if (failure) showToast({variant:"error", title:"ERRO NO HUB", detail:failure});
             }
         }
 
@@ -851,6 +884,19 @@ button:disabled{opacity:.55;cursor:default}
                 summary.setAttribute("aria-label", `${label}: ${items[field][index][0]}`);
             }
             feedback();
+            if (!host.hidden && state.connected) {
+                const scope = `${state.account}:${state.session ?? ""}`;
+                const currentSession = resultScope === scope;
+                if (!currentSession) {
+                    resultScope = scope;
+                    lastResultId = 0;
+                }
+                for (const result of state.results ?? []) {
+                    if (!Number.isSafeInteger(result?.id) || result.id <= lastResultId) continue;
+                    lastResultId = result.id;
+                    if (currentSession) showToast(result);
+                }
+            }
         }
 
         function loadAssets() {

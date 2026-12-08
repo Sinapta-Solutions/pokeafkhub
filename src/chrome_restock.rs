@@ -459,6 +459,8 @@ pub struct Status {
     pub avatar: Option<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub quotes: BTreeMap<String, ItemStock>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    results: Vec<ToastEvent>,
 }
 
 impl Default for Status {
@@ -478,7 +480,53 @@ impl Default for Status {
             level: None,
             avatar: None,
             quotes: BTreeMap::new(),
+            results: Vec::new(),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ToastVariant {
+    Success,
+    Partial,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct ToastEvent {
+    id: u64,
+    #[serde(flatten)]
+    toast: ToastDraft,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct ToastDraft {
+    variant: ToastVariant,
+    title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+}
+
+#[derive(Debug)]
+struct OperationResult {
+    message: String,
+    toast: Option<ToastDraft>,
+}
+
+impl std::fmt::Display for OperationResult {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+fn publish_results(status: &mut Status, drafts: Vec<ToastDraft>) {
+    let mut id = status.results.last().map_or(0, |event| event.id);
+    for toast in drafts {
+        id += 1;
+        status.results.push(ToastEvent { id, toast });
+    }
+    if status.results.len() > 16 {
+        status.results.drain(..status.results.len() - 16);
     }
 }
 
@@ -962,6 +1010,7 @@ fn drawer_request(
         "drawer_left": control.drawer_left, "connected": connected, "busy": connected && status.busy,
         "paused": connected && control.paused && !status.busy, "failed": connected && status.failed,
         "message": if connected { status.message } else { "Conta desconectada".into() },
+        "results": if connected { status.results } else { Vec::new() },
         "next": connected.then(|| control.next()).flatten()
     }))
 }
@@ -1496,7 +1545,7 @@ fn shop_action(
     }
     let phases = ["item", "cart", "confirm", "receipt"];
     let result = (|| {
-        let mut adjusted = None;
+        let mut cart_quantity = None;
         for (index, phase) in phases.iter().enumerate() {
             request["desktop"] = json!(phase);
             let mut reply = bridge.send(request.clone())?;
@@ -1523,8 +1572,8 @@ fn shop_action(
                         .ok_or("Valor de compra inválido.")?;
                     request["quantity"] = json!(quantity);
                     request["total"] = json!(total / requested * quantity);
-                    adjusted = Some(quantity);
                 }
+                cart_quantity = Some(quantity);
             }
             if let Some(pointer) = reply
                 .as_object_mut()
@@ -1553,7 +1602,7 @@ fn shop_action(
             {
                 if let Some(fields) = reply.as_object_mut() {
                     fields.remove("quantity");
-                    if let Some(quantity) = adjusted {
+                    if let Some(quantity) = cart_quantity {
                         fields.insert("quantity".into(), json!(quantity));
                     }
                 }
@@ -1708,7 +1757,7 @@ fn run_cycle(
     mut ask: impl FnMut(Value) -> Result<Value, String>,
     can_buy: impl Fn() -> bool,
     mut record_purchase: impl FnMut(OrderEntry),
-) -> Result<String, String> {
+) -> Result<OperationResult, String> {
     let items: Vec<_> = prefs
         .items()
         .filter(|(_, target)| !refill || *target > 0)
@@ -1765,6 +1814,8 @@ fn run_cycle(
         }
         let mut results = Vec::new();
         let mut limited_at_checkout = false;
+        let mut confirmed = false;
+        let mut receipts_validated = true;
         if partial {
             results.push(format!(
                 "Saldo insuficiente · ₽{balance} disponíveis para ₽{total_requested} em metas"
@@ -1795,8 +1846,10 @@ fn run_cycle(
                 let received: Purchase = serde_json::from_value(response).map_err(|_| {
                     failure("O estoque após a compra não pôde ser validado.".into())
                 })?;
+                receipts_validated &= received.quantity.is_some();
                 let purchased = received.quantity.unwrap_or(quantity);
-                if purchased > quantity || received.stock != item.stock + purchased {
+                if purchased > quantity || item.stock.checked_add(purchased) != Some(received.stock)
+                {
                     return Err(failure(
                         "O estoque após a compra não corresponde ao recibo.".into(),
                     ));
@@ -1811,6 +1864,7 @@ fn run_cycle(
                     ));
                     continue;
                 }
+                confirmed = true;
                 let total = u64::from(item.price) * u64::from(purchased);
                 record_purchase(OrderEntry {
                     ts: 0,
@@ -1845,7 +1899,29 @@ fn run_cycle(
         if limited_at_checkout && !partial {
             results.insert(0, LIMITED_AT_CHECKOUT.into());
         }
-        Ok(results.join(" · "))
+        let toast = (confirmed && receipts_validated).then(|| {
+            let detail = if partial {
+                Some("Saldo insuficiente para completar a compra")
+            } else if limited_at_checkout {
+                Some("Quantidade confirmada abaixo da meta")
+            } else {
+                None
+            };
+            let (variant, title) = if detail.is_some() {
+                (ToastVariant::Partial, "Compra parcial")
+            } else {
+                (ToastVariant::Success, "Compra concluída")
+            };
+            ToastDraft {
+                variant,
+                title: title.into(),
+                detail: detail.map(str::to_owned),
+            }
+        });
+        Ok(OperationResult {
+            message: results.join(" · "),
+            toast,
+        })
     })();
     if !uncertain && mart.opened {
         let restored = ask(json!({"action":"leave","return_to":mart.return_to})).map(|_| ());
@@ -1859,7 +1935,7 @@ fn run_sales(
     preview: bool,
     unconfirmed: &Cell<bool>,
     mut ask: impl FnMut(Value) -> Result<Value, String>,
-) -> Result<String, String> {
+) -> Result<OperationResult, String> {
     let mart = ask(json!({"action":"open", "items":[]}))?;
     let opened = mart["opened"]
         .as_bool()
@@ -1868,6 +1944,8 @@ fn run_sales(
     let mut pc_pending = false;
     let result = (|| {
         let mut messages = Vec::new();
+        let mut sold = false;
+        let mut complete = true;
         if preview || sales.pokemon {
             ask(json!({"action":"sale", "phase":"close_mart"}))?;
             suspended = true;
@@ -1909,6 +1987,8 @@ fn run_sales(
                         .ok_or("Faltou conferir a venda de Pokémon.")?
                         .to_owned(),
                 );
+                sold = true;
+                complete &= result["quantity"].as_u64() == Some(count);
                 unconfirmed.set(false);
                 if ask(json!({"action":"sale", "phase":"pc_collection"})).is_err() {
                     messages.push("O PC não confirmou a contagem após a venda".into());
@@ -1941,12 +2021,21 @@ fn run_sales(
                     .as_str()
                     .ok_or("Faltou conferir a venda de loot.")?
                     .to_owned();
+                sold = true;
+                complete &= result["quantity"].as_u64() == Some(count) && result["partial"] != true;
                 unconfirmed.set(false);
                 message
             };
             messages.push(message);
         }
-        Ok(messages.join(" · "))
+        Ok(OperationResult {
+            message: messages.join(" · "),
+            toast: (sold && complete).then(|| ToastDraft {
+                variant: ToastVariant::Success,
+                title: "Venda concluída".into(),
+                detail: None,
+            }),
+        })
     })();
     if unconfirmed.get() || (!opened && !suspended) {
         return result;
@@ -2369,6 +2458,7 @@ fn serve_bridge(
                 test.item.set_target(&mut prefs, test.stock + 1);
             }
             let mut spent = None;
+            let mut pending_toasts = Vec::new();
             #[cfg(feature = "dev-logs")]
             let mut bought_items = false;
             let mut answer = if job == Job::Vote {
@@ -2631,7 +2721,12 @@ fn serve_bridge(
                             Ok(())
                         })?;
                     }
-                    let result = perform(stage);
+                    let result = perform(stage).map(|outcome| {
+                        if !history_error.get() {
+                            pending_toasts.extend(outcome.toast);
+                        }
+                        outcome.message
+                    });
                     if history_error.get() {
                         let reason = "Falha ao gravar no Resumo. Confira o resultado no jogo.";
                         activity(dir, account, "erro", "Resumo", reason);
@@ -2661,6 +2756,7 @@ fn serve_bridge(
             if status.failed {
                 status.quotes.clear();
             }
+            publish_results(&mut status, pending_toasts);
             status.message = answer.unwrap_or_else(|error| error);
             if status.failed && current.review.is_some() {
                 status.message.push_str(" · ");
@@ -3409,23 +3505,35 @@ mod tests {
                     Ok(json!({"message":"Protegido"}))
                 }
                 "pokemon_prepare" | "loot_prepare" => Ok(json!({"count":1})),
-                "pokemon_result" => Ok(json!({"message":"Pokémon vendido"})),
-                "loot_result" => Ok(json!({"message":"Loot vendido"})),
+                "pokemon_result" => Ok(json!({"message":"Pokémon vendido", "quantity":1})),
+                "loot_result" => Ok(json!({"message":"Loot vendido", "quantity":1})),
                 "open" | "reopen" if request["items"] == json!([]) => Ok(json!({"opened":false})),
                 "open" => Ok(json!({"opened":false, "balance":100, "stock":{
                     "Poké Ball": {"stock": 1, "price": 5, "available": true}
                 }})),
-                "buy" => Ok(json!({"stock":2})),
+                "buy" => Ok(json!({"stock":2, "quantity":1})),
                 _ => panic!("Ação inesperada no ciclo: {request}"),
             }
         };
-        let result = run_job(Job::SaleAndRefill, |stage| match stage {
-            CycleStage::Sales => run_sales(control.sales, false, &Cell::new(false), &mut ask),
-            CycleStage::Purchase => run_cycle(control.prefs, true, &mut ask, || true, |_| {}),
+        let mut toasts = Vec::new();
+        let result = run_job(Job::SaleAndRefill, |stage| {
+            let result = match stage {
+                CycleStage::Sales => run_sales(control.sales, false, &Cell::new(false), &mut ask),
+                CycleStage::Purchase => run_cycle(control.prefs, true, &mut ask, || true, |_| {}),
+            }?;
+            toasts.extend(result.toast);
+            Ok(result.message)
         });
         assert_eq!(
             result.as_deref(),
             Ok("Protegido · Pokémon vendido · Loot vendido · Poké Ball: +1 → 2 (meta 2, ₽5)")
+        );
+        assert_eq!(
+            toasts
+                .iter()
+                .map(|toast| toast.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Venda concluída", "Compra concluída"]
         );
         assert_eq!(
             actions,
@@ -3536,7 +3644,11 @@ mod tests {
             );
             assert_eq!(requests[4]["phase"], "pokemon_preview");
             assert_eq!(requests[7]["action"], if mart_was_open { "reopen" } else { "leave" });
-            assert_eq!(result, "Abra T1 94% protegido · 12 Pokémon elegíveis");
+            assert_eq!(
+                result.message,
+                "Abra T1 94% protegido · 12 Pokémon elegíveis"
+            );
+            assert!(result.toast.is_none());
         }
     }
 
@@ -3557,12 +3669,16 @@ mod tests {
                     Some("sell_tab" | "loot_tab") => Ok(json!({})),
                     Some("loot_prepare") => Ok(json!({"count":4})),
                     Some("loot_confirm") => Ok(json!({})),
-                    Some("loot_result") => Ok(json!({"message":"4 itens de loot vendidos"})),
+                    Some("loot_result") => {
+                        Ok(json!({"message":"4 itens de loot vendidos", "quantity":4}))
+                    }
                     None if request["action"] == "open" => Ok(json!({"opened":false})),
                     _ => panic!("A venda de loot gerou uma ação inesperada: {request}"),
                 },
             );
-        assert_eq!(result.as_deref(), Ok("4 itens de loot vendidos"));
+        let result = result.unwrap();
+        assert_eq!(result.message, "4 itens de loot vendidos");
+        assert_eq!(result.toast.unwrap().variant, ToastVariant::Success);
     }
 
     #[test]
@@ -3605,9 +3721,10 @@ mod tests {
         .unwrap();
         assert_eq!(purchases, [json!("Poké Ball"), json!("Poção")]);
         assert_eq!(
-            result,
+            result.message,
             "Poké Ball: +1 → 2 (meta 2, ₽5) · Poção: +1 → 613 (meta 613, ₽30)"
         );
+        assert!(result.toast.is_none());
         control.finished(control, now, Job::Refill, None, false);
         assert_eq!(control.scheduled(now + 1), None);
     }
@@ -3646,7 +3763,10 @@ mod tests {
             || true,
             |_| {},
         );
-        assert_eq!(result.as_deref(), Ok("Reviver: +1 → 201 (meta 201, ₽2500)"));
+        assert_eq!(
+            result.unwrap().message,
+            "Reviver: +1 → 201 (meta 201, ₽2500)"
+        );
     }
 
     #[test]
@@ -3685,7 +3805,8 @@ mod tests {
             )
             .unwrap();
             assert_eq!(purchases, u32::from(refill));
-            assert!(result.contains("Poção: 620"));
+            assert!(result.message.contains("Poção: 620"));
+            assert!(result.toast.is_none());
         }
         prefs.ball_target = 3200;
         run_cycle(
@@ -3727,7 +3848,7 @@ mod tests {
                         let quantity = request["quantity"].as_u64().unwrap();
                         quantities.push(quantity);
                         spent += request["total"].as_u64().unwrap();
-                        Ok(json!({"stock": quantity}))
+                        Ok(json!({"stock": quantity, "quantity": quantity}))
                     }
                     "leave" => {
                         left = true;
@@ -3756,7 +3877,17 @@ mod tests {
             );
             assert!(balance - spent < 10);
             assert!(left);
-            assert!(result.contains("Saldo insuficiente"));
+            assert!(result.message.contains("Saldo insuficiente"));
+            if expected.is_empty() {
+                assert!(result.toast.is_none());
+            } else {
+                let toast = result.toast.unwrap();
+                assert_eq!(toast.variant, ToastVariant::Partial);
+                assert_eq!(
+                    toast.detail.as_deref(),
+                    Some("Saldo insuficiente para completar a compra")
+                );
+            }
         }
     }
 
@@ -3789,8 +3920,14 @@ mod tests {
             |entry| recorded.push(entry),
         )
         .unwrap();
-        assert!(result.starts_with(LIMITED_AT_CHECKOUT));
-        assert!(result.contains("Poção: 0 (meta 4, sem saldo)"));
+        assert!(result.message.starts_with(LIMITED_AT_CHECKOUT));
+        assert!(result.message.contains("Poção: 0 (meta 4, sem saldo)"));
+        let toast = result.toast.unwrap();
+        assert_eq!(toast.variant, ToastVariant::Partial);
+        assert_eq!(
+            toast.detail.as_deref(),
+            Some("Quantidade confirmada abaixo da meta")
+        );
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].quantity, 3);
         assert_eq!(recorded[0].amount, Some(30));
