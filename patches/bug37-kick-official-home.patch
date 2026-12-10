@@ -1,0 +1,29 @@
+--- a/src/chrome_lives.rs
++++ b/src/chrome_lives.rs
+@@ -53,7 +53,7 @@
+     fn login_url(self) -> &'static str {
+         match self {
+             Self::Twitch => "https://www.twitch.tv/login",
+-            Self::Kick => "https://kick.com/login",
++            Self::Kick => "https://kick.com/",
+         }
+     }
+ 
+@@ -4560,7 +4560,7 @@
+         assert!(opened.borrow().is_empty());
+         let first = page.login_window.borrow().as_ref().unwrap().clone();
+         let view = first.child().unwrap().downcast::<webkit6::WebView>().unwrap();
+-        assert_eq!(view.uri().as_deref(), Some(Platform::Twitch.login_url()));
++        assert_eq!(view.uri().as_deref(), Some("https://www.twitch.tv/login"));
+         let session = view.network_session().unwrap();
+         assert!(page.selected.borrow().is_none());
+         page.set_catalog(&["https://www.twitch.tv/alpha".into()], &[], true);
+@@ -4571,7 +4571,7 @@
+         page.login_controls[1].emit_clicked();
+         let second = page.login_window.borrow().as_ref().unwrap().clone();
+         let second_view = second.child().unwrap().downcast::<webkit6::WebView>().unwrap();
+-        assert_eq!(second_view.uri().as_deref(), Some(Platform::Kick.login_url()));
++        assert_eq!(second_view.uri().as_deref(), Some("https://kick.com/"));
+         assert_eq!(second_view.network_session().as_ref(), Some(&session));
+         assert!(!first.is_visible());
+         assert_eq!(page.media.borrow().as_ref().unwrap().1.player, player);

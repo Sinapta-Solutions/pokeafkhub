@@ -1,0 +1,111 @@
+--- a/src/chrome_lives.rs
++++ b/src/chrome_lives.rs
+@@ -3633,24 +3633,61 @@
+             }
+             assert!(ready(), "fixture timed out title={:?} loading={} toast={}", view.title(), view.is_loading(), toast_debug(&surface));
+         };
++        use gtk::glib::translate::IntoGlib;
++        unsafe extern "C" fn count_navigation(_: *mut gtk::glib::gobject_ffi::GSignalInvocationHint,
++            n: u32, values: *const gtk::glib::gobject_ffi::GValue, data: gtk::glib::ffi::gpointer) -> gtk::glib::ffi::gboolean {
++            unsafe {
++                if n >= 3 && gtk::glib::gobject_ffi::g_value_get_enum(values.add(2))
++                    == webkit6::ffi::WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION {
++                    let count = &*(data as *const Cell<u32>);
++                    count.set(count.get() + 1);
++                }
++            }
++            1
++        }
++        struct Hook(u32, std::ffi::c_ulong);
++        impl Drop for Hook {
++            fn drop(&mut self) { unsafe { gtk::glib::gobject_ffi::g_signal_remove_emission_hook(self.0, self.1); } }
++        }
++        let decisions = Cell::new(0u32);
++        let signal = unsafe { gtk::glib::gobject_ffi::g_signal_lookup(c"decide-policy".as_ptr(), webkit6::WebView::static_type().into_glib()) };
++        assert_ne!(signal, 0);
++        let hook = unsafe { gtk::glib::gobject_ffi::g_signal_add_emission_hook(signal, 0, Some(count_navigation), &decisions as *const _ as *mut _, None) };
++        assert_ne!(hook, 0);
++        let _hook = Hook(signal, hook);
++        let blocked_count = || crate::chrome_activity::recent(&dir).unwrap_or_default().iter().filter(|entry| entry.event == "lives.login.politica_bloqueada").count();
++        let quiet = || { let l = gtk::glib::MainLoop::new(None, false); let q = l.clone(); gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(300), move || q.quit()); l.run(); };
+         let toast = content.last_child().unwrap();
+-        view.load_html("<title>main fixture</title><iframe src='https://frame.invalid/frame'></iframe>", Some("https://kick.com/login"));
+-        wait(&|| view.title().as_deref() == Some("main fixture") && !view.is_loading()
+-            && crate::chrome_activity::recent(&dir).unwrap_or_default().iter().any(|entry| entry.event == "lives.login.politica_bloqueada"));
++        view.load_html("<title>main fixture</title>", Some("https://kick.com/login"));
++        wait(&|| view.title().as_deref() == Some("main fixture") && !view.is_loading());
++        quiet();
++        let before_decisions = decisions.get();
++        let before_blocked = blocked_count();
++        view.evaluate_javascript("let f=document.createElement('iframe');f.src='https://frame.invalid/frame';document.body.appendChild(f)", None, None, gtk::gio::Cancellable::NONE, |_| {});
++        wait(&|| blocked_count() > before_blocked);
++        quiet();
++        assert_eq!(decisions.get() - before_decisions, 1, "only the iframe action must be decided");
++        assert_eq!(blocked_count() - before_blocked, 1, "the iframe action must be blocked");
++        assert_eq!(view.title().as_deref(), Some("main fixture"));
+         assert!(!toast.is_visible(), "a rejected subframe must not show a main-document error");
+-        eprintln!("FRAME: main fixture remains displayed; policy blocked without toast");
+-        let before = crate::chrome_activity::recent(&dir).unwrap().iter().filter(|entry| entry.event == "lives.login.politica_bloqueada").count();
++        eprintln!("FRAME: decisions=1 blocked=1 main-visible=true toast=false");
+         page.open_login(Platform::Kick);
+         let next = surface.child().unwrap();
+         let next_view = next.first_child().unwrap().last_child().unwrap().downcast::<webkit6::WebView>().unwrap();
+         next_view.stop_loading();
+         next_view.load_html("<title>main control</title>", Some("https://kick.com/login"));
+         wait(&|| next_view.title().as_deref() == Some("main control") && !next_view.is_loading());
++        quiet();
++        let before_decisions = decisions.get();
++        let before_blocked = blocked_count();
+         next_view.evaluate_javascript("location.href='https://frame.invalid/frame'", None, None, gtk::gio::Cancellable::NONE, |_| {});
+-        wait(&|| crate::chrome_activity::recent(&dir).unwrap_or_default().iter().filter(|entry| entry.event == "lives.login.politica_bloqueada").count() > before);
++        wait(&|| blocked_count() > before_blocked);
++        quiet();
++        assert_eq!(decisions.get() - before_decisions, 1, "only the top action must be decided");
++        assert_eq!(blocked_count() - before_blocked, 1, "the top action must be blocked");
+         let next_toast = next.last_child().unwrap();
+         assert!(!next_toast.is_visible(), "a policy decision with unknown frame must not invent a main failure");
+-        eprintln!("MAIN: policy blocked without a fabricated main-document error");
++        eprintln!("MAIN: decisions=1 blocked=1 toast=false");
+         surface.close(); main.close(); drop(page);
+         let _ = std::fs::remove_dir_all(dir);
+     }
+@@ -3702,22 +3739,38 @@
+             }
+         };
+         assert!(!toast.is_visible());
++        #[cfg(feature = "dev-logs")]
++        let failures_before_cancel = crate::chrome_activity::recent(&dir).unwrap_or_default().iter().filter(|entry| entry.event == "lives.login.carga_nativa_falhou").count();
++        let cancelled = gtk::glib::Error::new(webkit6::NetworkError::Cancelled, "fixture");
++        toast.set_visible(false);
++        view.emit_by_name::<bool>("load-failed", &[&webkit6::LoadEvent::Started, &"https://kick.com/login", &cancelled]);
++        assert!(!toast.is_visible(), "cancelled load must not show an error");
++        #[cfg(feature = "dev-logs")]
++        assert_eq!(crate::chrome_activity::recent(&dir).unwrap_or_default().iter().filter(|entry| entry.event == "lives.login.carga_nativa_falhou").count(), failures_before_cancel);
+         let cause = gtk::glib::Error::new(webkit6::PolicyError::FrameLoadInterruptedByPolicyChange, "fixture");
++        toast.set_visible(false);
+         view.emit_by_name::<bool>("load-failed", &[&webkit6::LoadEvent::Committed, &"https://kick.com/login", &cause]);
+         assert!(toast.is_visible(), "unreported main-document interruption needs an error");
+         assert_eq!(labels().0.text(), "Página de login");
++        assert_eq!(labels().1.text(), "não carregou.");
+         fits();
+         let transport = gtk::glib::Error::new(webkit6::NetworkError::Transport, "fixture");
++        toast.set_visible(false);
+         view.emit_by_name::<bool>("load-failed", &[&webkit6::LoadEvent::Started, &"https://kick.com/login", &transport]);
++        assert!(toast.is_visible());
+         assert_eq!(labels().0.text(), "Página de login");
++        assert_eq!(labels().1.text(), "não carregou.");
+         let blocked = "http://127.0.0.1:9/blocked";
+         toast.set_visible(false);
+         view.load_uri(blocked);
+         #[cfg(feature = "dev-logs")]
+         until(&|| crate::chrome_activity::recent(&dir).unwrap_or_default().iter().any(|entry| entry.event == "lives.login.politica_bloqueada"));
+         assert!(!toast.is_visible());
++        toast.set_visible(false);
+         view.emit_by_name::<bool>("load-failed", &[&webkit6::LoadEvent::Started, &blocked, &cause]);
+-        assert_eq!(labels().0.text(), "Página de login", "main-document failure must remain visible");
++        assert!(toast.is_visible(), "main-document failure must remain visible");
++        assert_eq!(labels().0.text(), "Página de login");
++        assert_eq!(labels().1.text(), "não carregou.");
+         view.load_html("<title>popup fixture</title>", Some("https://kick.com/login"));
+         until(&|| view.title().as_deref() == Some("popup fixture") && !view.is_loading());
+         webkit6::prelude::WebViewExt::settings(&view).unwrap().set_javascript_can_open_windows_automatically(true);

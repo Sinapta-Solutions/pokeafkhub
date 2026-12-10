@@ -1,0 +1,139 @@
+--- a/src/chrome_lives.rs
++++ b/src/chrome_lives.rs
+@@ -1206,7 +1206,6 @@
+         let title = format!("Entrar na {}", platform.title());
+         let surface = self.login_surface.borrow().clone();
+         let toast = if surface.is_some() { ErrorToast::new() } else { self.error.clone() };
+-        let blocked_navigation = Rc::new(RefCell::new(None::<String>));
+         #[cfg(feature = "dev-logs")]
+         let diagnostic_seen = Rc::new(RefCell::new(std::collections::BTreeSet::new()));
+         let window = if let Some(window) = surface.as_ref() {
+@@ -1266,19 +1265,15 @@
+             let page = Rc::downgrade(self);
+             let owned = window.downgrade();
+             let toast = toast.clone();
+-            let blocked_navigation = blocked_navigation.clone();
+             #[cfg(feature = "dev-logs")]
+             let seen = diagnostic_seen.clone();
+-            move |view, _, failing_uri, cause| {
+-                let already_reported = platform == Platform::Kick
+-                    && cause.matches(webkit6::PolicyError::FrameLoadInterruptedByPolicyChange)
+-                    && blocked_navigation.borrow_mut().take().as_deref() == Some(failing_uri);
+-                if !cause.matches(webkit6::NetworkError::Cancelled) && !already_reported {
++            move |view, _, _, cause| {
++                if !cause.matches(webkit6::NetworkError::Cancelled) {
+                     if let (Some(page), Some(window)) = (page.upgrade(), owned.upgrade()) {
+                         if page.account.get() == account && page.is_current_login_view(&window, view)
+                             && (platform != Platform::Kick || page.login_owner.get() == Some((account, platform))) {
+                             if platform == Platform::Kick {
+-                                toast.show("Falha no login.", "Sem nova tentativa.");
++                                toast.show("Página de login", "não carregou.");
+                                 #[cfg(feature = "dev-logs")]
+                                 record_login_diagnostic(page.media_dir.borrow().as_deref(), &seen,
+                                     "lives.login.carga_nativa_falhou", "WebKit falhou ao carregar o documento principal do login.");
+@@ -1295,7 +1290,6 @@
+             let page = Rc::downgrade(self);
+             let owned = window.downgrade();
+             let toast = toast.clone();
+-            let blocked_navigation = blocked_navigation.clone();
+             #[cfg(feature = "dev-logs")]
+             let seen = diagnostic_seen.clone();
+             move |view, decision, kind| {
+@@ -1319,11 +1313,9 @@
+                         if page.account.get() == account && page.is_current_login_view(&window, view)
+                             && (platform != Platform::Kick || page.login_owner.get() == Some((account, platform))) {
+                             if platform == Platform::Kick {
+-                                blocked_navigation.replace(uri.as_ref().map(|uri| uri.to_string()));
+-                                toast.show("Navegação bloqueada.", "Sem nova tentativa.");
+                                 #[cfg(feature = "dev-logs")]
+                                 record_login_diagnostic(page.media_dir.borrow().as_deref(), &seen,
+-                                    "lives.login.politica_bloqueada", "O Hub bloqueou navegação fora da origem autorizada.");
++                                    "lives.login.politica_bloqueada", "O Hub bloqueou uma navegação na janela de login.");
+                             } else {
+                                 toast.show("Não foi possível continuar o login.", "A autenticação solicitou uma página não suportada.");
+                             }
+@@ -1332,7 +1324,6 @@
+                     decision.ignore();
+                     return true;
+                 }
+-                blocked_navigation.borrow_mut().take();
+                 false
+             }
+         });
+@@ -3619,6 +3610,51 @@
+         window.close();
+     }
+ 
++    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
++    #[test]
++    #[ignore = "requires isolated GTK and network namespace"]
++    fn kick_login_policy_subframe_fixture() {
++        gtk::init().unwrap();
++        let dir = std::env::temp_dir().join(format!("pokehub-policy-frame-{}", std::process::id()));
++        let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), None);
++        page.enable_media(&dir);
++        let main = gtk::Window::builder().default_width(800).default_height(600).child(&page.root).build();
++        let surface = gtk::Window::builder().default_width(540).default_height(760).build();
++        page.set_login_surface(&surface); main.present(); page.open_login(Platform::Kick);
++        let content = surface.child().unwrap();
++        let view = content.first_child().unwrap().last_child().unwrap().downcast::<webkit6::WebView>().unwrap();
++        view.stop_loading();
++        let toast_debug = |surface: &gtk::Window| surface.child().unwrap().last_child().unwrap().is_visible();
++        let wait = |ready: &dyn Fn() -> bool| {
++            let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
++            while !ready() && std::time::Instant::now() < end {
++                while gtk::glib::MainContext::default().pending() { gtk::glib::MainContext::default().iteration(false); }
++                std::thread::sleep(std::time::Duration::from_millis(10));
++            }
++            assert!(ready(), "fixture timed out title={:?} loading={} toast={}", view.title(), view.is_loading(), toast_debug(&surface));
++        };
++        let toast = content.last_child().unwrap();
++        view.load_html("<title>main fixture</title><iframe src='https://frame.invalid/frame'></iframe>", Some("https://kick.com/login"));
++        wait(&|| view.title().as_deref() == Some("main fixture") && !view.is_loading()
++            && crate::chrome_activity::recent(&dir).unwrap_or_default().iter().any(|entry| entry.event == "lives.login.politica_bloqueada"));
++        assert!(!toast.is_visible(), "a rejected subframe must not show a main-document error");
++        eprintln!("FRAME: main fixture remains displayed; policy blocked without toast");
++        let before = crate::chrome_activity::recent(&dir).unwrap().iter().filter(|entry| entry.event == "lives.login.politica_bloqueada").count();
++        page.open_login(Platform::Kick);
++        let next = surface.child().unwrap();
++        let next_view = next.first_child().unwrap().last_child().unwrap().downcast::<webkit6::WebView>().unwrap();
++        next_view.stop_loading();
++        next_view.load_html("<title>main control</title>", Some("https://kick.com/login"));
++        wait(&|| next_view.title().as_deref() == Some("main control") && !next_view.is_loading());
++        next_view.evaluate_javascript("location.href='https://frame.invalid/frame'", None, None, gtk::gio::Cancellable::NONE, |_| {});
++        wait(&|| crate::chrome_activity::recent(&dir).unwrap_or_default().iter().filter(|entry| entry.event == "lives.login.politica_bloqueada").count() > before);
++        let next_toast = next.last_child().unwrap();
++        assert!(!next_toast.is_visible(), "a policy decision with unknown frame must not invent a main failure");
++        eprintln!("MAIN: policy blocked without a fabricated main-document error");
++        surface.close(); main.close(); drop(page);
++        let _ = std::fs::remove_dir_all(dir);
++    }
++
+     #[cfg(feature = "lives-media")]
+     #[test]
+     #[ignore = "requires isolated GTK and network namespace"]
+@@ -3669,17 +3705,19 @@
+         let cause = gtk::glib::Error::new(webkit6::PolicyError::FrameLoadInterruptedByPolicyChange, "fixture");
+         view.emit_by_name::<bool>("load-failed", &[&webkit6::LoadEvent::Committed, &"https://kick.com/login", &cause]);
+         assert!(toast.is_visible(), "unreported main-document interruption needs an error");
+-        assert_eq!(labels().0.text(), "Falha no login.");
++        assert_eq!(labels().0.text(), "Página de login");
+         fits();
+         let transport = gtk::glib::Error::new(webkit6::NetworkError::Transport, "fixture");
+         view.emit_by_name::<bool>("load-failed", &[&webkit6::LoadEvent::Started, &"https://kick.com/login", &transport]);
+-        assert_eq!(labels().0.text(), "Falha no login.");
++        assert_eq!(labels().0.text(), "Página de login");
+         let blocked = "http://127.0.0.1:9/blocked";
++        toast.set_visible(false);
+         view.load_uri(blocked);
+-        until(&|| labels().0.text() == "Navegação bloqueada.");
+-        fits();
++        #[cfg(feature = "dev-logs")]
++        until(&|| crate::chrome_activity::recent(&dir).unwrap_or_default().iter().any(|entry| entry.event == "lives.login.politica_bloqueada"));
++        assert!(!toast.is_visible());
+         view.emit_by_name::<bool>("load-failed", &[&webkit6::LoadEvent::Started, &blocked, &cause]);
+-        assert_eq!(labels().0.text(), "Navegação bloqueada.", "the reported decision must not show a second error");
++        assert_eq!(labels().0.text(), "Página de login", "main-document failure must remain visible");
+         view.load_html("<title>popup fixture</title>", Some("https://kick.com/login"));
+         until(&|| view.title().as_deref() == Some("popup fixture") && !view.is_loading());
+         webkit6::prelude::WebViewExt::settings(&view).unwrap().set_javascript_can_open_windows_automatically(true);
