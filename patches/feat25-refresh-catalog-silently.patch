@@ -1,0 +1,788 @@
+--- a/src/chrome_lives.rs
++++ b/src/chrome_lives.rs
+@@ -844,6 +844,7 @@
+     open_official: Rc<OpenOfficial>,
+     shown_account: Cell<u8>,
+     catalog: RefCell<Vec<Channel>>,
++    display_catalog: RefCell<Vec<Channel>>,
+     stale_catalog: RefCell<[Option<Vec<Channel>>; 2]>,
+     viewers: RefCell<BTreeMap<String, u32>>,
+     manual: RefCell<[Vec<Channel>; 4]>,
+@@ -914,6 +915,7 @@
+             self.input.set_text("");
+         }
+         self.catalog.borrow_mut().clear();
++        self.display_catalog.borrow_mut().clear();
+         self.stale_catalog.replace([None, None]);
+         self.viewers.borrow_mut().clear();
+         self.selected.borrow_mut().take();
+@@ -935,12 +937,12 @@
+         viewers: &BTreeMap<String, u32>,
+         complete: bool,
+     ) {
+-        self.update_catalog_inner(twitch, kick, viewers, complete, false);
++        self.update_catalog_inner(twitch, kick, viewers, complete);
+     }
+ 
+     fn update_catalog_inner(
+         self: &Rc<Self>, twitch: &[String], kick: &[String], viewers: &BTreeMap<String, u32>,
+-        complete: bool, history_changed: bool,
++        complete: bool,
+     ) {
+         let catalog: Vec<_> = twitch
+             .iter()
+@@ -956,14 +958,25 @@
+                 true
+             } else { false }
+         } else { false };
+-        let same_catalog = *self.catalog.borrow() == catalog;
+-        if same_catalog && !history_changed && !restored && *self.viewers.borrow() == *viewers && self.complete.get() == complete {
++        let stale = self.stale_catalog.borrow();
++        let display: Vec<_> = Platform::ALL.into_iter().flat_map(|platform| {
++            let list = stale[platform.index()].as_deref().unwrap_or(&catalog);
++            list.iter().filter(move |channel| channel.platform == platform).cloned()
++        }).collect();
++        drop(stale);
++        let same_catalog = *self.display_catalog.borrow() == display;
++        let filter = self.filter.get();
++        let same_visible = self.display_catalog.borrow().iter().filter(|channel| filter.is_none_or(|p| channel.platform == p))
++            .eq(display.iter().filter(|channel| filter.is_none_or(|p| channel.platform == p)));
++        self.catalog.replace(catalog);
++        self.display_catalog.replace(display);
++        if same_catalog && !restored && *self.viewers.borrow() == *viewers && self.complete.get() == complete {
+             self.refresh_empty();
+             return;
+         }
+         self.complete.set(complete);
+         self.viewers.replace(viewers.clone());
+-        if same_catalog && !history_changed {
++        if same_visible {
+             self.update_tabs();
+             self.refresh_empty();
+             for (channel, metric, value, open) in self.audience_rows.borrow().iter() {
+@@ -975,20 +988,41 @@
+             if restored { self.show_selection(false); }
+             return;
+         }
+-        let focused = if history_changed {
+-            let current = self.root.root().and_then(|root| root.downcast::<gtk::Window>().ok())
+-                .and_then(|window| gtk::prelude::GtkWindowExt::focus(&window));
+-            self.selection_buttons.borrow().iter().find(|(_, button)|
+-                current.as_ref().is_some_and(|widget| widget == button.upcast_ref::<gtk::Widget>()))
+-                .map(|(channel, _)| channel.clone())
+-        } else { None };
+-        *self.catalog.borrow_mut() = catalog;
++        let current = self.root.root().and_then(|root| root.downcast::<gtk::Window>().ok())
++            .and_then(|window| gtk::prelude::GtkWindowExt::focus(&window));
++        let focused = self.selection_buttons.borrow().iter().find(|(_, button)|
++            current.as_ref().is_some_and(|widget| widget == button.upcast_ref::<gtk::Widget>()))
++            .map(|(channel, _)| channel.clone());
++        let official = |button: &gtk::Button| button.parent()?.last_child()?.last_child();
++        let focused_official = self.selection_buttons.borrow().iter().find(|(_, button)|
++            current.as_ref().is_some_and(|widget| official(button).as_ref() == Some(widget)))
++            .map(|(channel, _)| channel.clone());
++        let header = |platform: Platform| {
++            let mut child = self.list.first_child();
++            while let Some(widget) = child {
++                child = widget.next_sibling();
++                if widget.has_css_class("lives-platform") && widget.has_css_class(platform.class()) { return Some(widget); }
++            }
++            None
++        };
++        let focused_header = Platform::ALL.into_iter().find(|platform| current.as_ref().is_some_and(|focus| header(*platform).as_ref() == Some(focus)));
++        let adjustment = self.list_scroll.vadjustment();
++        let scroll = adjustment.value();
+         self.refresh();
+-        if let Some(channel) = focused {
+-            if let Some((_, button)) = self.selection_buttons.borrow().iter().find(|(item, _)| *item == channel) {
+-                button.grab_focus();
+-            }
+-        }
++        let fallback = |platform: Platform| header(platform)
++            .filter(|widget| self.list_scroll.is_visible() && widget.is_visible())
++            .unwrap_or_else(|| self.tabs[self.filter.get().map_or(0, |p| p.index() + 1)].clone().upcast());
++        let target = if let Some(channel) = focused {
++            Some(self.selection_buttons.borrow().iter().find(|(item, _)| *item == channel)
++                .map(|(_, button)| button.clone().upcast()).unwrap_or_else(|| fallback(channel.platform)))
++        } else if let Some(channel) = focused_official {
++            Some(self.selection_buttons.borrow().iter().find(|(item, _)| *item == channel)
++                .and_then(|(_, button)| official(button)).unwrap_or_else(|| fallback(channel.platform)))
++        } else {
++            focused_header.map(fallback)
++        };
++        if let Some(widget) = target { widget.grab_focus(); }
++        adjustment.set_value(scroll);
+     }
+ 
+     pub(crate) fn update_catalog_with_history(
+@@ -997,9 +1031,8 @@
+     ) {
+         let parse = |urls: Option<&[String]>| urls.map(|list| list.iter().filter_map(|url| Channel::link(url)).collect::<Vec<_>>());
+         let stale = [parse(stale_twitch), parse(stale_kick)];
+-        let changed = *self.stale_catalog.borrow() != stale;
+-        if changed { self.stale_catalog.replace(stale); }
+-        self.update_catalog_inner(twitch, kick, viewers, complete, changed);
++        self.stale_catalog.replace(stale);
++        self.update_catalog_inner(twitch, kick, viewers, complete);
+     }
+ 
+     fn account_index(&self) -> usize {
+@@ -2172,15 +2205,12 @@
+ 
+     fn refresh_empty(&self) -> bool {
+         let filter = self.filter.get();
+-        let catalog = self.catalog.borrow();
++        let catalog = self.display_catalog.borrow();
+         let manuals = self.manual.borrow();
+-        let stale = self.stale_catalog.borrow();
+         let has_channels = catalog
+             .iter()
+             .chain(&manuals[self.account_index()])
+-            .any(|c| filter.is_none_or(|platform| c.platform == platform))
+-            || Platform::ALL.into_iter().any(|platform| filter.is_none_or(|p| p == platform)
+-                && stale[platform.index()].is_some());
++            .any(|c| filter.is_none_or(|platform| c.platform == platform));
+         let empty = self.complete.get() && !has_channels;
+         self.empty.root.set_visible(empty);
+         self.list_scroll.set_visible(!empty);
+@@ -2188,7 +2218,7 @@
+     }
+ 
+     fn update_tabs(&self) {
+-        let catalog = self.catalog.borrow();
++        let catalog = self.display_catalog.borrow();
+         let filter = self.filter.get();
+         for ((tab, badge), scope) in
+             self.tabs
+@@ -2229,10 +2259,9 @@
+         self.selection_buttons.borrow_mut().clear();
+         self.balance_rows.borrow_mut().clear();
+         self.audience_rows.borrow_mut().clear();
+-        let catalog = self.catalog.borrow();
++        let catalog = self.display_catalog.borrow();
+         let all_manual = self.manual.borrow();
+         let manual = &all_manual[self.account_index()];
+-        let stale = self.stale_catalog.borrow();
+         let filter = self.filter.get();
+         self.update_tabs();
+ 
+@@ -2253,26 +2282,20 @@
+                 let brand = label(p.title(), "lives-platform-name");
+                 brand.set_hexpand(true);
+                 caption.append(&brand);
+-                if stale[p.index()].is_some() {
+-                    caption.append(&label("Lista desatualizada", "lives-caption"));
+-                }
+                 caption.append(&gtk::Image::from_icon_name(if open {
+                     "pan-up-symbolic"
+                 } else {
+                     "pan-down-symbolic"
+                 }));
+                 header.set_child(Some(&caption));
+-                let accessible = if stale[p.index()].is_some() {
+-                    format!("{} · Lista desatualizada", p.title())
+-                } else { p.title().to_owned() };
+-                header.update_property(&[gtk::accessible::Property::Label(&accessible)]);
++                header.update_property(&[gtk::accessible::Property::Label(p.title())]);
+                 header.update_state(&[gtk::accessible::State::Expanded(Some(open))]);
+                 header.add_css_class("lives-platform");
+                 header.add_css_class(p.class());
+                 header.set_cursor_from_name(Some("pointer"));
+                 let weak = Rc::downgrade(self);
+-                header.connect_clicked(move |_| {
+-                    if let Some(page) = weak.upgrade() {
++                header.connect_clicked(move |button| {
++                    if let Some(page) = weak.upgrade().filter(|page| button.is_ancestor(&page.list)) {
+                         page.expanded[p.index()].set(!page.expanded[p.index()].get());
+                         page.refresh();
+                     }
+@@ -2281,11 +2304,6 @@
+                 if !open {
+                     continue;
+                 }
+-            }
+-            if filter.is_some() && stale[p.index()].is_some() {
+-                let heading = label(&format!("{} · Lista desatualizada", p.title()), "lives-caption");
+-                heading.set_xalign(0.0);
+-                self.list.append(&heading);
+             }
+             for (channel, live) in catalog
+                 .iter()
+@@ -2299,14 +2317,6 @@
+                 .filter(|(c, _)| c.platform == p)
+             {
+                 self.append_channel(channel, live);
+-            }
+-            if let Some(channels) = &stale[p.index()] {
+-                for channel in channels.iter().filter(|channel| !catalog.contains(channel) && !manual.contains(channel)) {
+-                    let row = label(&channel.name, "lives-caption");
+-                    row.set_xalign(0.0);
+-                    row.set_tooltip_text(Some("Última lista conhecida; situação atual não confirmada."));
+-                    self.list.append(&row);
+-                }
+             }
+         }
+         self.show_selection(false);
+@@ -2486,7 +2496,7 @@
+         let result = manual_batch(
+             &self.input.text(),
+             self.filter.get(),
+-            &self.catalog.borrow(),
++            &self.display_catalog.borrow(),
+             &self.manual.borrow()[account],
+         );
+         match result {
+@@ -2939,6 +2949,7 @@
+         account,
+         open_official,
+         catalog: RefCell::new(Vec::new()),
++        display_catalog: RefCell::new(Vec::new()),
+         stale_catalog: RefCell::new([None, None]),
+         viewers: RefCell::new(BTreeMap::new()),
+         manual: RefCell::new(std::array::from_fn(|_| Vec::new())),
+@@ -3113,6 +3124,229 @@
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    #[ignore = "requires a private GTK display"]
++    fn fixture_expiry_keeps_exact_visible_row() {
++        gtk::init().unwrap();
++        let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), None);
++        let window = gtk::Window::builder().default_width(1024).default_height(760).child(&page.root).build();
++        window.present();
++        let twitch = ["https://www.twitch.tv/alpha".to_string()];
++        let kick = ["https://kick.com/beta".to_string()];
++        let viewers = BTreeMap::from([(twitch[0].clone(), 300), (kick[0].clone(), 12)]);
++        page.update_catalog_with_history(&twitch, &kick, &viewers, true, None, None);
++        let before = page.selection_buttons.borrow().iter().find(|(c, _)| c.name == "alpha").unwrap().1.clone();
++        before.grab_focus();
++        page.update_catalog_with_history(&[], &kick, &viewers, false, Some(&twitch), None);
++        let after = page.selection_buttons.borrow().iter().find(|(c, _)| c.name == "alpha").map(|(_, b)| b.clone());
++        assert_eq!(after.as_ref(), Some(&before), "expiry must retain the exact selectable row");
++        assert_eq!(gtk::prelude::GtkWindowExt::focus(&window).as_ref(), Some(before.upcast_ref()));
++        assert_eq!(page.viewers.borrow().get(&twitch[0]), Some(&300));
++        assert_eq!(page.fixture_list_builds.get(), 2, "no rebuild on expiry");
++        window.close();
++    }
++
++    #[test]
++    #[ignore = "requires a private GTK display"]
++    fn fixture_expiry_preserves_scroll_and_focus() {
++        gtk::init().unwrap();
++        let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), None);
++        let window = gtk::Window::builder().default_width(1024).default_height(760).child(&page.root).build(); window.present();
++        let wait = || { let l = gtk::glib::MainLoop::new(None, false); let q = l.clone(); gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || q.quit()); l.run(); };
++        let twitch: Vec<_> = (0..30).map(|i| format!("https://www.twitch.tv/channel{i}")).collect();
++        page.update_catalog_with_history(&twitch, &[], &BTreeMap::new(), true, None, None); wait();
++        let button = page.selection_buttons.borrow().iter().find(|(c, _)| c.name == "channel20").unwrap().1.clone();
++        button.grab_focus(); wait();
++        let adjustment = page.list_scroll.vadjustment(); adjustment.set_value(adjustment.upper() - adjustment.page_size()); wait();
++        let before = adjustment.value(); assert!(before > 0.0, "fixture must really scroll");
++        page.update_catalog_with_history(&[], &[], &BTreeMap::new(), false, Some(&twitch), None); wait();
++        assert_eq!(adjustment.value(), before, "expiry must not move the list");
++        assert_eq!(gtk::prelude::GtkWindowExt::focus(&window).as_ref(), Some(button.upcast_ref()));
++        assert!(page.selection_buttons.borrow().iter().any(|(_, current)| *current == button));
++        eprintln!("SILENT_SCROLL offset={before} focus=unchanged"); window.close();
++    }
++
++    #[test]
++    #[ignore = "requires a private GTK display"]
++    fn fixture_fresh_twitch_update_preserves_kick_focus_and_scroll() {
++        gtk::init().unwrap();
++        let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), None);
++        let window = gtk::Window::builder().default_width(1024).default_height(760).child(&page.root).build(); window.present();
++        let wait = || { let l = gtk::glib::MainLoop::new(None, false); let q = l.clone(); gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || q.quit()); l.run(); };
++        let kick: Vec<_> = (0..30).map(|i| format!("https://kick.com/channel{i}")).collect();
++        let twitch = ["https://www.twitch.tv/alpha".to_string()];
++        page.update_catalog_with_history(&twitch, &kick, &BTreeMap::new(), true, None, None);
++        page.tabs[2].emit_clicked(); wait();
++        let row = || page.selection_buttons.borrow().iter().find(|(c, _)| c.name == "channel20").unwrap().1.clone();
++        let button = row(); button.grab_focus(); wait();
++        let adjustment = page.list_scroll.vadjustment(); adjustment.set_value(adjustment.upper() - adjustment.page_size()); wait();
++        let before = adjustment.value(); assert!(before > 0.0, "fixture must really scroll");
++        let changed = ["https://www.twitch.tv/gamma".to_string()];
++        page.update_catalog_with_history(&changed, &kick, &BTreeMap::new(), true, None, None); wait();
++        assert_eq!(gtk::prelude::GtkWindowExt::focus(&window).as_ref(), Some(row().upcast_ref()), "fresh Twitch response must preserve equivalent Kick focus");
++        assert_eq!(adjustment.value(), before, "fresh Twitch response must preserve Kick scroll");
++        assert_eq!(row(), button, "hidden Twitch change must not rebuild visible Kick widgets");
++        page.input.set_text("https://kick.com/manual"); page.add(); wait();
++        let manual = page.selection_buttons.borrow().iter().find(|(c, _)| c.name == "manual").unwrap().1.clone();
++        manual.grab_focus(); wait(); adjustment.set_value(adjustment.upper() - adjustment.page_size()); wait();
++        let manual_scroll = adjustment.value(); assert!(manual_scroll > 0.0);
++        page.update_catalog_with_history(&twitch, &kick, &BTreeMap::new(), true, None, None); wait();
++        assert_eq!(gtk::prelude::GtkWindowExt::focus(&window).as_ref(), Some(manual.upcast_ref()), "manual row must retain focus");
++        assert_eq!(adjustment.value(), manual_scroll, "manual row must retain scroll");
++        assert!(page.selection_buttons.borrow().iter().any(|(_, b)| *b == manual));
++        page.expanded[1].set(true); page.tabs[0].emit_clicked(); wait();
++        let all_row = row(); all_row.grab_focus(); wait();
++        adjustment.set_value(adjustment.upper() - adjustment.page_size()); wait();
++        let all_scroll = adjustment.value(); assert!(all_scroll > 0.0);
++        page.update_catalog_with_history(&changed, &kick, &BTreeMap::new(), true, None, None); wait();
++        assert_eq!(gtk::prelude::GtkWindowExt::focus(&window).as_ref(), Some(row().upcast_ref()), "all view must restore equivalent Kick focus");
++        assert_eq!(adjustment.value(), all_scroll, "all view must preserve scroll after Twitch rebuild");
++        eprintln!("FRESH_OTHER_PLATFORM filtered_offset={before} manual_offset={manual_scroll} all_offset={all_scroll} focus=kick_and_manual retained=true"); window.close();
++    }
++
++    #[test]
++    #[ignore = "requires a private GTK display"]
++    fn catalog_reorder_keeps_platform_header_focus() {
++        gtk::init().unwrap();
++        let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), None);
++        let window = gtk::Window::builder().default_width(1024).default_height(760).child(&page.root).build(); window.present();
++        let wait = || { let l = gtk::glib::MainLoop::new(None, false); let q = l.clone(); gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(200), move || q.quit()); l.run(); };
++        let twitch = ["https://www.twitch.tv/alpha".to_string(), "https://www.twitch.tv/beta".to_string()];
++        let kick = ["https://kick.com/gamma".to_string(), "https://kick.com/delta".to_string()];
++        page.update_catalog_with_history(&twitch, &kick, &BTreeMap::new(), true, None, None); wait();
++        let header = |platform: Platform| { let mut child = page.list.first_child(); while let Some(w) = child {
++            child = w.next_sibling(); if w.has_css_class("lives-platform") && w.has_css_class(platform.class()) { return w.downcast::<gtk::Button>().unwrap(); }
++        } panic!("missing header") };
++        let kick_header = header(Platform::Kick); assert!(kick_header.grab_focus()); wait();
++        assert_eq!(gtk::prelude::GtkWindowExt::focus(&window).as_ref(), Some(kick_header.upcast_ref()));
++        page.update_catalog_with_history(&[twitch[1].clone(), twitch[0].clone()], &kick, &BTreeMap::new(), true, None, None); wait();
++        assert_eq!(gtk::prelude::GtkWindowExt::focus(&window).as_ref(), Some(header(Platform::Kick).upcast_ref()), "Kick header focus survives Twitch reorder");
++        let twitch_header = header(Platform::Twitch); assert!(twitch_header.grab_focus()); wait();
++        page.update_catalog_with_history(&twitch, &kick, &BTreeMap::new(), true, None, None); wait();
++        assert_eq!(gtk::prelude::GtkWindowExt::focus(&window).as_ref(), Some(header(Platform::Twitch).upcast_ref()), "Twitch header focus survives reorder");
++        eprintln!("HEADER_FOCUS twitch=preserved kick=preserved"); window.close();
++    }
++
++    #[test]
++    #[ignore = "requires a private GTK display"]
++    fn catalog_reorder_keeps_official_button_focus() {
++        gtk::init().unwrap();
++        let calls = Rc::new(Cell::new(0)); let counter = calls.clone();
++        let page = build(Rc::new(Cell::new(1)), Rc::new(move |_, _, _| counter.set(counter.get() + 1)), None);
++        let window = gtk::Window::builder().default_width(1024).default_height(760).child(&page.root).build(); window.present();
++        let wait = || { let l = gtk::glib::MainLoop::new(None, false); let q = l.clone(); gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(200), move || q.quit()); l.run(); };
++        let twitch = ["https://www.twitch.tv/alpha".to_string(), "https://www.twitch.tv/beta".to_string()];
++        page.update_catalog_with_history(&twitch, &[], &BTreeMap::new(), true, None, None); wait();
++        let official = |name: &str| { let selection = page.selection_buttons.borrow().iter().find(|(c, _)| c.name == name).unwrap().1.clone();
++            selection.parent().unwrap().last_child().unwrap().last_child().unwrap().downcast::<gtk::Button>().unwrap() };
++        let open = official("beta"); assert!(open.grab_focus()); wait();
++        assert_eq!(gtk::prelude::GtkWindowExt::focus(&window).as_ref(), Some(open.upcast_ref()));
++        page.update_catalog_with_history(&[twitch[1].clone(), twitch[0].clone()], &[], &BTreeMap::new(), true, None, None); wait();
++        assert_eq!(gtk::prelude::GtkWindowExt::focus(&window).as_ref(), Some(official("beta").upcast_ref()), "official action retains equivalent focus");
++        assert_eq!(calls.get(), 0, "focus restoration never opens a channel");
++        eprintln!("OFFICIAL_FOCUS retained=true opened=0"); window.close();
++    }
++
++    #[test]
++    #[ignore = "requires a private GTK display"]
++    fn removed_catalog_row_moves_focus_to_its_platform() {
++        gtk::init().unwrap();
++        let calls = Rc::new(Cell::new(0)); let counter = calls.clone();
++        let page = build(Rc::new(Cell::new(1)), Rc::new(move |_, _, _| counter.set(counter.get() + 1)), None);
++        let window = gtk::Window::builder().default_width(1024).default_height(760).child(&page.root).build(); window.present();
++        let wait = || { let l = gtk::glib::MainLoop::new(None, false); let q = l.clone(); gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(200), move || q.quit()); l.run(); };
++        let twitch = ["https://www.twitch.tv/alpha".to_string(), "https://www.twitch.tv/beta".to_string()];
++        page.update_catalog_with_history(&twitch, &[], &BTreeMap::new(), true, None, None); wait();
++        let row = page.selection_buttons.borrow().iter().find(|(c, _)| c.name == "beta").unwrap().1.clone();
++        assert!(row.grab_focus()); wait();
++        page.update_catalog_with_history(&[twitch[0].clone()], &[], &BTreeMap::new(), true, None, None); wait();
++        let header = page.list.first_child().unwrap();
++        assert!(header.has_css_class("lives-platform") && header.has_css_class("twitch"));
++        assert_eq!(gtk::prelude::GtkWindowExt::focus(&window).as_ref(), Some(&header), "removed row must focus its platform header");
++        assert_eq!(calls.get(), 0, "removal must not open a channel");
++        eprintln!("REMOVED_ROW fallback=platform opened=0"); window.close();
++    }
++
++    #[test]
++    #[ignore = "requires a private GTK display"]
++    fn removed_official_button_moves_focus_to_platform_filter() {
++        gtk::init().unwrap(); let calls = Rc::new(Cell::new(0)); let counter = calls.clone();
++        let page = build(Rc::new(Cell::new(1)), Rc::new(move |_, _, _| counter.set(counter.get() + 1)), None);
++        let window = gtk::Window::builder().default_width(1024).default_height(760).child(&page.root).build(); window.present();
++        let wait = || { let l = gtk::glib::MainLoop::new(None, false); let q = l.clone(); gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(200), move || q.quit()); l.run(); };
++        let twitch = ["https://www.twitch.tv/alpha".to_string(), "https://www.twitch.tv/beta".to_string()];
++        page.update_catalog_with_history(&twitch, &[], &BTreeMap::new(), true, None, None); page.tabs[1].emit_clicked(); wait();
++        let row = page.selection_buttons.borrow().iter().find(|(c, _)| c.name == "beta").unwrap().1.clone();
++        let open = row.parent().unwrap().last_child().unwrap().last_child().unwrap(); assert!(open.grab_focus()); wait();
++        assert_eq!(gtk::prelude::GtkWindowExt::focus(&window).as_ref(), Some(&open));
++        page.update_catalog_with_history(&[twitch[0].clone()], &[], &BTreeMap::new(), true, None, None); wait();
++        assert_eq!(gtk::prelude::GtkWindowExt::focus(&window).as_ref(), Some(page.tabs[1].upcast_ref()), "removed official button must focus the platform filter");
++        assert_eq!(calls.get(), 0, "removal must not open a channel");
++        eprintln!("REMOVED_OFFICIAL fallback=filter opened=0"); window.close();
++    }
++
++    #[test]
++    #[ignore = "requires a private GTK display"]
++    fn stale_catalog_widgets_cannot_fire_after_two_rebuilds() {
++        gtk::init().unwrap(); let calls = Rc::new(Cell::new(0)); let counter = calls.clone();
++        let page = build(Rc::new(Cell::new(1)), Rc::new(move |_, _, _| counter.set(counter.get() + 1)), None);
++        let window = gtk::Window::builder().default_width(1024).default_height(760).child(&page.root).build(); window.present();
++        let twitch = ["https://www.twitch.tv/alpha".to_string(), "https://www.twitch.tv/beta".to_string()];
++        page.update_catalog_with_history(&twitch, &[], &BTreeMap::new(), true, None, None);
++        let old_header = page.list.first_child().unwrap().downcast::<gtk::Button>().unwrap();
++        let old_row = page.selection_buttons.borrow().iter().find(|(c, _)| c.name == "beta").unwrap().1.clone();
++        let old_open = old_row.parent().unwrap().last_child().unwrap().last_child().unwrap().downcast::<gtk::Button>().unwrap();
++        let builds = page.fixture_list_builds.get();
++        page.update_catalog_with_history(&[twitch[1].clone(), twitch[0].clone()], &[], &BTreeMap::new(), true, None, None);
++        page.update_catalog_with_history(&twitch, &[], &BTreeMap::new(), true, None, None);
++        assert_eq!(page.fixture_list_builds.get() - builds, 2);
++        let expanded = page.expanded[0].get(); let after = page.fixture_list_builds.get();
++        old_header.emit_clicked(); old_row.emit_clicked(); old_open.emit_clicked();
++        assert_eq!(page.expanded[0].get(), expanded, "detached header must not change group");
++        assert_eq!(page.fixture_list_builds.get(), after, "detached header must not rebuild");
++        assert!(page.selected.borrow().is_none(), "detached row must not select"); assert_eq!(calls.get(), 0, "detached action must not open");
++        let row = page.selection_buttons.borrow().iter().find(|(c, _)| c.name == "beta").unwrap().1.clone();
++        row.parent().unwrap().last_child().unwrap().last_child().unwrap().downcast::<gtk::Button>().unwrap().emit_clicked();
++        assert_eq!(calls.get(), 1, "current action reaches only the synthetic closure");
++        eprintln!("STALE_WIDGETS rebuilds=2 detached_actions=0 current_closure=1"); window.close();
++    }
++
++    #[cfg(feature = "lives-media")]
++    #[test]
++    #[ignore = "requires a private GTK display and isolated network"]
++    fn confirmed_empty_moves_header_focus_and_keeps_media() {
++        gtk::init().unwrap();
++        let actions = Rc::new(Cell::new(0)); let count = actions.clone();
++        let page = build(Rc::new(Cell::new(1)), Rc::new(move |_, _, _| count.set(count.get()+1)), None);
++        let session = webkit6::NetworkSession::new_ephemeral();
++        let proxy = webkit6::NetworkProxySettings::new(Some("http://127.0.0.1:9"), &[]);
++        session.set_proxy_settings(webkit6::NetworkProxyMode::Custom, Some(&proxy));
++        page.login_session.replace(Some((1, session)));
++        let window = gtk::Window::builder().default_width(1024).default_height(760).child(&page.root).build(); window.present();
++        let wait = |ms| { let l = gtk::glib::MainLoop::new(None, false); let q = l.clone(); gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(ms), move || q.quit()); l.run(); };
++        let twitch = ["https://www.twitch.tv/alpha".to_string()];
++        page.set_auto_scope(1, Some(("fixture", "session")));
++        page.update_catalog_with_history(&twitch, &[], &BTreeMap::new(), true, None, None);
++        page.selection_buttons.borrow()[0].1.emit_clicked();
++        let (player, chat) = { let slot = page.media.borrow(); let (_, m) = slot.as_ref().unwrap(); (m.player.clone(), m.chat.clone()) };
++        player.load_html("<title>fixture video</title>", Some("http://localhost/")); chat.load_html("<title>fixture chat</title>", Some("http://localhost/"));
++        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
++        while (player.title().as_deref() != Some("fixture video") || chat.title().as_deref() != Some("fixture chat")) && std::time::Instant::now() < deadline { wait(30); }
++        assert_eq!(player.title().as_deref(), Some("fixture video")); assert_eq!(chat.title().as_deref(), Some("fixture chat"));
++        let header = page.list.first_child().unwrap(); assert!(header.has_css_class("twitch"));
++        assert!(header.grab_focus()); wait(200);
++        assert_eq!(gtk::prelude::GtkWindowExt::focus(&window).as_ref(), Some(&header));
++        let loads = page.fixture_media_loads.get();
++        page.update_catalog_with_history(&[], &[], &BTreeMap::new(), true, None, None); wait(200);
++        assert!(page.tabs[0].is_visible() && page.tabs[0].is_sensitive());
++        assert_eq!(gtk::prelude::GtkWindowExt::focus(&window).as_ref(), Some(page.tabs[0].upcast_ref()), "empty list must focus visible All filter");
++        assert_eq!(actions.get(), 0); assert_eq!(page.fixture_media_loads.get(), loads);
++        assert_eq!(page.selected.borrow().as_ref().map(|c| c.name.as_str()), Some("alpha"));
++        { let slot = page.media.borrow(); let (_, m) = slot.as_ref().unwrap(); assert_eq!(m.player, player); assert_eq!(m.chat, chat); }
++        assert_eq!(player.title().as_deref(), Some("fixture video")); assert_eq!(chat.title().as_deref(), Some("fixture chat"));
++        eprintln!("EMPTY_HEADER fallback=all_filter actions=0 video_chat=same loads=unchanged"); window.close();
++    }
++
+     fn assert_accessible_label(button: &gtk::Button, text: &str) {
+         use gtk::glib::translate::ToGlibPtr;
+         let value = std::ffi::CString::new(text).unwrap();
+@@ -3136,7 +3370,7 @@
+         let kick = ["https://kick.com/beta".to_string()];
+         page.update_catalog_with_history(&[], &kick, &BTreeMap::new(), false, Some(&twitch), None);
+         let header = page.list.first_child().unwrap().downcast::<gtk::Button>().unwrap();
+-        assert_accessible_label(&header, "Twitch · Lista desatualizada");
++        assert_accessible_label(&header, "Twitch");
+         page.update_catalog_with_history(&[], &kick, &BTreeMap::new(), true, None, None);
+         let header = page.list.first_child().unwrap().downcast::<gtk::Button>().unwrap();
+         assert_accessible_label(&header, "Twitch");
+@@ -3176,13 +3410,13 @@
+         let selected = row("beta"); assert!(selected.grab_focus()); wait(); assert!(focused(&selected), "GTK focus must initially target beta");
+         let before = page.fixture_list_builds.get();
+         page.update_catalog_with_history(&[], &kick, &BTreeMap::new(), false, Some(&twitch), None); wait();
+-        assert_eq!(page.fixture_list_builds.get() - before, 1, "history-only change rebuilds once");
++        assert_eq!(page.fixture_list_builds.get() - before, 0, "hidden platform must not rebuild visible rows");
+         assert!(focused(&row("beta")), "equivalent current row must retain GTK focus");
+         let manual = row("manual"); assert!(manual.grab_focus()); wait(); assert!(focused(&manual));
+         let stale_other = ["https://www.twitch.tv/gamma".to_string()];
+         let before = page.fixture_list_builds.get();
+         page.update_catalog_with_history(&[], &kick, &BTreeMap::new(), false, Some(&stale_other), None); wait();
+-        assert_eq!(page.fixture_list_builds.get() - before, 1);
++        assert_eq!(page.fixture_list_builds.get() - before, 0);
+         assert!(focused(&row("manual")), "equivalent manual row must retain GTK focus");
+         let before = page.fixture_list_builds.get();
+         let two_kick = [kick[0].clone(), "https://kick.com/delta".to_string()];
+@@ -3191,20 +3425,19 @@
+         assert!(focused(&row("manual")));
+         page.tabs[0].emit_clicked(); wait();
+         let header = || page.list.first_child().unwrap().downcast::<gtk::Button>().unwrap();
+-        assert_accessible_label(&header(), "Twitch · Lista desatualizada");
++        assert_accessible_label(&header(), "Twitch");
+         page.update_catalog_with_history(&[], &two_kick, &BTreeMap::new(), true, None, None); wait();
+         assert_accessible_label(&header(), "Twitch");
+-        eprintln!("FOCUS_HISTORY live=equivalent manual=equivalent rebuild=once accessible=stale_then_clear");
++        eprintln!("FOCUS_HISTORY live=equivalent manual=equivalent hidden_rebuild=none accessible=unchanged");
+         window.close();
+     }
+ 
+     #[cfg(feature = "lives-media")]
+     #[test]
+     #[ignore = "requires private GTK and network namespace"]
+-    fn stale_catalog_is_informational_and_keeps_selected_media() {
++    fn retained_catalog_keeps_selected_media_and_rows() {
+         gtk::init().unwrap();
+-        let css = gtk::CssProvider::new();
+-        css.load_from_data(STYLE);
++        let css = gtk::CssProvider::new(); css.load_from_data(STYLE);
+         gtk::style_context_add_provider_for_display(&gtk::gdk::Display::default().unwrap(), &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+         let width: i32 = std::env::var("FIXTURE_WIDTH").unwrap_or_else(|_| "1024".into()).parse().unwrap();
+         let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), None);
+@@ -3212,104 +3445,49 @@
+         let proxy = webkit6::NetworkProxySettings::new(Some("http://127.0.0.1:9"), &[]);
+         session.set_proxy_settings(webkit6::NetworkProxyMode::Custom, Some(&proxy));
+         page.login_session.replace(Some((1, session)));
+-        let window = gtk::Window::builder().default_width(width).default_height(760).child(&page.root).build();
+-        window.present();
+-        let wait = |millis| {
+-            let loop_ = gtk::glib::MainLoop::new(None, false);
+-            let quit = loop_.clone();
+-            gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(millis), move || quit.quit());
+-            loop_.run();
+-        };
+-        wait(200);
+-        assert_eq!(page.root.width(), width);
+-        assert_eq!(page.root.scale_factor(), 1);
+-        let twitch = ["https://www.twitch.tv/alpha".to_string()];
+-        let kick = ["https://kick.com/beta".to_string()];
+-        let viewers = BTreeMap::from([(kick[0].clone(), 13)]);
++        let window = gtk::Window::builder().default_width(width).default_height(760).child(&page.root).build(); window.present();
++        let wait = |ms| { let l = gtk::glib::MainLoop::new(None, false); let q = l.clone(); gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(ms), move || q.quit()); l.run(); };
++        wait(250);
++        let twitch = ["https://www.twitch.tv/alpha".to_string()]; let kick = ["https://kick.com/beta".to_string()];
++        let viewers = BTreeMap::from([(twitch[0].clone(), 300), (kick[0].clone(), 13)]);
+         page.set_auto_scope(1, Some(("fixture-a", "session-a")));
+         page.update_catalog_with_history(&twitch, &kick, &viewers, true, None, None);
++        let row = |name: &str| page.selection_buttons.borrow().iter().find(|(c, _)| c.name == name).unwrap().1.clone();
++        let alpha = row("alpha"); alpha.emit_clicked();
++        let (player, chat) = { let slot = page.media.borrow(); let (_, m) = slot.as_ref().unwrap(); (m.player.clone(), m.chat.clone()) };
++        player.load_html("<title>fixture video</title>", Some("http://localhost/")); chat.load_html("<title>fixture chat</title>", Some("http://localhost/"));
++        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
++        while (player.title().as_deref() != Some("fixture video") || chat.title().as_deref() != Some("fixture chat")) && std::time::Instant::now() < deadline { wait(30); }
++        assert_eq!(player.title().as_deref(), Some("fixture video")); assert_eq!(chat.title().as_deref(), Some("fixture chat"));
++        alpha.grab_focus(); wait(200);
++        let captures = |suffix: &str| if let Some(base) = std::env::var_os("FIXTURE_CAPTURE") {
++            let path = format!("{}-{}.png", base.to_string_lossy(), suffix);
++            assert!(std::process::Command::new("/usr/bin/grim").arg(path).status().unwrap().success());
++        };
++        captures("before");
++        let loads = page.fixture_media_loads.get(); let builds = page.fixture_list_builds.get();
++        page.update_catalog_with_history(&[], &kick, &viewers, false, Some(&twitch), None); wait(200);
++        assert_eq!(row("alpha"), alpha, "the exact prior button stays");
++        assert_eq!(gtk::prelude::GtkWindowExt::focus(&window).as_ref(), Some(alpha.upcast_ref()));
++        assert_eq!(page.fixture_list_builds.get(), builds); assert_eq!(page.fixture_media_loads.get(), loads);
++        assert!(page.catalog.borrow().iter().all(|c| c.name != "alpha"), "display is not current authority");
++        assert_eq!(page.viewers.borrow().get(&twitch[0]), Some(&300));
++        assert_accessible_label(&page.list.first_child().unwrap().downcast::<gtk::Button>().unwrap(), "Twitch");
++        captures("expired");
++        page.tabs[2].emit_clicked(); let beta = row("beta"); beta.emit_clicked();
++        assert_eq!(page.selected.borrow().as_ref().unwrap().name, "beta");
++        page.tabs[0].emit_clicked(); row("alpha").emit_clicked();
++        assert_eq!(page.selected.borrow().as_ref().unwrap().name, "alpha", "retained row accepts explicit selection");
++        page.update_catalog_with_history(&[], &kick, &BTreeMap::from([(kick[0].clone(), 13)]), false, None, None);
++        assert!(page.selection_buttons.borrow().iter().all(|(c, _)| c.name != "alpha"), "confirmed empty replaces Twitch only");
+         page.tabs[2].emit_clicked();
+-        page.selection_buttons.borrow().iter().find(|(c, _)| c.name == "beta").unwrap().1.emit_clicked();
+-        let (player, chat) = { let slot = page.media.borrow(); let (_, media) = slot.as_ref().unwrap(); (media.player.clone(), media.chat.clone()) };
+-        player.load_html("<title>fixture video</title>", Some("http://localhost/"));
+-        chat.load_html("<title>fixture chat</title>", Some("http://localhost/"));
+-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+-        while (player.title().as_deref() != Some("fixture video") || chat.title().as_deref() != Some("fixture chat"))
+-            && std::time::Instant::now() < deadline { wait(30); }
+-        assert_eq!(player.title().as_deref(), Some("fixture video"));
+-        assert_eq!(chat.title().as_deref(), Some("fixture chat"));
+-        let starts = Rc::new(Cell::new(0));
+-        for view in [&player, &chat] {
+-            let starts = starts.clone();
+-            view.connect_load_changed(move |_, event| if event == webkit6::LoadEvent::Started { starts.set(starts.get() + 1); });
+-        }
+-        let loads = page.fixture_media_loads.get();
+-        page.update_catalog_with_history(&[], &kick, &viewers, false, Some(&twitch), None);
+-        assert_eq!(page.catalog.borrow().as_slice(), &[Channel::named(Platform::Kick, "beta").unwrap()]);
+-        assert_eq!(page.counts[0].text(), "1");
+-        assert!(!page.viewers.borrow().contains_key(&twitch[0]));
+-        assert_eq!(page.fixture_media_loads.get(), loads);
+-        { let slot = page.media.borrow(); let (_, media) = slot.as_ref().unwrap(); assert_eq!(media.player, player); assert_eq!(media.chat, chat); }
+-        page.tabs[1].emit_clicked();
+-        wait(100);
+-        fn labels(widget: &gtk::Widget, text: &str) -> Vec<gtk::Label> {
+-            let mut found = Vec::new();
+-            if let Ok(label) = widget.clone().downcast::<gtk::Label>() { if label.text() == text { found.push(label); } }
+-            let mut child = widget.first_child();
+-            while let Some(node) = child { found.extend(labels(&node, text)); child = node.next_sibling(); }
+-            found
+-        }
+-        let marker = || labels(page.list.upcast_ref(), "Twitch · Lista desatualizada");
+-        assert_eq!(marker().len(), 1);
+-        assert!(marker()[0].is_mapped());
+-        assert!(!marker()[0].layout().is_ellipsized());
+-        assert_eq!(labels(page.list.upcast_ref(), "alpha").len(), 1);
+-        assert!(page.selection_buttons.borrow().iter().all(|(c, _)| c.name != "alpha"), "stale rows are not selectable");
+-        assert!(page.audience_rows.borrow().iter().all(|(c, _, _, _)| c.name != "alpha"), "stale rows have no audience");
+-        if let Some(path) = std::env::var_os("FIXTURE_CAPTURE") {
+-            assert!(std::process::Command::new("/usr/bin/grim").arg(path).status().unwrap().success());
+-        }
+-        wait(6_200);
+-        assert_eq!(marker().len(), 1, "marker outlives transient toasts");
+-        assert!(marker()[0].is_mapped());
+-        page.tabs[2].emit_clicked();
+-        page.tabs[1].emit_clicked();
+-        assert_eq!(marker().len(), 1, "filter changes must retain stale marker");
+-        window.set_child(gtk::Widget::NONE);
+-        let stack = gtk::Stack::new();
+-        stack.add_named(&page.root, Some("lives"));
+-        stack.add_named(&gtk::Box::new(gtk::Orientation::Vertical, 0), Some("jogo"));
+-        window.set_child(Some(&stack));
+-        stack.set_visible_child_name("jogo"); wait(100);
+-        stack.set_visible_child_name("lives"); wait(100);
+-        assert_eq!(marker().len(), 1, "returning to Lives must retain stale marker");
+-        assert!(marker()[0].is_mapped());
+-        assert_eq!(page.fixture_media_loads.get(), loads);
+-        assert_eq!(starts.get(), 0, "catalog and route changes must not navigate selected documents");
+-        assert_eq!(player.title().as_deref(), Some("fixture video"));
+-        assert_eq!(chat.title().as_deref(), Some("fixture chat"));
+-        assert_eq!(page.selected.borrow().as_ref().map(|c| c.name.as_str()), Some("beta"));
+-        page.update_catalog_with_history(&[], &kick, &viewers, false, None, None);
+-        assert!(marker().is_empty(), "a confirmed empty response clears stale Twitch history");
+-        assert_eq!(page.fixture_media_loads.get(), loads);
+-        { let slot = page.media.borrow(); let (_, media) = slot.as_ref().unwrap(); assert_eq!(media.player, player); assert_eq!(media.chat, chat); }
+-        assert_eq!(starts.get(), 0);
+-        assert!(page.select_account(2));
+-        assert!(page.stale_catalog.borrow().iter().all(Option::is_none), "account switch clears stale presentation");
+-        assert!(player.parent().is_none() && chat.parent().is_none());
+-        assert!(page.select_account(1));
+-        page.set_auto_scope(1, Some(("fixture-a", "session-a")));
+-        page.update_catalog_with_history(&twitch, &kick, &viewers, true, None, None);
+-        page.selection_buttons.borrow().iter().find(|(c, _)| c.name == "alpha").unwrap().1.emit_clicked();
+-        assert_eq!(page.selected.borrow().as_ref().map(|c| c.name.as_str()), Some("alpha"));
+-        assert!(page.select_account(2));
+-        assert!(page.select_account(1));
++        assert!(page.selection_buttons.borrow().iter().any(|(c, _)| c.name == "beta"));
++        assert!(page.select_account(2)); assert!(page.select_account(1));
+         page.set_auto_scope(1, Some(("fixture-a", "session-a")));
+         page.update_catalog_with_history(&[], &kick, &viewers, false, Some(&twitch), None);
+-        assert!(page.selected.borrow().is_none(), "stale historical rows must not restore selection");
+-        page.update_catalog_with_history(&twitch, &kick, &viewers, true, None, None);
+-        assert_eq!(page.selected.borrow().as_ref().map(|c| c.name.as_str()), Some("alpha"), "fresh catalog permits the existing restoration");
+-        eprintln!("STALE_UI width={width} scale=1 label=persistent stale=informational live_count=1 audience=absent selected_media=unchanged scope=cleared stale_restore=refused");
++        assert!(page.selected.borrow().is_none(), "expired list cannot restore selection");
++        page.reset(1); assert!(page.display_catalog.borrow().is_empty(), "new scope clears presentation");
++        eprintln!("SILENT_CATALOG width={width} exact_row=retained focus=gtk metrics=retained media=unchanged manual=ok empty=per_platform scope=cleared restore=denied");
+         window.close();
+     }
+ 
+--- a/src/chrome_toolbar.rs
++++ b/src/chrome_toolbar.rs
+@@ -343,6 +343,7 @@
+     fresh_until: [Option<Instant>; 2],
+     last_observed: [Option<u64>; 2],
+     last_known: [Option<(u64, Vec<String>)>; 2],
++    display_viewers: std::collections::BTreeMap<String, u32>,
+     next_scan: Option<Instant>,
+     failures: u8,
+ }
+@@ -435,8 +436,12 @@
+                 || self.last_observed[index].is_some_and(|previous| at <= previous) { continue }
+             for url in old_urls.iter() { aggregate.viewers.remove(url); }
+             *old_urls = new_urls.clone();
++            if let Some((_, previous)) = &self.last_known[index] {
++                for url in previous { self.display_viewers.remove(url); }
++            }
+             self.last_known[index] = Some((at, new_urls.clone()));
+             for url in new_urls {
++                if let Some(count) = incoming.viewers.get(url) { self.display_viewers.insert(url.clone(), *count); }
+                 if let Some(count) = incoming.viewers.get(url) { aggregate.viewers.insert(url.clone(), *count); }
+             }
+             *old_at = Some(at);
+@@ -2519,7 +2524,7 @@
+                 (scope.character.as_str(), scope.session.as_str())
+             }));
+             if show_cached && let Some(result) = catalogs[focused].cached() {
+-                lives.update_catalog_with_history(&result.twitch, &result.kick, &result.viewers,
++                lives.update_catalog_with_history(&result.twitch, &result.kick, &catalogs[focused].display_viewers,
+                     result.status == LiveDiscoveryStatus::Complete,
+                     catalogs[focused].stale_platform(0).map(|(_, urls)| urls),
+                     catalogs[focused].stale_platform(1).map(|(_, urls)| urls));
+@@ -2557,21 +2562,18 @@
+             match event {
+                 Some(LiveCatalogEvent::Updated) => {
+                     if let Some(result) = catalogs[focused].cached() {
+-                        lives.update_catalog_with_history(&result.twitch, &result.kick, &result.viewers,
++                        lives.update_catalog_with_history(&result.twitch, &result.kick, &catalogs[focused].display_viewers,
+                             result.status == LiveDiscoveryStatus::Complete,
+                             catalogs[focused].stale_platform(0).map(|(_, urls)| urls),
+                             catalogs[focused].stale_platform(1).map(|(_, urls)| urls));
+                     }
+                     catalog_error_shown = false;
+                 }
+-                Some(LiveCatalogEvent::Requested) => {
+-                    lives.catalog_waiting();
+-                    notice("Carregando canais parceiros…");
+-                }
+-                Some(LiveCatalogEvent::Waiting) => notice("Aguardando o Jogo ficar livre."),
++                Some(LiveCatalogEvent::Requested) => {}
++                Some(LiveCatalogEvent::Waiting) if catalogs[focused].last_known.iter().all(Option::is_none) => notice("Aguardando o Jogo ficar livre."),
++                Some(LiveCatalogEvent::Waiting) => {}
+                 Some(LiveCatalogEvent::Failed(message)) => {
+-                    lives.catalog_waiting();
+-                    if !catalog_error_shown {
++                    if catalogs[focused].last_known.iter().all(Option::is_none) && !catalog_error_shown {
+                         lives.error.show(message, "Vamos tentar de novo.");
+                         catalog_error_shown = true;
+                     }
+@@ -2890,21 +2892,22 @@
+         status.session = Some("100:1".into());
+         status.document_href = Some("https://pokeafk.io/".into());
+         status.document_token = Some("doc-1".into());
++        fs::write(dir.join("conta-1-status.json"), serde_json::to_vec(&status)?)?;
+         let mut catalog = LiveCatalogAccount::default();
+         catalog.sync_scope(&dir, LiveListScope::current(1, &status));
+         let now = UNIX_EPOCH.elapsed().unwrap().as_millis() as u64 - 5_000;
+-        let mut item = LiveDiscoveryResult { id:"fixture-1".into(), account:1, session:"100:1".into(), expires:u64::MAX,
++        let item = LiveDiscoveryResult { id:"fixture-1".into(), account:1, session:"100:1".into(), expires:u64::MAX,
+             document_href:"https://pokeafk.io/".into(), document_token:"doc-1".into(),
+             status:LiveDiscoveryStatus::Complete, restored:true,
+             twitch:vec!["https://www.twitch.tv/alpha".into()], kick:vec!["https://kick.com/beta".into()],
+-            viewers:std::collections::BTreeMap::new(),
++            viewers:std::collections::BTreeMap::from([("https://www.twitch.tv/alpha".to_string(), 300), ("https://kick.com/beta".to_string(), 13)]),
+             platform_captured_at:crate::chrome_restock::LiveCatalogTimes { twitch:Some(now), kick:Some(now) } };
+         let page = chrome_lives::build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), None);
+         let window = gtk::Window::builder().default_width(1024).default_height(760).child(&page.root).build();
+         window.present();
+         let publish = |catalog: &LiveCatalogAccount| {
+             let result = catalog.cached().unwrap();
+-            page.update_catalog_with_history(&result.twitch, &result.kick, &result.viewers,
++            page.update_catalog_with_history(&result.twitch, &result.kick, &catalog.display_viewers,
+                 result.status == LiveDiscoveryStatus::Complete,
+                 catalog.stale_platform(0).map(|(_, urls)| urls), catalog.stale_platform(1).map(|(_, urls)| urls));
+         };
+@@ -2923,21 +2926,31 @@
+         catalog.fresh_until[0] = Some(Instant::now() - Duration::from_secs(1));
+         assert!(matches!(catalog.tick(&dir, &status, true, false), Some(LiveCatalogEvent::Updated)));
+         publish(&catalog);
+-        assert_eq!(text_count("Lista desatualizada"), 1);
++        assert_eq!(text_count("Lista desatualizada"), 0);
+         assert_eq!(text_count("alpha"), 1, "last-known Twitch is displayed");
+         assert!(catalog.cached().unwrap().twitch.is_empty());
+         assert_eq!(catalog.cached().unwrap().kick, ["https://kick.com/beta"]);
+-        item.status = LiveDiscoveryStatus::Unknown;
+-        item.twitch.clear(); item.kick.clear();
+-        item.platform_captured_at.twitch = Some(now + 1); item.platform_captured_at.kick = None;
+-        assert!(catalog.merge(item));
++        assert_eq!(catalog.display_viewers.get("https://www.twitch.tv/alpha"), Some(&300));
++        assert!(!catalog.cached().unwrap().viewers.contains_key("https://www.twitch.tv/alpha"), "retained metrics are presentation only");
++        catalog.next_scan = None;
++        assert!(matches!(catalog.tick(&dir, &status, true, true), Some(LiveCatalogEvent::Requested)));
++        let ticket = catalog.work.as_ref().unwrap().ticket.clone();
++        let response = serde_json::json!({"id":ticket.id, "account":1, "session":"100:1",
++            "expires":serde_json::to_value(&ticket)?["expires"], "document_href":"https://pokeafk.io/", "document_token":"doc-1",
++            "status":"unknown", "restored":true, "twitch":[], "kick":[], "viewers":{},
++            "platform_captured_at":{"twitch":now + 1}});
++        fs::remove_file(dir.join("conta-1-buscar-lives.json"))?;
++        fs::write(dir.join("conta-1-buscar-lives-resultado.json"), serde_json::to_vec(&response)?)?;
++        assert!(matches!(catalog.tick(&dir, &status, true, true), Some(LiveCatalogEvent::Updated)));
+         publish(&catalog);
+         assert_eq!(text_count("Lista desatualizada"), 0, "confirmed empty replaces stale presentation");
+         assert_eq!(text_count("alpha"), 0);
++        assert!(!catalog.display_viewers.contains_key("https://www.twitch.tv/alpha"));
++        assert_eq!(catalog.display_viewers.get("https://kick.com/beta"), Some(&13));
+         assert!(catalog.sync_scope(&dir, None));
+         page.reset(1);
+         assert_eq!(text_count("Lista desatualizada"), 0);
+-        eprintln!("CATALOG_UI expiry_to_marker=ok current_kick=preserved confirmed_empty=cleared scope=cleared");
++        eprintln!("CATALOG_UI expiry_silent=ok current_kick=preserved bridge_empty=cleared scope=cleared");
+         window.close();
+         fs::remove_dir_all(dir)
+     }
