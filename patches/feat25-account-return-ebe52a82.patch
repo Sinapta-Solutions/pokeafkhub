@@ -1,0 +1,38 @@
+--- a/src/chrome_lives.rs
++++ b/src/chrome_lives.rs
+@@ -866,7 +866,8 @@
+     }
+ 
+     pub(crate) fn select_account(self: &Rc<Self>, account: u8) -> bool {
+-        if self.account.replace(account) == account {
++        self.account.set(account);
++        if self.shown_account.get() == account {
+             return false;
+         }
+         let old = self.account_index();
+@@ -949,14 +950,20 @@
+             .chain(kick)
+             .filter_map(|url| Channel::link(url))
+             .collect();
+-        let restored = if complete && self.auto_scope.borrow().is_some()
++        let restored = if self.auto_scope.borrow().is_some()
+             && self.shown_account.get() == self.account.get() && self.selected.borrow().is_none()
+         {
+-            let saved = self.saved_selection.borrow_mut()[self.account_index()].take();
+-            if let Some(channel) = saved.filter(|channel| catalog.contains(channel)) {
+-                self.selected.replace(Some(channel));
++            let mut selections = self.saved_selection.borrow_mut();
++            let saved = &mut selections[self.account_index()];
++            if saved.as_ref().is_some_and(|channel| catalog.contains(channel)) {
++                self.selected.replace(saved.take());
+                 true
+-            } else { false }
++            } else {
++                if complete {
++                    saved.take();
++                }
++                false
++            }
+         } else { false };
+         let stale = self.stale_catalog.borrow();
+         let display: Vec<_> = Platform::ALL.into_iter().flat_map(|platform| {
