@@ -59,6 +59,7 @@ function saleRoster(card) {
         shiny: card.classList.contains("shiny"),
         favorite: card.classList.contains("fav"),
         staff: Boolean(card.querySelector(".pcx-staff")),
+        held: Boolean(card.querySelector('.pcx-held[title^="Trava da troca: fica no PC por mais "]')),
     };
 }
 
@@ -303,11 +304,11 @@ async function* scanBox(origin, snapshot, { selecting, quotedCount, natures }) {
             if (selecting) {
                 const nature = natures.get(mon.id);
                 if (!nature || nature.name !== mon.name || nature.tier !== mon.tier || nature.iv !== mon.iv
-                    || nature.level !== mon.level) throw new Error(selectionError);
+                    || nature.level !== mon.level || nature.held !== mon.held) throw new Error(selectionError);
                 mon.nature = nature.nature;
                 const price = uiAmount(card.querySelector(".pcx-price")?.textContent);
                 if (positivePrice(price)) mon.price = price;
-                if (!mon.favorite && !mon.shiny && !mon.staff) roster.push(mon);
+                if (!mon.favorite && !mon.shiny && !mon.staff && !mon.held) roster.push(mon);
             } else {
                 details.set(mon.id, mon);
             }
@@ -655,7 +656,7 @@ function pokemonConfirmation(origin, special) {
         || rows.length !== Math.min(count, 8)
         || remaining.length !== Number(count > 8)
         || (count > 8 && onlyUiInteger(remaining[0].textContent) !== count - 8)) throw new Error(quoteError);
-    const candidates = pcProtection.tierOne.filter(mon => !mon.favorite && !mon.shiny && !mon.staff
+    const candidates = pcProtection.tierOne.filter(mon => !mon.favorite && !mon.shiny && !mon.staff && !mon.held
         && mon.iv < (pcProtection.minimumIv[0] ?? 100));
     const sampleCounts = new Map();
     let rosterMatches = candidates.length === count;

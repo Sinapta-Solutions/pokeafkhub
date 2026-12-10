@@ -1,4 +1,5 @@
 use crate::chrome_activity::{self, Activity};
+use crate::chrome_window_capture;
 use gtk::prelude::*;
 use gtk4 as gtk;
 use std::{
@@ -22,12 +23,15 @@ pub(crate) struct ActivityPanel {
     list: gtk::Box,
     scroll: gtk::ScrolledWindow,
     empty: gtk::Label,
+    capture_button: gtk::Button,
+    capture_status: gtk::Label,
+    capture_active: Cell<bool>,
     scope: Cell<Option<usize>>,
     events: RefCell<Result<Vec<Activity>, String>>,
 }
 
 impl ActivityPanel {
-    pub(crate) fn new(close: &gtk::Button) -> Rc<Self> {
+    pub(crate) fn new(close: &gtk::Button, dir: &Path) -> Rc<Self> {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.add_css_class("hub-log-by-account");
         crate::chrome_summary::fonts::install(&root);
@@ -64,6 +68,18 @@ impl ActivityPanel {
         filters.append(&origin);
         root.append(&filters);
 
+        let capture = gtk::Box::new(gtk::Orientation::Vertical, 5);
+        capture.add_css_class("hub-log-filters");
+        let capture_button = gtk::Button::with_label("Capturar janelas por 24 horas");
+        capture_button.add_css_class("hub-log-filter");
+        capture_button.set_halign(gtk::Align::Start);
+        capture_button.set_cursor_from_name(Some("pointer"));
+        capture.append(&capture_button);
+        let capture_status = label("Selecione uma conta para capturar janelas.", "hub-log-message");
+        capture_status.set_wrap(true);
+        capture.append(&capture_status);
+        root.append(&capture);
+
         let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let empty = label("Nenhuma atividade registrada.", "hub-log-empty");
         let contents = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -80,6 +96,9 @@ impl ActivityPanel {
             list,
             scroll,
             empty,
+            capture_button,
+            capture_status,
+            capture_active: Cell::new(false),
             scope: Cell::new(None),
             events: RefCell::new(Ok(Vec::new())),
         });
@@ -102,18 +121,75 @@ impl ActivityPanel {
             button.add_css_class("hub-log-filter");
             button.set_cursor_from_name(Some("pointer"));
             let weak = Rc::downgrade(&panel);
+            let dir = dir.to_owned();
             button.connect_toggled(move |button| {
                 if button.is_active()
                     && let Some(panel) = weak.upgrade()
                 {
                     panel.scope.set(scope);
                     panel.render();
+                    panel.refresh_capture(&dir);
                     panel.scroll.vadjustment().set_value(0.0);
                 }
             });
             filters.append(&button);
         }
+        let weak = Rc::downgrade(&panel);
+        let capture_dir = dir.to_owned();
+        panel.capture_button.connect_clicked(move |_| {
+            let Some(panel) = weak.upgrade() else { return; };
+            let Some(account) = panel.capture_account() else { return; };
+            let action = if panel.capture_active.get() { "stop" } else { "start" };
+            let result = chrome_window_capture::control(&capture_dir, account, action);
+            panel.render_capture(result);
+        });
+        panel.refresh_capture(dir);
         panel
+    }
+
+    fn capture_account(&self) -> Option<u8> {
+        self.scope.get().and_then(|index| SCOPES[index].0)
+    }
+
+    pub(crate) fn refresh_capture(&self, dir: &Path) {
+        let Some(account) = self.capture_account() else {
+            self.capture_button.set_label("Capturar janelas por 24 horas");
+            self.capture_button.set_sensitive(false);
+            self.capture_status.set_label("Selecione uma conta para capturar janelas.");
+            self.capture_status.set_tooltip_text(None);
+            return;
+        };
+        self.render_capture(chrome_window_capture::control(dir, account, "status"));
+    }
+
+    fn render_capture(&self, result: std::io::Result<Option<chrome_window_capture::Status>>) {
+        self.capture_button.set_sensitive(result.is_ok());
+        let active = result.as_ref().ok().and_then(Option::as_ref).is_some_and(|run| run.active);
+        self.capture_active.set(active);
+        self.capture_button.set_label(if active { "Parar captura de janelas" } else { "Capturar janelas por 24 horas" });
+        let (status, file) = match result {
+            Ok(Some(run)) => {
+                let ms = run.deadline_ms as i64 / 1000;
+                let deadline = gtk::glib::DateTime::from_unix_local(ms)
+                    .and_then(|time| time.format("%d/%m às %H:%M"))
+                    .map(|label| label.to_string()).unwrap_or_default();
+                let status = match (run.active, run.last_ms) {
+                    (true, None) => format!("Aguardando sinal do jogo. Até {deadline}."),
+                    (true, Some(last)) => {
+                        let time = gtk::glib::DateTime::from_unix_local(last as i64 / 1000)
+                            .and_then(|time| time.format("%H:%M:%S"))
+                            .map(|label| label.to_string()).unwrap_or_default();
+                        format!("Captura até {deadline}. Último sinal às {time}.")
+                    }
+                    (false, _) => "Captura encerrada. Registro salvo neste computador.".into(),
+                };
+                (status, Some(run.file))
+            }
+            Ok(None) => ("Registro local de painéis e avisos do jogo.".into(), None),
+            Err(_) => ("Captura indisponível. Confira o registro local.".into(), None),
+        };
+        self.capture_status.set_label(&status);
+        self.capture_status.set_tooltip_text(file.as_deref().and_then(Path::to_str));
     }
 
     pub(crate) fn refresh(&self, dir: &Path) {
@@ -260,5 +336,46 @@ mod tests {
             result.map(|group| group.iter().map(|event| event.at_ms).collect::<Vec<_>>()),
             [vec![40], vec![33, 12], vec![], vec![], vec![25, 20]]
         );
+    }
+}
+
+#[cfg(test)]
+mod capture_panel_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requer Wayland isolado"]
+    fn capture_panel_selects_account_and_stops_the_same_capture() {
+        gtk::init().unwrap();
+        let dir = std::env::var_os("POKEHUB_CAPTURE_TEST_DIR").map(std::path::PathBuf::from)
+            .expect("diretório descartável do teste");
+        let panel = ActivityPanel::new(&gtk::Button::with_label("Fechar"), &dir);
+        assert!(!panel.capture_button.is_sensitive());
+        let row = panel.root.first_child().unwrap().next_sibling().unwrap().next_sibling().unwrap();
+        let first_account = row.first_child().unwrap().next_sibling().unwrap().next_sibling().unwrap()
+            .downcast::<gtk::ToggleButton>().unwrap();
+        first_account.set_active(true);
+        assert_eq!(panel.capture_button.label().unwrap(), "Capturar janelas por 24 horas");
+        panel.capture_button.emit_clicked();
+        assert_eq!(panel.capture_button.label().unwrap(), "Parar captura de janelas");
+        assert!(panel.capture_status.label().starts_with("Aguardando sinal do jogo."));
+        assert!(chrome_window_capture::control(&dir, 1, "status").unwrap().unwrap().active);
+        assert!(chrome_window_capture::control(&dir, 2, "status").unwrap().is_none());
+        let window = gtk::Window::builder().default_width(540).default_height(420).child(&panel.root).build();
+        window.present();
+        let context = gtk::glib::MainContext::default();
+        let stop = std::time::Instant::now() + std::time::Duration::from_millis(450);
+        while std::time::Instant::now() < stop {
+            while context.pending() { context.iteration(false); }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(panel.capture_button.is_mapped() && panel.capture_status.width() > 100);
+        if let Some(path) = std::env::var_os("POKEHUB_CAPTURE_TEST_IMAGE") {
+            assert!(std::process::Command::new("grim").arg(path).status().unwrap().success());
+        }
+        panel.capture_button.emit_clicked();
+        assert_eq!(panel.capture_status.label(), "Captura encerrada. Registro salvo neste computador.");
+        assert!(!chrome_window_capture::control(&dir, 1, "status").unwrap().unwrap().active);
+        window.close();
     }
 }

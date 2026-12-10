@@ -1,9 +1,15 @@
+#[cfg(all(test, feature = "toolbar"))]
+mod chrome_lives_auto;
 mod chrome_activity;
 mod chrome_dashboard;
 #[cfg(all(feature = "toolbar", feature = "dev-logs"))]
 mod chrome_log;
 #[cfg(feature = "toolbar")]
 mod chrome_pages;
+#[cfg(feature = "toolbar")]
+mod chrome_lives;
+#[cfg(feature = "lives-media")]
+mod chrome_lives_media;
 mod chrome_restock;
 mod chrome_telemetry;
 #[cfg(feature = "toolbar")]
@@ -11,6 +17,8 @@ mod chrome_summary;
 #[cfg(feature = "toolbar")]
 mod chrome_toolbar;
 mod chrome_update;
+#[cfg(feature = "dev-logs")]
+mod chrome_window_capture;
 use chrome_update::Installation;
 use pokeafk_hub::restock;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -118,7 +126,6 @@ struct Node {
     focused: bool,
     pid: Option<u32>,
     app_id: Option<String>,
-    #[cfg_attr(not(feature = "dev-logs"), allow(dead_code))]
     #[serde(default)]
     visible: Option<bool>,
     #[cfg_attr(not(feature = "dev-logs"), allow(dead_code))]
@@ -155,7 +162,14 @@ struct Runtime {
 }
 
 impl Runtime {
-    fn installed(data: &Path) -> Result<Self, String> {
+    fn installed(data: &Path, bundled: Option<PathBuf>) -> Result<Self, String> {
+        if let Some(runtime) = bundled {
+            return Ok(Self {
+                sway: runtime.join("sway"),
+                swaymsg: runtime.join("swaymsg"),
+                libs: Some(runtime.join("lib-hub-dpi")),
+            });
+        }
         let local = data.join("pokeafk-hub-build/sway/usr");
         let dpi_lib = local.join("lib-hub-dpi");
         let libs = if dpi_lib.join("libwlroots-0.20.so").is_file() {
@@ -182,6 +196,26 @@ impl Runtime {
         if let Some(libs) = &self.libs {
             command.env("LD_LIBRARY_PATH", libs);
         }
+        command
+    }
+
+    fn sway_command(&self, config: &Path, session: &Path, parent_display: &Path, log: File) -> Command {
+        let mut command = self.command(&self.sway);
+        command
+            .args(["--config"])
+            .arg(config)
+            .env("XDG_RUNTIME_DIR", session)
+            .env("WAYLAND_DISPLAY", parent_display)
+            .env("WLR_BACKENDS", "wayland")
+            .env("WLR_WL_OUTPUTS", "1")
+            // Draw the pointer in the Hub frame instead of passing its image to the outer compositor.
+            .env("WLR_NO_HARDWARE_CURSORS", "1")
+            .env_remove("SWAYSOCK")
+            .env_remove("WAYLAND_SOCKET")
+            .env_remove("DISPLAY")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log));
         command
     }
 
@@ -354,6 +388,8 @@ fn watch_output(
     dir: &Path,
     automation: &Path,
     installation: Option<&Installation>,
+    sway: &mut Child,
+    runtime_status: &mut Option<RuntimeStatus>,
 ) -> Result<Option<Restart>, String> {
     let mut previous_error = None;
     let mut update_error = None;
@@ -362,6 +398,10 @@ fn watch_output(
     let mut releases = chrome_update::release::Checker::new();
     let cancel = dir.join(format!("cancel-{}", std::process::id()));
     while let Some(host) = host_window(pid)? {
+        if runtime_status.as_mut().is_some_and(|status| !status.live(sway)) {
+            runtime_status.take();
+            update_event(automation, "info", "runtime.status.encerrado", "Canal neutro do compositor encerrado.");
+        }
         if cancel.exists() {
             break;
         }
@@ -677,6 +717,105 @@ fn stop_sway(runtime: &Runtime, socket: &Path, sway: &mut Child, browsers: &mut 
     }
 }
 
+// This channel reports only the compositor's neutral protocol version.
+struct RuntimeStatus {
+    channel: std::os::unix::net::UnixStream,
+    #[cfg(test)]
+    child_fd: i32,
+}
+
+unsafe extern "C" {
+    fn socketpair(domain: i32, kind: i32, protocol: i32, sockets: *mut i32) -> i32;
+    fn fcntl(fd: i32, command: i32, ...) -> i32;
+    fn recv(fd: i32, buffer: *mut std::ffi::c_void, len: usize, flags: i32) -> isize;
+}
+
+impl RuntimeStatus {
+    fn live(&mut self, child: &mut Child) -> bool {
+        use std::os::fd::AsRawFd;
+        if !matches!(child.try_wait(), Ok(None)) { return false; }
+        let mut byte = [0u8];
+        // MSG_PEEK | MSG_DONTWAIT: any data or EOF invalidates this one-event protocol.
+        let n = unsafe { recv(self.channel.as_raw_fd(), byte.as_mut_ptr().cast(), 1, 2 | 0x40) };
+        n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock
+    }
+}
+
+fn status_pair() -> io::Result<(std::os::unix::net::UnixStream, std::os::unix::net::UnixStream)> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::net::UnixStream;
+    let mut fds = [-1; 2];
+    if unsafe { socketpair(1, 5 | 0x80000, 0, fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { (UnixStream::from_raw_fd(fds[0]), UnixStream::from_raw_fd(fds[1])) })
+}
+
+fn inherit_status_fd(command: &mut Command, fd: i32) {
+    command.env("POKEHUB_STATUS_FD_V1", fd.to_string());
+    unsafe {
+        command.pre_exec(move || {
+            if fcntl(fd, 2, 0) == -1 { return Err(io::Error::last_os_error()); }
+            Ok(())
+        });
+    }
+}
+
+fn status_version_probe(mut command: Command) -> bool {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    let Ok((mut parent, inherited)) = status_pair() else { return false; };
+    inherit_status_fd(&mut command, inherited.as_raw_fd());
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let Ok(mut child) = command.spawn() else { return false; };
+    drop(inherited);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut bytes = [0u8; 128];
+    let valid = parent.set_read_timeout(Some(Duration::from_secs(2))).is_ok()
+        && parent.read(&mut bytes).is_ok_and(|n| &bytes[..n] == b"POKEHUB_STATUS_PROBE_V1");
+    let exit = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            _ => { let _ = child.kill(); let _ = child.wait(); break false; }
+        }
+    };
+    let mut byte = [0u8];
+    let ended = unsafe { recv(parent.as_raw_fd(), byte.as_mut_ptr().cast(), 1, 2 | 0x40) } == 0;
+    valid && exit && ended
+}
+
+fn spawn_supervised(mut command: Command, verified_bundle: bool) -> io::Result<(Child, Option<RuntimeStatus>)> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    command.env_remove("POKEHUB_STATUS_FD_V1");
+    // Legacy runtimes receive no endpoint in the compositor process.
+    if !verified_bundle { return command.spawn().map(|child| (child, None)); }
+    let Ok((mut parent, inherited)) = status_pair() else {
+        return command.spawn().map(|child| (child, None));
+    };
+    let fd = inherited.as_raw_fd();
+    inherit_status_fd(&mut command, fd);
+    let mut child = command.spawn()?;
+    drop(inherited);
+    let mut buf = [0u8; 128];
+    let accepted = parent.set_read_timeout(Some(Duration::from_secs(2))).is_ok()
+        && matches!(child.try_wait(), Ok(None))
+        && parent.read(&mut buf).is_ok_and(|n| &buf[..n] == b"POKEHUB_STATUS_READY_V1")
+        && matches!(child.try_wait(), Ok(None));
+    let status = if accepted {
+        let mut status = RuntimeStatus {
+            channel: parent,
+            #[cfg(test)]
+            child_fd: fd,
+        };
+        status.live(&mut child).then_some(status)
+    } else {
+        None
+    };
+    Ok((child, status))
+}
+
 fn serve(
     dir: &Path,
     data: &Path,
@@ -685,7 +824,6 @@ fn serve(
     installation: Option<&Installation>,
 ) -> Result<Option<Restart>, String> {
     let _owner = file_lock(&dir.join("compositor.lock"))?;
-    let runtime = Runtime::installed(data)?;
     for index in 1..=4 {
         let profile = profiles.join(format!("conta-{index}"));
         if profile_pid(&profile)?.is_some_and(|pid| {
@@ -697,11 +835,13 @@ fn serve(
             ));
         }
     }
-    if let Some(installation) = installation {
-        installation
-            .verify_running_extension(profiles)
-            .map_err(|error| error.to_string())?;
-    }
+    let bundled = if let Some(installation) = installation {
+        installation.verified_runtime(profiles).map_err(|error| error.to_string())?
+    } else {
+        None
+    };
+    let verified_bundle = bundled.is_some();
+    let runtime = Runtime::installed(data, bundled)?;
     let automation = profiles.with_file_name("automacao");
     chrome_restock::prepare(&automation).map_err(|e| e.to_string())?;
     for marker in [
@@ -723,24 +863,30 @@ fn serve(
     let config = dir.join("sway.conf");
     fs::write(&config, SWAY_CONFIG).map_err(|e| e.to_string())?;
     let log = File::create(dir.join("sway.log")).map_err(|e| e.to_string())?;
-    let mut sway = runtime
-        .command(&runtime.sway)
-        .args(["--config"])
-        .arg(&config)
-        .env("XDG_RUNTIME_DIR", &session)
-        .env("WAYLAND_DISPLAY", parent_display)
-        .env("WLR_BACKENDS", "wayland")
-        .env("WLR_WL_OUTPUTS", "1")
-        // Draw the pointer in the Hub frame instead of passing its image to the outer compositor.
-        .env("WLR_NO_HARDWARE_CURSORS", "1")
-        .env_remove("SWAYSOCK")
-        .env_remove("WAYLAND_SOCKET")
-        .env_remove("DISPLAY")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(log))
-        .spawn()
-        .map_err(|e| format!("Falha ao iniciar o Sway: {e}"))?;
+    let supported = verified_bundle && status_version_probe({
+        let mut command = runtime.command(&runtime.sway);
+        command.arg("--version").env_remove("POKEHUB_STATUS_FD_V1");
+        command
+    });
+    let fallback_log = if supported { log.try_clone().ok() } else { None };
+    let supported = supported && fallback_log.is_some();
+    let launch = spawn_supervised(
+        runtime.sway_command(&config, &session, parent_display, log), supported,
+    );
+    let (mut sway, mut runtime_status) = match launch {
+        Err(_) if supported => spawn_supervised(
+            runtime.sway_command(&config, &session, parent_display, fallback_log.unwrap()), false,
+        ),
+        result => result,
+    }.map_err(|e| format!("Falha ao iniciar o Sway: {e}"))?;
+    if verified_bundle {
+        let (code, message) = if runtime_status.is_some() {
+            ("runtime.status.neutro", "Protocolo neutro do compositor identificado.")
+        } else {
+            ("runtime.status.indisponivel", "Protocolo neutro do compositor indisponível.")
+        };
+        update_event(&automation, "info", code, message);
+    }
     let pid = sway.id();
     let socket = match wait_for("o socket do Sway", 8, || {
         if let Some(status) = sway.try_wait().map_err(|e| e.to_string())? {
@@ -782,7 +928,32 @@ fn serve(
         #[cfg(feature = "toolbar")]
         {
             let log = File::create(dir.join("barra.log")).map_err(|e| e.to_string())?;
-            let mut command = Command::new(env::current_exe().map_err(|e| e.to_string())?);
+            let executable = env::current_exe().map_err(|e| e.to_string())?;
+            let webkit = data.join("pokeafk-hub-build/webkit/usr/lib");
+            let mut command = if !Path::new("/usr/lib/webkitgtk-6.0").is_dir()
+                && webkit.join("webkitgtk-6.0").is_dir()
+            {
+                let mut wrapped = Command::new("bwrap");
+                wrapped.args(["--ro-bind", "/", "/", "--bind", "/proc", "/proc", "--dev-bind", "/dev", "/dev",
+                    "--overlay-src", "/usr/lib", "--tmp-overlay", "/usr/lib", "--ro-bind"])
+                    .arg(webkit.join("webkitgtk-6.0")).arg("/usr/lib/webkitgtk-6.0")
+                    .arg("--bind").arg(&session).arg(&session)
+                    .arg("--bind").arg(automation.parent().unwrap_or(&automation)).arg(automation.parent().unwrap_or(&automation))
+                    .args(["--tmpfs", "/tmp"])
+                    .arg("--setenv").arg("LD_LIBRARY_PATH").arg(&webkit);
+                wrapped.args(["--setenv", "GSK_RENDERER", "cairo",
+                    "--setenv", "WEBKIT_DISABLE_DMABUF_RENDERER", "1",
+                    "--setenv", "GSETTINGS_BACKEND", "memory"]);
+                let plugins = webkit.join("gstreamer-1.0");
+                if plugins.is_dir() {
+                    wrapped.arg("--setenv").arg("GST_PLUGIN_PATH").arg(plugins)
+                        .args(["--setenv", "GST_PLUGIN_FEATURE_RANK", "nvh264dec:NONE,vulkanh264dec:NONE,avdec_h264:MAX"]);
+                }
+                wrapped.arg("--").arg(&executable);
+                wrapped
+            } else {
+                Command::new(executable)
+            };
             let fonts = automation.with_file_name("visor").join("fonts.conf");
             if fonts.is_file() {
                 command.env("FONTCONFIG_FILE", fonts);
@@ -791,6 +962,7 @@ fn serve(
                 &mut command,
                 parent_display,
                 env::var_os("XDG_RUNTIME_DIR"),
+                &session,
             );
             toolbar = Some(
                 command
@@ -843,7 +1015,7 @@ fn serve(
                 build: installation.map(|installation| installation.id.clone()),
             }),
         )?;
-        watch_output(&runtime, &socket, pid, dir, &automation, installation)
+        watch_output(&runtime, &socket, pid, dir, &automation, installation, &mut sway, &mut runtime_status)
     })();
     stop_sway(&runtime, &socket, &mut sway, &mut browsers);
     let _ = fs::remove_file(automation.join("desktop.json"));
@@ -870,8 +1042,10 @@ fn route_toolbar_to_outer_display(
     command: &mut Command,
     parent_display: &Path,
     runtime_dir: Option<std::ffi::OsString>,
+    session: &Path,
 ) {
     command
+        .env("XDG_RUNTIME_DIR", session)
         .env(chrome_toolbar::OUTER_WAYLAND_DISPLAY_ENV, parent_display)
         .env_remove(chrome_toolbar::OUTER_XDG_RUNTIME_DIR_ENV);
     if let Some(runtime_dir) = runtime_dir {
@@ -1100,10 +1274,15 @@ fn run() -> Result<(), String> {
     {
         return chrome_restock::native_main(origin);
     }
-    if let [mode, state, extension] = args.as_slice()
+    if let [mode, state, extension, runtime @ ..] = args.as_slice()
         && mode == "--stage-local"
+        && runtime.len() <= 1
     {
-        return chrome_update::stage(Path::new(state), Path::new(extension));
+        return chrome_update::stage(
+            Path::new(state),
+            Path::new(extension),
+            runtime.first().map(Path::new),
+        );
     }
     #[cfg(feature = "toolbar")]
     if let [mode, automation, mapped @ ..] = args.as_slice()
@@ -1118,6 +1297,23 @@ fn run() -> Result<(), String> {
     let state = env::var_os("POKEAFK_HUB_STATE")
         .map(PathBuf::from)
         .unwrap_or_else(|| data.join("pokeafk-hub"));
+    #[cfg(not(feature = "dev-logs"))]
+    if args.first().is_some_and(|mode| mode == "--capture-windows") {
+        return Err("A captura de janelas exige a edição dev.".into());
+    }
+    #[cfg(feature = "dev-logs")]
+    if let [mode, action, account] = args.as_slice()
+        && mode == "--capture-windows"
+    {
+        let action = action.to_str().filter(|action| matches!(*action, "start" | "status" | "stop" | "photos"))
+            .ok_or("Use start, status, stop ou photos.")?;
+        let account = account.to_str().and_then(|account| account.parse::<u8>().ok())
+            .ok_or("Informe o número da conta.")?;
+        let result = chrome_window_capture::control(&state.join("automacao"), account, action)
+            .map_err(|error| error.to_string())?;
+        println!("{}", serde_json::to_string(&result).map_err(|error| error.to_string())?);
+        return Ok(());
+    }
     if let [mode, choice] = args.as_slice()
         && mode == "--telemetria"
     {
@@ -1215,6 +1411,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compositor_command_keeps_the_real_nested_route() {
+        let runtime = Runtime { sway: "/fixture/sway".into(), swaymsg: "/fixture/swaymsg".into(), libs: Some("/fixture/lib".into()) };
+        let log = File::open("/dev/null").unwrap();
+        let command = runtime.sway_command(Path::new("/fixture/sway.conf"), Path::new("/fixture/session"), Path::new("/fixture/outer"), log);
+        assert_eq!(command.get_program(), std::ffi::OsStr::new("/fixture/sway"));
+        let env = |key: &str| command.get_envs().find(|(k,_)| *k == std::ffi::OsStr::new(key)).and_then(|(_, v)| v.map(std::ffi::OsStr::to_os_string));
+        assert_eq!(env("WAYLAND_DISPLAY").as_deref(), Some(std::ffi::OsStr::new("/fixture/outer")));
+        assert_eq!(env("XDG_RUNTIME_DIR").as_deref(), Some(std::ffi::OsStr::new("/fixture/session")));
+        assert_eq!(env("WLR_BACKENDS").as_deref(), Some(std::ffi::OsStr::new("wayland")));
+        assert_eq!(env("WLR_WL_OUTPUTS").as_deref(), Some(std::ffi::OsStr::new("1")));
+        assert_eq!(env("WLR_NO_HARDWARE_CURSORS").as_deref(), Some(std::ffi::OsStr::new("1")));
+        assert_eq!(env("LD_LIBRARY_PATH").as_deref(), Some(std::ffi::OsStr::new("/fixture/lib")));
+        assert_eq!(command.get_args().collect::<Vec<_>>(), [std::ffi::OsStr::new("--config"), std::ffi::OsStr::new("/fixture/sway.conf")]);
+        for removed in ["WAYLAND_SOCKET", "SWAYSOCK", "DISPLAY"] {
+            assert!(command.get_envs().any(|(key, value)| key == std::ffi::OsStr::new(removed) && value.is_none()));
+        }
+    }
+
+    #[test]
     fn shows_the_hub_in_the_requested_workspace() {
         let target: HostWindow = serde_json::from_value(serde_json::json!({
             "address": "0xabcd", "pid": 21, "class": "wlroots", "mapped": true,
@@ -1269,6 +1484,7 @@ mod tests {
             &mut command,
             Path::new("/run/user/1000/wayland-outer"),
             Some("/run/user/1000".into()),
+            Path::new("/run/user/1000/pokeafk-hub/sway-test"),
         );
         let value = |name: &str| {
             command
@@ -1281,6 +1497,10 @@ mod tests {
             Some(std::ffi::OsStr::new("wayland-nested"))
         );
         assert_eq!(
+            value("XDG_RUNTIME_DIR").as_deref(),
+            Some(std::ffi::OsStr::new("/run/user/1000/pokeafk-hub/sway-test"))
+        );
+        assert_eq!(
             value(chrome_toolbar::OUTER_WAYLAND_DISPLAY_ENV).as_deref(),
             Some(std::ffi::OsStr::new("/run/user/1000/wayland-outer"))
         );
@@ -1288,5 +1508,111 @@ mod tests {
             value(chrome_toolbar::OUTER_XDG_RUNTIME_DIR_ENV).as_deref(),
             Some(std::ffi::OsStr::new("/run/user/1000"))
         );
+    }
+}
+
+#[cfg(test)]
+mod status_protocol_tests {
+    use super::*;
+    fn run(script: &str, enabled: bool) -> (Child, Option<RuntimeStatus>) {
+        let mut cmd = Command::new("/usr/bin/python3");
+        cmd.args(["-c", script]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        spawn_supervised(cmd, enabled).unwrap()
+    }
+    #[test]
+    fn rejects_fixture_bad_eof_and_tracks_new_child() {
+        let prefix = "import os,time; f=int(os.environ['POKEHUB_STATUS_FD_V1']); ";
+        for (event, accepted) in [("POKEHUB_STATUS_PROBE_V1", true), ("POKEHUB_STATUS_PROBE_V2", false), ("POKEHUB_FIXTURE_CAP_V1", false)] {
+            let mut command = Command::new("/usr/bin/python3");
+            command.args(["-c", &format!("{prefix}os.write(f,b'{event}')")]);
+            assert_eq!(status_version_probe(command), accepted);
+        }
+        let mut extra_probe = Command::new("/usr/bin/python3");
+        extra_probe.args(["-c", &format!("{prefix}os.write(f,b'POKEHUB_STATUS_PROBE_V1'); os.write(f,b'x')")]);
+        assert!(!status_version_probe(extra_probe));
+        for bytes in ["POKEHUB_FIXTURE_CAP_V1", "POKEHUB_STATUS_READY_V2", "POKEHUB_STATUS_READY_V1extra"] {
+            let (mut child, status) = run(&format!("{prefix}os.write(f,b'{bytes}'); time.sleep(3)"), true);
+            assert!(status.is_none()); child.kill().unwrap(); child.wait().unwrap();
+        }
+        let (mut child, status) = run(&format!("{prefix}os.close(f); time.sleep(3)"), true);
+        assert!(status.is_none()); child.kill().unwrap(); child.wait().unwrap();
+        let (mut child, mut status) = run(&format!("{prefix}os.write(f,b'POKEHUB_STATUS_READY_V1'); time.sleep(3)"), true);
+        assert!(status.as_mut().unwrap().live(&mut child));
+        child.kill().unwrap(); child.wait().unwrap();
+        assert!(!status.as_mut().unwrap().live(&mut child));
+        let (mut fresh, mut current) = run(&format!("{prefix}os.write(f,b'POKEHUB_STATUS_READY_V1'); time.sleep(3)"), true);
+        assert!(!status.as_mut().unwrap().live(&mut child));
+        assert!(current.as_mut().unwrap().live(&mut fresh));
+        current.take(); fresh.kill().unwrap(); fresh.wait().unwrap();
+        let (mut child, status) = run("import time; time.sleep(3)", false);
+        assert!(status.is_none()); child.kill().unwrap(); child.wait().unwrap();
+        let (mut dead, status) = run("raise SystemExit(0)", true);
+        assert!(status.is_none()); let _ = dead.wait();
+        let (mut closes, mut status) = run(&format!("{prefix}os.write(f,b'POKEHUB_STATUS_READY_V1'); time.sleep(.2); os.close(f); time.sleep(3)"), true);
+        thread::sleep(Duration::from_millis(350));
+        assert!(!status.as_mut().unwrap().live(&mut closes));
+        closes.kill().unwrap(); closes.wait().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires isolated headless Sway runtimes"]
+    fn real_sway_status_and_legacy_fallback() {
+        let root = env::temp_dir().join(format!("sway-status-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let config = root.join("sway.conf");
+        fs::write(&config, "output * enable\nxwayland disable\n").unwrap();
+        let libs = PathBuf::from(env::var_os("TEST_SWAY_LIBS").unwrap());
+        let installed = Installation { root: PathBuf::from(env::var_os("TEST_PACKAGE_ROOT").unwrap()), id: env::var("TEST_PACKAGE_ID").unwrap() };
+        let verified = installed.verified_runtime(&root.join("empty-profiles")).unwrap().expect("verified format-2 runtime");
+        let actual = verified.join("sway").into_os_string();
+        let legacy_installation = Installation { root: PathBuf::from(env::var_os("TEST_LEGACY_ROOT").unwrap()), id: env::var("TEST_LEGACY_ID").unwrap() };
+        let legacy = legacy_installation.verified_runtime(&root.join("empty-profiles")).unwrap().expect("verified legacy format-2 runtime");
+        let paths = [actual.clone(), legacy.join("sway").into_os_string(), env::var_os("TEST_SWAY_STOCK").unwrap(), actual];
+        for (index, executable) in paths.into_iter().enumerate() {
+            let dir = root.join(format!("s{index}")); fs::create_dir(&dir).unwrap();
+            let runtime = Runtime { sway: executable.into(), swaymsg: "/unused".into(), libs: Some(libs.clone()) };
+            let mut cmd = runtime.sway_command(&config, &dir, Path::new("/unused"), File::create(root.join(format!("s{index}.log"))).unwrap());
+            cmd.env_remove("WAYLAND_DISPLAY").env_remove("DBUS_SESSION_BUS_ADDRESS")
+                .env("WLR_BACKENDS", "headless").env("WLR_HEADLESS_OUTPUTS", "1").env("WLR_RENDERER", "pixman");
+            let mut preflight = runtime.command(&runtime.sway);
+            preflight.arg("--version");
+            let supported = index != 2 && status_version_probe(preflight);
+            assert_eq!(supported, index == 0 || index == 3, "incorrect preflight for runtime {index}");
+            let sockets = |pid: u32| -> std::collections::HashSet<_> {
+                fs::read_dir(format!("/proc/{pid}/fd")).unwrap().flatten()
+                    .filter_map(|entry| fs::read_link(entry.path()).ok())
+                    .filter(|path| path.to_string_lossy().starts_with("socket:[")).collect()
+            };
+            let supervisor_sockets = sockets(std::process::id());
+            let (mut child, mut status) = spawn_supervised(cmd, supported).unwrap();
+            assert!(matches!(child.try_wait(), Ok(None)), "compositor failed to start");
+            assert_eq!(status.is_some(), supported, "incorrect status for runtime {index}");
+            if !supported {
+                let environ = fs::read(format!("/proc/{}/environ", child.id())).unwrap();
+                assert!(!environ.split(|byte| *byte == 0).any(|entry| entry.starts_with(b"POKEHUB_STATUS_FD_V1=")));
+                assert!(supervisor_sockets.is_disjoint(&sockets(child.id())));
+                eprintln!("legacy runtime {index}: no status variable or inherited supervisor socket");
+            }
+            if let Some(status) = status.as_mut() {
+                assert!(status.live(&mut child));
+                let fd = status.child_fd;
+                let info = fs::read_to_string(format!("/proc/{}/fdinfo/{fd}", child.id())).unwrap();
+                let flags = info.lines().find_map(|line| line.strip_prefix("flags:\t")).unwrap();
+                assert_ne!(u64::from_str_radix(flags, 8).unwrap() & 0o2000000, 0, "child endpoint must be close-on-exec");
+            }
+            if index == 3 {
+                let fd = status.as_ref().unwrap().child_fd;
+                let path = PathBuf::from(format!("/proc/{}/fd/{fd}", child.id()));
+                let original = fs::read_link(&path).unwrap();
+                status.take();
+                wait_for("neutral endpoint closes", 4, || Ok((fs::read_link(&path).map(|p| p != original).unwrap_or(true)).then_some(()))).unwrap();
+                assert!(matches!(child.try_wait(), Ok(None)));
+                eprintln!("neutral endpoint closed without terminating compositor");
+            }
+            child.kill().unwrap(); child.wait().unwrap();
+            if let Some(status) = status.as_mut() { assert!(!status.live(&mut child)); }
+            eprintln!("runtime {index}: expected status and child cleanup passed");
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }

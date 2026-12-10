@@ -2,21 +2,153 @@
     "use strict";
 
     const HOSTS = Object.freeze({ twitch: "www.twitch.tv", kick: "kick.com" });
-    const ID_PATTERN = /^[A-Za-z0-9-]{1,64}$/u;
-    const CHANNEL_PATTERN = Object.freeze({
+    const CHANNELS = Object.freeze({
         twitch: /^[A-Za-z0-9_]{1,25}$/u,
         kick: /^[A-Za-z0-9_-]{1,25}$/u,
     });
+    const isCollapsedCapture = element => element.matches?.('section.capture-compact[data-win="bag"]')
+        && !element.classList.contains("open");
+    const DIAGNOSTICS = new Set([
+        "live_discovery.request.invalid_envelope",
+        "live_discovery.request.invalid",
+        "live_discovery.scope.document_changed",
+        "live_discovery.scope.account_changed",
+        "live_discovery.game.hidden",
+        "live_discovery.game.busy",
+        "live_discovery.content.unavailable",
+        "live_discovery.result.invalid_schema",
+        "live_discovery.panel.locate.ambiguous",
+        "live_discovery.panel.locate.unrecognized",
+        "live_discovery.panel.read.twitch",
+        "live_discovery.panel.read.kick",
+    ]);
 
     function create() {
-        let scan = null;
-
-        const fail = message => {
-            scan = null;
-            throw new Error(message);
+        let panelObservations = new WeakMap();
+        const panelTime = (root, scope) => {
+            if (!panelObservations.has(root)) panelObservations.set(root, scope.now());
+            return panelObservations.get(root);
         };
         const visible = (root, selector, scope) => [...root.querySelectorAll(selector)]
             .filter(element => scope.isVisible(element));
+        const fail = code => {
+            const error = new Error("A leitura do painel de lives não foi confirmada.");
+            error.diagnosticCode = code;
+            throw error;
+        };
+        const checkScope = scope => {
+            if (!scope.isCurrentDocument() || scope.href !== scope.location.href) {
+                fail("live_discovery.scope.document_changed");
+            }
+            if (scope.document.visibilityState !== "visible") {
+                fail("live_discovery.game.hidden");
+            }
+            if (!scope.character || scope.readCharacter() !== scope.character) {
+                fail("live_discovery.scope.account_changed");
+            }
+        };
+        const diagnosticCode = error => DIAGNOSTICS.has(error?.diagnosticCode)
+            ? error.diagnosticCode
+            : "live_discovery.bridge.game_request_failed";
+        const readCatalogPanel = scope => {
+            checkScope(scope);
+            if (scope.hubDrawerOpen?.()) return null;
+            const roots = visible(scope.document, '[data-win="liveBonus"]', scope);
+            if (roots.length === 0) return null;
+            if (roots.length !== 1) fail("live_discovery.panel.locate.ambiguous");
+
+            const root = roots[0];
+            const platform = root.dataset.lb;
+            if (!Object.hasOwn(HOSTS, platform)) {
+                fail("live_discovery.panel.locate.unrecognized");
+            }
+            const wrappers = visible(scope.document, ".modal.open", scope);
+            if (wrappers.length !== 1
+                || !wrappers[0].contains?.(root)
+                || visible(wrappers[0], '[data-win="liveBonus"]', scope).length !== 1) {
+                return null;
+            }
+            const windows = visible(scope.document, "[data-win]", scope)
+                .filter(element => element !== root
+                    && !isCollapsedCapture(element));
+            const blockers = visible(scope.document,
+                '.modal.open, dialog[open], [aria-modal="true"], [data-win].open, .toast.show', scope)
+                .filter(element => element !== wrappers[0]
+                    && !root.contains(element)
+                    && !isCollapsedCapture(element));
+            if (windows.length !== 0 || blockers.length !== 0) return null;
+
+            const live = root.querySelector(".lb-sl-live");
+            const empty = root.querySelector(".lb-sl-none") || root.querySelector(".lb-none");
+            if (live && scope.isVisible(live)) {
+                const anchors = visible(live, "a.lb-pc[href]", scope);
+                if (anchors.length === 0 || anchors.length > 64) {
+                    if (anchors.length === 0 && empty && scope.isVisible(empty)) {
+                        return {
+                            platform,
+                            state: "verified",
+                            urls: [],
+                            href: scope.href,
+                            token: scope.token,
+                            character: scope.character,
+                            captured_at: panelTime(root, scope),
+                        };
+                    }
+                    fail(`live_discovery.panel.read.${platform}`);
+                }
+                const urls = new Set();
+                const viewers = Object.create(null);
+                for (const anchor of anchors) {
+                    if (typeof anchor.href !== "string" || anchor.href.length > 256) {
+                        fail(`live_discovery.panel.read.${platform}`);
+                    }
+                    let url;
+                    try {
+                        url = new URL(anchor.href, scope.href);
+                    } catch {
+                        fail(`live_discovery.panel.read.${platform}`);
+                    }
+                    if (url.protocol !== "https:" || url.hostname !== HOSTS[platform]
+                        || url.username || url.password || url.port || url.search || url.hash) {
+                        fail(`live_discovery.panel.read.${platform}`);
+                    }
+                    const match = /^\/([^/]+)\/?$/u.exec(url.pathname);
+                    if (!match || !CHANNELS[platform].test(match[1])) {
+                        fail(`live_discovery.panel.read.${platform}`);
+                    }
+                    const channel = `https://${HOSTS[platform]}/${match[1].toLowerCase()}`;
+                    urls.add(channel);
+                    const count = anchor.querySelector?.(".lb-pc-t small")?.textContent
+                        ?.trim().match(/^([0-9]+(?:[.,\s\u202f][0-9]{3})*)(?:\s+assistindo)?$/iu);
+                    if (count) {
+                        const value = Number(count[1].replace(/[.,\s\u202f]/gu, ""));
+                        if (Number.isSafeInteger(value) && value <= 0xffffffff) viewers[channel] = value;
+                    }
+                }
+                return {
+                    platform,
+                    state: "verified",
+                    urls: [...urls],
+                    viewers,
+                    href: scope.href,
+                    token: scope.token,
+                    character: scope.character,
+                    captured_at: panelTime(root, scope),
+                };
+            }
+            if (empty && scope.isVisible(empty)) {
+                return {
+                    platform,
+                    state: "verified",
+                    urls: [],
+                    href: scope.href,
+                    token: scope.token,
+                    character: scope.character,
+                    captured_at: panelTime(root, scope),
+                };
+            }
+            fail(`live_discovery.panel.read.${platform}`);
+        };
         const readHudSignal = scope => {
             const state = platform => {
                 if (!scope.isCurrentDocument() || scope.document.visibilityState !== "visible"
@@ -33,216 +165,106 @@
             };
             return { twitch: state("twitch"), kick: state("kick") };
         };
-        const point = (element, scope) => {
-            const rect = element.getBoundingClientRect();
-            const width = scope.viewport.width;
-            const height = scope.viewport.height;
-            if (![rect.left, rect.top, rect.width, rect.height, width, height].every(Number.isFinite)
-                || rect.width <= 0 || rect.height <= 0 || width <= 0 || height <= 0) return null;
-            const x = rect.left + rect.width / 2;
-            const y = rect.top + rect.height / 2;
-            if (!(x >= 0 && x < width && y >= 0 && y < height)) return null;
-            const hit = scope.document.elementFromPoint(x, y);
-            if (!hit || (hit !== element && !element.contains?.(hit))) return null;
-            return { x, y, width, height };
-        };
-        const target = (platform, scope) => {
-            const buttons = visible(scope.document,
-                `button[data-act="liveBonus"][data-lb-hud="${platform}"]`, scope);
-            if (buttons.length !== 1 || buttons[0].disabled) return null;
-            return point(buttons[0], scope);
-        };
-        const hasUnrelatedWindow = (scope, root = null) => {
-            const windows = visible(scope.document, "[data-win]", scope);
-            return root
-                ? windows.length !== 1 || windows[0] !== root
-                    || visible(scope.document, '[role="dialog"][aria-modal="true"]', scope)
-                        .some(dialog => !root.contains(dialog))
-                : windows.length !== 0
-                    || visible(scope.document, '[role="dialog"][aria-modal="true"]', scope).length !== 0;
-        };
-        const liveRoot = (platform, scope) => {
-            const roots = visible(scope.document, '[data-win="liveBonus"]', scope);
-            if (roots.length !== 1 || roots[0].dataset.lb !== platform
-                || hasUnrelatedWindow(scope, roots[0])) return null;
-            return roots[0];
-        };
-        const closePoint = (root, scope) => {
-            const buttons = visible(root, 'button.close[aria-label="Fechar"]', scope);
-            return buttons.length === 1 && !buttons[0].disabled ? point(buttons[0], scope) : null;
-        };
-        const channelUrl = (platform, href, scope) => {
-            if (typeof href !== "string" || href.length > 256) return null;
-            let url;
-            try {
-                url = new URL(href, scope.href);
-            } catch {
-                return null;
+        const snapshots = new Map();
+        const panelLists = new Map();
+        let lastScope;
+        const observeCatalog = scope => {
+            if (!lastScope || lastScope.token !== scope.token || lastScope.href !== scope.href
+                || lastScope.character !== scope.character) {
+                snapshots.clear();
+                panelLists.clear();
+                panelObservations = new WeakMap();
+                lastScope = { token: scope.token, href: scope.href, character: scope.character };
             }
-            if (url.protocol !== "https:" || url.hostname !== HOSTS[platform]
-                || url.username || url.password || url.port || url.search || url.hash) return null;
-            const match = /^\/([^/]+)\/?$/u.exec(url.pathname);
-            if (!match || !CHANNEL_PATTERN[platform].test(match[1])) return null;
-            return `https://${HOSTS[platform]}/${match[1].toLowerCase()}`;
-        };
-        const panel = (platform, scope) => {
-            const root = liveRoot(platform, scope);
-            if (!root) return null;
-            const close = closePoint(root, scope);
-            if (!close) return null;
-            const live = root.querySelector(".lb-sl-live");
-            const empty = root.querySelector(".lb-sl-none") || root.querySelector(".lb-none");
-            if (live && scope.isVisible(live)) {
-                const anchors = visible(live, "a.lb-pc[href]", scope);
-                if (anchors.length === 0) return { state: "unknown", close };
-                const urls = [];
-                for (const anchor of anchors) {
-                    const url = channelUrl(platform, anchor.href, scope);
-                    if (!url) return { state: "unknown", close };
-                    if (!urls.includes(url) && urls.length < 2) urls.push(url);
+            if (!scope.character || scope.document.visibilityState !== "visible") return;
+            const signal = readHudSignal(scope);
+            for (const [platform, snapshot] of snapshots) {
+                if (snapshot.signal !== signal[platform] || scope.now() - snapshot.captured_at > 120_000
+                    || scope.now() < snapshot.captured_at) {
+                    snapshots.delete(platform);
                 }
-                return { state: "verified", urls, close };
             }
-            if (empty && scope.isVisible(empty)) return { state: "verified", urls: [], close };
-            return { state: "unknown", close };
-        };
-        const checkScope = (request, scope) => {
-            if (!scope.isCurrentDocument() || scope.document.visibilityState !== "visible"
-                || scope.href !== scope.location.href || scope.token !== scan.token
-                || scope.href !== scan.href || request.document_token !== scan.token
-                || request.document_href !== scan.href || scope.readCharacter() !== scan.character
-                || scan.expiresAt < scope.now()) fail("A página ou a conta mudou durante a busca.");
-        };
-        const checkIdle = scope => {
-            if (scope.hubDrawerOpen() || hasUnrelatedWindow(scope)) {
-                fail("Feche a janela aberta no jogo antes de buscar as lives.");
+            const panel = readCatalogPanel(scope);
+            if (panel?.state === "verified") {
+                const signature = JSON.stringify([...panel.urls].sort());
+                const previous = panelLists.get(panel.platform);
+                if (previous?.signature === signature) panel.captured_at = previous.captured_at;
+                else panelLists.set(panel.platform, { signature, captured_at: panel.captured_at });
+            }
+            if (panel?.state === "verified" && scope.now() >= panel.captured_at
+                && scope.now() - panel.captured_at <= 120_000) {
+                snapshots.set(panel.platform, { ...panel, signal: signal[panel.platform] });
             }
         };
-        const envelope = (status, extra, scope) => ({
-            status,
-            scan_id: scan.id,
-            document_href: scan.href,
-            document_token: scan.token,
-            ...extra,
-        });
-        const start = (request, scope) => {
-            if (scan && scan.expiresAt < scope.now()) scan = null;
-            const platforms = request.platforms ?? ["twitch", "kick"];
-            if (scan || !ID_PATTERN.test(request.scan_id) || !scope.isCurrentDocument()
-                || scope.document.visibilityState !== "visible" || scope.href !== scope.location.href
-                || !scope.character || scope.readCharacter() !== scope.character
-                || !Array.isArray(platforms) || platforms.length < 1 || platforms.length > 2
-                || !platforms.every((platform, index) => HOSTS[platform]
-                    && platforms.indexOf(platform) === index)) {
-                fail("A conta ou a página do jogo não está disponível para a busca.");
+        const scanCatalog = (request, scope) => {
+            if (typeof request.scan_id !== "string" || !/^[A-Za-z0-9-]{1,64}$/u.test(request.scan_id)
+                || request.document_href !== scope.href || request.document_token !== scope.token) {
+                fail("live_discovery.request.invalid");
             }
-            checkIdle(scope);
-            if (!platforms.every(platform => target(platform, scope))) {
-                fail("Os canais parceiros não estão visíveis em Jogo.");
+            checkScope(scope);
+            const channels = { twitch: [], kick: [] };
+            const viewers = Object.create(null);
+            const platform_captured_at = Object.create(null);
+            const unknownPlatforms = ["twitch", "kick"];
+            const published = scope.document.documentElement?.getAttribute("data-pokehub-live-catalog");
+            let feed = null;
+            if (published && published.length <= 65536) {
+                try { feed = JSON.parse(published); } catch { /* use the visible panel */ }
             }
-            scan = {
-                id: request.scan_id,
-                href: scope.href,
-                token: scope.token,
-                character: scope.character,
-                expiresAt: scope.now() + 20_000,
-                platforms,
-                platformIndex: 0,
-                stage: `open_${platforms[0]}`,
-                twitch: [],
-                kick: [],
-                unknown: false,
+            const age = scope.now() - feed?.at;
+            if (feed?.owner === scope.character && Number.isSafeInteger(feed.at) && feed.at > 0 && age >= 0 && age < 180000
+                && Array.isArray(feed.channels) && feed.channels.length <= 128
+                && feed.channels.every(entry => Array.isArray(entry) && entry.length === 3
+                    && typeof entry[1] === "string" && Object.hasOwn(CHANNELS, entry[0])
+                    && CHANNELS[entry[0]].test(entry[1]) && (entry[2] === null
+                        || (Number.isInteger(entry[2]) && entry[2] >= 0 && entry[2] <= 0xffffffff)))) {
+                for (const [platform, name, count] of feed.channels) {
+                    const url = `https://${HOSTS[platform]}/${name.toLowerCase()}`;
+                    if (!channels[platform].includes(url)) channels[platform].push(url);
+                    if (count !== null) viewers[url] = count;
+                }
+                if (Object.values(channels).every(urls => urls.length <= 64)) {
+                    unknownPlatforms.length = 0;
+                    platform_captured_at.twitch = feed.at;
+                    platform_captured_at.kick = feed.at;
+                }
+            }
+            if (unknownPlatforms.length) {
+                channels.twitch = [];
+                channels.kick = [];
+                for (const url of Object.keys(viewers)) delete viewers[url];
+                observeCatalog(scope);
+            } else {
+                // An unreadable visible panel must not erase an otherwise verified feed.
+                try { observeCatalog(scope); } catch { /* retain feed */ }
+            }
+            for (const [platform, snapshot] of snapshots) {
+                const unknown = unknownPlatforms.indexOf(platform);
+                if (unknown >= 0 || snapshot.captured_at > platform_captured_at[platform]) {
+                    for (const url of channels[platform]) delete viewers[url];
+                    channels[platform] = snapshot.urls;
+                    platform_captured_at[platform] = snapshot.captured_at;
+                    Object.assign(viewers, snapshot.viewers);
+                    if (unknown >= 0) unknownPlatforms.splice(unknown, 1);
+                }
+            }
+            checkScope(scope);
+            return {
+                status: "catalog",
+                scan_id: request.scan_id,
+                document_href: scope.href,
+                document_token: scope.token,
+                restored: true,
+                twitch: channels.twitch,
+                kick: channels.kick,
+                viewers,
+                unknown_platforms: unknownPlatforms,
+                platform_captured_at,
+                captured_at: scope.now(),
             };
-            return envelope("target", {
-                platform: platforms[0],
-                pointer: target(platforms[0], scope),
-            }, scope);
         };
-        const handle = (request, scope) => {
-            if (!request || request.action !== "live_discovery" || typeof request.step !== "string") {
-                fail("Pedido de busca inválido.");
-            }
-            if (request.step === "start") return start(request, scope);
-            if (!scan || request.scan_id !== scan.id) fail("A busca expirou.");
-            checkScope(request, scope);
 
-            if (request.step === "verify_target") {
-                const platform = scan.stage === `open_${scan.platforms[scan.platformIndex]}`
-                    ? scan.platforms[scan.platformIndex] : null;
-                if (platform !== request.platform) fail("A etapa da busca mudou.");
-                checkIdle(scope);
-                const pointer = target(platform, scope);
-                if (!pointer) fail("O painel do jogo mudou durante a busca.");
-                return envelope("target", { platform, pointer }, scope);
-            }
-            if (request.step === "read") {
-                const platform = scan.platforms[scan.platformIndex];
-                if (platform !== request.platform || scan.stage !== `open_${platform}`) {
-                    fail("A etapa da busca mudou.");
-                }
-                const data = panel(platform, scope);
-                if (!data) fail("Não foi possível confirmar o painel de lives.");
-                scan.stage = `close_${platform}`;
-                scan.unknown ||= data.state === "unknown";
-                scan[platform] = data.urls || [];
-                if (data.state === "unknown") {
-                    return envelope("unrecognized", { platform, close_pointer: data.close }, scope);
-                }
-                return envelope("verified", {
-                    platform,
-                    channels: data.urls,
-                    close_pointer: data.close,
-                }, scope);
-            }
-            if (request.step === "verify_close") {
-                const platform = scan.stage === `close_${scan.platforms[scan.platformIndex]}`
-                    ? scan.platforms[scan.platformIndex] : null;
-                if (platform !== request.platform) fail("A etapa da busca mudou.");
-                const root = liveRoot(platform, scope);
-                const pointer = root && closePoint(root, scope);
-                if (!pointer) fail("O painel de lives mudou durante a busca.");
-                return envelope("close", { platform, pointer }, scope);
-            }
-            if (request.step === "next") {
-                const platform = scan.platforms[scan.platformIndex];
-                const nextIndex = scan.platformIndex + 1;
-                const nextPlatform = scan.platforms[nextIndex];
-                if (scan.stage !== `close_${platform}` || request.platform !== platform
-                    || !nextPlatform) {
-                    fail("A etapa da busca mudou.");
-                }
-                checkIdle(scope);
-                const pointer = target(nextPlatform, scope);
-                if (!pointer) fail("Os canais parceiros mudaram durante a busca.");
-                scan.platformIndex = nextIndex;
-                scan.stage = `open_${nextPlatform}`;
-                return envelope("target", { platform: nextPlatform, pointer }, scope);
-            }
-            if (request.step === "finish") {
-                const platform = scan.platforms[scan.platformIndex];
-                if (scan.platformIndex !== scan.platforms.length - 1
-                    || scan.stage !== `close_${platform}`) fail("A etapa da busca mudou.");
-                checkIdle(scope);
-                if (!scan.platforms.every(platform => target(platform, scope))) {
-                    fail("O painel do jogo não voltou ao estado inicial.");
-                }
-                if (scan.unknown) {
-                    const result = envelope("unknown", { restored: true }, scope);
-                    scan = null;
-                    return result;
-                }
-                const result = envelope("complete", {
-                    restored: true,
-                    twitch: scan.twitch,
-                    kick: scan.kick,
-                    captured_at: scope.now(),
-                }, scope);
-                scan = null;
-                return result;
-            }
-            fail("Etapa de busca desconhecida.");
-        };
-        return Object.freeze({ handle, readHudSignal, reset: () => { scan = null; } });
+        return Object.freeze({ readHudSignal, readCatalogPanel, observeCatalog, scanCatalog, diagnosticCode });
     }
 
     globalThis.PokeafkLiveDiscovery = Object.freeze({ create });

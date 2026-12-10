@@ -1937,7 +1937,7 @@ struct SummaryState {
     last_orders: RefCell<Vec<OrderEntry>>,
     failed_reads: RefCell<[Option<std::io::ErrorKind>; 4]>,
     shown_control_error: Cell<Option<(u8, std::io::ErrorKind)>>,
-    error: gtk::Label,
+    error: crate::chrome_pages::ErrorToast,
 }
 
 impl SummaryState {
@@ -1995,7 +1995,6 @@ impl SummaryState {
                         );
                     } else {
                         self.shown_control_error.set(None);
-                        self.error.set_visible(false);
                     }
                     (data, true)
                 }
@@ -2037,11 +2036,15 @@ impl SummaryState {
         occurrence: bool,
     ) {
         if occurrence {
-            crate::chrome_activity::shown_error(&self.dir, Some(account), code, message);
+            crate::chrome_activity::emit(
+                &self.dir,
+                Some(account),
+                "erro",
+                code,
+                &format!("{message}. {:?}", detail.kind()),
+            );
+            self.error.show(message, "");
         }
-        self.error
-            .set_text(&format!("{message} da conta {account}. {detail}"));
-        self.error.set_visible(true);
     }
 }
 
@@ -2186,10 +2189,10 @@ pub(crate) fn build(
     collections.set_margin_top(6);
     content.append(&collections);
 
-    let error = label("", "resumo-red");
-    error.set_visible(false);
-    error.set_wrap(true);
-    content.append(&error);
+    let error = crate::chrome_pages::ErrorToast::new();
+    surface.add_overlay(&error.root);
+    let hide_error = error.clone();
+    root.connect_unmap(move |_| hide_error.hide());
     let state = Rc::new(SummaryState {
         dir: dir.to_path_buf(),
         current,
@@ -2351,13 +2354,7 @@ pub(crate) fn build(
             let Some(page) = page.upgrade() else { return };
             let compact = width < 620;
             let wide = width >= 1200;
-            let inset = if compact {
-                10
-            } else if wide {
-                22 + (width - 1600).max(0) / 2
-            } else {
-                16
-            };
+            let inset = crate::chrome_pages::content_inset(width);
             let layout_width = (width - 2 * inset).max(0);
             apply_layout_scale(page.upcast_ref(), layout_width, compact, wide);
             let (ink, _) = title.layout().pixel_extents();

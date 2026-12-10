@@ -41,6 +41,14 @@ pub(crate) fn notes_filename(id: &str) -> String {
 const EXECUTABLE: &str = "pokeafk-hub";
 const METADATA: &str = "bundle.json";
 const CHECKSUMS: &str = "SHA256SUMS";
+pub(crate) const SWAY_RUNTIME: &str = "sway-runtime";
+const SWAY_RUNTIME_FILES: &[&str] = &[
+    "sway",
+    "swaymsg",
+    "lib-hub-dpi/libwlroots-0.20.so",
+    "LICENSE.sway",
+    "LICENSE.wlroots",
+];
 const CHANNEL: &str = if cfg!(feature = "dev-logs") {
     "dev"
 } else {
@@ -80,13 +88,13 @@ fn sha256(dir: &Path, files: &[PathBuf]) -> io::Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-fn extension_files(root: &Path, dir: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
+fn regular_files(root: &Path, dir: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
     for entry in fs::read_dir(root.join(dir))? {
         let entry = entry?;
         let path = dir.join(entry.file_name());
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            extension_files(root, &path, files)?;
+            regular_files(root, &path, files)?;
         } else if kind.is_file() {
             files.push(path);
         } else {
@@ -98,16 +106,71 @@ fn extension_files(root: &Path, dir: &Path, files: &mut Vec<PathBuf>) -> io::Res
     Ok(())
 }
 
+fn sway_runtime_files(root: &Path) -> io::Result<Vec<PathBuf>> {
+    if !fs::symlink_metadata(root)?.is_dir()
+        || !fs::symlink_metadata(root.join("lib-hub-dpi"))?.is_dir()
+    {
+        return Err(io::Error::other("Diretório do compositor inválido."));
+    }
+    if fs::read_dir(root)?.count() != SWAY_RUNTIME_FILES.len()
+        || fs::read_dir(root.join("lib-hub-dpi"))?.count() != 1
+    {
+        return Err(io::Error::other("O pacote do compositor contém arquivos inesperados."));
+    }
+    SWAY_RUNTIME_FILES
+        .iter()
+        .map(|name| {
+            let metadata = fs::symlink_metadata(root.join(name))?;
+            if !metadata.is_file()
+                || (matches!(*name, "sway" | "swaymsg") && metadata.permissions().mode() & 0o100 == 0)
+            {
+                return Err(io::Error::other("Arquivo inválido no pacote do compositor."));
+            }
+            Ok(PathBuf::from(name))
+        })
+        .collect()
+}
+
+pub(super) fn sway_runtime_path(path: &Path, directory: bool) -> bool {
+    path.strip_prefix(SWAY_RUNTIME).is_ok_and(|relative| {
+        if directory {
+            relative.as_os_str().is_empty() || relative == Path::new("lib-hub-dpi")
+        } else {
+            SWAY_RUNTIME_FILES.iter().any(|name| relative == Path::new(name))
+        }
+    })
+}
+
+pub(super) fn package_executable(path: &Path) -> bool {
+    path == Path::new(EXECUTABLE)
+        || path == Path::new("sway-runtime/sway")
+        || path == Path::new("sway-runtime/swaymsg")
+}
+
 fn checksums(dir: &Path) -> io::Result<Vec<u8>> {
     let mut files = vec![EXECUTABLE.into(), METADATA.into()];
     if !fs::symlink_metadata(dir.join("extension"))?.is_dir() {
         return Err(io::Error::other("Diretório da extensão inválido."));
     }
-    extension_files(dir, Path::new("extension"), &mut files)?;
+    regular_files(dir, Path::new("extension"), &mut files)?;
     for file in [EXECUTABLE, METADATA] {
         if !fs::symlink_metadata(dir.join(file))?.is_file() {
             return Err(io::Error::other("Arquivo de pacote inválido."));
         }
+    }
+    let manifest: Manifest = serde_json::from_slice(&fs::read(dir.join(METADATA))?)?;
+    let runtime = dir.join(SWAY_RUNTIME);
+    match manifest.format {
+        1 if matches!(
+            fs::symlink_metadata(&runtime),
+            Err(error) if error.kind() == io::ErrorKind::NotFound
+        ) => {}
+        2 => files.extend(
+            sway_runtime_files(&runtime)?
+                .into_iter()
+                .map(|file| Path::new(SWAY_RUNTIME).join(file)),
+        ),
+        _ => return Err(io::Error::other("Formato do pacote incompatível com o compositor.")),
     }
     let extension: serde_json::Value =
         serde_json::from_slice(&fs::read(dir.join("extension/manifest.json"))?)?;
@@ -137,7 +200,7 @@ fn checksums(dir: &Path) -> io::Result<Vec<u8>> {
 
 fn copy_extension(source: &Path, dest: &Path) -> io::Result<()> {
     let mut files = Vec::new();
-    extension_files(source, Path::new(""), &mut files)?;
+    regular_files(source, Path::new(""), &mut files)?;
     for file in files {
         let path = dest.join(&file);
         fs::create_dir_all(path.parent().unwrap())?;
@@ -205,7 +268,7 @@ fn extension_digest(dir: &Path) -> io::Result<Vec<u8>> {
         ));
     }
     let mut files = Vec::new();
-    extension_files(dir, Path::new(""), &mut files)?;
+    regular_files(dir, Path::new(""), &mut files)?;
     files.sort_unstable();
     sha256(dir, &files)
 }
@@ -270,7 +333,7 @@ fn validate(dir: &Path, id: &str) -> io::Result<Manifest> {
         ));
     }
     let manifest: Manifest = serde_json::from_slice(&fs::read(dir.join(METADATA))?)?;
-    if manifest.format != 1 || manifest.platform != platform() || manifest.channel != CHANNEL {
+    if manifest.platform != platform() || manifest.channel != CHANNEL {
         return Err(io::Error::other(
             "O pacote não é compatível com esta edição do Hub.",
         ));
@@ -311,7 +374,7 @@ fn link_id(root: &Path, name: &str) -> Option<String> {
     valid_id(id).then(|| id.to_owned())
 }
 
-pub fn stage(state: &Path, extension: &Path) -> Result<(), String> {
+pub fn stage(state: &Path, extension: &Path, runtime: Option<&Path>) -> Result<(), String> {
     if !cfg!(feature = "toolbar") {
         return Err("O pacote local precisa incluir a interface GTK.".into());
     }
@@ -327,8 +390,15 @@ pub fn stage(state: &Path, extension: &Path) -> Result<(), String> {
         let result = (|| {
             fs::copy(std::env::current_exe()?, temp.join(EXECUTABLE))?;
             copy_extension(extension, &temp.join("extension"))?;
+            if let Some(runtime) = runtime {
+                for file in sway_runtime_files(runtime)? {
+                    let target = temp.join(SWAY_RUNTIME).join(&file);
+                    fs::create_dir_all(target.parent().unwrap())?;
+                    fs::copy(runtime.join(&file), target)?;
+                }
+            }
             let manifest = Manifest {
-                format: 1,
+                format: if runtime.is_some() { 2 } else { 1 },
                 version: crate::chrome_activity::HUB_VERSION.into(),
                 platform: platform(),
                 channel: CHANNEL.into(),
@@ -402,22 +472,24 @@ impl Installation {
         }
     }
 
-    pub fn verify_running_extension(&self, profiles: &Path) -> io::Result<()> {
+    pub fn verified_runtime(&self, profiles: &Path) -> io::Result<Option<PathBuf>> {
         let installed = self.root.join("extension");
-        let packaged = self.root.join("packages").join(&self.id).join("extension");
+        let package = self.root.join("packages").join(&self.id);
+        let packaged = package.join("extension");
         if link_id(&self.root, "active").as_deref() != Some(self.id.as_str()) {
             return Err(io::Error::other(
                 "O executável em uso não pertence ao pacote ativo.",
             ));
         }
-        self.verify(&self.id)?;
+        let manifest = validate(&package, &self.id)?;
         verify_drawer_protocol(&packaged)?;
         if extension_digest(&installed)? != extension_digest(&packaged)? {
             return Err(io::Error::other(
                 "A extensão instalada não corresponde ao pacote ativo.",
             ));
         }
-        verify_profile_paths(profiles, &installed)
+        verify_profile_paths(profiles, &installed)?;
+        Ok((manifest.format == 2).then(|| package.join(SWAY_RUNTIME)))
     }
 
     pub fn activate(&self, id: &str) -> io::Result<()> {

@@ -49,3 +49,27 @@ test("connection toast distinguishes welcome, update recovery, and a persistent 
         fs.rmSync(temp, { recursive: true, force: true });
     }
 });
+
+test("game error toast stays at the bottom left of the quadrant with the drawer on either side", () => {
+    const temp = fs.mkdtempSync(path.join(tmpdir(), "pokehub-drawer-toast-"));
+    try {
+        for (const variant of ["error", "error-left"]) {
+            const result = spawnSync(process.env.POKEHUB_TEST_CHROMIUM || "chromium", [
+                "--headless", "--disable-gpu", "--disable-background-networking",
+                "--host-resolver-rules=MAP * ~NOTFOUND", "--no-first-run",
+                `--user-data-dir=${path.join(temp, variant)}`,
+                "--virtual-time-budget=2500", "--dump-dom", `${fixture}?verify&variant=${variant}`,
+            ], { encoding: "utf8", timeout: 25000 });
+            assert.ifError(result.error);
+            assert.equal(result.status, 0, result.stderr);
+            const report = result.stdout.match(/<pre id="fixture-report">([^<]+)<\/pre>/);
+            assert.ok(report, `${variant}: missing fixture result`);
+            const toast = JSON.parse(report[1]);
+            assert.equal(toast.hidden, false, variant);
+            assert.equal(toast.left, 12, variant);
+            assert.equal(toast.bottom, toast.viewportHeight - 12, variant);
+        }
+    } finally {
+        fs.rmSync(temp, { recursive: true, force: true });
+    }
+});

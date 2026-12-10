@@ -178,6 +178,7 @@ button:disabled{opacity:.55;cursor:default}
 .actions{
   position:relative;flex:none;display:grid;grid-template-columns:1fr 1fr;gap:5px
 }
+.pause-note{grid-column:1 / -1;margin:0;color:var(--quiet);font:500 11px/1.3 system-ui,sans-serif}
 .action-tip{position:relative;min-width:0}
 .action{
   width:100%;min-height:var(--field-height);--fill:var(--raised);color:var(--ink);
@@ -331,7 +332,9 @@ button:disabled{opacity:.55;cursor:default}
   position:absolute;z-index:4;left:12px;bottom:12px;width:min(368px,calc(100% - var(--handle-width) - 24px));
   overflow:clip;container-type:inline-size
 }
-.restock-surface.left ~ .toast-slot{left:auto;right:12px}
+.restock-surface.left:has(.drawer.open) ~ .toast-slot{
+  left:calc(var(--drawer-width) + var(--handle-width) + 12px)
+}
 .restock-surface:has(.drawer.open) ~ .toast-slot{
   width:clamp(0px,calc(100% - var(--drawer-width) - var(--handle-width) - 24px),368px)
 }
@@ -676,6 +679,7 @@ button:disabled{opacity:.55;cursor:default}
             </div>
           </section>
           <footer class="actions">
+            <p id="pause-note" class="pause-note" role="status" hidden></p>
             <div class="action-tip" data-tip="auto-tip"><button type="button" class="action auto cut-control" aria-pressed="false" aria-describedby="auto-tip">AUTO</button><span id="auto-tip" hidden></span></div>
             <div class="action-tip" data-tip="check-tip"><button type="button" class="action check cut-control" aria-describedby="check-tip" disabled>CHECAR</button><span id="check-tip" hidden></span></div>
           </footer>`;
@@ -754,6 +758,7 @@ button:disabled{opacity:.55;cursor:default}
 
         const auto = drawer.querySelector(".auto");
         const autoTip = root.getElementById("auto-tip");
+        const pauseNote = root.getElementById("pause-note");
         const check = drawer.querySelector(".check");
         const checkTip = root.getElementById("check-tip");
         const tabs = [...drawer.querySelectorAll(".section-tab")];
@@ -779,6 +784,7 @@ button:disabled{opacity:.55;cursor:default}
         let assetsRequested = false;
         let activation = null;
         let autoPending = false;
+        let reviewRequestFailed = false;
         let sideMove = null;
         let resultScope;
         let lastResultId = 0;
@@ -789,7 +795,7 @@ button:disabled{opacity:.55;cursor:default}
             const failure = connectionFailedAt !== null
                 ? (hasGameCharacter() && performance.now() - connectionFailedAt >= CONNECTION_NOTICE_DELAY_MS
                     ? "connection" : "")
-                : state?.failed ? state.failure_notice || "operation" : error ? "request" : "";
+                : reviewRequestFailed ? "review_request" : state?.failed ? state.failure_notice || "operation" : error ? "request" : "";
             if (host.hidden || failure === lastFailure) return;
             lastFailure = failure;
             if (!failure) return;
@@ -800,6 +806,7 @@ button:disabled{opacity:.55;cursor:default}
                 sale: ["Venda não concluída"],
                 sale_review: ["Venda sem confirmação", "Use Checar em Vendas antes de reativar o Auto."],
                 request: ["Não foi possível aplicar a alteração"],
+                review_request: ["Não foi possível iniciar a conferência", "Confira o resultado no jogo e tente novamente."],
             };
             const [title, detail] = Object.hasOwn(messages, failure) ? messages[failure] : ["Operação não concluída"];
             showToast({variant:"error", title, detail});
@@ -837,13 +844,23 @@ button:disabled{opacity:.55;cursor:default}
             if (checkTip.textContent !== text) checkTip.textContent = text;
             const enabled = preview ? state?.sales_enabled : state?.enabled;
             auto.disabled = !connected || autoPending
-                || (!enabled && (state.busy || state.paused));
+                || (!enabled && state.busy);
             auto.setAttribute("aria-pressed", String(enabled === true));
             auto.toggleAttribute("data-paused", state?.paused === true);
+            pauseNote.hidden = !connected || !state?.paused;
+            const review = state?.review === undefined ? state?.failure_notice : state.review;
+            const reviewTab = review === "purchase" || review === "purchase_review" ? "Compras"
+                : review === "sale" || review === "sale_review" ? "Vendas" : null;
+            const pauseText = state?.enabled || state?.sales_enabled
+                ? "Auto pausado. Desligue os Autos antes de conferir."
+                : reviewTab ? `Auto pausado. Confira o resultado de ${reviewTab} no jogo e clique em Auto para verificar.`
+                : "Auto pausado. Confira o resultado no jogo; a rotina que precisa de revisão não foi identificada.";
+            if (pauseNote.textContent !== pauseText) pauseNote.textContent = pauseText;
             if (state) {
                 const hours = preview ? state.sales_hours : state.prefs.hours;
                 const timing = hours === 1 ? "a cada hora" : `a cada ${hours} horas`;
-                let tip = "Confira o resultado no jogo e use Checar na aba da rotina que falhou.";
+                let tip = enabled ? "Desligue este Auto antes de conferir a pausa."
+                    : "Confira o resultado no jogo e clique em Auto para verificar.";
                 if (!state.paused) {
                     tip = enabled
                         ? `Ligado. O Hub ${preview ? "vende" : "compra"} ${timing}, ${preview ? "conforme marcado" : "até a meta de estoque"}.`
@@ -1000,6 +1017,7 @@ button:disabled{opacity:.55;cursor:default}
             pending = pending.then(async () => {
                 version++;
                 error = false;
+                reviewRequestFailed = false;
                 let requestSucceeded = false;
                 let next;
                 try {
@@ -1010,6 +1028,7 @@ button:disabled{opacity:.55;cursor:default}
                 } catch {
                     if (requestSucceeded && next !== false) reportLocalError();
                     error = true;
+                    reviewRequestFailed = typeof payload !== "function" && payload.action === "review";
                     lastFailure = "";
                     feedback();
                 }
@@ -1185,9 +1204,30 @@ button:disabled{opacity:.55;cursor:default}
             const button = event.target.closest("button");
             if (button?.matches(".confirm-close, .confirm-cancel") && !autoPending) confirmation.close();
             else if (button?.matches(".confirm-start") && confirmation.open && !autoPending) {
-                const { routine, expected } = activation;
+                const { routine, expected, reviewing } = activation;
                 confirmationButtons.forEach(button => { button.disabled = true; });
-                void setAuto(routine, true, expected).finally(() => confirmation.close());
+                if (reviewing) {
+                    autoPending = true;
+                    syncActions();
+                    confirmation.close();
+                    handle.disabled = true;
+                    void Promise.resolve().then(() => setOpen(false, false)).then(() => {
+                        reopenAfterCheck = true;
+                        suspend();
+                        return submit({action:"review", routine}, expected);
+                    }).catch(() => {
+                        error = true;
+                        reviewRequestFailed = true;
+                        lastFailure = "";
+                        feedback();
+                    }).finally(() => {
+                        autoPending = false;
+                        handle.disabled = false;
+                        syncActions();
+                    });
+                } else {
+                    void setAuto(routine, true, expected).finally(() => confirmation.close());
+                }
             } else if (button === handle) {
                 if (sideMove || !drawer.inert) dismissDrawer();
                 else setOpen(true);
@@ -1203,9 +1243,29 @@ button:disabled{opacity:.55;cursor:default}
                 if (sales.hidden ? state.enabled : state.sales_enabled) {
                     void setAuto(routine, false, state);
                 } else if (!confirmation.open) {
-                    activation = {routine, expected: state};
+                    const review = state.review === undefined
+                        ? ({purchase_review:"purchase", sale_review:"sale"})[state.failure_notice]
+                        : state.review;
+                    activation = {routine:state.paused ? review : routine, expected:state, reviewing:state.paused};
                     confirmationButtons.forEach(button => { button.disabled = false; });
-                    describeConfirmation(routine, activation.expected);
+                    const start = confirmation.querySelector(".confirm-start");
+                    if (state.paused) {
+                        const known = review === "purchase" || review === "sale";
+                        root.getElementById("auto-confirm-title").textContent = "Conferir operação";
+                        root.getElementById("auto-confirm-account").textContent = `Conta ${state.account} · ${state.character}`;
+                        const autosOff = !state.enabled && !state.sales_enabled;
+                        root.getElementById("auto-confirm-detail").textContent = !known
+                            ? "Confira o resultado no jogo. A rotina que precisa de revisão não foi identificada."
+                            : !autosOff ? "Desligue o Auto em Compras e em Vendas antes de conferir."
+                            : state.return_pending ? "O retorno à atividade ainda não foi confirmado. Confira no jogo antes de verificar."
+                            : `Confira no jogo o resultado de ${review === "purchase" ? "Compras" : "Vendas"}. A verificação consulta a loja e não compra nem vende.`;
+                        for (const id of ["auto-confirm-selection", "auto-confirm-protection", "auto-confirm-iv", "auto-confirm-warning"]) root.getElementById(id).hidden = true;
+                        start.textContent = "Já conferi · Verificar";
+                        start.disabled = !known || !autosOff || state.return_pending === true;
+                    } else {
+                        start.textContent = "Ativar";
+                        describeConfirmation(routine, activation.expected);
+                    }
                     confirmation.showModal();
                 }
             } else if (button === check && !check.disabled) {

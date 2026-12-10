@@ -1,0 +1,193 @@
+.lives-page {
+    background: #1d1f24;
+    color: #eff0f2;
+    font-family: 'IBM Plex Sans', sans-serif;
+}
+.lives-content { padding: 17px 0 22px; }
+.lives-title { font-family: 'IBM Plex Sans', sans-serif; font-size: 30px; }
+.lives-page .hub-page-note { font-size: 13px; }
+.lives-page .lives-caption {
+    color: #b8bdc4;
+    font-size: 11px;
+}
+.lives-panel-title {
+    color: #252b30;
+    font: 700 16px 'Barlow Semi Condensed';
+    padding-left: 11px;
+}
+.lives-directory, .lives-media, .lives-chat {
+    background-color: #282b30;
+    border: 1px solid #5d646a;
+    border-top: 0;
+    padding: 8px 9px;
+}
+.lives-media { background-color: #191c21; color: #c7ccd3; padding: 0; }
+.lives-chat { border: 0; padding: 0; }
+.lives-chat-status { color: #b8bdc4; font-size: 12px; }
+.lives-composer .lives-entry:disabled { opacity: 0.83; }
+.lives-filter, .lives-add, .lives-platform, .lives-channel, .lives-official {
+    border-radius: 0;
+    box-shadow: none;
+    background: #292d32;
+    border: 1px solid #626a71;
+    color: #d6d9df;
+    padding: 0 4px;
+    min-width: 0;
+    min-height: 30px;
+    font-size: 11px;
+}
+.lives-filter:hover, .lives-add:hover, .lives-official:hover {
+    border-color: #c9ff47;
+    color: #c9ff47;
+}
+.lives-filter.selected {
+    background: #dcdfcd;
+    color: #212925;
+    border-color: #dcdfcd;
+    font-weight: 700;
+}
+.lives-platform {
+    background: #3a2c4b;
+    color: #dfbbff;
+    border-color: transparent;
+    border-left: 2px solid #ae70f8;
+    font: 700 14px 'Barlow Semi Condensed';
+    padding-left: 6px;
+}
+.lives-platform.kick { background: #303d29; color: #bef190; border-left-color: #84c75a; }
+.lives-platform:hover { border-color: #92979d; }
+.lives-platform-name { padding-left: 3px; }
+.lives-channel-item { padding-bottom: 3px; }
+.lives-channel-row { padding: 0 3px; }
+.lives-channel, .lives-official { background: none; border: 1px solid transparent; }
+.lives-channel { min-height: 22px; }
+.lives-official { min-height: 22px; min-width: 22px; padding: 0; margin: 0; }
+.lives-audience { color: #b8bdc4; }
+.lives-viewers { font: 600 10px 'IBM Plex Mono'; color: #b8bdc4; }
+.lives-channel:hover, .lives-official:hover { background: #30343b; }
+.lives-channel-row .lives-official:hover { border-color: #d8d7ce; }
+.lives-channel.selected { color: #c9ff47; font-weight: 700; }
+.lives-signal {
+    min-width: 10px;
+    min-height: 10px;
+    border: 1px solid transparent;
+}
+.lives-signal-manual { min-width: 8px; min-height: 8px; }
+.lives-signal-dot {
+    min-width: 4px;
+    min-height: 4px;
+    border: 1px solid #ff565f;
+}
+.lives-signal-manual .lives-signal-dot { border-color: #9ea6b0; }
+.lives-channel.selected .lives-signal .lives-signal-dot {
+    /* Anchor the outline's right edge to the neutral square. */
+    margin-right: 2px;
+    border-color: transparent;
+    background: #ff565f;
+    background-clip: padding-box;
+    outline: 1px solid #ff565f;
+}
+.lives-balance-caption { color: #cbd0d2; font: 600 10px 'IBM Plex Sans'; }
+.lives-balance-value { color: #e0d4a9; font: 600 11px 'IBM Plex Mono'; }
+.lives-video-cover { background: #191c21; }
+.lives-video-action {
+    min-width: 30px;
+    min-height: 28px;
+    margin: 0;
+    padding: 0;
+    background: #22282d;
+    color: #f3f4ed;
+    border: 1px solid #788189;
+    border-bottom: 3px solid #b2c59c;
+    border-radius: 0 8px 0 0;
+    box-shadow: none;
+}
+.lives-video-action:hover { background: #263c32; color: #f7ffed; }
+.lives-video-action:focus-visible { outline: 2px solid #252a35; outline-offset: 1px; }
+.lives-video-action.lives-chest { background: #372a44; color: #eddbff; border-color: #a485be; border-bottom-color: #ac83c2; }
+.lives-video-action.lives-chest:hover { background: #533160; color: #fff2ff; border-color: #744c81; border-bottom-color: #ac83c2; }
+.lives-entry {
+    background: #202328;
+    border: 1px solid #626a71;
+    border-radius: 0;
+    color: #f4f5f6;
+    box-shadow: none;
+    font-size: 11px;
+    min-width: 0;
+    min-height: 38px;
+    padding: 0 7px;
+}
+.lives-add { background: #30363a; color: #c9ff47; font-size: 18px; min-width: 26px; border-left-width: 0; }
+.lives-section-title { font: 700 25px 'Barlow Semi Condensed'; }
+.lives-limit { padding: 3px 9px; }
+.lives-limit-title { color: #d3e5ab; font: 700 12px 'Barlow Semi Condensed'; }
+.lives-module { background: #2b2f34; border: 1px solid #5a6469; }
+.lives-module-title {
+    background: #20252a;
+    color: #e4ce92;
+    border-bottom: 2px solid #e4ce92;
+    padding: 5px 8px;
+}
+.lives-module.xp .lives-module-title { color: #b8d2fa; border-color: #b8d2fa; }
+.lives-module.capture .lives-module-title { color: #f3b1a5; border-color: #f3b1a5; }
+.lives-module-name { font: 700 18px 'Barlow Semi Condensed'; }
+.lives-cost-heading {
+    background: #20252a;
+    color: #c5cacf;
+    padding: 3px 4px;
+    font: 700 11px 'Barlow Semi Condensed';
+}
+.lives-cost, .lives-cost-platform {
+    color: #eef0ec;
+    padding: 3px 4px;
+}
+.lives-cost { font: 600 13px 'IBM Plex Mono'; }
+.lives-cost.stripe { background: #33383d; }
+.lives-cost-platform { font: 700 13px 'Barlow Semi Condensed'; }
+.lives-cost-platform.twitch { color: #e0bbff; }
+.lives-cost-platform.kick { color: #b9f28c; }
+.lives-check-plate { color: #383e43; }
+.lives-check-card:hover .lives-check-plate { color: #d8d7ce; }
+.lives-check-card:hover .lives-caption { color: #272c31; }
+.lives-check-title { font: 700 19px 'Barlow Semi Condensed'; }
+.lives-step { font: 600 36px 'IBM Plex Mono'; line-height: 1; }
+
+.lives-count {
+    color: #bec3c9;
+    background: #85899030;
+    min-width: 13px;
+    min-height: 13px;
+    padding: 1px;
+    font: 600 10px 'IBM Plex Mono';
+}
+.lives-filter.selected .lives-count { color: #212925; }
+.lives-check-card:hover .lives-step,
+.lives-check-card:hover .lives-check-title { color: #272c31; }
+.lives-checklist.wide .lives-step { font-size: 45px; }
+.lives-checklist.wide .lives-check-card:first-child .lives-check-title { font-size: 23px; }
+.lives-cost, .lives-cost-platform { padding-top: 4px; padding-bottom: 4px; }
+.lives-composer .lives-add { min-width: 30px; }
+.lives-panels.wide .lives-panel-title { font-size: 19px; }
+.lives-empty { min-height: 74px; }
+.lives-empty-title { color: #eff0f2; font: 700 19px 'Barlow Semi Condensed'; }
+.lives-empty-title.video { font-size: 23px; }
+.lives-panels.wide .lives-empty-title.video { font-size: 28px; }
+.lives-empty-hint { color: #c8cbd1; font-size: 11px; }
+.lives-media { background: #111316; }
+.lives-composer .lives-add:disabled { opacity: 0.62; background: #21242a; }
+
+.lives-title-actions { background: #252c2d; padding: 6px; }
+.lives-login, .lives-auto, .lives-auto:disabled {
+    min-height: 32px; padding: 0 8px; border: 0; border-radius: 0;
+    box-shadow: none; background: transparent; color: #eff1e8;
+}
+.lives-login { font: 600 11px 'IBM Plex Sans'; }
+.lives-login:hover, .lives-auto:hover { background: #3b4c41; }
+.lives-auto:checked, .lives-auto:checked:disabled { background: #323e36; }
+.lives-login:focus-visible, .lives-auto:focus-visible { outline: 2px solid #cefa8d; outline-offset: 1px; }
+.lives-auto-label { font: 600 12px 'IBM Plex Sans'; }
+.lives-auto-state { font: 11px 'IBM Plex Sans'; min-width: 52px; }
+.lives-filter:not(:first-child) .lives-count { color: #c9ff47; background: #27342b; }
+.lives-balance-inline { color: #e5e7dc; font: 500 11px 'IBM Plex Mono'; }
+.lives-login.connected { background: #323e36; }
+.lives-login-check { color: #d9f5a6; }

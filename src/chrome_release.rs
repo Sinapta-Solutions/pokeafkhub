@@ -2,7 +2,7 @@ use super::{
     CHANNEL, CHECKSUMS, DOWNLOAD, DownloadProgress, EXECUTABLE, Installation, MAX_NOTES, METADATA,
     OFFER, REQUEST, ReleaseNotes, bundle_id, clear, hash_file, is_requested, link_id,
     notes_filename, platform, publication_lock, publish, replace_link, store_package, valid_id,
-    validate,
+    package_executable, sway_runtime_path, validate,
 };
 use flate2::read::MultiGzDecoder;
 use serde::{Deserialize, de::DeserializeOwned};
@@ -263,10 +263,11 @@ fn allowed_path(path: &Path, directory: bool) -> bool {
         && (if path.starts_with("extension") {
             directory || path != Path::new("extension")
         } else {
-            !directory
-                && [EXECUTABLE, METADATA, CHECKSUMS]
-                    .iter()
-                    .any(|name| path == Path::new(name))
+            sway_runtime_path(path, directory)
+                || (!directory
+                    && [EXECUTABLE, METADATA, CHECKSUMS]
+                        .iter()
+                        .any(|name| path == Path::new(name)))
         })
 }
 
@@ -295,7 +296,7 @@ fn extract(file: File, dest: &Path) -> io::Result<()> {
             return Err(io::Error::other("Arquivo ou caminho inválido no pacote."));
         }
         remaining -= entry.size();
-        let executable = path == Path::new(EXECUTABLE);
+        let executable = package_executable(&path);
         let output = dest.join(path);
         if kind.is_dir() {
             fs::create_dir_all(output)?;

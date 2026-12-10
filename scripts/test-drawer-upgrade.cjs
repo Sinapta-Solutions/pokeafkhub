@@ -19,8 +19,8 @@ const hub = process.argv[2];
 const previous = process.env.POKEHUB_DRAWER_PREVIOUS_EXTENSION;
 const legacyRevision = "aa16ef21d3af5e32e9f7033efb1d3a5ea3eb4261";
 
-async function until(probe, description) {
-    const deadline = Date.now() + 8000;
+async function until(probe, description, timeout = 8000) {
+    const deadline = Date.now() + timeout;
     let error;
     while (Date.now() < deadline) {
         try {
@@ -63,9 +63,31 @@ async function cdp(url) {
 }
 
 const html = '<!doctype html><meta charset="utf-8"><title>PokéHUB drawer fixture</title>' +
-    '<style>i{display:inline-block;width:6px;height:6px}</style><div class="hud-player">' +
+    '<style>i{display:inline-block;width:6px;height:6px}.modal.open{display:block}</style><div class="hud-player">' +
     '<button class="hud-trainer-name" data-act="trainer">Treinador de Teste</button>' +
-    '<button data-act="liveBonus" data-lb-hud="twitch">Twitch<i class="hud-live-ok"></i><i class="hud-live-now"></i></button></div>';
+    '<button data-act="liveBonus" data-lb-hud="twitch">Twitch<i class="hud-live-ok"></i><i class="hud-live-now"></i></button>' +
+    '<button data-act="liveBonus" data-lb-hud="kick">Kick<i class="hud-live-ok"></i><i class="hud-live-now"></i></button></div>' +
+    `<script>
+    window.fixtureRefreshCatalog = function (enabled, count) {
+        return fetch('/api/auth/live/links', {method:'POST', body:JSON.stringify({enabled, count})});
+    };
+    document.addEventListener('click', event => {
+        const button = event.target.closest('button[data-lb-hud]');
+        if (button) {
+            const platform = button.dataset.lbHud;
+            const host = platform === 'twitch' ? 'www.twitch.tv' : 'kick.com';
+            const count = platform === 'twitch' ? 8 : 6;
+            const modal = document.createElement('div');
+            modal.className = 'modal open';
+            modal.innerHTML = '<section data-win="liveBonus" data-lb="' + platform + '">' +
+                '<div class="lb-sl-live">' + Array.from({length:count}, (_, i) =>
+                    '<a class="lb-pc" href="https://' + host + '/fixture' + (i + 1) + '">Canal</a>').join('') +
+                '</div><button data-fixture-close>Fechar</button></section>';
+            document.body.append(modal);
+        }
+        if (event.target.matches('[data-fixture-close]')) event.target.closest('.modal').remove();
+    });
+    </script>`;
 const readJson = async file => JSON.parse(await fs.readFile(file, "utf8"));
 const quote = value => "'" + value.replaceAll("'", "'\"'\"'") + "'";
 
@@ -146,7 +168,7 @@ test("drawer saves Buying and Selling in an existing profile after an update", {
             await page.send("Input.dispatchMouseEvent", {type:"mousePressed", x, y, button:"left", clickCount:1});
             await page.send("Input.dispatchMouseEvent", {type:"mouseReleased", x, y, button:"left", clickCount:1});
         };
-        return {page, read, click};
+        return {page, read, click, local};
     }
 
     async function verifyDrawer(ui, quantity, loot, previousQuantity, previousLoot = true) {
@@ -203,14 +225,27 @@ test("drawer saves Buying and Selling in an existing profile after an update", {
             "-keyout",key,"-out",cert], {stdio:"ignore"});
         const spki = createHash("sha256").update(new X509Certificate(await fs.readFile(cert)).publicKey
             .export({type:"spki",format:"der"})).digest("base64");
-        server = https.createServer({key:await fs.readFile(key),cert:await fs.readFile(cert)}, (_,response) => {
+        server = https.createServer({key:await fs.readFile(key),cert:await fs.readFile(cert)}, async (request,response) => {
+            if (request.url === "/api/auth/live/links") {
+                let body = "";
+                for await (const chunk of request) body += chunk;
+                const { enabled, count } = JSON.parse(body);
+                const partners = ["twitch", "kick"].flatMap(platform =>
+                    Array.from({length: platform === "twitch" ? 8 : 6}, (_, i) => ({
+                        platform, login: "fixture" + (i + 1), live: enabled, viewers: count + i,
+                    })));
+                response.writeHead(200, {"Content-Type":"application/json"}).end(JSON.stringify({
+                    open: true, partners, links: [{ login: "private-fixture" }],
+                }));
+                return;
+            }
             response.writeHead(200, {"Content-Type":"text/html; charset=utf-8"}).end(html);
         });
         server.listen(0, "127.0.0.1");
         await once(server, "listening");
         const port = server.address().port;
         await fs.mkdir(path.dirname(installed));
-        if (previous) {
+        if (previous && (await readJson(path.join(previous, "manifest.json"))).version === "0.2.39") {
             await fs.cp(previous, installed, {recursive:true});
         } else {
             const archive = execFileSync("git", ["archive", legacyRevision, "extension"], {
@@ -218,7 +253,26 @@ test("drawer saves Buying and Selling in an existing profile after an update", {
             });
             execFileSync("tar", ["-xf", "-", "-C", path.dirname(installed)], {input:archive});
         }
-        await verifyDrawer(await startBrowser(port, spki), 10, true);
+        const oldUi = await startBrowser(port, spki);
+        await verifyDrawer(oldUi, 10, true);
+        if (previous) {
+            await oldUi.click("button.handle");
+            await until(() => oldUi.read("button.handle", "return this.getAttribute('aria-expanded') === 'false'"), "Old drawer did not close");
+            const refreshed = await oldUi.page.send("Runtime.evaluate", { expression:"fixtureRefreshCatalog(true,1200).then(r => r.ok)", returnByValue:true, awaitPromise:true });
+            assert.equal(refreshed.result.value, true);
+            const oldStatus = await readJson(statusFile);
+            const oldTicket = {id:"old-catalog-fixture", account:1, session:oldStatus.session,
+                document_href:oldStatus.document_href, document_token:oldStatus.document_token,
+                expires:Math.floor(Date.now()/1000)+40};
+            await fs.writeFile(path.join(state, "old-catalog.tmp"), JSON.stringify(oldTicket));
+            await fs.rename(path.join(state, "old-catalog.tmp"), path.join(state, "conta-1-buscar-lives.json"));
+            const oldCatalog = await until(async () => readJson(path.join(state, "conta-1-buscar-lives-resultado.json")), "Old catalog did not finish");
+            assert.equal(oldCatalog.status, "failed", "an old extension cannot prove observation freshness");
+            assert.deepEqual(oldCatalog.twitch, []);
+            assert.deepEqual(oldCatalog.kick, []);
+            await fs.rm(path.join(state, "conta-1-buscar-lives-resultado.json"));
+            console.log("Old extension catalog fails closed without observation timestamps.");
+        }
         await closeBrowser();
         console.log("Previous extension saved both preferences.");
 
@@ -230,9 +284,74 @@ test("drawer saves Buying and Selling in an existing profile after an update", {
         await fs.cp(extension, next, {recursive:true});
         await fs.rename(next, installed);
         await fs.rm(statusFile, {force:true});
+        const verifyCapture = process.env.POKEHUB_TEST_WINDOW_CAPTURE === "1";
+        const capture = action => JSON.parse(execFileSync(bin, ["--capture-windows", action, "1"], {
+            env: {...process.env, POKEAFK_HUB_STATE: temp}, encoding:"utf8", timeout:5000,
+        }));
+        const run = verifyCapture ? capture("start") : null;
         const ui = await startBrowser(port, spki);
         await verifyDrawer(ui, 100, false, 10);
         assert.equal(await ui.read("input[data-sale=loot]", "return this.checked"), false);
+        const workerTarget = await until(async () => (await fetch(ui.local + "/json/list").then(r => r.json()))
+            .find(target => target.type === "service_worker" && target.url.startsWith("chrome-extension://" + extensionId + "/")),
+            "extension worker did not start");
+        const worker = await cdp(workerTarget.webSocketDebuggerUrl);
+        sockets.push(worker);
+        const previousSession = (await readJson(statusFile)).session;
+        const restoredDocument = await worker.send("Runtime.evaluate", {
+            expression: `(async () => {
+                const tab = await uniqueGameTab();
+                const before = await currentDocumentId(tab);
+                const tabHasDocumentId = Object.hasOwn(await chrome.tabs.get(tab.id), "documentId");
+                documentSessions.clear();
+                clearIdentity();
+                await prepareExistingTab();
+                const restored = documentSessions.get(tab.id);
+                return { tabHasDocumentId, before, restored: restored?.documentId ?? null };
+            })()`, returnByValue: true, awaitPromise: true,
+        });
+        assert.equal(restoredDocument.result.value.tabHasDocumentId, false);
+        assert.ok(restoredDocument.result.value.before);
+        assert.equal(restoredDocument.result.value.restored, restoredDocument.result.value.before,
+            "worker state recovery must preserve the real document identity");
+        await until(async () => {
+            const current = await readJson(statusFile);
+            return current.connected === true && current.session !== previousSession && current.document_token;
+        }, "Native host did not reconnect after worker state recovery");
+        const request = {id: 123, character: "Treinador de Teste", request: {
+            action: "live_discovery", origin, step: "catalog", scan_id: "fixture-1",
+            document_href: origin + "/", document_token: "fixture-document",
+        }};
+        const validation = await worker.send("Runtime.evaluate", {
+            expression: "validRequestEnvelope(" + JSON.stringify(request) + ")", returnByValue: true,
+        });
+        assert.equal(validation.result.value, true, "upgraded worker must accept live catalog requests");
+        await ui.click("button.handle");
+        await until(() => ui.read("button.handle", "return this.getAttribute('aria-expanded') === 'false'"),
+            "Drawer failed to close before catalog capture");
+        const evaluate = async expression => (await ui.page.send("Runtime.evaluate", {
+            expression, returnByValue: true, awaitPromise: true,
+        })).result.value;
+        assert.equal(await evaluate("fixtureRefreshCatalog(true, 1200).then(r => r.ok)"), true);
+        const source = await until(() => evaluate("document.documentElement.getAttribute('data-pokehub-live-catalog')"),
+            "Game response was not observed from document_start");
+        assert.ok(!source.includes("private-fixture"), "linked account data must never enter the catalog");
+        assert.equal(await evaluate("document.querySelector('[data-win=liveBonus]') === null"), true);
+        const status = await readJson(statusFile);
+        const ticket = {id: "catalog-fixture-1", account: 1, session: status.session,
+            document_href: status.document_href, document_token: status.document_token,
+            expires: Math.floor(Date.now() / 1000) + 40};
+        const pending = path.join(state, "catalog-fixture.tmp");
+        await fs.writeFile(pending, JSON.stringify(ticket));
+        await fs.rename(pending, path.join(state, "conta-1-buscar-lives.json"));
+        const catalog = await until(async () => readJson(path.join(state, "conta-1-buscar-lives-resultado.json")),
+            "Catalog request did not complete after upgrade");
+        assert.equal(catalog.status, "complete", `catalog sizes: twitch=${catalog.twitch.length}, kick=${catalog.kick.length}`);
+        assert.deepEqual(catalog.twitch, Array.from({length:8}, (_, i) => `https://www.twitch.tv/fixture${i + 1}`));
+        assert.deepEqual(catalog.kick, Array.from({length:6}, (_, i) => `https://kick.com/fixture${i + 1}`));
+        assert.equal(catalog.viewers["https://www.twitch.tv/fixture1"], 1200);
+        assert.equal(catalog.viewers["https://kick.com/fixture6"], 1205);
+        assert.deepEqual(catalog.platform_captured_at, {twitch:JSON.parse(source).at, kick:JSON.parse(source).at});
         const target = await browser.connection.send("Target.getTargets");
         const entry = (await readJson(path.join(extension, "manifest.json"))).background.service_worker;
         assert.ok(target.targetInfos.some(info => info.type === "service_worker" &&
@@ -242,18 +361,76 @@ test("drawer saves Buying and Selling in an existing profile after an update", {
             const {data} = await ui.page.send("Page.captureScreenshot", {format:"png"});
             await fs.writeFile(process.env.POKEHUB_DRAWER_SCREENSHOT, Buffer.from(data, "base64"));
         }
+        if (run) {
+            const journal = async () => (await fs.readFile(run.file, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+            const overlays = async () => (await journal()).flatMap(row => row.events || []).filter(row => row.event === "overlay");
+            await until(async () => (await journal()).some(row => row.events?.some(event => event.event === "document_start")),
+                "The installed MV3 observer did not reach the native recorder", 22000);
+            assert.equal(run.deadline_ms - run.start_ms, 86400000);
+            await evaluate(`(() => {
+                document.body.insertAdjacentHTML("beforeend",
+                    '<div class=hud-quick style="position:fixed;left:120px;top:70px"><button class=mart data-act=shop>Mart</button></div>' +
+                    '<div class=hud-topbar style="position:fixed;left:480px;top:70px"><button data-act=pc>PC</button></div>' +
+                    '<aside id=moltres-call style="position:fixed;left:60px;top:40px;width:280px;height:180px;z-index:30000;background:orange">' +
+                    '<div class=mc-head><button title="Fixture-secret-name" class=mc-x aria-label=Fechar style="position:absolute;right:4px;top:4px">×</button></div>' +
+                    '<p>Fixture-secret-message</p></aside>' +
+                    '<aside class=social-toasts style="position:fixed;right:16px;bottom:32px;z-index:30000"><article class="st-card st-shiny">' +
+                    '<button data-st-close>Fechar</button>Fixture-secret-social</article></aside>' +
+                    '<aside id=dynamic-fixture style="position:fixed;right:20px;top:200px;width:100px;height:60px;z-index:22000"><button aria-label=Cancelar></button></aside>');
+                window.captureFixtureClicks = 0;
+                for (const el of document.querySelectorAll("#moltres-call button, aside.social-toasts button, #dynamic-fixture button"))
+                    el.onclick = () => window.captureFixtureClicks++;
+            })()`);
+            const invasion = await until(async () => (await overlays()).find(row => row.kind === "invasion" && row.phase === "open"),
+                "Invasion wasn't recorded");
+            assert.ok(invasion.controls.some(button => button.action === "close" && button.enabled && button.exposed &&
+                button.rect[0] > invasion.rect[0]));
+            assert.deepEqual(invasion.covers, [{target:"mart", points:9, tested:9}]);
+            await until(async () => (await journal()).some(row => row.photo &&
+                ["queued", "queue_full", "frame_unavailable"].includes(row.photo.state)),
+                "Overlay openings did not reach the native photo path");
+            await until(async () => (await journal()).some(row => row.event === "photo" && row.reason && !row.file),
+                "Outside the Hub compositor an attempted photo must leave an explicit, safe failure");
+
+            await until(async () => (await overlays()).some(row => row.kind === "shiny" && !row.covers.length),
+                "The unobstructing Shiny notice wasn't recorded");
+            await until(async () => (await overlays()).some(row => row.kind === "floating" &&
+                row.controls.some(control => control.action === "cancel")), "An unknown floating window wasn't recorded");
+            assert.equal(await evaluate("window.captureFixtureClicks"), 0);
+            await evaluate("document.querySelector('#moltres-call').hidden = true; document.querySelector('aside.social-toasts').remove()");
+            await until(async () => {
+                const events = await overlays();
+                return events.some(row => row.kind === "invasion" && row.phase === "close" && row.key === invasion.key)
+                    && events.some(row => row.kind === "shiny" && row.phase === "close");
+            }, "The observer did not record CSS hiding and DOM removal");
+            await ui.page.send("Page.reload");
+            await until(async () => (await journal()).some(row => row.document === 2 &&
+                row.coverage_gap?.reason === "document_changed" &&
+                row.events?.some(event => event.event === "document_start")),
+                "The observer did not resume on a replacement document", 22000);
+            assert.equal(capture("status").deadline_ms, run.deadline_ms);
+            assert.equal(capture("stop").active, false);
+            assert.doesNotMatch(await fs.readFile(run.file, "utf8"), /Fixture-secret|Treinador de Teste/);
+            assert.equal((await journal()).at(-1).reason, "stopped");
+            assert.equal((await fs.stat(run.file)).mode & 0o777, 0o600);
+            console.log("Window capture passed with the real extension, native bridge, reload and private JSONL.");
+        }
         await closeBrowser();
         // Exercise the mixed version separately, even when Chromium discarded its old cache.
         const manifestPath = path.join(installed, "manifest.json");
         const manifest = await readJson(manifestPath);
         const legacyEntry = (await readJson(path.join(old, "manifest.json"))).background.service_worker;
+        const legacyWorker = await fs.readFile(path.join(old, "worker.js"), "utf8");
+        const legacySupportsLiveHud = /liveHud:\s*true/u.test(legacyWorker);
         manifest.background.service_worker = legacyEntry;
         await fs.writeFile(manifestPath, JSON.stringify(manifest));
         await fs.copyFile(path.join(old, legacyEntry), path.join(installed, legacyEntry));
         await fs.rm(statusFile, {force:true});
         const mixed = await startBrowser(port, spki);
         await verifyDrawer(mixed, 10, true, 100, false);
-        assert.equal((await readJson(statusFile)).live?.twitch, "unknown");
+        const expectedLive = legacySupportsLiveHud ? "eligible" : "unknown";
+        await until(async () => (await readJson(statusFile)).live?.twitch === expectedLive,
+            "mixed worker did not report the expected Lives HUD state");
     } finally {
         await closeBrowser();
         if (server) server.close();

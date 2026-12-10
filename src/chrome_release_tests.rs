@@ -121,7 +121,9 @@ impl Drop for Fixture {
 
 fn make_package(dir: &Path, tag: &str, channel: &str, platform: &str) -> io::Result<()> {
     fs::create_dir_all(dir.join("extension"))?;
-    fs::write(dir.join("extension/worker.js"), "// fixture")?;
+    for name in ["content.js", "worker.js"] {
+        fs::write(dir.join("extension").join(name), "// pokeafk-drawer-protocol: 2\n")?;
+    }
     fs::write(
         dir.join("extension/manifest.json"),
         br#"{"manifest_version":3,"background":{"service_worker":"worker.js"},"content_scripts":[]}"#,
@@ -184,6 +186,86 @@ fn prepares_notes_and_keeps_the_active_package_until_apply() -> io::Result<()> {
             "histórico descartável"
         );
     }
+    Ok(())
+}
+
+
+#[test]
+fn sway_runtime_is_verified_with_the_release_and_rolled_back_with_it() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let release_tag = tag(20);
+    let mut release = fixture.release(&release_tag, CHANNEL, &platform(), true)?;
+    let packaged = fixture.root.join("fixture");
+    let versioned_runtime = packaged.join("sway-runtime");
+    fs::create_dir(&versioned_runtime)?;
+    fs::create_dir(versioned_runtime.join("lib-hub-dpi"))?;
+    for file in [
+        "sway",
+        "swaymsg",
+        "lib-hub-dpi/libwlroots-0.20.so",
+        "LICENSE.sway",
+        "LICENSE.wlroots",
+    ] {
+        fs::write(versioned_runtime.join(file), format!("test runtime: {file}"))?;
+    }
+    let initial = &fixture.installation;
+    let profiles = fixture.root.join("chrome-app");
+    super::super::install_extension(&initial.root, &initial.id)?;
+    assert!(initial.verified_runtime(&profiles)?.is_none());
+    use std::os::unix::fs::PermissionsExt;
+    for name in ["sway", "swaymsg"] {
+        fs::set_permissions(versioned_runtime.join(name), fs::Permissions::from_mode(0o700))?;
+    }
+
+    let marker = packaged.join(METADATA);
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&marker)?)?;
+    manifest["format"] = json!(2);
+    fs::write(&marker, serde_json::to_vec(&manifest)?)?;
+    fs::write(packaged.join(CHECKSUMS), super::super::checksums(&packaged)?)?;
+
+    let encoder = flate2::write::GzEncoder::new(
+        File::create(fixture.root.join(ASSET))?,
+        flate2::Compression::fast(),
+    );
+    let mut tar = tar::Builder::new(encoder);
+    for name in [EXECUTABLE, METADATA, CHECKSUMS] {
+        tar.append_path_with_name(packaged.join(name), name)?;
+    }
+    for name in ["extension", "sway-runtime"] {
+        tar.append_dir_all(name, packaged.join(name))?;
+    }
+    tar.into_inner()?.finish()?;
+    release["assets"][0]["digest"] = json!(format!("sha256:{}", hash_file(&fixture.root, ASSET)?));
+    release["assets"][0]["size"] = json!(fixture.root.join(ASSET).metadata()?.len());
+
+    fixture.run(json!([release]), false)?;
+    assert_eq!(link_id(&initial.root, "active").as_deref(), Some(initial.id.as_str()));
+    let id = initial.candidate().expect("package with compositor ready");
+    initial.verify(&id)?;
+    let sidecar = initial.root.join("packages").join(&id).join("sway-runtime");
+    assert!(!allowed_path(Path::new("sway-runtime/unlisted"), false));
+    assert!(!allowed_path(Path::new("sway-runtime/lib-hub-dpi/other.so"), false));
+    assert_ne!(sidecar.join("sway").metadata()?.permissions().mode() & 0o100, 0);
+    let lib = sidecar.join("lib-hub-dpi/libwlroots-0.20.so");
+    fs::write(&lib, "modification")?;
+    assert!(initial.activate(&id).is_err());
+    assert_eq!(link_id(&initial.root, "active").as_deref(), Some(initial.id.as_str()));
+    let original_lib = versioned_runtime.join("lib-hub-dpi/libwlroots-0.20.so");
+    fs::remove_file(&lib)?;
+    std::os::unix::fs::symlink(&original_lib, &lib)?;
+    assert!(initial.verify(&id).is_err(), "a symlink is not a packaged library");
+    fs::remove_file(&lib)?;
+    fs::copy(&original_lib, &lib)?;
+    fs::create_dir(sidecar.join("unlisted"))?;
+    assert!(initial.verify(&id).is_err());
+    fs::remove_dir(sidecar.join("unlisted"))?;
+    initial.activate(&id)?;
+    let active = Installation { root: initial.root.clone(), id };
+    assert_eq!(active.verified_runtime(&profiles)?, Some(sidecar));
+    assert_eq!(initial.recover()?.as_deref(), Some(initial.id.as_str()));
+    assert!(initial.verified_runtime(&profiles)?.is_none());
+    assert!(!initial.root.join("active/sway-runtime").exists());
+    assert!(initial.candidate().is_none());
     Ok(())
 }
 

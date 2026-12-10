@@ -10,6 +10,7 @@ if ! pkg-config --exists webkitgtk-6.0; then
   lib="$build/webkit/usr/lib"
   export PKG_CONFIG_PATH="$lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
   export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-L native=$lib"
+  export POKEAFK_WEBKIT_LIB="$lib"
 fi
 cd "$project"
 state="${POKEAFK_HUB_STATE:-${XDG_DATA_HOME:-$HOME/.local/share}/pokeafk-hub}"

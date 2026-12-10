@@ -1,10 +1,10 @@
 #[cfg(feature = "dev-logs")]
 use crate::chrome_log::ActivityPanel;
-use crate::chrome_pages;
+use crate::{chrome_lives, chrome_pages};
 use crate::chrome_restock::{
-    LiveDiscoveryStatus, LiveHudSignal, LiveHudState, MAX_LIVE_AUTO_URLS, Status,
-    live_auto_discovery_ready, live_auto_scan_due, live_auto_state, load_control, load_status,
-    record_live_auto_scan, record_live_auto_urls, set_live_auto_enabled, valid_avatar,
+    LiveDiscoveryResult, LiveDiscoveryStatus, LiveDiscoveryTicket, Status,
+    live_catalog_discovery_ready, live_playback_preference, load_control, load_lives_status, load_status,
+    valid_avatar,
 };
 use crate::chrome_update::{self, DOWNLOAD, DownloadProgress, MAX_NOTES, ReleaseNotes};
 use gtk::{cairo, prelude::*};
@@ -29,9 +29,6 @@ pub(crate) const OUTER_WAYLAND_DISPLAY_ENV: &str = "POKEAFK_HUB_OUTER_WAYLAND_DI
 pub(crate) const OUTER_XDG_RUNTIME_DIR_ENV: &str = "POKEAFK_HUB_OUTER_XDG_RUNTIME_DIR";
 
 const TOOLBAR_SPACING: i32 = 48;
-const MAX_CHANNELS_PER_PLATFORM: usize = 2;
-const MAX_CHANNEL_INPUT_BYTES: usize = 64;
-const MAX_CHANNEL_LENGTH: usize = 25;
 const TOOLBAR_CSS: &str = "
     @define-color visor_menu #202228;
     @define-color visor_raised #2b2e34;
@@ -165,17 +162,6 @@ const TOOLBAR_CSS: &str = "
     .hub-page-frame { padding: 24px 28px; }
     .hub-page-title { color: #eff0f2; font-size: 30px; font-weight: 700; }
     .hub-page-note { color: #c4c9d1; font-size: 14px; }
-    .hub-live-card { background-color: #25282e; border: 1px solid @visor_edge; padding: 10px; }
-    .hub-live-platform { color: @visor_accent; font-size: 14px; font-weight: 700; }
-    .hub-live-table-header { color: #c4c9d1; font-size: 12px; font-weight: 700; }
-    .hub-live-reward, .hub-live-price { color: #eff0f2; font-size: 12px; }
-    .hub-live-price { font-family: 'Quantico', monospace; }
-    .hub-live-status:not(.info) { color: #f2a2b8; }
-    .hub-live-card entry {
-        background: @visor_raised; color: #eff0f2; border: 1px solid @visor_edge;
-        border-radius: 2px; box-shadow: none; min-height: 34px;
-    }
-    .hub-live-card entry:focus-visible { outline: 1px solid @visor_accent; outline-offset: 1px; }
     .hub-schedule-icon { color: #e6efda; }
     .hub-schedule-icon.sale { color: #e9daee; }
     .hub-schedule-label { font-size: 10px; font-weight: 650; color: #c6cbd0; }
@@ -322,152 +308,217 @@ impl HostDisplay {
     }
 }
 
-#[derive(Clone, Copy)]
-enum LivePlatform {
-    Twitch,
-    Kick,
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LiveListScope {
+    account: u8,
+    character: String,
+    session: String,
+    href: String,
+    token: String,
 }
 
-impl LivePlatform {
-    fn allows(self, channel: &str) -> bool {
-        channel.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric()
-                || byte == b'_'
-                || (matches!(self, Self::Kick) && byte == b'-')
+impl LiveListScope {
+    fn current(account: u8, status: &Status) -> Option<Self> {
+        Some(Self {
+            account,
+            character: status.character.clone().filter(|_| status.connected)?,
+            session: status.session.clone().filter(|_| status.connected)?,
+            href: status.document_href.clone()?,
+            token: status.document_token.clone()?,
         })
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct LiveChannels {
-    twitch: Vec<String>,
-    kick: Vec<String>,
+struct LiveCatalogWork {
+    ticket: LiveDiscoveryTicket,
+    started: Instant,
 }
 
-impl LiveChannels {
-    fn parse(twitch: &str, kick: &str) -> Result<Self, &'static str> {
-        Ok(Self {
-            twitch: parse_channel_list(twitch, LivePlatform::Twitch)?,
-            kick: parse_channel_list(kick, LivePlatform::Kick)?,
-        })
-    }
-
-    fn is_empty(&self) -> bool {
-        self.twitch.is_empty() && self.kick.is_empty()
-    }
-
-    fn urls(&self) -> Vec<String> {
-        self.twitch
-            .iter()
-            .map(|channel| format!("https://www.twitch.tv/{channel}"))
-            .chain(
-                self.kick
-                    .iter()
-                    .map(|channel| format!("https://kick.com/{channel}")),
-            )
-            .collect()
-    }
+// One request follows the lifetime of one game document.
+#[derive(Default)]
+struct LiveCatalogAccount {
+    scope: Option<LiveListScope>,
+    work: Option<LiveCatalogWork>,
+    cached: Option<(Instant, LiveDiscoveryResult)>,
+    fresh_until: [Option<Instant>; 2],
+    last_observed: [Option<u64>; 2],
+    next_scan: Option<Instant>,
+    failures: u8,
 }
 
-fn discovered_live_channels(
-    twitch: &[String],
-    kick: &[String],
-) -> Result<LiveChannels, &'static str> {
-    let channels = |urls: &[String], prefix: &str| -> Result<String, &'static str> {
-        urls.iter()
-            .map(|url| {
-                url.strip_prefix(prefix)
-                    .filter(|channel| !channel.is_empty() && !channel.contains('/'))
-                    .ok_or("A lista de lives mudou durante a busca.")
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map(|names| names.join(","))
-    };
-    LiveChannels::parse(
-        &channels(twitch, "https://www.twitch.tv/")?,
-        &channels(kick, "https://kick.com/")?,
-    )
+enum LiveCatalogEvent {
+    Waiting,
+    Requested,
+    Failed(&'static str),
+    Updated,
 }
 
-fn auto_live_urls(channels: &LiveChannels, signal: LiveHudSignal, seen: &[String]) -> Vec<String> {
-    let mut urls = Vec::with_capacity(4);
-    let remaining = MAX_LIVE_AUTO_URLS.saturating_sub(seen.len());
-    for (eligible, prefix, names) in [
-        (
-            signal.twitch == LiveHudState::Eligible,
-            "https://www.twitch.tv/",
-            &channels.twitch,
-        ),
-        (
-            signal.kick == LiveHudState::Eligible,
-            "https://kick.com/",
-            &channels.kick,
-        ),
-    ] {
-        if eligible {
-            for url in names.iter().map(|name| format!("{prefix}{name}")) {
-                if !seen.contains(&url) && !urls.contains(&url) && urls.len() < remaining {
-                    urls.push(url);
+impl LiveCatalogAccount {
+    fn cancel(&mut self, dir: &Path) {
+        if let Some(work) = self.work.take() {
+            let _ = crate::chrome_restock::cancel_live_discovery(dir, &work.ticket);
+        }
+    }
+
+    fn sync_scope(&mut self, dir: &Path, scope: Option<LiveListScope>) -> bool {
+        if self.scope == scope {
+            return false;
+        }
+        self.cancel(dir);
+        *self = Self { scope, ..Self::default() };
+        true
+    }
+
+    fn retry(&mut self) {
+        self.failures = self.failures.saturating_add(1);
+        self.next_scan = Some(Instant::now() + live_catalog_retry_delay(self.failures));
+    }
+
+    fn cached(&self) -> Option<&LiveDiscoveryResult> {
+        self.cached.as_ref()
+            .filter(|_| self.fresh_until.iter().flatten().all(|until| *until > Instant::now()))
+            .map(|(_, result)| result)
+    }
+
+    fn expire(&mut self) -> bool {
+        let Some((_, result)) = self.cached.as_mut() else { return false };
+        let now = Instant::now();
+        let mut changed = false;
+        for (index, (urls, at)) in [(&mut result.twitch, &mut result.platform_captured_at.twitch),
+            (&mut result.kick, &mut result.platform_captured_at.kick)].into_iter().enumerate() {
+            if self.fresh_until[index].is_some_and(|until| until <= now) {
+                for url in urls.iter() { result.viewers.remove(url); }
+                urls.clear();
+                *at = None;
+                self.fresh_until[index] = None;
+                changed = true;
+            }
+        }
+        if changed { result.status = LiveDiscoveryStatus::Unknown; }
+        changed
+    }
+
+    fn merge(&mut self, incoming: LiveDiscoveryResult) -> bool {
+        let now_wall = UNIX_EPOCH.elapsed().unwrap_or_default().as_millis().min(u64::MAX as u128) as u64;
+        let now = Instant::now();
+        let mut aggregate = self.cached.as_ref().map(|(_, result)| result.clone()).unwrap_or_else(|| {
+            let mut empty = incoming.clone();
+            empty.twitch.clear(); empty.kick.clear(); empty.viewers.clear();
+            empty.platform_captured_at = Default::default();
+            empty.status = LiveDiscoveryStatus::Unknown;
+            empty
+        });
+        let mut changed = false;
+        for (index, (at, new_urls, old_urls, old_at)) in [
+            (incoming.platform_captured_at.twitch, &incoming.twitch, &mut aggregate.twitch, &mut aggregate.platform_captured_at.twitch),
+            (incoming.platform_captured_at.kick, &incoming.kick, &mut aggregate.kick, &mut aggregate.platform_captured_at.kick),
+        ].into_iter().enumerate() {
+            let Some(at) = at else { continue };
+            if at > now_wall || now_wall - at >= LIVE_CATALOG_CACHE_AGE.as_millis() as u64
+                || self.last_observed[index].is_some_and(|previous| at <= previous) { continue }
+            for url in old_urls.iter() { aggregate.viewers.remove(url); }
+            *old_urls = new_urls.clone();
+            for url in new_urls {
+                if let Some(count) = incoming.viewers.get(url) { aggregate.viewers.insert(url.clone(), *count); }
+            }
+            *old_at = Some(at);
+            self.last_observed[index] = Some(at);
+            self.fresh_until[index] = Some(now + LIVE_CATALOG_CACHE_AGE - Duration::from_millis(now_wall - at));
+            changed = true;
+        }
+        if changed {
+            aggregate.id = incoming.id;
+            aggregate.expires = incoming.expires;
+            aggregate.status = if aggregate.platform_captured_at.twitch.is_some() && aggregate.platform_captured_at.kick.is_some() {
+                LiveDiscoveryStatus::Complete
+            } else { LiveDiscoveryStatus::Unknown };
+            self.cached = Some((now, aggregate));
+        }
+        changed
+    }
+
+    fn tick(
+        &mut self,
+        dir: &Path,
+        current: &Status,
+        foreground: bool,
+        can_request: bool,
+    ) -> Option<LiveCatalogEvent> {
+        if self.expire() { return Some(LiveCatalogEvent::Updated); }
+        let scope = self.scope.as_ref()?;
+        let account = scope.account;
+        if !foreground && !live_playback_preference(dir, account, &scope.character) {
+            self.cancel(dir);
+            self.next_scan = None;
+            return None;
+        }
+
+        if let Some(work) = self.work.take() {
+            return match crate::chrome_restock::poll_live_discovery(dir, &work.ticket) {
+                Ok(Some(result)) => {
+                    let current = load_status(dir, account);
+                    if LiveListScope::current(account, &current).as_ref() != Some(scope) {
+                        self.cached = None;
+                        return Some(LiveCatalogEvent::Waiting);
+                    }
+                    if result.status == LiveDiscoveryStatus::Failed {
+                        self.retry();
+                        return Some(LiveCatalogEvent::Failed("Não foi possível ler os canais."));
+                    }
+                    if result.status == LiveDiscoveryStatus::Unknown {
+                        self.retry();
+                    } else {
+                        self.failures = 0;
+                        self.next_scan = Some(Instant::now() + LIVE_CATALOG_REFRESH_INTERVAL);
+                    }
+                    self.merge(result).then_some(LiveCatalogEvent::Updated)
                 }
+                Ok(None) if work.started.elapsed() < Duration::from_secs(40) => {
+                    self.work = Some(work);
+                    None
+                }
+                Ok(None) | Err(_) => {
+                    self.work = Some(work);
+                    self.cancel(dir);
+                    self.retry();
+                    Some(LiveCatalogEvent::Failed("Não foi possível atualizar os canais."))
+                }
+            };
+        }
+
+        if !can_request || self.next_scan.is_some_and(|at| Instant::now() < at) {
+            return None;
+        }
+        if !live_catalog_discovery_ready(dir, account, current) {
+            self.next_scan = Some(Instant::now() + live_catalog_retry_delay(self.failures.max(1)));
+            return Some(LiveCatalogEvent::Waiting);
+        }
+        match crate::chrome_restock::request_live_discovery(dir, account) {
+            Ok(ticket) => {
+                self.work = Some(LiveCatalogWork { ticket, started: Instant::now() });
+                Some(LiveCatalogEvent::Requested)
+            }
+            Err(_) => {
+                self.retry();
+                Some(LiveCatalogEvent::Failed("Não foi possível iniciar a atualização dos canais."))
             }
         }
     }
-    urls
 }
 
-enum LiveAutoWork {
-    Scanning {
-        account: u8,
-        character: String,
-        session: String,
-        ticket: crate::chrome_restock::LiveDiscoveryTicket,
-        started: Instant,
-    },
-    Opening {
-        account: u8,
-        character: String,
-        session: String,
-        href: String,
-        token: String,
-        urls: Vec<String>,
-        receive: Receiver<Result<(), LivesOpenError>>,
-    },
+fn live_catalog_retry_delay(failures: u8) -> Duration {
+    Duration::from_secs([5, 15, 30, 60][usize::from(failures.saturating_sub(1).min(3))])
 }
 
-fn parse_channel_list(input: &str, platform: LivePlatform) -> Result<Vec<String>, &'static str> {
-    if input.len() > MAX_CHANNEL_INPUT_BYTES {
-        return Err("A lista excede o limite de texto.");
-    }
-    if input.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let entries: Vec<_> = input.split(',').collect();
-    if entries.len() > MAX_CHANNELS_PER_PLATFORM {
-        return Err("Informe no máximo dois canais por plataforma.");
-    }
-
-    let mut channels = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let name = entry.trim();
-        let name = name.strip_prefix('@').unwrap_or(name);
-        if name.is_empty() || name.len() > MAX_CHANNEL_LENGTH || !platform.allows(name) {
-            return Err("Use nomes de canal válidos, separados por vírgula.");
-        }
-        let name = name.to_ascii_lowercase();
-        if !channels.contains(&name) {
-            channels.push(name);
-        }
-    }
-    Ok(channels)
-}
+const LIVE_CATALOG_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+const LIVE_CATALOG_CACHE_AGE: Duration = Duration::from_secs(120);
 
 fn lives_profile_path(dir: &Path, account: u8) -> PathBuf {
     dir.with_file_name("chrome-lives")
         .join(format!("conta-{account}"))
 }
 
-fn lives_command(profile: &Path, channels: &LiveChannels, host: &HostDisplay) -> Command {
+fn lives_command(profile: &Path, url: &str, host: &HostDisplay) -> Command {
     let mut profile_arg = OsString::from("--user-data-dir=");
     profile_arg.push(profile);
     let mut command = Command::new(crate::CHROME);
@@ -479,7 +530,7 @@ fn lives_command(profile: &Path, channels: &LiveChannels, host: &HostDisplay) ->
             "--new-window",
             "--ozone-platform=wayland",
         ])
-        .args(channels.urls())
+        .arg(url)
         .env("WAYLAND_DISPLAY", &host.wayland_display)
         .env("XDG_RUNTIME_DIR", &host.runtime_dir)
         .env_remove("SWAYSOCK")
@@ -497,7 +548,6 @@ enum LivesOpenError {
     Profile(io::ErrorKind),
     Browser(io::ErrorKind),
     BrowserExit(Option<i32>),
-    NoChannels,
 }
 
 impl LivesOpenError {
@@ -519,10 +569,6 @@ impl LivesOpenError {
                 "barra.lives.browser",
                 format!("Navegador encerrou durante a abertura: código {code:?}."),
             ),
-            Self::NoChannels => (
-                "barra.lives.input",
-                "A abertura foi chamada sem canais validados.".into(),
-            ),
         }
     }
 }
@@ -531,11 +577,8 @@ fn open_live_channels(
     dir: &Path,
     account: u8,
     host: Option<&HostDisplay>,
-    channels: &LiveChannels,
+    url: &str,
 ) -> Result<Receiver<Result<(), LivesOpenError>>, LivesOpenError> {
-    if channels.is_empty() {
-        return Err(LivesOpenError::NoChannels);
-    }
     let host = host.ok_or(LivesOpenError::NoHostDisplay)?;
     if !host.is_available() {
         return Err(LivesOpenError::NoHostDisplay);
@@ -544,7 +587,7 @@ fn open_live_channels(
     crate::private_dir(&root).map_err(|error| LivesOpenError::Profile(error.kind()))?;
     let profile = lives_profile_path(dir, account);
     crate::private_dir(&profile).map_err(|error| LivesOpenError::Profile(error.kind()))?;
-    let mut child = lives_command(&profile, channels, host)
+    let mut child = lives_command(&profile, url, host)
         .spawn()
         .map_err(|error| LivesOpenError::Browser(error.kind()))?;
     let (send, receive) = mpsc::channel();
@@ -578,11 +621,13 @@ fn open_live_channels(
     Ok(receive)
 }
 
-fn show_live_error(dir: &Path, account: u8, status: &gtk::Label, error: LivesOpenError) {
+fn show_live_error(dir: &Path, account: u8, toast: &chrome_pages::ErrorToast, error: LivesOpenError) {
     let (code, diagnostic) = error.diagnostic();
     crate::chrome_activity::emit(dir, Some(account), "erro", code, &diagnostic);
-    status.set_text("Não foi possível abrir os canais. Verifique o navegador e tente novamente.");
-    status.set_visible(true);
+    toast.show(
+        "Não foi possível abrir o canal.",
+        "Confira o navegador e tente novamente.",
+    );
 }
 
 fn toolbar_space([width, height]: [i32; 2]) -> i32 {
@@ -824,7 +869,7 @@ struct Toolbar {
     agenda: gtk::Box,
     purchase: ScheduleReadout,
     sale: ScheduleReadout,
-    error: gtk::Label,
+    error: chrome_pages::ErrorToast,
 }
 
 impl Toolbar {
@@ -1000,7 +1045,7 @@ struct AccountPicker {
 }
 
 impl AccountPicker {
-    fn new(toolbar: &Rc<Toolbar>) -> Rc<Self> {
+    fn new(toolbar: &Rc<Toolbar>, select_account: Rc<dyn Fn(u8)>) -> Rc<Self> {
         let current = AccountLabels::new(true);
         let button = gtk::MenuButton::new();
         button.set_cursor_from_name(Some("pointer"));
@@ -1127,7 +1172,7 @@ impl AccountPicker {
                 && revealer.reveals_child()
                 && let Some(picker) = picker_ref.upgrade()
             {
-                toolbar.account.set(row.index() as u8 + 1);
+                select_account(row.index() as u8 + 1);
                 picker.refresh(&toolbar);
                 revealer.set_reveal_child(false);
             }
@@ -1371,6 +1416,44 @@ fn page_surface(
     window
 }
 
+#[cfg(feature = "lives-media")]
+fn lives_login_surface(app: &gtk::Application, page: &gtk::ApplicationWindow) -> gtk::ApplicationWindow {
+    let window = gtk::ApplicationWindow::new(app);
+    window.set_decorated(false);
+    window.set_default_size(1, -1);
+    window.init_layer_shell();
+    window.set_namespace(Some("pokeafk-hub-lives-login"));
+    window.set_layer(Layer::Overlay);
+    for edge in [Edge::Top, Edge::Bottom, Edge::Right] {
+        window.set_anchor(edge, true);
+    }
+    window.set_keyboard_mode(KeyboardMode::OnDemand);
+    window.set_exclusive_zone(0);
+    let login = window.downgrade();
+    page.connect_realize(move |page| {
+        let Some(surface) = page.surface() else { return };
+        let login = login.clone();
+        let watched = Rc::new(RefCell::new(Vec::<gtk::gdk::Monitor>::new()));
+        surface.connect_enter_monitor(move |surface, monitor| {
+            let login = login.clone();
+            let surface = surface.downgrade();
+            let resize = move |monitor: &gtk::gdk::Monitor| {
+                if let (Some(login), Some(surface)) = (login.upgrade(), surface.upgrade()) {
+                    if surface.display().monitor_at_surface(&surface).as_ref() != Some(monitor) { return; }
+                    let width = (monitor.geometry().width() - 32).clamp(1, 540);
+                    if login.default_size().0 != width { login.set_default_size(width, -1); }
+                }
+            };
+            if !watched.borrow().contains(monitor) {
+                watched.borrow_mut().push(monitor.clone());
+                monitor.connect_geometry_notify(resize.clone());
+            }
+            resize(monitor);
+        });
+    });
+    window
+}
+
 struct PageInput {
     windows: Vec<gtk::ApplicationWindow>,
     pointer: File,
@@ -1400,7 +1483,7 @@ impl DevLog {
         let close = gtk::Button::from_icon_name("window-close-symbolic");
         close.add_css_class("hub-log-button");
         close.set_tooltip_text(Some("Fechar log"));
-        let panel = ActivityPanel::new(&close);
+        let panel = ActivityPanel::new(&close, dir);
         window.set_child(Some(&panel.root));
 
         let button = gtk::ToggleButton::new();
@@ -1432,6 +1515,7 @@ impl DevLog {
             if button.is_active() {
                 let latest = crate::chrome_activity::log_revision(&activity_dir);
                 refresh_panel.refresh(&activity_dir);
+                refresh_panel.refresh_capture(&activity_dir);
                 revision.set(latest);
             }
             show_window.set_visible(button.is_active());
@@ -1465,6 +1549,7 @@ impl DevLog {
         if !self.button.is_active() {
             return;
         }
+        self.panel.refresh_capture(dir);
         let latest = crate::chrome_activity::log_revision(dir);
         if latest != self.revision.get() {
             self.panel.refresh(dir);
@@ -1548,7 +1633,8 @@ impl PageInput {
         let page = self.pages.visible_child_name().filter(|_| mapped & 1 != 0);
         let code = crate::chrome_dashboard::overlay_surface_code(page.as_deref(), mapped & 2 != 0);
         if self.last_overlay.get() != Some(code) {
-            if let Err(error) = crate::chrome_dashboard::update_overlay_surface(&self.overlay, code) {
+            if let Err(error) = crate::chrome_dashboard::update_overlay_surface(&self.overlay, code)
+            {
                 // A diagnostic write must not stop the pointer handoff.
                 eprintln!("Registro das telas do Hub: {error}");
             }
@@ -1747,7 +1833,7 @@ fn set_release_notes(panel: &gtk::Box, notes: Option<ReleaseNotes>) {
     }
 }
 
-fn update_notice(anchor: &gtk::ScrolledWindow, dir: &Path, error: &gtk::Label) {
+fn update_notice(anchor: &gtk::ScrolledWindow, dir: &Path, error: &chrome_pages::ErrorToast) {
     let banner = gtk::Popover::new();
     banner.add_css_class("hub-update-banner");
     banner.set_position(gtk::PositionType::Bottom);
@@ -1888,14 +1974,13 @@ fn update_notice(anchor: &gtk::ScrolledWindow, dir: &Path, error: &gtk::Label) {
                     button.set_sensitive(false);
                     waiting.set_text("Aguardando operações em andamento…");
                 }
-                Err(error) => {
-                    feedback.set_text(crate::chrome_activity::shown_error(
+                Err(_) => {
+                    feedback.show(crate::chrome_activity::shown_error(
                         &request_dir,
                         None,
                         "atualizador.solicitacao",
                         "Falha ao solicitar a atualização.",
-                    ));
-                    feedback.set_tooltip_text(Some(&error.to_string()));
+                    ), "");
                 }
             }
         }
@@ -1927,12 +2012,8 @@ fn update_notice(anchor: &gtk::ScrolledWindow, dir: &Path, error: &gtk::Label) {
         let restarting = dir.join(chrome_update::RESTARTING).exists();
         let error = std::fs::read_to_string(dir.join(chrome_update::ERROR)).ok();
         if error != last_error {
-            if let Some(text) = error.as_deref() {
-                feedback.set_text(text);
-                feedback.set_tooltip_text(Some(text));
-            } else if last_error.as_deref() == Some(feedback.text().as_str()) {
-                feedback.set_text("");
-                feedback.set_tooltip_text(None);
+            if error.is_some() {
+                feedback.show("Não foi possível atualizar o Hub.", "Tente novamente.");
             }
             last_error = error;
         }
@@ -1986,13 +2067,22 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
     agenda.append(&purchase.row);
     agenda.append(&sale.row);
 
-    let error = gtk::Label::new(None);
-    error.set_halign(gtk::Align::Start);
-    error.add_css_class("error");
-    error.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    error.set_max_width_chars(28);
-    error.set_visible(false);
-    error.connect_label_notify(|label| label.set_visible(!label.text().is_empty()));
+    let error = chrome_pages::ErrorToast::new();
+    let notices = gtk::ApplicationWindow::new(app);
+    notices.set_decorated(false);
+    notices.init_layer_shell();
+    notices.set_namespace(Some("pokeafk-hub-notice"));
+    notices.set_layer(Layer::Overlay);
+    notices.set_anchor(Edge::Bottom, true);
+    notices.set_anchor(Edge::Left, true);
+    notices.set_keyboard_mode(KeyboardMode::OnDemand);
+    notices.set_child(Some(&error.root));
+    let notice_window = notices.downgrade();
+    error.root.connect_visible_notify(move |toast| {
+        if let Some(window) = notice_window.upgrade() {
+            window.set_visible(toast.is_visible());
+        }
+    });
 
     let toolbar = Rc::new(Toolbar {
         dir: dir.to_path_buf(),
@@ -2002,7 +2092,6 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
         sale,
         error: error.clone(),
     });
-    let profiles = AccountPicker::new(&toolbar);
 
     let page_window = page_surface(app, "pokeafk-hub-page", true, Layer::Top);
     page_window.add_css_class("hub-page");
@@ -2061,14 +2150,73 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
         button.connect_clicked(move |_| show_page(route));
     }
 
+    let host_display = HostDisplay::from_env();
+    let open_official = {
+        let toolbar = toolbar.clone();
+        let pages = pages.downgrade();
+        let page_window = page_window.downgrade();
+        Rc::new(move |account, url: String, feedback: &chrome_pages::ErrorToast| {
+            match open_live_channels(&toolbar.dir, account, host_display.as_ref(), &url) {
+                Ok(receive) => {
+                    let toolbar = toolbar.clone();
+                    let feedback = feedback.clone();
+                    let pages = pages.clone();
+                    let page_window = page_window.clone();
+                    gtk::glib::timeout_add_local(Duration::from_millis(50), move || {
+                        if toolbar.account.get() != account
+                            || !page_window.upgrade().is_some_and(|window| window.is_visible())
+                            || !pages.upgrade().is_some_and(|pages| pages.visible_child_name().as_deref() == Some("lives"))
+                        {
+                            return gtk::glib::ControlFlow::Break;
+                        };
+                        match receive.try_recv() {
+                            Ok(Ok(())) => gtk::glib::ControlFlow::Break,
+                            Ok(Err(error)) => {
+                                show_live_error(&toolbar.dir, account, &feedback, error);
+                                gtk::glib::ControlFlow::Break
+                            }
+                            Err(TryRecvError::Empty) => gtk::glib::ControlFlow::Continue,
+                            Err(TryRecvError::Disconnected) => {
+                                show_live_error(&toolbar.dir, account, &feedback,
+                                    LivesOpenError::Browser(io::ErrorKind::BrokenPipe));
+                                gtk::glib::ControlFlow::Break
+                            }
+                        }
+                    });
+                }
+                Err(error) => show_live_error(&toolbar.dir, account, feedback, error),
+            }
+        })
+    };
+    let lives = chrome_lives::build(toolbar.account.clone(), open_official, Some(dir));
+    #[cfg(feature = "lives-media")]
+    let login_window = {
+        let login_window = lives_login_surface(app, &page_window);
+        lives.enable_media(dir);
+        lives.set_login_surface(login_window.upcast_ref());
+        login_window
+    };
+    pages.add_named(&lives.root, Some("lives"));
+    let lives_account_changed = Rc::new(Cell::new(false));
+    let select_account: Rc<dyn Fn(u8)> = {
+        let lives = lives.clone();
+        let changed = lives_account_changed.clone();
+        Rc::new(move |account| {
+            if lives.select_account(account) {
+                changed.set(true);
+            }
+        })
+    };
+    let profiles = AccountPicker::new(&toolbar, select_account.clone());
     let summary = crate::chrome_summary::build(
         dir,
         toolbar.account.clone(),
         {
             let toolbar = toolbar.clone();
             let profiles = profiles.clone();
+            let select_account = select_account.clone();
             Rc::new(move |account| {
-                toolbar.account.set(account);
+                select_account(account);
                 profiles.refresh(&toolbar);
             })
         },
@@ -2078,260 +2226,6 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
         },
     );
     pages.add_named(&summary, Some("resumo"));
-    let lives = chrome_pages::lives_page();
-    pages.add_named(&lives.root, Some("lives"));
-    let auto_syncing = Rc::new(Cell::new(false));
-    let auto_work = Rc::new(RefCell::new(None::<LiveAutoWork>));
-    let host_display = HostDisplay::from_env();
-    let auto_host = host_display.clone();
-    let manual_host_display = host_display.clone();
-    {
-        let toolbar = toolbar.clone();
-        let show_page = show_page.clone();
-        let twitch = lives.twitch.clone();
-        let kick = lives.kick.clone();
-        let open = lives.open.clone();
-        let status = lives.status.clone();
-        lives.open.connect_clicked(move |_| {
-            status.remove_css_class("info");
-            let channels = match LiveChannels::parse(&twitch.text(), &kick.text()) {
-                Ok(channels) if !channels.is_empty() => channels,
-                Ok(_) => {
-                    status.set_text("Informe ao menos um canal Twitch ou Kick.");
-                    status.set_visible(true);
-                    return;
-                }
-                Err(error) => {
-                    status.set_text(error);
-                    status.set_visible(true);
-                    return;
-                }
-            };
-            let account = toolbar.account.get();
-            match open_live_channels(
-                &toolbar.dir,
-                account,
-                manual_host_display.as_ref(),
-                &channels,
-            ) {
-                Ok(receive) => {
-                    open.set_sensitive(false);
-                    status.set_text("Abrindo canais oficiais…");
-                    status.set_visible(true);
-                    let dir = toolbar.dir.clone();
-                    let status = status.clone();
-                    let open = open.clone();
-                    let show_page = show_page.clone();
-                    gtk::glib::timeout_add_local(Duration::from_millis(50), move || match receive
-                        .try_recv()
-                    {
-                        Ok(Ok(())) => {
-                            open.set_sensitive(true);
-                            status.set_text("");
-                            status.set_visible(false);
-                            show_page("jogo");
-                            gtk::glib::ControlFlow::Break
-                        }
-                        Ok(Err(error)) => {
-                            open.set_sensitive(true);
-                            show_live_error(&dir, account, &status, error);
-                            gtk::glib::ControlFlow::Break
-                        }
-                        Err(TryRecvError::Empty) => gtk::glib::ControlFlow::Continue,
-                        Err(TryRecvError::Disconnected) => {
-                            open.set_sensitive(true);
-                            show_live_error(
-                                &dir,
-                                account,
-                                &status,
-                                LivesOpenError::Browser(io::ErrorKind::BrokenPipe),
-                            );
-                            gtk::glib::ControlFlow::Break
-                        }
-                    });
-                }
-                Err(error) => {
-                    show_live_error(&toolbar.dir, account, &status, error);
-                }
-            }
-        });
-    }
-    {
-        let toolbar = toolbar.clone();
-        let auto_syncing = auto_syncing.clone();
-        let auto_work = auto_work.clone();
-        let discover = lives.discover.clone();
-        let open = lives.open.clone();
-        let status_label = lives.status.clone();
-        lives.auto.connect_toggled(move |button| {
-            if auto_syncing.get() {
-                return;
-            }
-            let account = toolbar.account.get();
-            let current = load_status(&toolbar.dir, account);
-            let enabled = button.is_active();
-            if let Err(message) = set_live_auto_enabled(&toolbar.dir, account, &current, enabled) {
-                auto_syncing.set(true);
-                button.set_active(false);
-                auto_syncing.set(false);
-                status_label.set_text(&message);
-                status_label.set_visible(true);
-                return;
-            }
-            if !enabled {
-                let pending = auto_work.borrow_mut().take();
-                match pending {
-                    Some(LiveAutoWork::Scanning {
-                        account: pending_account,
-                        ticket,
-                        ..
-                    }) => {
-                        let _ = crate::chrome_restock::cancel_live_discovery(&toolbar.dir, &ticket);
-                        if pending_account == account {
-                            discover.set_sensitive(true);
-                            open.set_sensitive(true);
-                        }
-                    }
-                    Some(other) => *auto_work.borrow_mut() = Some(other),
-                    None => {}
-                }
-                status_label.set_text("");
-                status_label.set_visible(false);
-            }
-        });
-    }
-    {
-        let toolbar = toolbar.clone();
-        let selected_account = toolbar.account.clone();
-        let show_page = show_page.clone();
-        let discover = lives.discover.clone();
-        let open = lives.open.clone();
-        let status = lives.status.clone();
-        let discover_button = discover.clone();
-        discover_button.connect_clicked(move |_| {
-            status.remove_css_class("info");
-            let account = selected_account.get();
-            let ticket = match crate::chrome_restock::request_live_discovery(&toolbar.dir, account, false) {
-                Ok(ticket) => ticket,
-                Err(error) => {
-                    status.set_text(&error);
-                    status.set_visible(true);
-                    return;
-                }
-            };
-            discover.set_sensitive(false);
-            open.set_sensitive(false);
-            status.set_text("Buscando canais ao vivo no jogo…");
-            status.set_visible(true);
-            show_page("jogo");
-
-            let dir = toolbar.dir.clone();
-            let host = host_display.clone();
-            let selected_account = selected_account.clone();
-            let show_page = show_page.clone();
-            let discover = discover.clone();
-            let open = open.clone();
-            let status = status.clone();
-            let started = Instant::now();
-            gtk::glib::timeout_add_local(Duration::from_millis(50), move || {
-                let finish_error = |message: &str| {
-                    let _ = crate::chrome_restock::cancel_live_discovery(&dir, &ticket);
-                    discover.set_sensitive(true);
-                    open.set_sensitive(true);
-                    status.set_text(message);
-                    status.set_visible(true);
-                    show_page("lives");
-                };
-                if selected_account.get() != account {
-                    finish_error("A Conta mudou durante a busca. Nenhuma live foi aberta.");
-                    return gtk::glib::ControlFlow::Break;
-                }
-                match crate::chrome_restock::poll_live_discovery(&dir, &ticket) {
-                    Ok(Some(result)) => {
-                        if result.status != LiveDiscoveryStatus::Complete || !result.restored {
-                            finish_error("Não foi possível confirmar as duas listas de lives. Confira o painel BÔNUS DE LIVE no jogo.");
-                            return gtk::glib::ControlFlow::Break;
-                        }
-                        let channels = match discovered_live_channels(&result.twitch, &result.kick) {
-                            Ok(channels) => channels,
-                            Err(_) => {
-                                finish_error("A lista de lives mudou durante a busca. Tente novamente.");
-                                return gtk::glib::ControlFlow::Break;
-                            }
-                        };
-                        if channels.is_empty() {
-                            discover.set_sensitive(true);
-                            open.set_sensitive(true);
-                            status.set_text("Nenhuma live parceira ao vivo agora.");
-                            status.set_visible(true);
-                            show_page("lives");
-                            return gtk::glib::ControlFlow::Break;
-                        }
-                        match open_live_channels(&dir, account, host.as_ref(), &channels) {
-                            Ok(receive) => {
-                                status.set_text("Abrindo lives parceiras…");
-                                let status = status.clone();
-                                let discover = discover.clone();
-                                let open = open.clone();
-                                let show_page = show_page.clone();
-                                let dir = dir.clone();
-                                gtk::glib::timeout_add_local(Duration::from_millis(50), move || {
-                                    match receive.try_recv() {
-                                        Ok(Ok(())) => {
-                                            discover.set_sensitive(true);
-                                            open.set_sensitive(true);
-                                            status.set_text("");
-                                            status.set_visible(false);
-                                            show_page("jogo");
-                                            gtk::glib::ControlFlow::Break
-                                        }
-                                        Ok(Err(error)) => {
-                                            discover.set_sensitive(true);
-                                            open.set_sensitive(true);
-                                            show_live_error(&dir, account, &status, error);
-                                            show_page("lives");
-                                            gtk::glib::ControlFlow::Break
-                                        }
-                                        Err(TryRecvError::Empty) => gtk::glib::ControlFlow::Continue,
-                                        Err(TryRecvError::Disconnected) => {
-                                            discover.set_sensitive(true);
-                                            open.set_sensitive(true);
-                                            show_live_error(
-                                                &dir,
-                                                account,
-                                                &status,
-                                                LivesOpenError::Browser(io::ErrorKind::BrokenPipe),
-                                            );
-                                            show_page("lives");
-                                            gtk::glib::ControlFlow::Break
-                                        }
-                                    }
-                                });
-                            }
-                            Err(error) => {
-                                discover.set_sensitive(true);
-                                open.set_sensitive(true);
-                                show_live_error(&dir, account, &status, error);
-                                show_page("lives");
-                            }
-                        }
-                        gtk::glib::ControlFlow::Break
-                    }
-                    Ok(None) if started.elapsed() < Duration::from_secs(50) => {
-                        gtk::glib::ControlFlow::Continue
-                    }
-                    Ok(None) => {
-                        finish_error("A busca expirou. Confira a conexão do jogo e tente novamente.");
-                        gtk::glib::ControlFlow::Break
-                    }
-                    Err(_) => {
-                        finish_error("Não foi possível ler o resultado da busca. Tente novamente.");
-                        gtk::glib::ControlFlow::Break
-                    }
-                }
-            });
-        });
-    }
     let settings = chrome_pages::frame("Ajustes");
     let settings_extensions = gtk::Button::with_label("Extensões da conta selecionada");
     settings_extensions.add_css_class("hub-log-button");
@@ -2347,17 +2241,17 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
                 toolbar.account.get(),
             ) {
                 Ok(()) => {
-                    toolbar.error.set_text("");
+                    toolbar.error.hide();
                     show_page("jogo");
                 }
-                Err(error) => {
+                Err(_) => {
                     let message = crate::chrome_activity::shown_error(
                         &toolbar.dir,
                         Some(toolbar.account.get()),
                         "barra.extensoes",
                         "Falha ao abrir extensões",
                     );
-                    toolbar.error.set_text(&format!("{message}: {error}"));
+                    toolbar.error.show(message, "");
                 }
             }
         });
@@ -2377,7 +2271,6 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
     feedback.set_valign(gtk::Align::Center);
     feedback.append(&brand);
     feedback.append(&agenda);
-    feedback.append(&error);
     let controls = gtk::Box::new(gtk::Orientation::Horizontal, 5);
     controls.set_valign(gtk::Align::Center);
     #[cfg(feature = "dev-logs")]
@@ -2453,7 +2346,7 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
     let display = gtk::prelude::WidgetExt::display(&window);
     let css = gtk::CssProvider::new();
     css.connect_parsing_error(|_, _, error| eprintln!("Estilo da barra do Hub: {error}"));
-    css.load_from_data(TOOLBAR_CSS);
+    css.load_from_data(&format!("{TOOLBAR_CSS}\n{}\n{}", chrome_lives::STYLE, chrome_pages::TOAST_STYLE));
     gtk::style_context_add_provider_for_display(
         &display,
         &css,
@@ -2505,6 +2398,8 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
         page_window.clone(),
         #[cfg(feature = "dev-logs")]
         log.window.clone(),
+        #[cfg(feature = "lives-media")]
+        login_window,
     ];
     match PageInput::watch(
         dir,
@@ -2531,22 +2426,14 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
                 "barra.paginas",
                 "Falha ao preparar as páginas",
             );
-            toolbar.error.set_text(&format!("{message}: {error}"));
+            eprintln!("{message}: {error}");
+            toolbar.error.show(message, "");
         }
     }
     #[cfg(feature = "dev-logs")]
     let activity_dir = dir.to_path_buf();
     #[cfg(feature = "dev-logs")]
     let log_window = log.window.downgrade();
-    let auto_widget = lives.auto.clone();
-    let auto_status = lives.status.clone();
-    let auto_discover = lives.discover.clone();
-    let auto_open = lives.open.clone();
-    let auto_dir = dir.to_path_buf();
-    let auto_page_window = page_window.downgrade();
-    let auto_profiles = profiles.clone();
-    let auto_syncing_tick = auto_syncing.clone();
-    let auto_work_tick = auto_work.clone();
     let schedule_toolbar = Rc::downgrade(&toolbar);
     gtk::glib::timeout_add_seconds_local(1, move || {
         let Some(toolbar) = schedule_toolbar.upgrade() else {
@@ -2555,273 +2442,123 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
         toolbar.tick_schedules();
         gtk::glib::ControlFlow::Continue
     });
-    let auto_toolbar = toolbar.clone();
+    let catalog_toolbar = toolbar.clone();
+    let page_window_tick = page_window.downgrade();
+    let pages_tick = pages.clone();
+    let profiles_tick = profiles.clone();
+    let catalog_dir = dir.to_path_buf();
+    let mut catalogs: [LiveCatalogAccount; 4] = std::array::from_fn(|_| Default::default());
+    let mut was_selected = false;
+    let mut next_background_slot = 0;
+    let mut catalog_error_shown = false;
+    let mut last_catalog_notice = None;
     gtk::glib::timeout_add_seconds_local(2, move || {
-        profiles.refresh(&toolbar);
+        profiles_tick.refresh(&catalog_toolbar);
         #[cfg(feature = "dev-logs")]
         log.refresh_if_changed(&activity_dir);
 
-        let account = auto_toolbar.account.get();
-        let current = load_status(&auto_dir, account);
-        let saved = live_auto_state(&auto_dir, account, &current);
-        auto_syncing_tick.set(true);
-        auto_widget.set_active(saved.enabled);
-        auto_syncing_tick.set(false);
+        let account = catalog_toolbar.account.get();
+        let focused = usize::from(account - 1);
+        let statuses: [_; 4] = std::array::from_fn(|index| load_lives_status(&catalog_dir, index as u8 + 1));
+        let scope_changed = std::array::from_fn::<_, 4, _>(|index| {
+            let scope = LiveListScope::current(index as u8 + 1, &statuses[index]);
+            catalogs[index].sync_scope(&catalog_dir, scope)
+        });
+        let account_changed = lives_account_changed.replace(false);
+
         #[cfg(feature = "dev-logs")]
         let log_visible = log_window
             .upgrade()
             .is_some_and(|window| window.is_visible());
         #[cfg(not(feature = "dev-logs"))]
         let log_visible = false;
-        let surface_safe = auto_page_window
+        let lives_selected = page_window_tick
             .upgrade()
-            .is_some_and(|window| !window.is_visible())
-            && !auto_profiles.is_open()
+            .is_some_and(|window| window.is_visible())
+            && pages_tick.visible_child_name().as_deref() == Some("lives")
+            && !profiles_tick.is_open()
             && !log_visible;
 
-        let pending_work = auto_work_tick.borrow_mut().take();
-        if let Some(work) = pending_work {
-            match work {
-                LiveAutoWork::Scanning {
-                    account: scan_account,
-                    character,
-                    session,
-                    ticket,
-                    started,
-                } => {
-                    let identity_matches = scan_account == account
-                        && current.connected
-                        && current.character.as_deref() == Some(character.as_str())
-                        && current.session.as_deref() == Some(session.as_str())
-                        && saved.enabled
-                        && surface_safe;
-                    if !identity_matches {
-                        let _ = crate::chrome_restock::cancel_live_discovery(&auto_dir, &ticket);
-                        auto_discover.set_sensitive(true);
-                        auto_open.set_sensitive(true);
-                        return gtk::glib::ControlFlow::Continue;
-                    }
-                    match crate::chrome_restock::poll_live_discovery(&auto_dir, &ticket) {
-                        Ok(Some(result)) => {
-                            auto_discover.set_sensitive(true);
-                            auto_open.set_sensitive(true);
-                            let latest = load_status(&auto_dir, account);
-                            let latest_saved = live_auto_state(&auto_dir, account, &latest);
-                            let same_document = latest.document_href.as_deref()
-                                == Some(result.document_href.as_str())
-                                && latest.document_token.as_deref()
-                                    == Some(result.document_token.as_str());
-                            if !surface_safe
-                                || !same_document
-                                || !latest_saved.enabled
-                                || latest.character.as_deref() != Some(character.as_str())
-                                || latest.session.as_deref() != Some(session.as_str())
-                            {
-                                return gtk::glib::ControlFlow::Continue;
-                            }
-                            if result.status == LiveDiscoveryStatus::Failed || !result.restored {
-                                auto_status.remove_css_class("info");
-                                auto_status.set_text("Não foi possível confirmar os canais. O Auto tentará novamente quando o Jogo estiver livre.");
-                                auto_status.set_visible(true);
-                                return gtk::glib::ControlFlow::Continue;
-                            }
-                            let channels = match discovered_live_channels(
-                                &result.twitch,
-                                &result.kick,
-                            ) {
-                                Ok(channels) => channels,
-                                Err(_) => {
-                                    auto_status.remove_css_class("info");
-                                    auto_status.set_text("A lista de canais mudou durante a busca. O Auto tentará novamente mais tarde.");
-                                    auto_status.set_visible(true);
-                                    return gtk::glib::ControlFlow::Continue;
-                                }
-                            };
-                            let urls =
-                                auto_live_urls(&channels, latest.live, &latest_saved.seen_urls);
-                            if urls.is_empty() {
-                                auto_status.set_text(
-                                    "Nenhuma live parceira nova foi confirmada para abrir.",
-                                );
-                                auto_status.set_visible(true);
-                                return gtk::glib::ControlFlow::Continue;
-                            }
-                            let twitch = urls
-                                .iter()
-                                .filter(|url| url.starts_with("https://www.twitch.tv/"))
-                                .cloned()
-                                .collect::<Vec<_>>();
-                            let kick = urls
-                                .iter()
-                                .filter(|url| url.starts_with("https://kick.com/"))
-                                .cloned()
-                                .collect::<Vec<_>>();
-                            let channels = match discovered_live_channels(&twitch, &kick) {
-                                Ok(channels) if !channels.is_empty() => channels,
-                                _ => return gtk::glib::ControlFlow::Continue,
-                            };
-                            let verified = load_status(&auto_dir, account);
-                            if !surface_safe
-                                || !live_auto_discovery_ready(&auto_dir, account, &verified)
-                                || verified.session.as_deref() != Some(session.as_str())
-                                || verified.document_href.as_deref()
-                                    != Some(result.document_href.as_str())
-                                || verified.document_token.as_deref()
-                                    != Some(result.document_token.as_str())
-                            {
-                                return gtk::glib::ControlFlow::Continue;
-                            }
-                            match open_live_channels(
-                                &auto_dir,
-                                account,
-                                auto_host.as_ref(),
-                                &channels,
-                            ) {
-                                Ok(receive) => {
-                                    auto_discover.set_sensitive(false);
-                                    auto_open.set_sensitive(false);
-                                    *auto_work_tick.borrow_mut() = Some(LiveAutoWork::Opening {
-                                        account,
-                                        character,
-                                        session,
-                                        href: result.document_href,
-                                        token: result.document_token,
-                                        urls,
-                                        receive,
-                                    });
-                                }
-                                Err(_) => {
-                                    auto_status.remove_css_class("info");
-                                    auto_status.set_text("Não foi possível abrir as lives oficiais. O Auto tentará novamente após a pausa.");
-                                    auto_status.set_visible(true);
-                                }
-                            }
-                        }
-                        Ok(None) if started.elapsed() < Duration::from_secs(40) => {
-                            *auto_work_tick.borrow_mut() = Some(LiveAutoWork::Scanning {
-                                account: scan_account,
-                                character,
-                                session,
-                                ticket,
-                                started,
-                            });
-                        }
-                        Ok(None) | Err(_) => {
-                            let _ =
-                                crate::chrome_restock::cancel_live_discovery(&auto_dir, &ticket);
-                            auto_discover.set_sensitive(true);
-                            auto_open.set_sensitive(true);
-                            auto_status.remove_css_class("info");
-                            auto_status.set_text(
-                                "A busca automática expirou. Ela será retomada depois da pausa.",
-                            );
-                            auto_status.set_visible(true);
-                        }
-                    }
-                }
-                LiveAutoWork::Opening {
-                    account: opened_account,
-                    character,
-                    session,
-                    href,
-                    token,
-                    urls,
-                    receive,
-                } => match receive.try_recv() {
-                    Ok(Ok(())) => {
-                        auto_discover.set_sensitive(true);
-                        auto_open.set_sensitive(true);
-                        let latest = load_status(&auto_dir, opened_account);
-                        let latest_saved = live_auto_state(&auto_dir, opened_account, &latest);
-                        if opened_account == account
-                            && surface_safe
-                            && latest_saved.enabled
-                            && latest.connected
-                            && latest.character.as_deref() == Some(character.as_str())
-                            && latest.session.as_deref() == Some(session.as_str())
-                            && latest.document_href.as_deref() == Some(href.as_str())
-                            && latest.document_token.as_deref() == Some(token.as_str())
-                        {
-                            if record_live_auto_urls(&auto_dir, opened_account, &latest, &urls)
-                                .is_ok()
-                            {
-                                auto_status.set_text("Novas lives parceiras foram abertas.");
-                            } else {
-                                auto_status.remove_css_class("info");
-                                auto_status.set_text("As lives abriram, mas não foi possível salvar a deduplicação do Auto.");
-                            }
-                            auto_status.set_visible(true);
-                        }
-                    }
-                    Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
-                        auto_discover.set_sensitive(true);
-                        auto_open.set_sensitive(true);
-                        if opened_account == account {
-                            auto_status.remove_css_class("info");
-                            auto_status.set_text("O navegador não confirmou a abertura das lives.");
-                            auto_status.set_visible(true);
-                        }
-                    }
-                    Err(TryRecvError::Empty) => {
-                        *auto_work_tick.borrow_mut() = Some(LiveAutoWork::Opening {
-                            account: opened_account,
-                            character,
-                            session,
-                            href,
-                            token,
-                            urls,
-                            receive,
-                        });
-                    }
-                },
+        if scope_changed[focused] && !account_changed {
+            lives.reset(account);
+        }
+        let show_cached = account_changed || (lives_selected && !was_selected);
+        if show_cached || scope_changed[focused] {
+            if lives_selected && catalogs[focused].cached().is_none() {
+                catalogs[focused].next_scan = None;
             }
-            return gtk::glib::ControlFlow::Continue;
+            catalog_error_shown = false;
+            last_catalog_notice = None;
+        }
+        was_selected = lives_selected;
+
+        if lives_selected {
+            let scope = catalogs[focused].scope.as_ref();
+            lives.set_auto_scope(account, scope.map(|scope| {
+                (scope.character.as_str(), scope.session.as_str())
+            }));
+            if show_cached && let Some(result) = catalogs[focused].cached() {
+                lives.update_catalog(&result.twitch, &result.kick, &result.viewers,
+                    result.status == LiveDiscoveryStatus::Complete);
+            }
         }
 
-        if !surface_safe
-            || !auto_discover.is_sensitive()
-            || !auto_open.is_sensitive()
-            || !live_auto_discovery_ready(&auto_dir, account, &current)
-            || !live_auto_scan_due(
-                &saved,
-                &current,
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs(),
-            )
-        {
-            return gtk::glib::ControlFlow::Continue;
-        }
-        let character = current.character.clone().unwrap_or_default();
-        let session = current.session.clone().unwrap_or_default();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        if record_live_auto_scan(&auto_dir, account, &current, now).is_err() {
-            return gtk::glib::ControlFlow::Continue;
-        }
-        let ticket = match crate::chrome_restock::request_live_discovery(&auto_dir, account, true) {
-            Ok(ticket) => ticket,
-            Err(message) => {
-                auto_status.set_text(&message);
-                auto_status.set_visible(true);
-                return gtk::glib::ControlFlow::Continue;
+        let mut event = None;
+        let mut can_request = !catalogs.iter().any(|catalog| catalog.work.is_some());
+        let slots = catalogs.len();
+        let start = next_background_slot;
+        let background = (0..slots).map(move |offset| (start + offset) % slots);
+        for index in std::iter::once(focused).chain(background.filter(|index| *index != focused)) {
+            let update = catalogs[index].tick(
+                &catalog_dir, &statuses[index], index == focused && lives_selected, can_request,
+            );
+            if matches!(update, Some(LiveCatalogEvent::Requested)) {
+                can_request = false;
+                if index != focused {
+                    next_background_slot = (index + 1) % catalogs.len();
+                }
             }
-        };
-        auto_discover.set_sensitive(false);
-        auto_open.set_sensitive(false);
-        auto_status.add_css_class("info");
-        auto_status.set_text("Buscando novas lives parceiras…");
-        auto_status.set_visible(true);
-        *auto_work_tick.borrow_mut() = Some(LiveAutoWork::Scanning {
-            account,
-            character,
-            session,
-            ticket,
-            started: Instant::now(),
-        });
+            if index == focused {
+                event = update;
+            }
+        }
+
+        if lives_selected {
+            let mut notice = |message| {
+                if last_catalog_notice.replace(message) != Some(message)
+                    && !lives.error.root.is_visible()
+                {
+                    lives.error.inform(message);
+                }
+            };
+            match event {
+                Some(LiveCatalogEvent::Updated) => {
+                    if let Some(result) = catalogs[focused].cached() {
+                        lives.update_catalog(&result.twitch, &result.kick, &result.viewers,
+                            result.status == LiveDiscoveryStatus::Complete);
+                    }
+                    catalog_error_shown = false;
+                }
+                Some(LiveCatalogEvent::Requested) => {
+                    lives.catalog_waiting();
+                    notice("Carregando canais parceiros…");
+                }
+                Some(LiveCatalogEvent::Waiting) => notice("Aguardando o Jogo ficar livre."),
+                Some(LiveCatalogEvent::Failed(message)) => {
+                    lives.catalog_waiting();
+                    if !catalog_error_shown {
+                        lives.error.show(message, "Vamos tentar de novo.");
+                        catalog_error_shown = true;
+                    }
+                }
+                None if catalogs[focused].scope.is_none() => notice(if statuses[focused].connected {
+                    "Aguardando confirmação do Jogo para carregar as lives."
+                } else {
+                    "A conta selecionada está desconectada."
+                }),
+                None => {}
+            }
+        }
         gtk::glib::ControlFlow::Continue
     });
 }
@@ -2830,6 +2567,200 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[cfg(feature = "lives-media")]
+    #[test]
+    #[ignore = "requires a private Wayland compositor with layer shell"]
+    fn lives_login_uses_the_existing_pointer_barrier() {
+        gtk::init().unwrap();
+        let dir = std::env::temp_dir().join(format!("pokehub-layer-login-{}", std::process::id()));
+        crate::private_dir(&dir).unwrap();
+        let app = gtk::Application::new(None::<&str>, gtk::gio::ApplicationFlags::NON_UNIQUE);
+        app.register(gtk::gio::Cancellable::NONE).unwrap();
+        let game = gtk::ApplicationWindow::new(&app);
+        game.set_decorated(false);
+        let game_clicks = Rc::new(Cell::new(0));
+        let page_clicks = Rc::new(Cell::new(0));
+        let login_clicks = Rc::new(Cell::new(0));
+        let page_window = page_surface(&app, "fixture-lives", true, Layer::Top);
+        let log_window = page_surface(&app, "fixture-log", false, Layer::Overlay);
+        let login_window = lives_login_surface(&app, &page_window);
+        let provider = gtk::CssProvider::new();
+        provider.load_from_data(".login-fixture { background-color: #a81218; } .page-fixture { background-color: #003d77; } .fixture-edge { background-color: #e7cb40; }");
+        gtk::style_context_add_provider_for_display(
+            &gtk::prelude::WidgetExt::display(&login_window), &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        login_window.add_css_class("login-fixture");
+        page_window.add_css_class("page-fixture");
+        let fixture_edge = |edge: Edge, height: i32| {
+            let window = gtk::ApplicationWindow::new(&app);
+            window.init_layer_shell();
+            window.set_layer(Layer::Top);
+            window.set_anchor(edge, true);
+            window.set_anchor(Edge::Left, true);
+            window.set_anchor(Edge::Right, true);
+            window.set_exclusive_zone(height);
+            let area = gtk::DrawingArea::new();
+            area.set_height_request(height);
+            window.set_child(Some(&area));
+            window.add_css_class("fixture-edge");
+            window.present();
+            window
+        };
+        let top = fixture_edge(Edge::Top, 64);
+        let bottom = fixture_edge(Edge::Bottom, 32);
+        for (window, count) in [(&game, &game_clicks), (&page_window, &page_clicks), (&login_window, &login_clicks)] {
+            let click = gtk::GestureClick::new();
+            click.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let count = count.clone();
+            click.connect_pressed(move |_, _, _, _| count.set(count.get() + 1));
+            window.add_controller(click);
+        }
+        let entry = gtk::Entry::new();
+        entry.set_width_request(200);
+        entry.set_halign(gtk::Align::Center);
+        entry.set_valign(gtk::Align::Center);
+        login_window.set_child(Some(&entry));
+        let pages = gtk::Stack::new();
+        pages.add_named(&gtk::Label::new(Some("Lives")), Some("lives"));
+        page_window.set_child(Some(&pages));
+        let mut surfaces = vec![page_window.clone()];
+        #[cfg(feature = "dev-logs")]
+        surfaces.push(log_window.clone());
+        if std::env::var_os("POKEHUB_TEST_LOGIN_UNREGISTERED").is_none() {
+            surfaces.push(login_window.clone());
+        }
+        PageInput::watch(
+            &dir,
+            surfaces,
+            #[cfg(feature = "dev-logs")]
+            &pages,
+        ).unwrap();
+        let pointer = OpenOptions::new().write(true).open(dir.join("ponteiro.lock")).unwrap();
+        let access = crate::chrome_dashboard::overlay_access(&dir).unwrap();
+        let until = |stage: &str, predicate: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(3);
+            while !predicate() && Instant::now() < end {
+                while gtk::glib::MainContext::default().pending() {
+                    gtk::glib::MainContext::default().iteration(false);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(predicate(), "{stage}: game={}, login={}, page={}x{}, drawer={}x{} default={:?}", game_clicks.get(), login_clicks.get(), page_window.width(), page_window.height(), login_window.width(), login_window.height(), login_window.default_size());
+        };
+        let access_yielded = || match access.try_lock() {
+            Ok(()) => { access.unlock().unwrap(); true }
+            Err(std::fs::TryLockError::WouldBlock) => false,
+            Err(std::fs::TryLockError::Error(error)) => panic!("overlay lock: {error}"),
+        };
+        game.present();
+        page_window.present();
+        login_window.present();
+        until("map and acquire", &|| game.is_mapped() && page_window.is_mapped() && login_window.is_mapped() && !access_yielded());
+        let width: i32 = std::env::var("POKEHUB_TEST_OUTPUT_WIDTH").unwrap().parse().unwrap();
+        until("drawer geometry", &|| page_window.width() == width && page_window.height() == 804);
+        until("drawer width settled", &|| login_window.width() == 540.min(width - 32));
+        assert_eq!(login_window.width(), 540.min(width - 32), "drawer width must follow the output");
+        assert_eq!(login_window.height(), 804, "drawer height must stay between reserved bars");
+
+        let click_fixture = |target: &str| {
+            let path = std::env::var_os("POKEHUB_TEST_LOGIN_POINTER").unwrap();
+            let driver = RefCell::new(Command::new(path).arg(target).spawn().unwrap());
+            let result = Cell::new(None);
+            until("pointer driver completed", &|| {
+                if result.get().is_none() {
+                    result.set(driver.borrow_mut().try_wait().unwrap());
+                }
+                result.get().is_some()
+            });
+            assert!(result.get().unwrap().success());
+        };
+        let pointer_fixture = std::env::var_os("POKEHUB_TEST_LOGIN_POINTER").is_some();
+        let mut keyboard = pointer_fixture.then(|| Command::new("/usr/bin/wtype").args(["-s", "12000"]).spawn().unwrap());
+        if pointer_fixture {
+            until("fixture keyboard ready", &|| game.is_active() || page_window.is_active() || login_window.is_active());
+            let painted = Rc::new(Cell::new(false));
+            let frame_clock = login_window.surface().unwrap().frame_clock();
+            let id = frame_clock.connect_after_paint({
+                let painted = painted.clone();
+                move |_| painted.set(true)
+            });
+            login_window.surface().unwrap().queue_render();
+            until("layers painted before mouse test", &|| painted.get());
+            frame_clock.disconnect(id);
+            let display = gtk::prelude::WidgetExt::display(&login_window);
+            display.sync();
+            let image = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap()).join("before-click.png");
+            assert!(Command::new("/usr/bin/grim").arg(image).status().unwrap().success());
+            eprintln!("fixture sizes: login={}x{} page={}x{} game={}x{}",
+                login_window.width(), login_window.height(), page_window.width(), page_window.height(),
+                game.width(), game.height());
+            click_fixture("page");
+            until("click outside drawer", &|| page_clicks.get() == 1);
+            assert_eq!(login_clicks.get(), 0, "outside click must not hit the drawer");
+            until("page focused outside drawer", &|| page_window.is_active());
+            assert!(Command::new("/usr/bin/wtype").arg("fora").status().unwrap().success());
+            let quiet = gtk::glib::MainLoop::new(None, false);
+            let stop = quiet.clone();
+            gtk::glib::timeout_add_local_once(Duration::from_millis(100), move || stop.quit());
+            quiet.run();
+            assert!(entry.text().is_empty(), "keyboard input outside drawer must not reach login");
+            click_fixture("drawer");
+            until("click on login", &|| login_clicks.get() == 1);
+            eprintln!("focus after drawer click: active={} focus={:?} entry_focus={} page_active={} game_active={}", login_window.is_active(), gtk::prelude::GtkWindowExt::focus(&login_window).map(|w| w.type_().name().to_string()), entry.has_focus(), page_window.is_active(), game.is_active());
+            until("login entry focused", &|| login_window.is_active() && gtk::prelude::GtkWindowExt::focus(&login_window).is_some_and(|focus|
+                focus == entry.clone().upcast::<gtk::Widget>() || focus.is_ancestor(&entry)));
+            assert!(Command::new("/usr/bin/wtype").arg("teste").status().unwrap().success());
+            until("login entry receives keyboard", &|| entry.text() == "teste");
+            eprintln!("outside click reached page; drawer received keyboard text after focus");
+            assert_eq!(game_clicks.get(), 0);
+        }
+
+        pointer.lock().unwrap();
+        assert!(!access_yielded(), "click must wait for the painted input-region changes");
+        until("input barrier yielded", &access_yielded);
+        if pointer_fixture {
+            access.lock().unwrap();
+            click_fixture("drawer");
+            until("click on game", &|| game_clicks.get() == 1);
+            assert_eq!(login_clicks.get(), 1, "a game click must not reach the login");
+            eprintln!("pointer delivered to game only after the overlay lock was released");
+            access.unlock().unwrap();
+        }
+        pointer.unlock().unwrap();
+        until("input restored", &|| login_window.is_mapped() && !access_yielded());
+
+        if std::env::var_os("POKEHUB_TEST_DRAWER_RESIZE").is_some() {
+            let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
+            let socket = fs::read_dir(&runtime).unwrap().map(|entry| entry.unwrap().path())
+                .find(|path| path.file_name().unwrap().to_string_lossy().starts_with("sway-ipc.")).unwrap();
+            for next in [400, width] {
+                let status = Command::new(std::env::var_os("POKEHUB_TEST_SWAYMSG").unwrap())
+                    .arg("-s").arg(&socket).args(["output", "HEADLESS-1", "resolution", &format!("{next}x900")])
+                    .status().unwrap();
+                assert!(status.success());
+                until("drawer follows output resize", &|| page_window.width() == next && login_window.width() == 540.min(next - 32));
+                assert_eq!(login_window.height(), 804);
+                let image = runtime.join(format!("resize-{next}.png"));
+                assert!(Command::new("/usr/bin/grim").arg(image).status().unwrap().success());
+                eprintln!("live resize: page={} drawer={}x{}", page_window.width(), login_window.width(), login_window.height());
+            }
+        }
+
+        login_window.set_visible(false);
+        assert!(!login_window.is_mapped());
+        assert!(!login_window.is_active(), "closed drawer cannot retain focus");
+        page_window.set_visible(false);
+        until("login closed", &access_yielded);
+        until("focus returns to game", &|| game.is_active());
+        eprintln!("closed drawer released focus to game");
+        if let Some(keyboard) = keyboard.as_mut() { let _ = keyboard.kill(); let _ = keyboard.wait(); }
+        for window in [login_window, page_window, log_window, game, top, bottom] {
+            window.close();
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn schedule_counts_down_in_hours_minutes_and_seconds() {
@@ -2866,88 +2797,293 @@ mod tests {
     }
 
     #[test]
-    fn discovered_urls_are_official_bounded_and_deduplicated_for_both_platforms() {
-        let twitch = vec![
-            "https://www.twitch.tv/alpha".into(),
-            "https://www.twitch.tv/beta".into(),
-        ];
-        let kick = vec![
-            "https://kick.com/kick_one".into(),
-            "https://kick.com/kick-two".into(),
-        ];
-        let channels = discovered_live_channels(&twitch, &kick).unwrap();
-        assert_eq!(
-            channels.urls(),
-            vec![
-                "https://www.twitch.tv/alpha".to_owned(),
-                "https://www.twitch.tv/beta".to_owned(),
-                "https://kick.com/kick_one".to_owned(),
-                "https://kick.com/kick-two".to_owned(),
-            ]
-        );
+    fn lives_discards_connected_status_after_native_host_stops() -> io::Result<()> {
+        let dir = env_fixture("live-host-stopped")?;
+        let file = dir.join("conta-1-status.json");
+        let mut status = Status::default();
+        status.connected = true;
+        status.character = Some("Atlas".into());
+        status.session = Some(format!("{}:1", std::process::id()));
+        status.document_href = Some("https://pokeafk.io/".into());
+        status.document_token = Some("doc-1".into());
+        fs::write(&file, serde_json::to_vec(&status)?)?;
+        let owner = fs::File::create(dir.join("conta-1.lock"))?;
+        owner.try_lock()?;
 
-        let duplicate = vec![
-            "https://www.twitch.tv/alpha".into(),
-            "https://www.twitch.tv/alpha".into(),
-        ];
-        assert_eq!(
-            discovered_live_channels(&duplicate, &[]).unwrap().twitch,
-            vec!["alpha".to_owned()]
-        );
-        assert!(
-            discovered_live_channels(
-                &[
-                    "https://www.twitch.tv/alpha".into(),
-                    "https://www.twitch.tv/beta".into(),
-                    "https://www.twitch.tv/third".into(),
-                ],
-                &[]
-            )
-            .is_err()
-        );
-        assert!(discovered_live_channels(&["https://twitch.tv/alpha".into()], &[]).is_err());
-        assert!(discovered_live_channels(&[], &["https://kick.com/one/extra".into()]).is_err());
+        let mut catalog = LiveCatalogAccount::default();
+        assert!(catalog.sync_scope(&dir, LiveListScope::current(1, &load_lives_status(&dir, 1))));
+        assert!(matches!(
+            catalog.tick(&dir, &status, true, true),
+            Some(LiveCatalogEvent::Requested)
+        ));
+        drop(owner);
+        assert!(load_status(&dir, 1).connected, "the status file outlives its writer");
+        let current = LiveListScope::current(1, &load_lives_status(&dir, 1));
+        assert!(catalog.sync_scope(&dir, current));
+        assert!(catalog.scope.is_none());
+        assert!(catalog.work.is_none());
+        assert!(!dir.join("conta-1-buscar-lives.json").exists());
+        fs::remove_dir_all(dir)
     }
 
     #[test]
-    fn auto_live_urls_require_a_linked_live_marker_and_open_only_new_channels() {
-        let channels = LiveChannels::parse("alpha,beta", "kick-one,kick-two").unwrap();
-        let eligible = LiveHudSignal {
-            twitch: LiveHudState::Eligible,
-            kick: LiveHudState::Eligible,
-        };
-        let seen = vec![
-            "https://www.twitch.tv/alpha".into(),
-            "https://kick.com/kick-one".into(),
-        ];
-        assert_eq!(
-            auto_live_urls(&channels, eligible, &seen),
-            vec![
-                "https://www.twitch.tv/beta".to_owned(),
-                "https://kick.com/kick-two".to_owned(),
-            ]
-        );
+    fn live_list_is_bound_to_account_session_and_document() {
+        let mut status = Status::default();
+        status.connected = true;
+        status.character = Some("Trainer".into());
+        status.session = Some("100:1".into());
+        status.document_href = Some("https://pokeafk.io/".into());
+        status.document_token = Some("document-1".into());
+        let scope = LiveListScope::current(1, &status).unwrap();
+        assert_eq!(scope, LiveListScope::current(1, &status).unwrap());
+        assert_ne!(scope, LiveListScope::current(2, &status).unwrap());
+        let mut changed_session = status.clone();
+        changed_session.session = Some("100:2".into());
+        assert_ne!(scope, LiveListScope::current(1, &changed_session).unwrap());
+        let mut changed_document = status;
+        changed_document.document_token = Some("document-2".into());
+        assert_ne!(scope, LiveListScope::current(1, &changed_document).unwrap());
+    }
 
-        let swapped = LiveChannels::parse("alpha,gamma", "kick-one").unwrap();
-        assert_eq!(
-            auto_live_urls(&swapped, eligible, &seen),
-            vec!["https://www.twitch.tv/gamma".to_owned()],
-            "a same-count channel swap still admits its new URL"
-        );
-
-        let not_linked = LiveHudSignal {
-            twitch: LiveHudState::NotEligible,
-            kick: LiveHudState::Eligible,
+    #[test]
+    fn partial_catalog_replaces_verified_platform_without_renewing_unknown() -> io::Result<()> {
+        let dir = env_fixture("live-catalog-partial-freshness")?;
+        let mut status = Status::default();
+        status.connected = true;
+        status.character = Some("Atlas".into());
+        status.session = Some("100:1".into());
+        status.document_href = Some("https://pokeafk.io/".into());
+        status.document_token = Some("document-1".into());
+        fs::write(dir.join("conta-1-status.json"), serde_json::to_vec(&status)?)?;
+        let mut catalog = LiveCatalogAccount::default();
+        catalog.sync_scope(&dir, LiveListScope::current(1, &status));
+        let now = UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+        let deliver = |catalog: &mut LiveCatalogAccount, twitch: Vec<&str>, kick: Vec<&str>, state: &str, times: serde_json::Value| -> io::Result<()> {
+            catalog.next_scan = None;
+            assert!(matches!(catalog.tick(&dir, &status, true, true), Some(LiveCatalogEvent::Requested)));
+            let ticket = &catalog.work.as_ref().unwrap().ticket;
+            let result = serde_json::json!({ "id":ticket.id, "account":1, "session":"100:1", "expires":serde_json::to_value(ticket)?["expires"],
+                "document_href":"https://pokeafk.io/", "document_token":"document-1", "status":state, "restored":true,
+                "twitch":twitch, "kick":kick, "viewers":{}, "platform_captured_at":times });
+            fs::remove_file(dir.join("conta-1-buscar-lives.json"))?;
+            fs::write(dir.join("conta-1-buscar-lives-resultado.json"), serde_json::to_vec(&result)?)?;
+            assert!(matches!(catalog.tick(&dir, &status, true, true), Some(LiveCatalogEvent::Updated)));
+            Ok(())
         };
-        assert_eq!(
-            auto_live_urls(&channels, not_linked, &[]),
-            vec![
-                "https://kick.com/kick-one".to_owned(),
-                "https://kick.com/kick-two".to_owned(),
-            ]
-        );
-        let unknown = LiveHudSignal::default();
-        assert!(auto_live_urls(&channels, unknown, &[]).is_empty());
+        deliver(&mut catalog, vec!["https://www.twitch.tv/alpha", "https://www.twitch.tv/beta"], vec!["https://kick.com/gamma"], "complete", serde_json::json!({"twitch":now-10, "kick":now-10}))?;
+        deliver(&mut catalog, vec!["https://www.twitch.tv/alpha"], vec![], "unknown", serde_json::json!({"twitch":now-1}))?;
+        assert_eq!(catalog.cached().unwrap().twitch, ["https://www.twitch.tv/alpha"], "a newer verified Twitch list can remove beta");
+        assert_eq!(catalog.cached().unwrap().kick, ["https://kick.com/gamma"], "an unknown Kick result preserves its prior observation");
+        let old = catalog.cached().unwrap().clone();
+        let deadlines = catalog.fresh_until;
+        assert!(!catalog.merge(old.clone()), "repeated observations must not renew either platform");
+        assert_eq!(catalog.fresh_until, deadlines);
+        deliver(&mut catalog, vec![], vec![], "unknown", serde_json::json!({"twitch":now}))?;
+        assert!(catalog.cached().unwrap().twitch.is_empty(), "verified empty Twitch must remove stale channels");
+        assert_eq!(catalog.cached().unwrap().kick, ["https://kick.com/gamma"]);
+        catalog.fresh_until[1] = Some(Instant::now() - Duration::from_millis(1));
+        assert!(matches!(catalog.tick(&dir, &status, true, false), Some(LiveCatalogEvent::Updated)), "expiry must publish without another result");
+        assert!(catalog.cached().unwrap().twitch.is_empty());
+        assert!(catalog.cached().unwrap().kick.is_empty());
+        assert!(!catalog.merge(old), "expired data cannot be revived by repeating the old feed");
+        assert!(catalog.cached().unwrap().kick.is_empty());
+        assert_eq!(catalog.scope, LiveListScope::current(1, &status), "expiry must not reset account scope");
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn auto_catalog_follows_its_own_account_and_document() -> io::Result<()> {
+        let dir = env_fixture("live-catalog-accounts")?;
+        let write_status = |slot, trainer, session, document| -> io::Result<Status> {
+            let mut status = Status::default();
+            status.connected = true;
+            status.character = Some(trainer);
+            status.session = Some(session);
+            status.document_href = Some("https://pokeafk.io/".into());
+            status.document_token = Some(document);
+            fs::write(dir.join(format!("conta-{slot}-status.json")), serde_json::to_vec(&status)?)?;
+            Ok(status)
+        };
+        let atlas = write_status(1, "Atlas".into(), "100:1".into(), "document-1".into())?;
+        let boreal = write_status(2, "Boreal".into(), "200:1".into(), "document-2".into())?;
+        let first = dir.join("conta-1-buscar-lives.json");
+        let second = dir.join("conta-2-buscar-lives.json");
+        let mut one = LiveCatalogAccount::default();
+        let mut two = LiveCatalogAccount::default();
+        one.sync_scope(&dir, LiveListScope::current(1, &atlas));
+        two.sync_scope(&dir, LiveListScope::current(2, &boreal));
+
+        assert!(one.tick(&dir, &atlas, false, true).is_none());
+        assert!(!first.exists());
+        crate::chrome_restock::save_live_playback_preference(&dir, 1, "Atlas", "100:1", true)?;
+        assert!(matches!(one.tick(&dir, &atlas, false, true), Some(LiveCatalogEvent::Requested)));
+        assert!(first.is_file());
+        assert!(two.tick(&dir, &boreal, true, false).is_none());
+        assert!(!second.exists());
+
+        let ticket = one.work.as_ref().unwrap().ticket.clone();
+        let complete = serde_json::json!({
+            "id": ticket.id, "account": 1, "session": "100:1",
+            "expires": serde_json::to_value(&ticket)?["expires"],
+            "document_href": "https://pokeafk.io/", "document_token": "document-1",
+            "status": "complete", "restored": true, "twitch": ["https://www.twitch.tv/atlas"],
+            "kick": [], "viewers": {}, "platform_captured_at": {"twitch": UNIX_EPOCH.elapsed().unwrap().as_millis() as u64, "kick": UNIX_EPOCH.elapsed().unwrap().as_millis() as u64}
+        });
+        fs::remove_file(&first)?;
+        fs::write(dir.join("conta-1-buscar-lives-resultado.json"), serde_json::to_vec(&complete)?)?;
+        assert!(matches!(one.tick(&dir, &atlas, false, true), Some(LiveCatalogEvent::Updated)));
+        assert_eq!(one.cached.as_ref().unwrap().1.twitch, ["https://www.twitch.tv/atlas"]);
+        assert!(two.cached.is_none());
+        one.next_scan = None;
+        assert!(matches!(one.tick(&dir, &atlas, false, true), Some(LiveCatalogEvent::Requested)));
+        let mut unknown = complete;
+        unknown["id"] = serde_json::json!(one.work.as_ref().unwrap().ticket.id);
+        unknown["expires"] = serde_json::to_value(&one.work.as_ref().unwrap().ticket)?["expires"].clone();
+        unknown["status"] = serde_json::json!("unknown");
+        unknown["twitch"] = serde_json::json!([]);
+        unknown["platform_captured_at"] = serde_json::json!({});
+        fs::remove_file(&first)?;
+        fs::write(dir.join("conta-1-buscar-lives-resultado.json"), serde_json::to_vec(&unknown)?)?;
+        let collected_at = one.cached.as_ref().unwrap().0;
+        assert!(one.tick(&dir, &atlas, false, true).is_none());
+        assert_eq!(one.cached.as_ref().unwrap().0, collected_at);
+        assert_eq!(one.cached().unwrap().twitch, ["https://www.twitch.tv/atlas"]);
+        assert!(matches!(two.tick(&dir, &boreal, true, true), Some(LiveCatalogEvent::Requested)));
+        assert!(second.is_file());
+
+        let reloaded = write_status(1, "Atlas".into(), "100:1".into(), "new-document".into())?;
+        assert!(one.sync_scope(&dir, LiveListScope::current(1, &reloaded)));
+        assert!(one.cached.is_none());
+        assert!(matches!(one.tick(&dir, &reloaded, false, true), Some(LiveCatalogEvent::Requested)));
+        assert!(first.is_file());
+        crate::chrome_restock::save_live_playback_preference(&dir, 1, "Atlas", "100:1", false)?;
+        assert!(one.tick(&dir, &reloaded, false, true).is_none());
+        assert!(!first.exists());
+        assert!(second.is_file());
+
+        assert!(two.sync_scope(&dir, None));
+        assert!(!second.exists());
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn auto_driver_uses_real_catalog_and_persisted_account_preference() -> io::Result<()> {
+        use crate::chrome_lives_auto::{Auto, Channel, Platform, Player, Scope, Snapshot};
+        #[derive(Default)]
+        struct Fake { starts: Vec<(u8, String)>, closes: Vec<(u8, String)> }
+        impl Player for Fake {
+            type Handle = (u8, String);
+            type Error = io::Error;
+            fn start(&mut self, scope: &Scope, channel: &Channel) -> io::Result<Self::Handle> {
+                let handle = (scope.account, channel.url.clone());
+                self.starts.push(handle.clone());
+                Ok(handle)
+            }
+            fn close(&mut self, handle: &mut Self::Handle) -> io::Result<()> {
+                self.closes.push(handle.clone());
+                Ok(())
+            }
+        }
+        // Platform eligibility remains a fixture; discovery supplies the bounded confirmation.
+        fn snapshot(dir: &Path, account: u8, catalog: &LiveCatalogAccount, now: u64) -> Option<Snapshot> {
+            let status = load_status(dir, account);
+            let current = LiveListScope::current(account, &status)?;
+            if catalog.scope.as_ref() != Some(&current) { return None; }
+            let result = catalog.cached()?;
+            let expires = result.confirmed_until(account, &status, now)?;
+            let scope = Scope { account, character: current.character, session: current.session,
+                document_href: current.href, document_token: current.token };
+            let channels = [(Platform::Twitch, &result.twitch), (Platform::Kick, &result.kick)]
+                .into_iter().flat_map(|(platform, urls)| urls.iter().map(move |url| Channel { platform, url: url.clone() })).collect();
+            Some(Snapshot { preference_enabled: live_playback_preference(dir, account, &scope.character),
+                current: scope.clone(), catalog_scope: scope, bridge_valid_until: expires,
+                catalog_valid_until: expires, complete: true, twitch_supported: true, kick_supported: true, channels })
+        }
+        fn status(dir: &Path, account: u8, name: &str, session: &str, document: &str) -> io::Result<Status> {
+            let mut s = Status::default();
+            s.connected = true; s.character = Some(name.into()); s.session = Some(session.into());
+            s.document_href = Some("https://pokeafk.io/".into()); s.document_token = Some(document.into());
+            fs::write(dir.join(format!("conta-{account}-status.json")), serde_json::to_vec(&s)?)?;
+            Ok(s)
+        }
+        fn fetch_fixture(dir: &Path, account: u8, s: &Status, catalog: &mut LiveCatalogAccount) -> io::Result<()> {
+            catalog.sync_scope(dir, LiveListScope::current(account, s));
+            assert!(matches!(catalog.tick(dir, s, false, true), Some(LiveCatalogEvent::Requested)));
+            let ticket = &catalog.work.as_ref().unwrap().ticket;
+            let result = serde_json::json!({ "id":ticket.id, "account":account, "session":s.session,
+                "expires":serde_json::to_value(ticket)?["expires"], "document_href":s.document_href, "document_token":s.document_token,
+                "status":"complete", "restored":true,
+                "twitch":["https://www.twitch.tv/a", "https://www.twitch.tv/b", "https://www.twitch.tv/c"],
+                "kick":["https://kick.com/a", "https://kick.com/b", "https://kick.com/c"], "viewers":{},
+                "platform_captured_at":{"twitch":UNIX_EPOCH.elapsed().unwrap().as_millis() as u64,"kick":UNIX_EPOCH.elapsed().unwrap().as_millis() as u64} });
+            fs::remove_file(dir.join(format!("conta-{account}-buscar-lives.json")))?;
+            fs::write(dir.join(format!("conta-{account}-buscar-lives-resultado.json")), serde_json::to_vec(&result)?)?;
+            assert!(matches!(catalog.tick(dir, s, false, true), Some(LiveCatalogEvent::Updated)));
+            Ok(())
+        }
+        let dir = env_fixture("auto-driver")?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let first = status(&dir, 1, "Atlas", "100:1", "doc-1")?;
+        let second = status(&dir, 2, "Boreal", "200:1", "doc-2")?;
+        crate::chrome_restock::save_live_playback_preference(&dir, 1, "Atlas", "100:1", true)?;
+        crate::chrome_restock::save_live_playback_preference(&dir, 2, "Boreal", "200:1", true)?;
+        let mut catalogs: [LiveCatalogAccount; 2] = std::array::from_fn(|_| Default::default());
+        fetch_fixture(&dir, 1, &first, &mut catalogs[0])?;
+        fetch_fixture(&dir, 2, &second, &mut catalogs[1])?;
+        assert!(snapshot(&dir, 2, &catalogs[0], now).is_none());
+        let mut other_session = first.clone();
+        other_session.session = Some("100:2".into());
+        fs::write(dir.join("conta-1-status.json"), serde_json::to_vec(&other_session)?)?;
+        assert!(snapshot(&dir, 1, &catalogs[0], now).is_none());
+        fs::write(dir.join("conta-1-status.json"), serde_json::to_vec(&first)?)?;
+        let mut auto = Auto::new(Fake::default());
+        for account in 1..=2 { auto.reconcile(account, snapshot(&dir, account, &catalogs[usize::from(account - 1)], now).as_ref(), now)?; }
+        assert_eq!(auto.player.starts.len(), 8);
+        // Focus and page do not enter this loop; reordering accounts changes no players.
+        for account in (1..=2).rev() { auto.reconcile(account, snapshot(&dir, account, &catalogs[usize::from(account - 1)], now).as_ref(), now)?; }
+        assert_eq!(auto.player.starts.len(), 8);
+        let replaced = status(&dir, 1, "Atlas", "100:1", "doc-new")?;
+        auto.reconcile(1, snapshot(&dir, 1, &catalogs[0], now).as_ref(), now)?;
+        assert_eq!(auto.player.closes.len(), 4);
+        assert!(auto.player.closes.iter().all(|(account, _)| *account == 1));
+        fetch_fixture(&dir, 1, &replaced, &mut catalogs[0])?;
+        auto.reconcile(1, snapshot(&dir, 1, &catalogs[0], now).as_ref(), now)?;
+        assert_eq!(auto.player.starts.len(), 12);
+        let deadline = snapshot(&dir, 1, &catalogs[0], now).unwrap().bridge_valid_until;
+        assert!(snapshot(&dir, 1, &catalogs[0], deadline).is_none());
+        auto.reconcile(1, snapshot(&dir, 1, &catalogs[0], deadline).as_ref(), deadline)?;
+        assert_eq!(auto.player.closes.len(), 8);
+        let mut disconnected = second.clone(); disconnected.connected = false;
+        fs::write(dir.join("conta-2-status.json"), serde_json::to_vec(&disconnected)?)?;
+        auto.reconcile(2, snapshot(&dir, 2, &catalogs[1], now).as_ref(), now)?;
+        assert_eq!(auto.player.closes.len(), 12);
+        assert!(catalogs[1].sync_scope(&dir, LiveListScope::current(2, &disconnected)));
+        assert!(catalogs[1].cached.is_none());
+        // Reconstructing the controller is insufficient until a fresh catalog arrives.
+        let mut restarted = Auto::new(Fake::default());
+        let mut fresh: LiveCatalogAccount = Default::default();
+        let logged_in = status(&dir, 2, "Boreal", "200:2", "doc-3")?;
+        assert!(snapshot(&dir, 2, &fresh, now).is_none());
+        restarted.reconcile(2, None, now)?;
+        fetch_fixture(&dir, 2, &logged_in, &mut fresh)?;
+        restarted.reconcile(2, snapshot(&dir, 2, &fresh, now).as_ref(), now)?;
+        assert_eq!(restarted.player.starts.len(), 4);
+        crate::chrome_restock::save_live_playback_preference(&dir, 2, "Boreal", "200:2", false)?;
+        restarted.reconcile(2, snapshot(&dir, 2, &fresh, now).as_ref(), now)?;
+        assert_eq!(restarted.player.closes.len(), 4);
+        crate::chrome_restock::save_live_playback_preference(&dir, 2, "Boreal", "200:2", true)?;
+        restarted.reconcile(2, snapshot(&dir, 2, &fresh, now).as_ref(), now)?;
+        assert_eq!(restarted.player.starts.len(), 8);
+        restarted.reconcile(2, snapshot(&dir, 2, &fresh, now + 60).as_ref(), now + 60)?;
+        assert_eq!(restarted.player.closes.len(), 8);
+        fs::remove_dir_all(dir)
+    }
+
+    fn env_fixture(name: &str) -> io::Result<PathBuf> {
+        let tick = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("pokehub-{name}-{}-{tick}", std::process::id()));
+        fs::create_dir(&dir)?;
+        Ok(dir)
     }
 
     #[test]
@@ -2997,54 +3133,6 @@ mod tests {
     }
 
     #[test]
-    fn accepts_two_channels_per_platform_as_one_official_page_batch() {
-        let channels = LiveChannels::parse(" @First, Second ", "Kick-One, @Kick_2").unwrap();
-        assert_eq!(
-            channels.twitch,
-            vec!["first".to_owned(), "second".to_owned()]
-        );
-        assert_eq!(
-            channels.kick,
-            vec!["kick-one".to_owned(), "kick_2".to_owned()]
-        );
-        assert_eq!(
-            channels.urls(),
-            vec![
-                "https://www.twitch.tv/first".to_owned(),
-                "https://www.twitch.tv/second".to_owned(),
-                "https://kick.com/kick-one".to_owned(),
-                "https://kick.com/kick_2".to_owned(),
-            ]
-        );
-    }
-
-    #[test]
-    fn channel_lists_are_bounded_canonical_and_reject_urls_or_paths() {
-        assert_eq!(
-            LiveChannels::parse(" Zeta, @ALPHA ", "").unwrap().twitch,
-            vec!["zeta".to_owned(), "alpha".to_owned()]
-        );
-        assert_eq!(
-            LiveChannels::parse(" One, one ", "").unwrap().twitch,
-            vec!["one".to_owned()]
-        );
-        assert!(LiveChannels::parse("", "").unwrap().is_empty());
-        for invalid in [
-            "https://evil.example",
-            "../channel",
-            "@@channel",
-            "one,two,three",
-        ] {
-            assert!(
-                LiveChannels::parse(invalid, "").is_err(),
-                "accepted {invalid}"
-            );
-        }
-        assert!(LiveChannels::parse(&"x".repeat(MAX_CHANNEL_INPUT_BYTES + 1), "").is_err());
-        assert!(LiveChannels::parse("", "name.with.dot").is_err());
-    }
-
-    #[test]
     fn channel_command_uses_account_profile_and_outer_wayland_only() {
         let dir = Path::new("/data/automacao");
         let first_profile = lives_profile_path(dir, 1);
@@ -3054,11 +3142,10 @@ mod tests {
         assert_ne!(first_profile, second_profile);
         assert!(!first_profile.to_string_lossy().contains("chrome-app"));
 
-        let channels = LiveChannels::parse("First, Second", "Kick-One, Kick-Two").unwrap();
         let host =
             HostDisplay::from_values(Some("wayland-host".into()), Some("/run/user/1000".into()))
                 .unwrap();
-        let command = lives_command(&first_profile, &channels, &host);
+        let command = lives_command(&first_profile, "https://www.twitch.tv/first", &host);
         let args: Vec<String> = command
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -3072,9 +3159,6 @@ mod tests {
                 "--new-window".to_owned(),
                 "--ozone-platform=wayland".to_owned(),
                 "https://www.twitch.tv/first".to_owned(),
-                "https://www.twitch.tv/second".to_owned(),
-                "https://kick.com/kick-one".to_owned(),
-                "https://kick.com/kick-two".to_owned(),
             ]
         );
         assert!(
@@ -3137,29 +3221,13 @@ mod tests {
     }
 
     #[test]
-    fn empty_or_unavailable_account_input_never_creates_a_profile() {
-        let dir = std::env::temp_dir()
-            .join(format!(
-                "pokeafk-live-{}-{}",
-                std::process::id(),
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos()
-            ))
-            .join("automacao");
-        let profile_root = dir.with_file_name("chrome-lives");
-        let empty = LiveChannels::parse("", "").unwrap();
+    fn an_unavailable_display_does_not_create_a_channel_profile() {
+        let dir = std::env::temp_dir().join(format!("pokeafk-live-missing-display-{}", std::process::id())).join("automacao");
         assert!(matches!(
-            open_live_channels(&dir, 1, None, &empty),
-            Err(LivesOpenError::NoChannels)
-        ));
-        let channels = LiveChannels::parse("one", "").unwrap();
-        assert!(matches!(
-            open_live_channels(&dir, 1, None, &channels),
+            open_live_channels(&dir, 1, None, "https://www.twitch.tv/one"),
             Err(LivesOpenError::NoHostDisplay)
         ));
-        assert!(!profile_root.exists());
+        assert!(!dir.with_file_name("chrome-lives").exists());
     }
 
     #[test]

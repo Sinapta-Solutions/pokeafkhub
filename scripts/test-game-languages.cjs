@@ -28,12 +28,13 @@ test("seven game languages in a disposable Chromium document", () => {
         const content = source("content.js").replace('"https://pokeafk.io"', "location.origin");
         fs.writeFileSync(html, `<!doctype html><meta charset="utf-8"><main></main><pre></pre>
             <script>${mockChrome}</script><script>${source("shop.js")}</script><script>${source("sales.js")}</script>
+            <script>${source("live-discovery.js")}</script>
             <script>${content}</script><script>${fixture}</script>`);
         const result = spawnSync(process.env.POKEHUB_TEST_CHROMIUM || "chromium", [
             "--headless", "--disable-gpu", "--disable-background-networking",
             "--host-resolver-rules=MAP * ~NOTFOUND", "--no-first-run", "--no-default-browser-check",
             `--user-data-dir=${path.join(tmp, "profile")}`,
-            "--virtual-time-budget=900000", "--dump-dom", pathToFileURL(html).href,
+            "--virtual-time-budget=1800000", "--dump-dom", pathToFileURL(html).href,
         ], { encoding: "utf8", timeout: 45000, maxBuffer: 8 * 1024 * 1024 });
         assert.ifError(result.error);
         assert.equal(result.status, 0, result.stderr);
@@ -42,5 +43,35 @@ test("seven game languages in a disposable Chromium document", () => {
         console.log(report.replace(/<\/?pre[^>]*>/g, "").trim());
     } finally {
         fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test("a new game document preserves safe market deferral", () => {
+    const tmp = fs.mkdtempSync(path.join(tmpdir(), "pokehub-reconnect-"));
+    try {
+        const html = path.join(tmp, "fixture.html");
+        const fixture = fs.readFileSync(path.join(__dirname, "market-reconnect.fixture.js"), "utf8");
+        const mockChrome = `const messages = []; let receive;
+            const chrome = {runtime:{id:"fake", getURL:file=>"mock://"+file,
+                getManifest:()=>({background:{service_worker:"worker.js"}}),
+                sendMessage:async message=>{messages.push(message);return {ok:true}},
+                onMessage:{addListener:callback=>{receive=callback}}}};
+            window.setInterval=()=>0;`;
+        const content = source("content.js").replace('"https://pokeafk.io"', "location.origin");
+        fs.writeFileSync(html, `<!doctype html><meta charset="utf-8"><main></main><pre></pre>
+            <script>${mockChrome}</script><script>${source("shop.js")}</script><script>${source("sales.js")}</script>
+            <script>${content}</script><script>${fixture}</script>`);
+        const result = spawnSync(process.env.POKEHUB_TEST_CHROMIUM || "chromium", [
+            "--headless", "--disable-gpu", "--disable-background-networking", "--no-first-run",
+            "--no-default-browser-check", `--user-data-dir=${path.join(tmp, "profile")}`,
+            "--virtual-time-budget=120000", "--dump-dom", pathToFileURL(html).href,
+        ], {encoding:"utf8", timeout:30000, maxBuffer:2 * 1024 * 1024});
+        assert.ifError(result.error);
+        assert.equal(result.status, 0, result.stderr);
+        const report = result.stdout.match(/<pre[^>]*>[\s\S]*?<\/pre>/)?.[0];
+        assert.match(report || "", /data-status="pass"/, report || result.stderr);
+        console.log(report.replace(/<\/?pre[^>]*>/g, "").trim());
+    } finally {
+        fs.rmSync(tmp, {recursive:true, force:true});
     }
 });

@@ -2,5 +2,7 @@
 set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
 exe=${1:?Informe o executável pokeafk-hub para validar a gaveta.}
-node --test scripts/test-drawer-connection.cjs scripts/test-drawer-diagnostics.cjs
+node --test scripts/test-drawer-connection.cjs scripts/test-drawer-diagnostics.cjs scripts/test-worker-document.cjs
+node --test scripts/test-drawer-auto.cjs
+node scripts/test-native-review.cjs "$exe"
 node scripts/test-drawer-upgrade.cjs "$exe"

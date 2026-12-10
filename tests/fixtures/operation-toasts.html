@@ -47,6 +47,8 @@
   };
   let nextId=1, stateReads=0;
   const initial=new URLSearchParams(location.search).get("variant");
+  fixtureStatus.drawer_left = initial === "error-left";
+  if (initial === "paused") Object.assign(fixtureStatus, {enabled:false, paused:true, failed:true, failure_notice:"purchase_review", review:"purchase"});
   globalThis.fixtureHasCharacter = !["welcome", "login-then-offline"].includes(initial);
   if (initial === "login-then-offline") setTimeout(() => { fixtureHasCharacter = true; }, 5000);
   globalThis.fixtureFailure=notice=>{
@@ -65,7 +67,15 @@
     fixtureStatus.results=fixtureStatus.results.map(result=>({...result}));
     document.getElementById("fixture-result").textContent=`Repetição do ID ${fixtureStatus.results[0]?.id ?? "—"}`;
   };
+  globalThis.fixtureCalls=[];
+  globalThis.fixtureRequests=[];
   globalThis.fixtureRequest=async request=>{
+    if (request.action !== "state" && request.action !== "asset") {
+      fixtureCalls.push(request.action);
+      fixtureRequests.push(structuredClone(request));
+    }
+    if (request.action === "review" && globalThis.fixtureReviewFails) throw new Error("mock review unavailable");
+    if (request.action === "auto") fixtureStatus[request.routine === "purchase" ? "enabled" : "sales_enabled"] = request.enabled;
     if(request.action==="state") {
       stateReads++;
       if (["offline", "welcome", "login-then-offline"].includes(initial)
@@ -81,7 +91,9 @@
   if(initial==="sale") setTimeout(() => fixtureSet("success","Venda concluída"), 200);
   if(initial==="partial") setTimeout(() => fixtureSet("partial","Compra parcial","Saldo insuficiente para completar a compra"), 200);
   if(initial==="stale") fixtureSet("success","Compra concluída");
-  if(initial==="error") fixtureFailure("purchase_review");
+  if(initial==="error" || initial==="error-left") {
+    setTimeout(() => fixtureFailure("purchase_review"), 200);
+  }
   if(initial==="sale-error") fixtureFailure("sale_review");
   if(initial==="unknown-error") fixtureFailure("Diagnóstico bruto inesperado");
 </script>
@@ -98,6 +110,8 @@
       iconColor:card ? getComputedStyle(card.querySelector(".toast-icon")).color : null,
       background:card ? getComputedStyle(card).backgroundColor : null,
       width:card?.getBoundingClientRect().width,viewport:innerWidth,titleUpdates:fixtureTitleUpdates,
+      left:root?.querySelector(".toast-slot")?.getBoundingClientRect().left,
+      bottom:root?.querySelector(".toast-slot")?.getBoundingClientRect().bottom, viewportHeight:innerHeight,
       hidden:root?.querySelector(".toast-slot")?.hidden};
   };
   if(new URLSearchParams(location.search).has("verify")) {

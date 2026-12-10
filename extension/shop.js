@@ -67,7 +67,7 @@ const pointFor = (element, origin) => {
     checkHubCharacter?.();
     sameOrigin(origin);
     if (!shown(element) || !enabled(element)) throw new Error("O controle esperado está indisponível.");
-    let noticeHit = false;
+    const notices = new Set();
     for (const block of ["nearest", "center"]) {
         element.scrollIntoView({ block, inline: "nearest", behavior: "instant" });
         const bounds = element.getBoundingClientRect();
@@ -83,7 +83,9 @@ const pointFor = (element, origin) => {
                 const y = top + (bottom - top) * dy;
                 const hit = document.elementFromPoint(x, y);
                 if (!element.contains(hit)) {
-                    noticeHit ||= Boolean(hit?.closest(gameNotice));
+                    const notice = hit?.closest('aside.social-toasts article.st-card, ' + eventNotices)
+                        || hit?.closest(gameNotice);
+                    if (notice) notices.add(notice);
                     continue;
                 }
                 const control = hit.closest('button,input,select,textarea,a[href],[role="button"],[role="tab"],[role="checkbox"]');
@@ -92,11 +94,13 @@ const pointFor = (element, origin) => {
             }
         }
     }
-    const Obstruction = noticeHit ? NoticeCovered : CoveredControl;
+    const Obstruction = notices.size ? NoticeCovered : CoveredControl;
     const name = label(element);
-    throw new Obstruction(name
+    const error = new Obstruction(name
         ? "Outro elemento está cobrindo “" + name.slice(0, 48) + "”."
         : screenCovered);
+    error.notices = notices;
+    throw error;
 };
 let checkHubCharacter;
 const click = (element, origin) => {
@@ -197,7 +201,8 @@ const screenPanel = "A tela do jogo tem um painel que precisa ser conferido.";
 function requireNoPendingMarket() {
     if (marketHasPending()) throw new Error(screenPending);
 }
-const screenPanels = () => textElements('.modal.open, .hud-settings-panel.open, dialog[open], [aria-modal="true"]');
+const protectedGame = '.battle-overlay, .evo, .arp-back, iframe[title="Survival"], .reconnect:not(.ok):not(.out)';
+const screenPanels = () => textElements('.modal.open, .hud-settings-panel.open, dialog[open], [aria-modal="true"], ' + protectedGame);
 let marketClosedForPc = false;
 let returnTransition = null;
 
@@ -229,23 +234,20 @@ function observeStableScreen(check, failure, pause) {
     }, failure, 6000);
 }
 
-async function dismissGameNotices(origin) {
-    const controls = () => textElements(noticeClose, enabled);
-    if (!controls().length) return;
-    const sent = new Set();
-    const deadline = performance.now() + 1200;
-    await observeScreen(() => {
-        for (const button of controls()) {
-            if (sent.has(button) || !shown(button) || !enabled(button)) continue;
-            try {
-                click(button, origin);
-                sent.add(button);
-            } catch (error) {
-                if (!(error instanceof CoveredControl)) throw error;
-            }
+function closeBlockingNotice(origin, blocked, sent) {
+    const controls = textElements(noticeClose, enabled).filter(button =>
+        [...blocked.notices].some(container => !container.matches("aside.social-toasts")
+            && container.contains(button)));
+    for (const button of controls) {
+        if (sent.has(button) || sent.size >= 6) continue;
+        try {
+            click(button, origin);
+            sent.add(button);
+            break;
+        } catch (failure) {
+            if (!(failure instanceof CoveredControl)) throw failure;
         }
-        return !controls().length || performance.now() >= deadline;
-    }, noticeCovered);
+    }
 }
 
 async function reachableControl(origin, read, waitForUnknown = false) {
@@ -255,7 +257,7 @@ async function reachableControl(origin, read, waitForUnknown = false) {
         const notice = error instanceof NoticeCovered;
         if (!notice && !(waitForUnknown && error instanceof CoveredControl)) throw error;
         const panels = screenPanels();
-        if (notice) await dismissGameNotices(origin);
+        const sent = new Set();
         return observeScreen(() => {
             const current = screenPanels();
             if (current.length !== panels.length || current.some((panel, index) => panel !== panels[index])) {
@@ -265,6 +267,7 @@ async function reachableControl(origin, read, waitForUnknown = false) {
                 return read();
             } catch (blocked) {
                 if (notice ? !(blocked instanceof NoticeCovered) : !(blocked instanceof CoveredControl)) throw blocked;
+                if (notice) closeBlockingNotice(origin, blocked, sent);
                 return false;
             }
         }, notice ? noticeCovered : screenCovered, notice ? 6500 : 1800);
@@ -283,52 +286,53 @@ async function prepareMarketScreen({ origin, desktop }) {
         }, screenDidNotClose);
         return;
     }
-    requireNoPendingMarket();
-
-    const market = heading()?.closest(".modal.open");
-    const panels = screenPanels();
-    const [panel] = panels.filter(candidate => candidate !== market);
-    if (!panel) return;
-    if (panels.length !== 1 || marketClosedForPc
-        || document.activeElement?.matches('input, select, textarea, [contenteditable]:not([contenteditable="false"])')) {
-        throw new Error(screenPanel);
-    }
-    const map = panel.matches(".modal.open.mapa-open");
-    const pc = panel.matches(".modal.open") && panel.querySelector(".t5-pc");
-    const idlePc = pc && pc.querySelector('[data-pc-zone="box"]') && pc.querySelector('[data-pc-zone="party"]')
-        && !pc.matches(".choosing, .swapping")
-        && !textElements(
-            '[data-pc-select][aria-pressed="true"], .t5-pick, .pcx-swapband, [data-pc-swap-cancel], '
-                + '.mart-confirm, .mart-batch-confirm, .mart-special, [data-mart-batch="stop"]',
-            undefined, panel
-        ).length;
-    const closeSelector = map ? '[data-win="map"] > .band > button.close'
-        : idlePc ? "button.close"
-        : panel.matches(".hud-settings-panel.open") ? "button.hs-close[data-act=settings]" : null;
-    if (!closeSelector || textElements(marketControl, enabled).length !== 1) throw new Error(screenPanel);
-    const close = exactly(textElements(closeSelector, enabled, panel), screenPanel);
-    const closePoint = () => {
-        requireNoPendingMarket();
-        return pointFor(close, origin);
-    };
-    if (desktop === "locate") return { close_panel: await reachableControl(origin, closePoint) };
-    await reachableControl(origin, closePoint);
-
-    let sent = false;
+    const dismissed = new Set();
+    const dismissedNotices = new Set();
+    let preceding;
     await observeScreen(() => {
         requireNoPendingMarket();
-        const current = screenPanels();
-        if (sent) {
-            if (current.some(candidate => candidate !== panel)) throw new Error(screenChanged);
-            return current.length === 0;
+        const market = heading()?.closest(".modal.open");
+        const panels = screenPanels().filter(panel => panel !== market);
+        if (!panels.length) return true;
+        if (marketClosedForPc || textElements(marketControl, enabled).length !== 1) {
+            throw new Error(screenPanel);
         }
-        if (current.length !== 1 || current[0] !== panel || !panel.contains(close)) {
-            throw new Error(screenChanged);
+        if (preceding?.isConnected && shown(preceding)
+            && panels.some(panel => panel.contains(preceding))) return false;
+        const controls = new Set();
+        for (const panel of panels) {
+            if (panel.matches('[role="alertdialog"], .mk-ask, ' + protectedGame)
+                || textElements(
+                    '[role="alertdialog"], .mk-ask, [data-pc-select][aria-pressed="true"], '
+                    + '.t5-pc.choosing, .t5-pc.swapping, .t5-pick, .pcx-swapband, [data-pc-swap-cancel], ' + protectedGame,
+                    undefined, panel,
+                ).length || textElements('button', enabled, panel).some(button =>
+                    /^(?:confirm|aceit|accept|acept|bestät|conferm|确定|确认|yes$|sim$|sí$|oui$|ja$|sì$)/iu.test(label(button)))) {
+                throw new Error(screenPanel);
+            }
+            const selector = panel.matches(".hud-settings-panel.open")
+                ? 'button.hs-close[data-act="settings"]'
+                : ':scope > button.close, :scope > .band > button.close, '
+                    + ':scope > .sheet > .band > button.close, :scope > .sheet > button.close, '
+                    + ':scope > button[aria-label="Fechar"], :scope > header > button[aria-label="Fechar"]';
+            const close = textElements(selector, enabled, panel);
+            if (close.length > 1) throw new Error(screenPanel);
+            if (close.length === 1 && !dismissed.has(close[0])) controls.add(close[0]);
         }
-        sent = true;
-        click(close, origin);
+        if (dismissed.size >= 6 || !controls.size) throw new Error(screenPanel);
+        for (const close of controls) {
+            try {
+                click(close, origin);
+                dismissed.add(close);
+                preceding = close;
+                return false;
+            } catch (error) {
+                if (!(error instanceof CoveredControl)) throw error;
+                if (error instanceof NoticeCovered) closeBlockingNotice(origin, error, dismissedNotices);
+            }
+        }
         return false;
-    }, screenDidNotClose);
+    }, screenDidNotClose, 6000);
 }
 
 async function marketEntry(origin) {
@@ -714,12 +718,6 @@ async function openVote(request) {
 async function run(request) {
     try {
         sameOrigin(request.origin);
-        if (request.action === "open" && !["stock", "wait"].includes(request.desktop)
-            || request.action === "buy" && request.desktop !== "receipt"
-            || request.action === "sale" && !["pokemon_result", "loot_result", "pc_closed"].includes(request.phase)
-            || request.action === "leave" && !["probe", "verify"].includes(request.desktop)) {
-            await dismissGameNotices(request.origin);
-        }
         if (request.action === "sale") {
             return JSON.stringify({ ok: await runSales(request) });
         }

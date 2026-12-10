@@ -1,7 +1,199 @@
 use gtk::prelude::*;
 use gtk4 as gtk;
+use std::{cell::RefCell, rc::Rc, time::Duration};
 
-fn heading(title: &str) -> gtk::Label {
+pub(crate) const TOAST_STYLE: &str = "
+.hub-error-toast { color: #18191c; }
+.hub-error-toast label { font: 600 13px sans-serif; color: #18191c; }
+.hub-error-toast .hub-toast-title { font-weight: 800; }
+.hub-error-toast button { padding: 0; min-width: 24px; min-height: 24px;
+    border: 0; border-radius: 0; background: none; box-shadow: none; color: #18191c; }
+.hub-error-toast button:hover { background: #18191c24; }
+";
+
+#[derive(Clone)]
+pub(crate) struct ErrorToast {
+    pub(crate) root: gtk::Overlay,
+    title: gtk::Label,
+    detail: gtk::Label,
+    timer: Rc<RefCell<Option<gtk::glib::SourceId>>>,
+}
+
+impl ErrorToast {
+    pub(crate) fn new() -> Self {
+        let root = gtk::Overlay::builder()
+            .halign(gtk::Align::Start)
+            .valign(gtk::Align::End)
+            .margin_start(12)
+            .margin_bottom(12)
+            .visible(false)
+            .build();
+        root.add_css_class("hub-error-toast");
+        let plate = gtk::DrawingArea::new();
+        plate.set_can_target(false);
+        plate.set_draw_func(|widget, cr, width, height| {
+            let (w, h) = (f64::from(width), f64::from(height));
+            if widget.parent().is_some_and(|parent| parent.has_css_class("neutral")) {
+                cr.set_source_rgb(0.96, 0.96, 0.96);
+            } else {
+                cr.set_source_rgb(1.0, 67.0 / 255.0, 197.0 / 255.0);
+            }
+            cr.move_to(12.0, 0.0);
+            for (x, y) in [(w, 0.0), (w, h - 12.0), (w - 12.0, h), (0.0, h), (0.0, 12.0)] {
+                cr.line_to(x, y);
+            }
+            cr.close_path();
+            let _ = cr.fill();
+        });
+        root.set_child(Some(&plate));
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 9);
+        row.set_margin_start(11);
+        row.set_margin_end(11);
+        row.set_margin_top(9);
+        row.set_margin_bottom(12);
+        let icon = gtk::DrawingArea::new();
+        icon.set_content_width(30);
+        icon.set_content_height(30);
+        icon.set_valign(gtk::Align::Center);
+        icon.set_can_target(false);
+        icon.set_draw_func(|widget, cr, width, height| {
+            cr.scale(f64::from(width) / 20.0, f64::from(height) / 20.0);
+            cr.set_source_rgb(0.094, 0.098, 0.11);
+            cr.set_line_width(1.8);
+            cr.move_to(6.0, 2.0);
+            for (x, y) in [(14.0, 2.0), (18.0, 6.0), (18.0, 14.0), (14.0, 18.0),
+                (6.0, 18.0), (2.0, 14.0), (2.0, 6.0)] {
+                cr.line_to(x, y);
+            }
+            cr.close_path();
+            let neutral = widget.parent().and_then(|row| row.parent())
+                .is_some_and(|parent| parent.has_css_class("neutral"));
+            let (dot, start, end) = if neutral { (6.0, 9.0, 15.0) } else { (14.0, 5.5, 11.5) };
+            cr.move_to(10.0, start);
+            cr.line_to(10.0, end);
+            cr.move_to(10.0, dot);
+            cr.line_to(10.0, dot + 1.5);
+            let _ = cr.stroke();
+        });
+        row.append(&icon);
+        let copy = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(2)
+            .accessible_role(gtk::AccessibleRole::Alert)
+            .build();
+        let title = note("");
+        title.add_css_class("hub-toast-title");
+        let detail = note("");
+        for label in [&title, &detail] {
+            label.set_wrap(false);
+            label.set_single_line_mode(true);
+            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        }
+        copy.append(&title);
+        copy.append(&detail);
+        row.append(&copy);
+        let close = gtk::Button::from_icon_name("window-close-symbolic");
+        close.set_valign(gtk::Align::Start);
+        close.set_tooltip_text(Some("Fechar aviso"));
+        close.update_property(&[gtk::accessible::Property::Label("Fechar aviso")]);
+        row.append(&close);
+        root.add_overlay(&row);
+        root.set_measure_overlay(&row, true);
+        let labels = [title.clone(), detail.clone()];
+        let last_size = RefCell::new((0, [gtk::glib::GString::from(""), gtk::glib::GString::from("")]));
+        root.add_tick_callback(move |root, _| {
+            let width = root.parent().filter(|parent| parent.is::<gtk::Overlay>())
+                .map_or(1440, |parent| parent.width());
+            let text = labels.each_ref().map(|label| label.text());
+            if *last_size.borrow() == (width, text.clone()) {
+                return gtk::glib::ControlFlow::Continue;
+            }
+            let limit = (width / 3).clamp(260, 368).min(width - 24).max(96) - 94;
+            for label in &labels {
+                let layout = label.create_pango_layout(Some(&label.text()));
+                layout.set_font_description(label.layout().font_description().as_ref());
+                let mut size = (f64::from(width) / 96.0).clamp(10.0, 13.0);
+                loop {
+                    let attrs = gtk::pango::AttrList::new();
+                    attrs.insert(gtk::pango::AttrSize::new_size_absolute(
+                        (size * f64::from(gtk::pango::SCALE)).round() as i32,
+                    ));
+                    layout.set_attributes(Some(&attrs));
+                    let measured = layout.pixel_size().0;
+                    if measured <= limit || size <= 8.0 {
+                        label.set_attributes(Some(&attrs));
+                        label.set_width_request(measured.min(limit));
+                        break;
+                    }
+                    size = (size * f64::from(limit) / f64::from(measured) - 0.25).max(8.0);
+                }
+            }
+            last_size.replace((width, text));
+            gtk::glib::ControlFlow::Continue
+        });
+        let timer = Rc::new(RefCell::new(None::<gtk::glib::SourceId>));
+        close.connect_clicked({
+            let root = root.downgrade();
+            let timer = timer.clone();
+            move |_| {
+                if let Some(source) = timer.borrow_mut().take() {
+                    source.remove();
+                }
+                if let Some(root) = root.upgrade() {
+                    root.set_visible(false);
+                }
+            }
+        });
+        Self { root, title, detail, timer }
+    }
+
+    pub(crate) fn show(&self, title: &str, detail: &str) {
+        self.root.remove_css_class("neutral");
+        self.show_message(title, detail);
+    }
+
+    pub(crate) fn inform(&self, title: &str) {
+        self.root.add_css_class("neutral");
+        self.show_message(title, "");
+    }
+
+    fn show_message(&self, title: &str, detail: &str) {
+        if let Some(source) = self.timer.borrow_mut().take() {
+            source.remove();
+        }
+        self.title.set_text(title);
+        self.detail.set_text(detail);
+        self.detail.set_visible(!detail.is_empty());
+        self.root.first_child().unwrap().queue_draw();
+        self.root.last_child().unwrap().first_child().unwrap().queue_draw();
+        self.root.set_visible(true);
+        let root = self.root.downgrade();
+        let timer = self.timer.clone();
+        self.timer.replace(Some(gtk::glib::timeout_add_local_once(Duration::from_secs(6), move || {
+            timer.borrow_mut().take();
+            if let Some(root) = root.upgrade() {
+                root.set_visible(false);
+            }
+        })));
+    }
+
+    pub(crate) fn hide(&self) {
+        if let Some(source) = self.timer.borrow_mut().take() {
+            source.remove();
+        }
+        self.root.set_visible(false);
+    }
+}
+
+pub(crate) fn content_inset(width: i32) -> i32 {
+    match width {
+        ..620 => 10,
+        620..1200 => 16,
+        _ => 22 + (width - 1600).max(0) / 2,
+    }
+}
+
+pub(crate) fn heading(title: &str) -> gtk::Label {
     let title = gtk::Label::new(Some(title));
     title.add_css_class("hub-page-title");
     title.set_xalign(0.0);
@@ -22,160 +214,4 @@ pub(crate) fn note(value: &str) -> gtk::Label {
     label.set_xalign(0.0);
     label.set_wrap(true);
     label
-}
-
-pub(crate) struct LivesPage {
-    pub(crate) root: gtk::Box,
-    pub(crate) twitch: gtk::Entry,
-    pub(crate) kick: gtk::Entry,
-    pub(crate) open: gtk::Button,
-    pub(crate) discover: gtk::Button,
-    pub(crate) auto: gtk::CheckButton,
-    pub(crate) status: gtk::Label,
-}
-
-fn channel_card(platform: &str, example: &str) -> (gtk::Box, gtk::Entry) {
-    let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    card.add_css_class("hub-live-card");
-    card.set_hexpand(true);
-
-    let title = gtk::Label::new(Some(platform));
-    title.add_css_class("hub-live-platform");
-    title.set_xalign(0.0);
-    card.append(&title);
-
-    let channels = gtk::Entry::new();
-    channels.set_max_length(64);
-    channels.set_placeholder_text(Some(example));
-    channels.update_property(&[gtk::accessible::Property::Label(match platform {
-        "TWITCH" => "Canais da Twitch, no máximo dois",
-        _ => "Canais da Kick, no máximo dois",
-    })]);
-    card.append(&channels);
-    (card, channels)
-}
-
-fn promotion_card(platform: &str, prices: [[&str; 4]; 3]) -> gtk::Box {
-    let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    card.add_css_class("hub-live-card");
-    card.set_hexpand(true);
-
-    let title = gtk::Label::new(Some(platform));
-    title.add_css_class("hub-live-platform");
-    title.set_xalign(0.0);
-    card.append(&title);
-
-    let table = gtk::Grid::new();
-    table.set_column_spacing(8);
-    table.set_row_spacing(5);
-    for (column, value) in ["Bônus", "1h", "3h", "5h", "10h"].into_iter().enumerate() {
-        let label = gtk::Label::new(Some(value));
-        label.add_css_class("hub-live-table-header");
-        label.set_xalign(if column == 0 { 0.0 } else { 1.0 });
-        label.set_hexpand(true);
-        table.attach(&label, column as i32, 0, 1, 1);
-    }
-    for (row, (reward, values)) in ["+10% Drop", "+10% XP", "+10% Captura"]
-        .into_iter()
-        .zip(prices)
-        .enumerate()
-    {
-        let label = gtk::Label::new(Some(reward));
-        label.add_css_class("hub-live-reward");
-        label.set_xalign(0.0);
-        label.set_hexpand(true);
-        table.attach(&label, 0, row as i32 + 1, 1, 1);
-        for (column, price) in values.into_iter().enumerate() {
-            let label = gtk::Label::new(Some(price));
-            label.add_css_class("hub-live-price");
-            label.set_xalign(1.0);
-            label.set_hexpand(true);
-            table.attach(&label, column as i32 + 1, row as i32 + 1, 1, 1);
-        }
-    }
-    card.append(&table);
-    card
-}
-
-pub(crate) fn lives_page() -> LivesPage {
-    let root = frame("Lives e bônus");
-    let scroll = gtk::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk::PolicyType::Never)
-        .vscrollbar_policy(gtk::PolicyType::Automatic)
-        .hexpand(true)
-        .vexpand(true)
-        .build();
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    scroll.set_child(Some(&content));
-    root.append(&scroll);
-
-    content.append(&note(
-        "Informe até dois canais por plataforma, separados por vírgula. As páginas oficiais abrem em um perfil próprio da Conta selecionada; entre na plataforma pelo navegador.",
-    ));
-    content.append(&note(
-        "A busca consulta uma vez os canais ao vivo dos painéis Twitch e Kick do jogo.",
-    ));
-    let auto = gtk::CheckButton::with_label("Abrir novas lives parceiras automaticamente");
-    auto.set_halign(gtk::Align::Start);
-    content.append(&auto);
-    content.append(&note(
-        "Ative por conta. As páginas oficiais só abrem quando o Jogo estiver livre; a reprodução e o resgate ficam sob seu controle.",
-    ));
-    let discover = gtk::Button::with_label("Buscar e abrir lives parceiras");
-    discover.add_css_class("hub-log-button");
-    discover.set_halign(gtk::Align::Start);
-    content.append(&discover);
-
-    let (twitch_card, twitch) = channel_card("TWITCH", "ex.: paniclegends, jubilausz");
-    let (kick_card, kick) = channel_card("KICK", "ex.: bio1uc, orochdgwr");
-    let channels = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    channels.append(&twitch_card);
-    channels.append(&kick_card);
-    content.append(&channels);
-
-    let open = gtk::Button::with_label("ABRIR CANAIS INFORMADOS");
-    open.add_css_class("hub-log-button");
-    open.set_halign(gtk::Align::Start);
-    content.append(&open);
-
-    let status = note("");
-    status.add_css_class("hub-live-status");
-    status.set_visible(false);
-    content.append(&status);
-
-    let promotions = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    let promotion_title = gtk::Label::new(Some("Pontos do canal por resgate"));
-    promotion_title.add_css_class("hub-live-platform");
-    promotion_title.set_xalign(0.0);
-    content.append(&promotion_title);
-    promotions.append(&promotion_card(
-        "TWITCH",
-        [
-            ["200", "550", "900", "1.700"],
-            ["300", "800", "1.300", "2.500"],
-            ["450", "1.250", "2.000", "3.800"],
-        ],
-    ));
-    promotions.append(&promotion_card(
-        "KICK",
-        [
-            ["110", "300", "500", "950"],
-            ["170", "450", "700", "1.400"],
-            ["250", "700", "1.100", "2.100"],
-        ],
-    ));
-    content.append(&promotions);
-    content.append(&note(
-        "Em Jogo → BÔNUS DE LIVE, vincule a conta e confira os canais parceiros. Assista pelo canal e resgate o bônus no menu de pontos do próprio canal. Depois, confira no PokéAFK o bônus creditado: até 48 h podem ficar guardadas por bônus.",
-    ));
-
-    LivesPage {
-        root,
-        twitch,
-        kick,
-        open,
-        discover,
-        auto,
-        status,
-    }
 }

@@ -31,6 +31,15 @@
     let lastSummary = null;
     let publishedSummaryAt = 0;
     const liveDiscovery = globalThis.PokeafkLiveDiscovery?.create() ?? null;
+    const LIVE_DISCOVERY_ERROR_CODES = new Set([
+        "live_discovery.request.invalid_envelope", "live_discovery.request.invalid",
+        "live_discovery.scope.document_changed", "live_discovery.scope.account_changed",
+        "live_discovery.game.hidden", "live_discovery.game.busy",
+        "live_discovery.content.unavailable", "live_discovery.result.invalid_schema",
+        "live_discovery.panel.locate.ambiguous", "live_discovery.panel.locate.unrecognized",
+        "live_discovery.panel.read.twitch", "live_discovery.panel.read.kick",
+        "live_discovery.bridge.game_request_failed",
+    ]);
 
     const isRecord = value => value !== null && typeof value === "object" && !Array.isArray(value);
     const hasExactKeys = (value, keys) => isRecord(value)
@@ -39,8 +48,7 @@
         if (typeof value !== "string" || value.length > 2048) return false;
         try {
             const url = new URL(value);
-            return url.protocol === "https:" && url.hostname === "pokeafk.io"
-                && !url.username && !url.password && !url.port;
+            return url.origin === ORIGIN && !url.username && !url.password;
         } catch {
             return false;
         }
@@ -49,23 +57,11 @@
         const base = ["action", "origin", "step", "scan_id"];
         if (request.origin !== ORIGIN || typeof request.scan_id !== "string"
             || !/^[A-Za-z0-9-]{1,64}$/u.test(request.scan_id)) return false;
-        if (request.step === "start") {
-            if (hasExactKeys(request, base)) return true;
-            const fields = [...base, "platforms"];
-            return hasExactKeys(request, fields) && Array.isArray(request.platforms)
-                && request.platforms.length >= 1 && request.platforms.length <= 2
-                && request.platforms.every((platform, index) =>
-                    ["twitch", "kick"].includes(platform)
-                    && request.platforms.indexOf(platform) === index);
-        }
         const documents = ["document_href", "document_token"];
         if (!validGameHref(request.document_href)
             || typeof request.document_token !== "string"
             || request.document_token.length === 0 || request.document_token.length > 128) return false;
-        if (request.step === "finish") return hasExactKeys(request, [...base, ...documents]);
-        return ["verify_target", "read", "verify_close", "next"].includes(request.step)
-            && ["twitch", "kick"].includes(request.platform)
-            && hasExactKeys(request, [...base, "platform", ...documents]);
+        return request.step === "catalog" && hasExactKeys(request, [...base, ...documents]);
     };
     const validId = id => Number.isSafeInteger(id) && id > 0;
     const isCurrentDocument = () => {
@@ -155,9 +151,29 @@
             level: Number.isInteger(level) && level > 0 && level <= 0xffffffff ? level : null,
         };
     };
+    const observeLiveCatalog = character => {
+        if (!liveDiscovery?.observeCatalog) return;
+        try {
+            liveDiscovery.observeCatalog({
+                document,
+                href: documentHref,
+                location,
+                token: documentToken,
+                character,
+                isVisible,
+                isCurrentDocument,
+                readCharacter,
+                hubDrawerOpen: () => drawer?.isOpen?.() === true,
+                now: Date.now,
+            });
+        } catch {
+            // The next catalog request reports a fixed diagnostic if the panel is still unreadable.
+        }
+    };
     const announcedIdentity = () => {
         const identity = readIdentity();
         if (workerSupportsLives) {
+            observeLiveCatalog(identity.character);
             identity.lives = identity.character && liveDiscovery
                 ? liveDiscovery.readHudSignal({ document, href: documentHref, location, isVisible, isCurrentDocument })
                 : { twitch: "unknown", kick: "unknown" };
@@ -310,7 +326,7 @@
                 nonce: message.nonce,
                 token: documentToken,
                 href: documentHref,
-                identity: readIdentity(),
+                identity: announcedIdentity(),
             });
             return false;
         }
@@ -318,31 +334,56 @@
         if (message.type !== REQUEST_TYPE) return false;
         if (!validId(message.id)) return false;
         if (!hasExactKeys(message, ["type", "id", "documentToken", "character", "request"])) {
-            sendResponse({ id: message.id, error: "Pedido da extensão inválido." });
+            sendResponse({
+                id: message.id,
+                error: message.request?.action === "live_discovery"
+                    ? "live_discovery.content.invalid_envelope" : "Pedido da extensão inválido.",
+            });
             return false;
         }
         if (!isCurrentDocument() || message.documentToken !== documentToken) {
-            sendResponse({ id: message.id, error: "A página do jogo mudou. Envie o pedido novamente." });
+            sendResponse({
+                id: message.id,
+                error: message.request.action === "live_discovery"
+                    ? "live_discovery.scope.document_changed"
+                    : "A página do jogo mudou. Envie o pedido novamente.",
+            });
             return false;
         }
         if (!validRequest(message.request)) {
-            sendResponse({ id: message.id, error: "Pedido da loja inválido." });
+            sendResponse({
+                id: message.id,
+                error: message.request.action === "live_discovery"
+                    ? "live_discovery.request.invalid" : "Pedido da loja inválido.",
+            });
             return false;
         }
+        const requestError = (code, publicMessage) => {
+            const error = new Error(publicMessage);
+            if (message.request.action === "live_discovery") error.diagnosticCode = code;
+            return error;
+        };
         const requireCharacter = () => {
             if (!isCurrentDocument() || message.documentToken !== documentToken) {
-                throw new Error("A página do jogo mudou durante o pedido.");
+                throw requestError("live_discovery.scope.document_changed",
+                    "A página do jogo mudou durante o pedido.");
             }
             if (message.request.action !== "vote" && document.visibilityState !== "visible") {
-                throw new Error("Deixe a aba do PokéAFK ativa para continuar.");
+                throw requestError("live_discovery.game.hidden",
+                    "Deixe a aba do PokéAFK ativa para continuar.");
             }
             if (!message.character || readCharacter() !== message.character) {
                 publishIdentity();
-                throw new Error("A conta mudou ou está desconectada.");
+                throw requestError("live_discovery.scope.account_changed",
+                    "A conta mudou ou está desconectada.");
             }
         };
         if (handlingRequest) {
-            sendResponse({ id: message.id, error: "Já há uma ação da loja em andamento." });
+            sendResponse({
+                id: message.id,
+                error: message.request.action === "live_discovery"
+                    ? "live_discovery.game.busy" : "Já há uma ação da loja em andamento.",
+            });
             return false;
         }
         handlingRequest = true;
@@ -350,13 +391,17 @@
             requireCharacter();
             checkHubCharacter = requireCharacter;
             if (message.request.action === "live_discovery") {
-                if (!liveDiscovery) throw new Error("A busca de lives não está disponível.");
+                if (!liveDiscovery) {
+                    throw requestError("live_discovery.content.unavailable",
+                        "A busca de lives não está disponível.");
+                }
                 const href = documentHref;
                 const token = documentToken;
-                return JSON.stringify({ok: liveDiscovery.handle(message.request, {
+                return JSON.stringify({ok: liveDiscovery.scanCatalog(message.request, {
                     document,
                     href,
                     location,
+                    window,
                     token,
                     character: message.character,
                     viewport: {width: window.innerWidth, height: window.innerHeight},
@@ -372,19 +417,32 @@
             return run(message.request);
         }).then(result => {
             requireCharacter();
-            const response = JSON.parse(result);
+            let response;
+            try {
+                response = JSON.parse(result);
+            } catch {
+                throw requestError("live_discovery.result.invalid_schema",
+                    "A página do jogo retornou uma resposta inválida.");
+            }
             if (hasExactKeys(response, ["ok"])) {
                 sendResponse({ id: message.id, ok: response.ok });
             } else if (hasExactKeys(response, ["error"]) && typeof response.error === "string") {
                 sendResponse({ id: message.id, error: response.error });
             } else {
-                sendResponse({ id: message.id, error: "O adaptador retornou uma resposta inválida." });
+                throw requestError("live_discovery.result.invalid_schema",
+                    "O adaptador retornou uma resposta inválida.");
             }
         }).catch(error => {
-            if (message.request.action === "live_discovery") liveDiscovery?.reset();
+            const diagnostic = message.request.action === "live_discovery"
+                ? (LIVE_DISCOVERY_ERROR_CODES.has(error?.diagnosticCode)
+                    ? error.diagnosticCode
+                    : liveDiscovery?.diagnosticCode(error) ?? "live_discovery.bridge.game_request_failed")
+                : null;
             sendResponse({
                 id: message.id,
-                error: error instanceof Error ? error.message : "Não foi possível concluir o pedido da loja.",
+                error: diagnostic ?? (error instanceof Error
+                    ? error.message
+                    : "Não foi possível concluir o pedido da loja."),
             });
         }).finally(() => {
             checkHubCharacter = undefined;
@@ -396,6 +454,12 @@
     setInterval(publishIdentity, 1500);
     setInterval(publishSummary, 5000);
     document.addEventListener("visibilitychange", publishIdentity);
+    document.addEventListener("click", event => {
+        if (event.isTrusted && event.target instanceof Element
+            && event.target.closest('button[data-act="liveBonus"][data-lb-hud]')) {
+            queueMicrotask(() => observeLiveCatalog(readCharacter()));
+        }
+    }, true);
     function announcePage() {
         const token = documentToken;
         chrome.runtime.sendMessage({ type: READY_TYPE, token, href: documentHref }).then(reply => {

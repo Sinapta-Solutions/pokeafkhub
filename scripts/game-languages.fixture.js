@@ -67,8 +67,9 @@ function showAnnouncements(coverScreen = false) {
         notice.firstElementChild.onclick = () => clicks[2]++;
     }
     return () => {
-        equal(clicks, [1, 1, 0], "only the two close buttons were clicked");
-        expect(all.every(notice => !notice.isConnected), "announcements stayed on screen");
+        equal(clicks, coverScreen ? [0, 1, 0] : [0, 0, 0], "only an obstructing notice was closed");
+        expect(all[0].isConnected, "unrelated shiny notice was removed");
+        for (const notice of all) notice.remove();
     };
 }
 const renderHud = () => {
@@ -100,8 +101,9 @@ function openModal(html, mart = false) {
 function renderPc(mode = "normal") {
     const mons = box.map(([id, name, tier, iv, classes = "", rawIv = iv, price = 50, nature = "Calma"]) => ({
         id, name, tier, iv, rawIv, shiny: classes.includes("shiny"), favorite: classes.includes("fav"),
-        staff: classes.includes("staff"), tradeHold: classes.includes("trade"), zeroBid: classes.includes("zero-bid"),
-        price, nature,
+        staff: classes.includes("staff"), tradeHold: classes.includes("trade") && !classes.includes("trade-only"),
+        tradeOnly: classes.includes("trade-only"), zeroBid: classes.includes("zero-bid"),
+        price: classes.includes("zero-bid") ? 0 : price, nature,
     }));
     const team = {id:"team", name:"Inicial", tier:1, iv:100, shiny:false, favorite:true};
     const selected = new Set();
@@ -129,11 +131,12 @@ function renderPc(mode = "normal") {
             (selecting ? ' aria-pressed="' + selected.has(mon.id) + '"' : '') +
             '><span class="pcx-top"><strong>' + mon.name + '</strong></span><span class="pcx-iv"><b>' +
             group(mon.iv) + '%</b></span><span class="pcx-lv">Nv. 5</span>' +
-            (selecting && !mon.shiny && !mon.favorite
+            (selecting && !mon.shiny && !mon.favorite && mon.price && mode !== "missing-price"
                 ? '<span class="pcx-price">' + money(mon.price + (mode === "wrong-card-price" ? 1 : 0)) + '</span>'
                 : '<span class="pcx-nat">' + mon.nature + '</span>') +
             (mon.staff ? '<span class="pcx-held pcx-staff">Bloqueado</span>' : '') +
-            (mon.tradeHold ? '<span class="pcx-held">Trava</span>' : '') +
+            (mon.tradeHold ? '<span class="pcx-held" title="' + (mode === "unknown-hold" ? 'Indisponível' : 'Trava da troca: fica no PC por mais 23h 10min') + '">23h 10min</span>' : '') +
+            (mon.tradeOnly ? '<span class="pcx-held" title="Trava da troca: pode jogar, mas só pode ser trocado, anunciado ou enviado daqui a 2h">2h</span>' : '') +
             '</button>';
         const pager = pages > 1 ? '<span class="t5-pc-pages">' +
             button('data-pc-page="-1"', '←', page > 0) + '<b>' + (page + 1) + ' / ' + pages + '</b>' +
@@ -372,9 +375,94 @@ const confirmInDocument = (documentToken, character,
         ];
         renderHud();
         await verifyIdentity();
+        const liveDocumentToken = currentToken();
+        const liveRequest = {
+            action: "live_discovery",
+            origin: location.origin,
+            step: "catalog",
+            scan_id: "live-account-check",
+            document_href: location.href,
+            document_token: liveDocumentToken,
+        };
+        const wrongLiveCharacter = await confirmInDocument(liveDocumentToken, "Conta Incorreta", {
+            ...liveRequest,
+        });
+        equal(wrongLiveCharacter, { id: 21, error: "live_discovery.scope.account_changed" },
+            "live account guard diagnostic");
+        const staleLiveDocument = await confirmInDocument("stale-document", "Évoli训练", liveRequest);
+        equal(staleLiveDocument, { id: 21, error: "live_discovery.scope.document_changed" },
+            "live document guard diagnostic");
         pulses.get(5000)();
         const summary = messages.findLast(message => message.type.endsWith("summary")).summary;
         equal([summary.hunt.shiny_seen, summary.hunt.shiny_caught, summary.hunt_target.level], [12345, 2345, 50], "summary");
+
+        if (locale === "pt-BR") {
+            const openScreen = (name, body = "") => {
+                openModal(body);
+                const root = modal.querySelector(".sheet");
+                root.dataset.win = name;
+                const button = root.querySelector("button.close");
+                const band = document.createElement("div");
+                band.className = "band";
+                button.before(band);
+                band.append(button);
+                button.setAttribute("aria-label", "Fechar");
+                return button;
+            };
+            const protectedPanel = async label => {
+                equal((await ask("open", { desktop: "locate" })).error,
+                    "A tela do jogo tem um painel que precisa ser conferido.", label);
+                expect(modal.classList.contains("open"), "confirmation was closed");
+                equal([activity, boughtCount, soldCount], ["hunt", 0, 0], label);
+                close();
+            };
+            openScreen("market", '<div class="mk-ask" role="alertdialog" aria-modal="true">Confirmação</div>');
+            await protectedPanel("keep an RMT confirmation");
+            openScreen("bag", '<div class="t5-pc"><button data-pc-select aria-pressed="true">Seleção</button></div>');
+            await protectedPanel("keep a pending selection");
+            for (const selector of ["battle-overlay", "evo", "arp-back", "reconnect"]) {
+                openScreen("guarded", '<div class="' + selector + '">Estado ativo</div>');
+                await protectedPanel("keep active " + selector);
+            }
+            openScreen("survival", '<iframe title="Survival" style="width:100px;height:100px"></iframe>');
+            await protectedPanel("keep active Survival");
+            openScreen("unknown-prompt", '<div role="dialog"><button>Confirmar</button></div>');
+            await protectedPanel("keep an unknown confirmation");
+            openScreen("critical", '<div role="alertdialog" aria-modal="true">Confirmação</div>');
+            root.insertAdjacentHTML("beforeend", `<aside class="social-toasts" style="position:fixed;inset:0;z-index:9999">
+                <article class="st-card is-shiny" style="width:100%;height:100%"><button data-st-close>×</button></article></aside>`);
+            const overCritical = root.lastElementChild;
+            let criticalNoticeClicks = 0;
+            overCritical.querySelector("button").onclick = () => { criticalNoticeClicks++; };
+            await protectedPanel("keep a critical modal under a notification");
+            equal(criticalNoticeClicks, 0, "critical modal takes priority over notice dismissal");
+            expect(overCritical.isConnected, "notice over critical modal remains intact");
+            overCritical.remove();
+            let closed = 0;
+            const first = openScreen("market", '<div class="mk-home">Mercado da comunidade</div>');
+            first.onclick = () => {
+                closed++;
+                close();
+                const second = openScreen("test-unknown", "<p>Outro painel de navegação</p>");
+                second.onclick = () => { closed++; close(); };
+            };
+            const entry = await ok("open", { desktop: "locate" });
+            equal(closed, 2, "close successive game panels using only their close controls");
+            at(entry, "[data-act=shop]");
+            equal([activity, boughtCount, soldCount], ["hunt", 0, 0], "prepare then locate, without a transaction");
+            const panelClose = openScreen("market", '<div class="mk-home">Mercado da comunidade</div>');
+            const bounds = panelClose.getBoundingClientRect();
+            root.insertAdjacentHTML("beforeend", `<aside class="social-toasts" style="position:fixed;z-index:9999;left:${bounds.left}px;top:${bounds.top}px;width:${bounds.width}px;height:${bounds.height}px">
+                <article class="st-card is-shiny" style="width:100%;height:100%"><button data-st-close style="position:absolute;inset:0">×</button></article></aside>`);
+            const overClose = root.lastElementChild;
+            let noticeCloses = 0;
+            overClose.querySelector("button").onclick = () => { noticeCloses++; overClose.remove(); };
+            let panelCloses = 0;
+            panelClose.onclick = () => { panelCloses++; close(); };
+            at(await ok("open", {desktop:"locate"}), "[data-act=shop]");
+            equal([noticeCloses, panelCloses, boughtCount, soldCount], [1, 1, 0, 0],
+                "only the notice covering the panel close is dismissed before retrying");
+        }
 
         const initialAnnouncements = showAnnouncements();
         const open = await ok("open", { desktop: "locate" });
@@ -546,6 +634,11 @@ const confirmInDocument = (documentToken, character,
             setTimeout(() => transient.remove(), 5000);
             at(await sale("pc_locate"), "[data-act=pc]");
             expect(!transient.isConnected, "the flow waited for the blocking shiny notice to expire");
+            root.insertAdjacentHTML("beforeend", `<aside class="social-toasts" style="position:fixed;right:0;bottom:0;width:20px;height:20px">
+                <article class="st-card is-shiny"><button data-st-close>×</button></article></aside>`);
+            const unrelated = root.lastElementChild;
+            let unrelatedCloses = 0;
+            unrelated.querySelector("button").onclick = () => { unrelatedCloses++; unrelated.remove(); };
             const dismissible = noticeOverPc(true);
             let closes = 0;
             const dismiss = dismissible.querySelector("[data-st-close]");
@@ -553,6 +646,42 @@ const confirmInDocument = (documentToken, character,
             dismiss.onclick = () => { closes++; dismissible.remove(); };
             at(await sale("pc_locate"), "[data-act=pc]");
             equal(closes, 1, "the close button is the only action taken on an overlapping notice");
+            equal(unrelatedCloses, 0, "unrelated shiny notice remains visible");
+            expect(unrelated.isConnected, "unrelated notice was removed");
+            unrelated.remove();
+            const firstNotice = noticeOverPc(true);
+            let repeatedCloses = 0;
+            const bindNoticeClose = notice => {
+                const button = notice.querySelector("[data-st-close]");
+                button.style.cssText = "position:absolute;inset:0";
+                button.onclick = () => {
+                    repeatedCloses++;
+                    notice.remove();
+                    if (repeatedCloses === 1) bindNoticeClose(noticeOverPc(true));
+                };
+            };
+            bindNoticeClose(firstNotice);
+            at(await sale("pc_locate"), "[data-act=pc]");
+            equal(repeatedCloses, 2, "successive obstructing notices are rechecked individually");
+            const expiring = noticeOverPc(false);
+            setTimeout(() => { expiring.remove(); bindNoticeClose(noticeOverPc(true)); }, 500);
+            at(await sale("pc_locate"), "[data-act=pc]");
+            equal(repeatedCloses, 3, "a new notice after a transient one is independently rechecked");
+            let persistentCloses = 0;
+            const repeatForever = notice => {
+                const button = notice.querySelector("[data-st-close]");
+                button.style.cssText = "position:absolute;inset:0";
+                button.onclick = () => {
+                    persistentCloses++;
+                    notice.remove();
+                    repeatForever(noticeOverPc(true));
+                };
+            };
+            repeatForever(noticeOverPc(true));
+            expect((await ask("sale", {phase:"pc_locate"})).error?.includes("aviso do jogo"),
+                "persistent notice stops the operation instead of looping or clicking through");
+            equal(persistentCloses, 6, "persistent notice retries are bounded");
+            for (const notice of root.querySelectorAll("aside.social-toasts")) notice.remove();
 
             const originalBox = box;
             box = [
@@ -746,15 +875,80 @@ const confirmInDocument = (documentToken, character,
             at(await sale("pc_cleanup"), ".close").click();
             await sale("pc_closed");
 
-            box = [["held", "Trava", 5, 50, "trade"], ["zero", "Sem oferta", 5, 50, "zero-bid"],
+            box = [["held", "Trava", 5, 50, "trade"], ["ordinary", "Comum", 5, 50]];
+            renderPc();
+            await sale("protect", protectSettings);
+            const tradeRoster = [];
+            const tradePrepared = await sale("pokemon_prepare", {}, ({pokemon_roster}) => tradeRoster.push(...pokemon_roster));
+            equal([tradePrepared.count, tradeRoster.map(mon => mon.id)], [1, ["ordinary"]],
+                "trade-locked card is excluded from the confirmed roster");
+            at(await sale("pc_cleanup"), ".close").click();
+            await sale("pc_closed");
+
+            const previousSoldCount = soldCount;
+            for (const lockedIndex of [0, 40, 80]) {
+                box = Array.from({length: 81}, (_, index) => ["row-" + index, "Comum " + index, 5, 50]);
+                box[lockedIndex] = ["held-" + lockedIndex, "Bloqueado", 1, 94, "trade"];
+                box.push(["eligible-t1", "Elegível", 1, 94], ["favorite", "Favorito", 5, 50, "fav"],
+                    ["shiny", "Brilhante", 5, 50, "shiny"], ["iv-protected", "IV protegido", 2, 95],
+                    ["trade-only", "Outra trava", 5, 50, "trade-only"]);
+                const pageTest = renderPc();
+                await sale("protect", protectSettings);
+                const roster = [];
+                const prepared = await sale("pokemon_prepare", {}, ({pokemon_roster}) => roster.push(...pokemon_roster));
+                const expectedIds = pageTest.mons.filter(mon => !mon.favorite && !mon.shiny && !mon.tradeHold)
+                    .map(mon => mon.id);
+                equal(roster.map(mon => mon.id), expectedIds, "confirmed IDs for locked page " + lockedIndex);
+                expect(roster.some(mon => mon.id === "trade-only"), "trade-only lock must remain eligible");
+                equal(prepared.count, expectedIds.length, "quoted count for locked page " + lockedIndex);
+                at(prepared, '[data-pcs="sell"]').click();
+                at(await sale("pokemon_confirm"), '[data-mart-batch="yes"]').click();
+                equal(await sale("pokemon_result"), {special:true}, "eligible T1 needs special confirmation");
+                at(await sale("pokemon_special"), '[data-mart-batch="all-in"]').click();
+                const result = await sale("pokemon_result");
+                equal(result.quantity, expectedIds.length, "confirmed sold count");
+                equal(pageTest.mons.map(mon => mon.id).sort(),
+                    ["held-" + lockedIndex, "favorite", "shiny", "iv-protected"].sort(),
+                    "locked and protected cards remain");
+                await sale("pc_collection");
+                at(await sale("pc_cleanup"), ".close").click();
+                await sale("pc_closed");
+            }
+            box = [["held", "Bloqueado", 5, 50, "trade"]];
+            renderPc();
+            await sale("protect", protectSettings);
+            equal(await sale("pokemon_prepare"), {count:0}, "all trade-locked is a normal no-op");
+            at(await sale("pc_cleanup"), ".close").click();
+            await sale("pc_closed");
+            soldCount = previousSoldCount;
+
+            box = [["unknown", "Indisponível", 5, 50, "trade"], ["ordinary", "Comum", 5, 50]];
+            renderPc("unknown-hold");
+            await sale("protect", protectSettings);
+            expect((await ask("sale", {phase:"pokemon_prepare"})).error?.includes("quantidade e o valor"),
+                "unknown lock detail cannot be guessed from a generic badge");
+            at(await sale("pc_cleanup"), ".close").click();
+            await sale("pc_closed");
+
+            box = [["zero", "Sem oferta", 5, 50, "zero-bid"],
                 ["ordinary", "Comum", 5, 50]];
             renderPc();
             await sale("protect", protectSettings);
             const beforeMismatch = soldCount;
             const mismatched = await ask("sale", {phase:"pokemon_prepare"});
             expect(mismatched.error?.includes("quantidade e o valor"),
-                "active trade hold or zero bid makes the quote mismatch stop before confirmation");
+                "unknown zero bid makes the quote mismatch stop before confirmation");
             equal(soldCount, beforeMismatch, "eligibility mismatch never sells again");
+            at(await sale("pc_cleanup"), ".close").click();
+            await sale("pc_closed");
+
+            box = [["missing-price", "Comum", 5, 50]];
+            renderPc("missing-price");
+            await sale("protect", protectSettings);
+            const unpriced = [];
+            const missingPrice = await sale("pokemon_prepare", {}, ({pokemon_roster}) => unpriced.push(...pokemon_roster));
+            equal([missingPrice.count, unpriced.map(mon => [mon.id, mon.price ?? null])],
+                [1, [["missing-price", null]]], "missing price alone does not prove the card is blocked");
             at(await sale("pc_cleanup"), ".close").click();
             await sale("pc_closed");
 
