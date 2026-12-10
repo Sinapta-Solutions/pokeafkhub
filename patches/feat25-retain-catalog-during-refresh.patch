@@ -1,0 +1,701 @@
+--- a/src/chrome_lives.rs
++++ b/src/chrome_lives.rs
+@@ -844,6 +844,7 @@
+     open_official: Rc<OpenOfficial>,
+     shown_account: Cell<u8>,
+     catalog: RefCell<Vec<Channel>>,
++    stale_catalog: RefCell<[Option<Vec<Channel>>; 2]>,
+     viewers: RefCell<BTreeMap<String, u32>>,
+     manual: RefCell<[Vec<Channel>; 4]>,
+     selected: RefCell<Option<Channel>>,
+@@ -852,6 +853,8 @@
+     expanded: [Cell<bool>; 2],
+     complete: Cell<bool>,
+     selection_buttons: RefCell<Vec<(Channel, gtk::Button)>>,
++    #[cfg(test)]
++    fixture_list_builds: Cell<u32>,
+     audience_rows: RefCell<Vec<(Channel, gtk::Box, gtk::Label, gtk::Button)>>,
+ }
+ 
+@@ -911,6 +914,7 @@
+             self.input.set_text("");
+         }
+         self.catalog.borrow_mut().clear();
++        self.stale_catalog.replace([None, None]);
+         self.viewers.borrow_mut().clear();
+         self.selected.borrow_mut().take();
+         self.set_video_hidden(false);
+@@ -923,12 +927,20 @@
+         self.update_catalog(twitch, kick, &BTreeMap::new(), complete);
+     }
+ 
+-    pub(crate) fn update_catalog(
++    #[cfg(test)]
++    fn update_catalog(
+         self: &Rc<Self>,
+         twitch: &[String],
+         kick: &[String],
+         viewers: &BTreeMap<String, u32>,
+         complete: bool,
++    ) {
++        self.update_catalog_inner(twitch, kick, viewers, complete, false);
++    }
++
++    fn update_catalog_inner(
++        self: &Rc<Self>, twitch: &[String], kick: &[String], viewers: &BTreeMap<String, u32>,
++        complete: bool, history_changed: bool,
+     ) {
+         let catalog: Vec<_> = twitch
+             .iter()
+@@ -945,13 +957,13 @@
+             } else { false }
+         } else { false };
+         let same_catalog = *self.catalog.borrow() == catalog;
+-        if same_catalog && !restored && *self.viewers.borrow() == *viewers && self.complete.get() == complete {
++        if same_catalog && !history_changed && !restored && *self.viewers.borrow() == *viewers && self.complete.get() == complete {
+             self.refresh_empty();
+             return;
+         }
+         self.complete.set(complete);
+         self.viewers.replace(viewers.clone());
+-        if same_catalog {
++        if same_catalog && !history_changed {
+             self.update_tabs();
+             self.refresh_empty();
+             for (channel, metric, value, open) in self.audience_rows.borrow().iter() {
+@@ -963,8 +975,31 @@
+             if restored { self.show_selection(false); }
+             return;
+         }
++        let focused = if history_changed {
++            let current = self.root.root().and_then(|root| root.downcast::<gtk::Window>().ok())
++                .and_then(|window| gtk::prelude::GtkWindowExt::focus(&window));
++            self.selection_buttons.borrow().iter().find(|(_, button)|
++                current.as_ref().is_some_and(|widget| widget == button.upcast_ref::<gtk::Widget>()))
++                .map(|(channel, _)| channel.clone())
++        } else { None };
+         *self.catalog.borrow_mut() = catalog;
+         self.refresh();
++        if let Some(channel) = focused {
++            if let Some((_, button)) = self.selection_buttons.borrow().iter().find(|(item, _)| *item == channel) {
++                button.grab_focus();
++            }
++        }
++    }
++
++    pub(crate) fn update_catalog_with_history(
++        self: &Rc<Self>, twitch: &[String], kick: &[String], viewers: &BTreeMap<String, u32>,
++        complete: bool, stale_twitch: Option<&[String]>, stale_kick: Option<&[String]>,
++    ) {
++        let parse = |urls: Option<&[String]>| urls.map(|list| list.iter().filter_map(|url| Channel::link(url)).collect::<Vec<_>>());
++        let stale = [parse(stale_twitch), parse(stale_kick)];
++        let changed = *self.stale_catalog.borrow() != stale;
++        if changed { self.stale_catalog.replace(stale); }
++        self.update_catalog_inner(twitch, kick, viewers, complete, changed);
+     }
+ 
+     fn account_index(&self) -> usize {
+@@ -2139,10 +2174,13 @@
+         let filter = self.filter.get();
+         let catalog = self.catalog.borrow();
+         let manuals = self.manual.borrow();
++        let stale = self.stale_catalog.borrow();
+         let has_channels = catalog
+             .iter()
+             .chain(&manuals[self.account_index()])
+-            .any(|c| filter.is_none_or(|platform| c.platform == platform));
++            .any(|c| filter.is_none_or(|platform| c.platform == platform))
++            || Platform::ALL.into_iter().any(|platform| filter.is_none_or(|p| p == platform)
++                && stale[platform.index()].is_some());
+         let empty = self.complete.get() && !has_channels;
+         self.empty.root.set_visible(empty);
+         self.list_scroll.set_visible(!empty);
+@@ -2183,6 +2221,8 @@
+     }
+ 
+     fn refresh(self: &Rc<Self>) {
++        #[cfg(test)]
++        self.fixture_list_builds.set(self.fixture_list_builds.get() + 1);
+         while let Some(child) = self.list.first_child() {
+             self.list.remove(&child);
+         }
+@@ -2192,6 +2232,7 @@
+         let catalog = self.catalog.borrow();
+         let all_manual = self.manual.borrow();
+         let manual = &all_manual[self.account_index()];
++        let stale = self.stale_catalog.borrow();
+         let filter = self.filter.get();
+         self.update_tabs();
+ 
+@@ -2212,13 +2253,19 @@
+                 let brand = label(p.title(), "lives-platform-name");
+                 brand.set_hexpand(true);
+                 caption.append(&brand);
++                if stale[p.index()].is_some() {
++                    caption.append(&label("Lista desatualizada", "lives-caption"));
++                }
+                 caption.append(&gtk::Image::from_icon_name(if open {
+                     "pan-up-symbolic"
+                 } else {
+                     "pan-down-symbolic"
+                 }));
+                 header.set_child(Some(&caption));
+-                header.update_property(&[gtk::accessible::Property::Label(p.title())]);
++                let accessible = if stale[p.index()].is_some() {
++                    format!("{} · Lista desatualizada", p.title())
++                } else { p.title().to_owned() };
++                header.update_property(&[gtk::accessible::Property::Label(&accessible)]);
+                 header.update_state(&[gtk::accessible::State::Expanded(Some(open))]);
+                 header.add_css_class("lives-platform");
+                 header.add_css_class(p.class());
+@@ -2235,6 +2282,11 @@
+                     continue;
+                 }
+             }
++            if filter.is_some() && stale[p.index()].is_some() {
++                let heading = label(&format!("{} · Lista desatualizada", p.title()), "lives-caption");
++                heading.set_xalign(0.0);
++                self.list.append(&heading);
++            }
+             for (channel, live) in catalog
+                 .iter()
+                 .map(|c| (c, true))
+@@ -2247,6 +2299,14 @@
+                 .filter(|(c, _)| c.platform == p)
+             {
+                 self.append_channel(channel, live);
++            }
++            if let Some(channels) = &stale[p.index()] {
++                for channel in channels.iter().filter(|channel| !catalog.contains(channel) && !manual.contains(channel)) {
++                    let row = label(&channel.name, "lives-caption");
++                    row.set_xalign(0.0);
++                    row.set_tooltip_text(Some("Última lista conhecida; situação atual não confirmada."));
++                    self.list.append(&row);
++                }
+             }
+         }
+         self.show_selection(false);
+@@ -2879,6 +2939,7 @@
+         account,
+         open_official,
+         catalog: RefCell::new(Vec::new()),
++        stale_catalog: RefCell::new([None, None]),
+         viewers: RefCell::new(BTreeMap::new()),
+         manual: RefCell::new(std::array::from_fn(|_| Vec::new())),
+         selected: RefCell::new(None),
+@@ -2887,6 +2948,8 @@
+         expanded: [Cell::new(true), Cell::new(false)],
+         complete: Cell::new(false),
+         selection_buttons: RefCell::new(Vec::new()),
++        #[cfg(test)]
++        fixture_list_builds: Cell::new(0),
+         audience_rows: RefCell::new(Vec::new()),
+     });
+     page.set_video_hidden(false);
+@@ -3049,6 +3112,206 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    fn assert_accessible_label(button: &gtk::Button, text: &str) {
++        use gtk::glib::translate::ToGlibPtr;
++        let value = std::ffi::CString::new(text).unwrap();
++        let accessible = button.upcast_ref::<gtk::Accessible>();
++        let error = unsafe { gtk::ffi::gtk_test_accessible_check_property(accessible.to_glib_none().0, gtk::ffi::GTK_ACCESSIBLE_PROPERTY_LABEL, value.as_ptr()) };
++        if !error.is_null() {
++            let message = unsafe { std::ffi::CStr::from_ptr(error) }.to_string_lossy().into_owned();
++            unsafe { gtk::glib::ffi::g_free(error.cast()); }
++            panic!("accessible label: {message}");
++        }
++    }
++
++    #[test]
++    #[ignore = "requires a private GTK display"]
++    fn history_header_announces_stale_status() {
++        gtk::init().unwrap();
++        let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), None);
++        let window = gtk::Window::builder().default_width(1024).default_height(760).child(&page.root).build();
++        window.present();
++        let twitch = ["https://www.twitch.tv/alpha".to_string()];
++        let kick = ["https://kick.com/beta".to_string()];
++        page.update_catalog_with_history(&[], &kick, &BTreeMap::new(), false, Some(&twitch), None);
++        let header = page.list.first_child().unwrap().downcast::<gtk::Button>().unwrap();
++        assert_accessible_label(&header, "Twitch · Lista desatualizada");
++        page.update_catalog_with_history(&[], &kick, &BTreeMap::new(), true, None, None);
++        let header = page.list.first_child().unwrap().downcast::<gtk::Button>().unwrap();
++        assert_accessible_label(&header, "Twitch");
++        window.close();
++    }
++
++    #[test]
++    #[ignore = "requires a private GTK display"]
++    fn history_and_current_change_rebuild_only_once() {
++        gtk::init().unwrap();
++        let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), None);
++        let kick = ["https://kick.com/beta".to_string()];
++        let twitch = ["https://www.twitch.tv/alpha".to_string()];
++        page.update_catalog_with_history(&[], &kick, &BTreeMap::new(), true, None, None);
++        let before = page.fixture_list_builds.get();
++        let both = [kick[0].clone(), "https://kick.com/delta".to_string()];
++        page.update_catalog_with_history(&[], &both, &BTreeMap::new(), false, Some(&twitch), None);
++        assert_eq!(page.fixture_list_builds.get() - before, 1, "current and history changes must rebuild once");
++    }
++
++    #[test]
++    #[ignore = "requires a private GTK display"]
++    fn history_update_preserves_focus_and_accessible_status() {
++        gtk::init().unwrap();
++        let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), None);
++        let window = gtk::Window::builder().default_width(1024).default_height(760).child(&page.root).build();
++        window.present();
++        let wait = || { let l = gtk::glib::MainLoop::new(None, false); let q = l.clone();
++            gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || q.quit()); l.run(); };
++        let kick = ["https://kick.com/beta".to_string()];
++        let twitch = ["https://www.twitch.tv/alpha".to_string()];
++        page.update_catalog_with_history(&[], &kick, &BTreeMap::new(), true, None, None);
++        page.tabs[2].emit_clicked();
++        page.input.set_text("https://kick.com/manual"); page.add(); wait();
++        let row = |name: &str| page.selection_buttons.borrow().iter().find(|(c, _)| c.name == name).unwrap().1.clone();
++        let focused = |button: &gtk::Button| gtk::prelude::GtkWindowExt::focus(&window).as_ref() == Some(button.upcast_ref());
++        let selected = row("beta"); assert!(selected.grab_focus()); wait(); assert!(focused(&selected), "GTK focus must initially target beta");
++        let before = page.fixture_list_builds.get();
++        page.update_catalog_with_history(&[], &kick, &BTreeMap::new(), false, Some(&twitch), None); wait();
++        assert_eq!(page.fixture_list_builds.get() - before, 1, "history-only change rebuilds once");
++        assert!(focused(&row("beta")), "equivalent current row must retain GTK focus");
++        let manual = row("manual"); assert!(manual.grab_focus()); wait(); assert!(focused(&manual));
++        let stale_other = ["https://www.twitch.tv/gamma".to_string()];
++        let before = page.fixture_list_builds.get();
++        page.update_catalog_with_history(&[], &kick, &BTreeMap::new(), false, Some(&stale_other), None); wait();
++        assert_eq!(page.fixture_list_builds.get() - before, 1);
++        assert!(focused(&row("manual")), "equivalent manual row must retain GTK focus");
++        let before = page.fixture_list_builds.get();
++        let two_kick = [kick[0].clone(), "https://kick.com/delta".to_string()];
++        page.update_catalog_with_history(&[], &two_kick, &BTreeMap::new(), false, Some(&twitch), None); wait();
++        assert_eq!(page.fixture_list_builds.get() - before, 1, "current and history changes must not rebuild twice");
++        assert!(focused(&row("manual")));
++        page.tabs[0].emit_clicked(); wait();
++        let header = || page.list.first_child().unwrap().downcast::<gtk::Button>().unwrap();
++        assert_accessible_label(&header(), "Twitch · Lista desatualizada");
++        page.update_catalog_with_history(&[], &two_kick, &BTreeMap::new(), true, None, None); wait();
++        assert_accessible_label(&header(), "Twitch");
++        eprintln!("FOCUS_HISTORY live=equivalent manual=equivalent rebuild=once accessible=stale_then_clear");
++        window.close();
++    }
++
++    #[cfg(feature = "lives-media")]
++    #[test]
++    #[ignore = "requires private GTK and network namespace"]
++    fn stale_catalog_is_informational_and_keeps_selected_media() {
++        gtk::init().unwrap();
++        let css = gtk::CssProvider::new();
++        css.load_from_data(STYLE);
++        gtk::style_context_add_provider_for_display(&gtk::gdk::Display::default().unwrap(), &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
++        let width: i32 = std::env::var("FIXTURE_WIDTH").unwrap_or_else(|_| "1024".into()).parse().unwrap();
++        let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), None);
++        let session = webkit6::NetworkSession::new_ephemeral();
++        let proxy = webkit6::NetworkProxySettings::new(Some("http://127.0.0.1:9"), &[]);
++        session.set_proxy_settings(webkit6::NetworkProxyMode::Custom, Some(&proxy));
++        page.login_session.replace(Some((1, session)));
++        let window = gtk::Window::builder().default_width(width).default_height(760).child(&page.root).build();
++        window.present();
++        let wait = |millis| {
++            let loop_ = gtk::glib::MainLoop::new(None, false);
++            let quit = loop_.clone();
++            gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(millis), move || quit.quit());
++            loop_.run();
++        };
++        wait(200);
++        assert_eq!(page.root.width(), width);
++        assert_eq!(page.root.scale_factor(), 1);
++        let twitch = ["https://www.twitch.tv/alpha".to_string()];
++        let kick = ["https://kick.com/beta".to_string()];
++        let viewers = BTreeMap::from([(kick[0].clone(), 13)]);
++        page.set_auto_scope(1, Some(("fixture-a", "session-a")));
++        page.update_catalog_with_history(&twitch, &kick, &viewers, true, None, None);
++        page.tabs[2].emit_clicked();
++        page.selection_buttons.borrow().iter().find(|(c, _)| c.name == "beta").unwrap().1.emit_clicked();
++        let (player, chat) = { let slot = page.media.borrow(); let (_, media) = slot.as_ref().unwrap(); (media.player.clone(), media.chat.clone()) };
++        player.load_html("<title>fixture video</title>", Some("http://localhost/"));
++        chat.load_html("<title>fixture chat</title>", Some("http://localhost/"));
++        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
++        while (player.title().as_deref() != Some("fixture video") || chat.title().as_deref() != Some("fixture chat"))
++            && std::time::Instant::now() < deadline { wait(30); }
++        assert_eq!(player.title().as_deref(), Some("fixture video"));
++        assert_eq!(chat.title().as_deref(), Some("fixture chat"));
++        let starts = Rc::new(Cell::new(0));
++        for view in [&player, &chat] {
++            let starts = starts.clone();
++            view.connect_load_changed(move |_, event| if event == webkit6::LoadEvent::Started { starts.set(starts.get() + 1); });
++        }
++        let loads = page.fixture_media_loads.get();
++        page.update_catalog_with_history(&[], &kick, &viewers, false, Some(&twitch), None);
++        assert_eq!(page.catalog.borrow().as_slice(), &[Channel::named(Platform::Kick, "beta").unwrap()]);
++        assert_eq!(page.counts[0].text(), "1");
++        assert!(!page.viewers.borrow().contains_key(&twitch[0]));
++        assert_eq!(page.fixture_media_loads.get(), loads);
++        { let slot = page.media.borrow(); let (_, media) = slot.as_ref().unwrap(); assert_eq!(media.player, player); assert_eq!(media.chat, chat); }
++        page.tabs[1].emit_clicked();
++        wait(100);
++        fn labels(widget: &gtk::Widget, text: &str) -> Vec<gtk::Label> {
++            let mut found = Vec::new();
++            if let Ok(label) = widget.clone().downcast::<gtk::Label>() { if label.text() == text { found.push(label); } }
++            let mut child = widget.first_child();
++            while let Some(node) = child { found.extend(labels(&node, text)); child = node.next_sibling(); }
++            found
++        }
++        let marker = || labels(page.list.upcast_ref(), "Twitch · Lista desatualizada");
++        assert_eq!(marker().len(), 1);
++        assert!(marker()[0].is_mapped());
++        assert!(!marker()[0].layout().is_ellipsized());
++        assert_eq!(labels(page.list.upcast_ref(), "alpha").len(), 1);
++        assert!(page.selection_buttons.borrow().iter().all(|(c, _)| c.name != "alpha"), "stale rows are not selectable");
++        assert!(page.audience_rows.borrow().iter().all(|(c, _, _, _)| c.name != "alpha"), "stale rows have no audience");
++        if let Some(path) = std::env::var_os("FIXTURE_CAPTURE") {
++            assert!(std::process::Command::new("/usr/bin/grim").arg(path).status().unwrap().success());
++        }
++        wait(6_200);
++        assert_eq!(marker().len(), 1, "marker outlives transient toasts");
++        assert!(marker()[0].is_mapped());
++        page.tabs[2].emit_clicked();
++        page.tabs[1].emit_clicked();
++        assert_eq!(marker().len(), 1, "filter changes must retain stale marker");
++        window.set_child(gtk::Widget::NONE);
++        let stack = gtk::Stack::new();
++        stack.add_named(&page.root, Some("lives"));
++        stack.add_named(&gtk::Box::new(gtk::Orientation::Vertical, 0), Some("jogo"));
++        window.set_child(Some(&stack));
++        stack.set_visible_child_name("jogo"); wait(100);
++        stack.set_visible_child_name("lives"); wait(100);
++        assert_eq!(marker().len(), 1, "returning to Lives must retain stale marker");
++        assert!(marker()[0].is_mapped());
++        assert_eq!(page.fixture_media_loads.get(), loads);
++        assert_eq!(starts.get(), 0, "catalog and route changes must not navigate selected documents");
++        assert_eq!(player.title().as_deref(), Some("fixture video"));
++        assert_eq!(chat.title().as_deref(), Some("fixture chat"));
++        assert_eq!(page.selected.borrow().as_ref().map(|c| c.name.as_str()), Some("beta"));
++        page.update_catalog_with_history(&[], &kick, &viewers, false, None, None);
++        assert!(marker().is_empty(), "a confirmed empty response clears stale Twitch history");
++        assert_eq!(page.fixture_media_loads.get(), loads);
++        { let slot = page.media.borrow(); let (_, media) = slot.as_ref().unwrap(); assert_eq!(media.player, player); assert_eq!(media.chat, chat); }
++        assert_eq!(starts.get(), 0);
++        assert!(page.select_account(2));
++        assert!(page.stale_catalog.borrow().iter().all(Option::is_none), "account switch clears stale presentation");
++        assert!(player.parent().is_none() && chat.parent().is_none());
++        assert!(page.select_account(1));
++        page.set_auto_scope(1, Some(("fixture-a", "session-a")));
++        page.update_catalog_with_history(&twitch, &kick, &viewers, true, None, None);
++        page.selection_buttons.borrow().iter().find(|(c, _)| c.name == "alpha").unwrap().1.emit_clicked();
++        assert_eq!(page.selected.borrow().as_ref().map(|c| c.name.as_str()), Some("alpha"));
++        assert!(page.select_account(2));
++        assert!(page.select_account(1));
++        page.set_auto_scope(1, Some(("fixture-a", "session-a")));
++        page.update_catalog_with_history(&[], &kick, &viewers, false, Some(&twitch), None);
++        assert!(page.selected.borrow().is_none(), "stale historical rows must not restore selection");
++        page.update_catalog_with_history(&twitch, &kick, &viewers, true, None, None);
++        assert_eq!(page.selected.borrow().as_ref().map(|c| c.name.as_str()), Some("alpha"), "fresh catalog permits the existing restoration");
++        eprintln!("STALE_UI width={width} scale=1 label=persistent stale=informational live_count=1 audience=absent selected_media=unchanged scope=cleared stale_restore=refused");
++        window.close();
++    }
+ 
+     #[cfg(feature = "lives-media")]
+     #[test]
+--- a/src/chrome_toolbar.rs
++++ b/src/chrome_toolbar.rs
+@@ -342,6 +342,7 @@
+     cached: Option<(Instant, LiveDiscoveryResult)>,
+     fresh_until: [Option<Instant>; 2],
+     last_observed: [Option<u64>; 2],
++    last_known: [Option<(u64, Vec<String>)>; 2],
+     next_scan: Option<Instant>,
+     failures: u8,
+ }
+@@ -378,6 +379,22 @@
+         self.cached.as_ref()
+             .filter(|_| self.fresh_until.iter().flatten().all(|until| *until > Instant::now()))
+             .map(|(_, result)| result)
++    }
++
++    // Presentation only; never a source of current catalog or restore authority.
++    fn stale_platform(&self, platform: usize) -> Option<(u64, &[String])> {
++        if self.fresh_until.get(platform)?.is_some_and(|until| until > Instant::now()) {
++            return None;
++        }
++        self.last_known.get(platform)?.as_ref().map(|(at, urls)| (*at, urls.as_slice()))
++    }
++
++    fn prepare_reentry(&mut self) {
++        if self.work.is_none() && self.failures == 0
++            && self.cached().is_none_or(|result| result.status != LiveDiscoveryStatus::Complete)
++        {
++            self.next_scan = None;
++        }
+     }
+ 
+     fn expire(&mut self) -> bool {
+@@ -418,6 +435,7 @@
+                 || self.last_observed[index].is_some_and(|previous| at <= previous) { continue }
+             for url in old_urls.iter() { aggregate.viewers.remove(url); }
+             *old_urls = new_urls.clone();
++            self.last_known[index] = Some((at, new_urls.clone()));
+             for url in new_urls {
+                 if let Some(count) = incoming.viewers.get(url) { aggregate.viewers.insert(url.clone(), *count); }
+             }
+@@ -2487,8 +2505,8 @@
+         }
+         let show_cached = account_changed || (lives_selected && !was_selected);
+         if show_cached || scope_changed[focused] {
+-            if lives_selected && catalogs[focused].cached().is_none() {
+-                catalogs[focused].next_scan = None;
++            if lives_selected {
++                catalogs[focused].prepare_reentry();
+             }
+             catalog_error_shown = false;
+             last_catalog_notice = None;
+@@ -2501,8 +2519,10 @@
+                 (scope.character.as_str(), scope.session.as_str())
+             }));
+             if show_cached && let Some(result) = catalogs[focused].cached() {
+-                lives.update_catalog(&result.twitch, &result.kick, &result.viewers,
+-                    result.status == LiveDiscoveryStatus::Complete);
++                lives.update_catalog_with_history(&result.twitch, &result.kick, &result.viewers,
++                    result.status == LiveDiscoveryStatus::Complete,
++                    catalogs[focused].stale_platform(0).map(|(_, urls)| urls),
++                    catalogs[focused].stale_platform(1).map(|(_, urls)| urls));
+             }
+         }
+ 
+@@ -2537,8 +2557,10 @@
+             match event {
+                 Some(LiveCatalogEvent::Updated) => {
+                     if let Some(result) = catalogs[focused].cached() {
+-                        lives.update_catalog(&result.twitch, &result.kick, &result.viewers,
+-                            result.status == LiveDiscoveryStatus::Complete);
++                        lives.update_catalog_with_history(&result.twitch, &result.kick, &result.viewers,
++                            result.status == LiveDiscoveryStatus::Complete,
++                            catalogs[focused].stale_platform(0).map(|(_, urls)| urls),
++                            catalogs[focused].stale_platform(1).map(|(_, urls)| urls));
+                     }
+                     catalog_error_shown = false;
+                 }
+@@ -2855,6 +2877,221 @@
+         let mut disconnected = status;
+         disconnected.connected = false;
+         assert!(LiveListScope::current(1, &disconnected).is_none());
++    }
++
++    #[test]
++    #[ignore = "requires private GTK display"]
++    fn fixture_expiry_is_presented_separately_from_current_channels() -> io::Result<()> {
++        gtk::init().unwrap();
++        let dir = env_fixture("catalog-presentation")?;
++        let mut status = Status::default();
++        status.connected = true;
++        status.character = Some("fixture".into());
++        status.session = Some("100:1".into());
++        status.document_href = Some("https://pokeafk.io/".into());
++        status.document_token = Some("doc-1".into());
++        let mut catalog = LiveCatalogAccount::default();
++        catalog.sync_scope(&dir, LiveListScope::current(1, &status));
++        let now = UNIX_EPOCH.elapsed().unwrap().as_millis() as u64 - 5_000;
++        let mut item = LiveDiscoveryResult { id:"fixture-1".into(), account:1, session:"100:1".into(), expires:u64::MAX,
++            document_href:"https://pokeafk.io/".into(), document_token:"doc-1".into(),
++            status:LiveDiscoveryStatus::Complete, restored:true,
++            twitch:vec!["https://www.twitch.tv/alpha".into()], kick:vec!["https://kick.com/beta".into()],
++            viewers:std::collections::BTreeMap::new(),
++            platform_captured_at:crate::chrome_restock::LiveCatalogTimes { twitch:Some(now), kick:Some(now) } };
++        let page = chrome_lives::build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), None);
++        let window = gtk::Window::builder().default_width(1024).default_height(760).child(&page.root).build();
++        window.present();
++        let publish = |catalog: &LiveCatalogAccount| {
++            let result = catalog.cached().unwrap();
++            page.update_catalog_with_history(&result.twitch, &result.kick, &result.viewers,
++                result.status == LiveDiscoveryStatus::Complete,
++                catalog.stale_platform(0).map(|(_, urls)| urls), catalog.stale_platform(1).map(|(_, urls)| urls));
++        };
++        let text_count = |text: &str| {
++            fn count(widget: &gtk::Widget, text: &str) -> usize {
++                let mut result = usize::from(widget.clone().downcast::<gtk::Label>().is_ok_and(|label| label.text() == text));
++                let mut child = widget.first_child();
++                while let Some(node) = child { result += count(&node, text); child = node.next_sibling(); }
++                result
++            }
++            count(page.root.upcast_ref(), text)
++        };
++        assert!(catalog.merge(item.clone()));
++        publish(&catalog);
++        assert_eq!(text_count("Lista desatualizada"), 0);
++        catalog.fresh_until[0] = Some(Instant::now() - Duration::from_secs(1));
++        assert!(matches!(catalog.tick(&dir, &status, true, false), Some(LiveCatalogEvent::Updated)));
++        publish(&catalog);
++        assert_eq!(text_count("Lista desatualizada"), 1);
++        assert_eq!(text_count("alpha"), 1, "last-known Twitch is displayed");
++        assert!(catalog.cached().unwrap().twitch.is_empty());
++        assert_eq!(catalog.cached().unwrap().kick, ["https://kick.com/beta"]);
++        item.status = LiveDiscoveryStatus::Unknown;
++        item.twitch.clear(); item.kick.clear();
++        item.platform_captured_at.twitch = Some(now + 1); item.platform_captured_at.kick = None;
++        assert!(catalog.merge(item));
++        publish(&catalog);
++        assert_eq!(text_count("Lista desatualizada"), 0, "confirmed empty replaces stale presentation");
++        assert_eq!(text_count("alpha"), 0);
++        assert!(catalog.sync_scope(&dir, None));
++        page.reset(1);
++        assert_eq!(text_count("Lista desatualizada"), 0);
++        eprintln!("CATALOG_UI expiry_to_marker=ok current_kick=preserved confirmed_empty=cleared scope=cleared");
++        window.close();
++        fs::remove_dir_all(dir)
++    }
++
++    #[test]
++    fn fixture_stale_platform_is_separate_from_current_catalog() -> io::Result<()> {
++        let dir = env_fixture("catalog-display-green")?;
++        let mut status = Status::default();
++        status.connected = true;
++        status.character = Some("fixture".into());
++        status.session = Some("100:1".into());
++        status.document_href = Some("https://pokeafk.io/".into());
++        status.document_token = Some("doc-1".into());
++        let mut catalog = LiveCatalogAccount::default();
++        catalog.sync_scope(&dir, LiveListScope::current(1, &status));
++        let now = UNIX_EPOCH.elapsed().unwrap().as_millis() as u64 - 5_000;
++        let item = LiveDiscoveryResult { id:"fixture-1".into(), account:1, session:"100:1".into(), expires:u64::MAX,
++            document_href:"https://pokeafk.io/".into(), document_token:"doc-1".into(),
++            status:LiveDiscoveryStatus::Complete, restored:true,
++            twitch:vec!["https://www.twitch.tv/alpha".into()], kick:vec!["https://kick.com/beta".into()],
++            viewers:std::collections::BTreeMap::from([("https://www.twitch.tv/alpha".into(), 7)]),
++            platform_captured_at:crate::chrome_restock::LiveCatalogTimes { twitch:Some(now), kick:Some(now) } };
++        assert!(catalog.merge(item.clone()));
++        catalog.fresh_until[0] = Some(Instant::now() - Duration::from_secs(1));
++        assert!(matches!(catalog.tick(&dir, &status, true, false), Some(LiveCatalogEvent::Updated)));
++        let current = catalog.cached().unwrap();
++        assert_ne!(current.status, LiveDiscoveryStatus::Complete);
++        assert!(current.twitch.is_empty(), "expired rows must not remain current");
++        assert!(!current.viewers.contains_key("https://www.twitch.tv/alpha"));
++        assert_eq!(current.kick, ["https://kick.com/beta"]);
++        assert_eq!(catalog.stale_platform(0), Some((now, ["https://www.twitch.tv/alpha".to_string()].as_slice())));
++        assert!(catalog.stale_platform(1).is_none(), "fresh Kick must not be presented as stale");
++        assert!(!catalog.merge(item.clone()), "same observation must not refresh timestamps");
++        assert_eq!(catalog.stale_platform(0).unwrap().0, now);
++        catalog.retry();
++        assert_eq!(catalog.stale_platform(0).unwrap().0, now, "a failure must not erase or refresh the last observation");
++        catalog.failures = 0;
++        catalog.next_scan = Some(Instant::now() + Duration::from_secs(30));
++        catalog.prepare_reentry();
++        assert!(catalog.next_scan.is_none(), "a stale presentation must not prevent eligible refresh");
++        let mut empty = item;
++        empty.status = LiveDiscoveryStatus::Unknown;
++        empty.twitch.clear(); empty.kick.clear(); empty.viewers.clear();
++        empty.platform_captured_at.twitch = Some(now + 1);
++        empty.platform_captured_at.kick = None;
++        assert!(catalog.merge(empty.clone()));
++        assert!(catalog.stale_platform(0).is_none(), "new verified empty list replaces stale Twitch");
++        assert!(catalog.cached().unwrap().twitch.is_empty());
++        assert_eq!(catalog.cached().unwrap().kick, ["https://kick.com/beta"]);
++        catalog.fresh_until = [Some(Instant::now() - Duration::from_secs(1)); 2];
++        assert!(matches!(catalog.tick(&dir, &status, true, false), Some(LiveCatalogEvent::Updated)));
++        assert_eq!(catalog.stale_platform(0), Some((now + 1, [].as_slice())));
++        assert_eq!(catalog.stale_platform(1), Some((now, ["https://kick.com/beta".to_string()].as_slice())));
++        assert_ne!(catalog.cached().unwrap().status, LiveDiscoveryStatus::Complete);
++        let mut recovered = empty;
++        recovered.status = LiveDiscoveryStatus::Complete;
++        recovered.kick = vec!["https://kick.com/beta".into()];
++        recovered.platform_captured_at.twitch = Some(now + 2);
++        recovered.platform_captured_at.kick = Some(now + 2);
++        assert!(catalog.merge(recovered), "a new response must recover without reentry");
++        assert_eq!(catalog.cached().unwrap().status, LiveDiscoveryStatus::Complete);
++        assert!(catalog.stale_platform(0).is_none() && catalog.stale_platform(1).is_none());
++        eprintln!("CATALOG_BOTH_EXPIRE recovered_without_reentry=true");
++        assert!(catalog.sync_scope(&dir, None));
++        assert!(catalog.cached().is_none() && catalog.stale_platform(0).is_none() && catalog.stale_platform(1).is_none());
++        eprintln!("CATALOG_HISTORY twitch=expired kick=fresh repeated=no_renew empty=replaced scope=cleared");
++        fs::remove_dir_all(dir)
++    }
++
++    #[test]
++    fn fixture_timeout_retries_when_selected_scope_is_healthy() -> io::Result<()> {
++        let dir = env_fixture("catalog-retry-control")?;
++        let mut status = Status::default();
++        status.connected = true;
++        status.character = Some("fixture".into());
++        status.session = Some("100:1".into());
++        status.document_href = Some("https://pokeafk.io/".into());
++        status.document_token = Some("doc-1".into());
++        fs::write(dir.join("conta-1-status.json"), serde_json::to_vec(&status)?)?;
++        let mut catalog = LiveCatalogAccount::default();
++        catalog.sync_scope(&dir, LiveListScope::current(1, &status));
++        assert!(matches!(catalog.tick(&dir, &status, true, true), Some(LiveCatalogEvent::Requested)));
++        let due = Some(Instant::now() + Duration::from_secs(30));
++        catalog.next_scan = due;
++        catalog.prepare_reentry();
++        assert!(catalog.work.is_some() && catalog.next_scan == due, "reentry must not duplicate an in-flight request");
++        catalog.work.as_mut().unwrap().started = Instant::now() - Duration::from_secs(41);
++        assert!(matches!(catalog.tick(&dir, &status, true, true), Some(LiveCatalogEvent::Failed(_))));
++        assert!(catalog.work.is_none());
++        assert!(catalog.next_scan.is_some_and(|next| next > Instant::now()));
++        let backoff = catalog.next_scan;
++        catalog.prepare_reentry();
++        assert_eq!(catalog.next_scan, backoff, "reentry must respect failure backoff");
++        catalog.next_scan = Some(Instant::now() - Duration::from_millis(1));
++        assert!(matches!(catalog.tick(&dir, &status, true, true), Some(LiveCatalogEvent::Requested)), "selected healthy account must request again after backoff");
++        eprintln!("RETRY timeout=failed delay=scheduled selected_healthy=requested_again");
++        let ticket = catalog.work.as_ref().unwrap().ticket.clone();
++        let failure = serde_json::json!({"id":ticket.id, "account":1, "session":"100:1",
++            "expires":serde_json::to_value(&ticket)?["expires"], "document_href":"", "document_token":"",
++            "status":"failed", "restored":false, "twitch":[], "kick":[], "viewers":{}, "platform_captured_at":{} });
++        fs::remove_file(dir.join("conta-1-buscar-lives.json"))?;
++        fs::write(dir.join("conta-1-buscar-lives-resultado.json"), serde_json::to_vec(&failure)?)?;
++        assert!(matches!(catalog.tick(&dir, &status, true, true), Some(LiveCatalogEvent::Failed("Não foi possível ler os canais."))));
++        assert!(catalog.next_scan.is_some_and(|next| next > Instant::now()));
++        catalog.next_scan = Some(Instant::now() - Duration::from_millis(1));
++        assert!(matches!(catalog.tick(&dir, &status, true, true), Some(LiveCatalogEvent::Requested)));
++        let retry = catalog.work.as_ref().unwrap().ticket.clone();
++        assert_ne!(ticket.id, retry.id);
++        let now = UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
++        let complete = serde_json::json!({"id":retry.id, "account":1, "session":"100:1",
++            "expires":serde_json::to_value(&retry)?["expires"], "document_href":"https://pokeafk.io/", "document_token":"doc-1",
++            "status":"complete", "restored":true, "twitch":["https://www.twitch.tv/alpha"], "kick":["https://kick.com/beta"],
++            "viewers":{}, "platform_captured_at":{"twitch":now,"kick":now}});
++        fs::remove_file(dir.join("conta-1-buscar-lives.json"))?;
++        fs::write(dir.join("conta-1-buscar-lives-resultado.json"), serde_json::to_vec(&complete)?)?;
++        assert!(matches!(catalog.tick(&dir, &status, true, true), Some(LiveCatalogEvent::Updated)));
++        let result = catalog.cached().unwrap();
++        assert_eq!(result.status, LiveDiscoveryStatus::Complete);
++        assert_eq!(result.twitch, ["https://www.twitch.tv/alpha"]);
++        assert_eq!(result.kick, ["https://kick.com/beta"]);
++        let scheduled_refresh = catalog.next_scan;
++        catalog.prepare_reentry();
++        assert_eq!(catalog.next_scan, scheduled_refresh, "a complete fresh cache keeps its normal refresh schedule");
++        eprintln!("RETRY failed_response=failed delay=scheduled fresh_response=accepted complete_reentry=no_duplicate");
++        catalog.next_scan = None;
++        assert!(matches!(catalog.tick(&dir, &status, true, true), Some(LiveCatalogEvent::Requested)));
++        let old_ticket = catalog.work.as_ref().unwrap().ticket.clone();
++        let mut next_status = status.clone();
++        next_status.document_token = Some("doc-2".into());
++        assert!(catalog.sync_scope(&dir, LiveListScope::current(1, &next_status)));
++        assert!(catalog.cached().is_none() && catalog.stale_platform(0).is_none());
++        fs::write(dir.join("conta-1-status.json"), serde_json::to_vec(&next_status)?)?;
++        assert!(matches!(catalog.tick(&dir, &next_status, true, true), Some(LiveCatalogEvent::Requested)));
++        let current_ticket = catalog.work.as_ref().unwrap().ticket.clone();
++        assert_ne!(old_ticket.id, current_ticket.id);
++        let late = serde_json::json!({"id":old_ticket.id, "account":1, "session":"100:1",
++            "expires":serde_json::to_value(&old_ticket)?["expires"], "document_href":"https://pokeafk.io/", "document_token":"doc-1",
++            "status":"complete", "restored":true, "twitch":["https://www.twitch.tv/stale"], "kick":[],
++            "viewers":{}, "platform_captured_at":{"twitch":now,"kick":now}});
++        fs::write(dir.join("conta-1-buscar-lives-resultado.json"), serde_json::to_vec(&late)?)?;
++        assert!(catalog.tick(&dir, &next_status, true, true).is_none());
++        assert!(catalog.work.is_some() && catalog.cached().is_none() && catalog.stale_platform(0).is_none(),
++            "a late result from the previous document must not populate either cache");
++        eprintln!("RETRY document_changed=cleared late_response=rejected");
++        catalog.work.as_mut().unwrap().started = Instant::now() - Duration::from_secs(41);
++        assert!(matches!(catalog.tick(&dir, &next_status, true, true), Some(LiveCatalogEvent::Failed(_))));
++        assert!(dir.join("conta-1-buscar-lives-resultado.json").exists());
++        catalog.next_scan = Some(Instant::now() - Duration::from_millis(1));
++        assert!(matches!(catalog.tick(&dir, &next_status, true, true), Some(LiveCatalogEvent::Failed("Não foi possível iniciar a atualização dos canais."))));
++        assert!(catalog.work.is_none() && catalog.next_scan.is_some_and(|next| next > Instant::now()));
++        eprintln!("RETRY late_result=retained retry=deferred_until_result_expires_or_is_replaced");
++        assert!(catalog.sync_scope(&dir, None));
++        assert!(catalog.cached().is_none(), "disconnection discards cached result");
++        fs::remove_dir_all(dir)
+     }
+ 
+     #[test]
