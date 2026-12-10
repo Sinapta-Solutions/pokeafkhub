@@ -1,0 +1,92 @@
+--- a/src/chrome_lives.rs
++++ b/src/chrome_lives.rs
+@@ -4690,6 +4690,89 @@
+         eprintln!("cleanup: done");
+     }
+ 
++    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
++    #[test]
++    #[ignore = "requires isolated GTK"]
++    fn diagnostic_summary_obeys_current_player_scope() {
++        use webkit6::prelude::*;
++        gtk::init().unwrap();
++        let page=build(Rc::new(Cell::new(1)),Rc::new(|_,_,_|{}),None);
++        let win=gtk::Window::builder().default_width(1600).default_height(1000).child(&page.root).build();
++        win.present();
++        let until=|ready:&dyn Fn()->bool| {
++            let end=std::time::Instant::now()+std::time::Duration::from_secs(8);
++            while !ready() && std::time::Instant::now()<end {while gtk::glib::MainContext::default().pending(){gtk::glib::MainContext::default().iteration(false);}std::thread::sleep(std::time::Duration::from_millis(10));}
++            assert!(ready(),"fixture did not reach expected state");
++        };
++        until(&||page.root.is_mapped());
++        let session=webkit6::NetworkSession::new_ephemeral();
++        let proxy=webkit6::NetworkProxySettings::new(Some("http://127.0.0.1:9"),&[]);
++        session.set_proxy_settings(webkit6::NetworkProxyMode::Custom,Some(&proxy));
++        let media=Media::with_session(&session);
++        page.attach_video(&media.player,1);page.chat.root.add_overlay(&media.chat);
++        let player=media.player.clone();let chat=media.chat.clone();page.media.replace(Some((1,media)));
++        page.set_catalog(&["https://www.twitch.tv/alpha".into()],&[],true);
++        page.selection_buttons.borrow()[0].1.emit_clicked();
++        let origin=crate::chrome_lives_media::EMBED_ORIGIN;
++        let fixture="<title>scope-fixture</title><script>window.pauseTwitchForRecovery=()=>{document.title='unexpected-recovery';return 'blocked'}</script>";
++        player.load_html(fixture,Some(origin));chat.load_html("<title>chat-fixture</title>",Some(origin));
++        until(&|| !player.is_loading() && !chat.is_loading() && player.title().as_deref()==Some("scope-fixture") && chat.title().as_deref()==Some("chat-fixture"));
++        player.set_visible(true);chat.set_visible(true);
++        until(&||player.is_mapped());
++        let navigations=Rc::new(Cell::new(0));
++        for view in [&player,&chat] {view.connect_load_changed({let navigations=navigations.clone();move|_,event|if event==webkit6::LoadEvent::Started{navigations.set(navigations.get()+1);}});}
++        let dir=std::env::temp_dir().join(format!("pokehub-summary-scope-{}",std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();page.enable_media(&dir);
++        let path=dir.join("atividade/eventos.jsonl");
++        let records=|| -> Vec<serde_json::Value> {std::fs::read_to_string(&path).unwrap_or_default().lines().filter_map(|s|serde_json::from_str::<serde_json::Value>(s).ok()).filter(|v|v["event"]=="lives.video.monitor" && v["message"].as_str().is_some_and(|s|s.starts_with("window "))).collect()};
++        let generation=|| -> u64 {page.twitch_monitor.borrow().as_ref().unwrap().1.borrow_mut().test_claim().split(':').next().unwrap().parse().unwrap()};
++        let manager=player.user_content_manager().unwrap();
++        let context=webkit6::javascriptcore::Context::new();
++        let signal=|text:&str| {let value=webkit6::javascriptcore::Value::new_string(&context,Some(text));manager.emit_by_name_with_details::<()>("script-message-received",gtk::glib::Quark::from_str("pokehubStall"),&[&value]);};
++        let summary=|generation:u64, window:u64, phase:&str| format!("{generation}:summary:{window}:{phase}:0:0:0:0:0:0:0:{}",if phase=="complete"{30}else{1});
++        let current=generation();assert!(current>0);
++        signal(&summary(current-1,1,"complete"));
++        assert!(records().is_empty(),"stale generation must not log");
++        page.account.set(2);signal(&summary(current,1,"complete"));page.account.set(1);
++        assert!(records().is_empty(),"stale account must not log");
++        let original=page.media.borrow_mut().take().unwrap();
++        page.media.replace(Some((1,Media::with_session(&session))));
++        signal(&summary(current,1,"complete"));
++        page.media.replace(Some(original));
++        assert!(records().is_empty(),"stale view must not log");
++        let channel=page.selected.borrow().clone();page.selected.replace(Channel::named(Platform::Twitch,"beta"));
++        signal(&summary(current,1,"complete"));page.selected.replace(channel);
++        assert!(records().is_empty(),"stale generation, account, view and selection must not log");
++        signal(&summary(current,1,"complete"));
++        assert_eq!(records().len(),1,"current player must log after rejected summaries");
++        assert!(records()[0]["account"].is_null());
++        page.set_video_hidden(true);
++        let hidden_generation=generation();
++        signal(&summary(hidden_generation,1,"interrupted"));
++        assert_eq!(records().len(),1,"hidden scope cannot claim an interrupted observation");
++        page.set_video_hidden(false);
++        let shown_generation=generation();assert_ne!(shown_generation,hidden_generation);
++        let sent=Rc::new(Cell::new(false));let complete=sent.clone();
++        let script=format!("window.webkit.messageHandlers.pokehubStall.postMessage('{}');return true;",summary(shown_generation,1,"complete"));
++        player.call_async_javascript_function(&script,None,Some("pokehub-lives-v1"),None,gtk::gio::Cancellable::NONE,move|r|{assert!(r.is_ok());complete.set(true);});
++        until(&||sent.get() && records().len()==2);
++        let rows=records();
++        let first=rows[0]["message"].as_str().unwrap();let second=rows[1]["message"].as_str().unwrap();
++        let field=|message:&str, name:&str| message.split_whitespace().find(|s|s.starts_with(name)).unwrap().to_owned();
++        assert_eq!(field(first,"run="),field(second,"run="));
++        assert_eq!(field(first,"view="),field(second,"view="));
++        assert!(second.contains(&format!("generation={shown_generation}")));
++        assert!(rows[1]["account"].is_null());
++        assert_eq!(page.media.borrow().as_ref().unwrap().1.player,player);
++        assert_eq!(page.media.borrow().as_ref().unwrap().1.chat,chat);
++        assert_eq!(player.network_session(),Some(session));
++        assert_eq!(player.title().as_deref(),Some("scope-fixture"),"diagnostics must not request recovery");
++        assert_eq!(chat.title().as_deref(),Some("chat-fixture"));
++        assert_eq!(navigations.get(),0,"diagnostics must not navigate player or chat");
++        eprintln!("PASS actual handler rejects stale generation/account/view/selection and hidden interruption; valid WebKit message logged after show");
++        win.close();std::fs::remove_dir_all(dir).unwrap();
++    }
++
+     #[cfg(feature = "lives-media")]
+     #[test]
+     #[ignore = "requires a GTK display"]

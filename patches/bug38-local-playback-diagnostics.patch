@@ -1,0 +1,433 @@
+--- a/src/chrome_lives_media.rs
++++ b/src/chrome_lives_media.rs
+@@ -45,14 +45,58 @@
+     checking: bool,
+     #[cfg(feature = "dev-logs")]
+     reported: std::collections::BTreeSet<&'static str>,
++    #[cfg(feature = "dev-logs")]
++    summary: SummaryState,
+     #[cfg(test)]
+     test_script: Option<String>,
+ }
++
++#[cfg(feature = "dev-logs")]
++#[derive(Default)]
++struct SummaryState {
++    run: Option<u64>, view: u64, generation: u64, last_window: u64,
++    complete_at: Option<std::time::Instant>, interrupted_at: Option<std::time::Instant>,
++}
++
++#[cfg(feature = "dev-logs")]
++pub(crate) enum MonitorDiagnostic {
++    Code(&'static str),
++    Window { run: u64, view: u64, generation: u64, window: u64, complete: bool, counts: [u8; 8] },
++}
++
++#[cfg(feature = "dev-logs")]
++impl std::fmt::Display for MonitorDiagnostic {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            Self::Code(code) => f.write_str(code),
++            Self::Window {run, view, generation, window, complete, counts} => {
++                let bucket=|value| match value {0=>"0",1=>"1",_=>"2+"};
++                write!(f, "window run={run} view={view} generation={generation} window={window} status={} issued={} expired={} inactive={} active={} stationary={} progress={} pending={} seconds={}",
++                    if *complete { "complete" } else { "interrupted" }, bucket(counts[0]), bucket(counts[1]), bucket(counts[2]), bucket(counts[3]), bucket(counts[4]), bucket(counts[5]), counts[6], counts[7])
++            },
++        }
++    }
++}
++
++#[cfg(feature = "dev-logs")]
++impl SummaryState {
++    fn new() -> Self {
++        use std::sync::{OnceLock, atomic::{AtomicU64, Ordering}};
++        static NEXT: AtomicU64 = AtomicU64::new(1);
++        static RUN: OnceLock<Option<u64>> = OnceLock::new();
++        let run = *RUN.get_or_init(|| {
++            let mut bytes = [0; 8];
++            std::fs::File::open("/dev/urandom").ok()?.read_exact(&mut bytes).ok()?;
++            Some(u64::from_ne_bytes(bytes))
++        });
++        Self { run, view: NEXT.fetch_add(1, Ordering::Relaxed), ..Default::default() }
++    }
++}
+ impl TwitchMonitor {
+     pub(crate) fn new() -> Option<Rc<RefCell<Self>>> {
+         let mut seed = [0; 32];
+         std::fs::File::open("/dev/urandom").ok()?.read_exact(&mut seed).ok()?;
+-        Some(Rc::new(RefCell::new(Self { generation: 0, navigation_generation: 0, seed, attempted_doc: None, checking: false, #[cfg(feature = "dev-logs")] reported: Default::default(), #[cfg(test)] test_script: None })))
++        Some(Rc::new(RefCell::new(Self { generation: 0, navigation_generation: 0, seed, attempted_doc: None, checking: false, #[cfg(feature = "dev-logs")] reported: Default::default(), #[cfg(feature = "dev-logs")] summary: SummaryState::new(), #[cfg(test)] test_script: None })))
+     }
+     pub(crate) fn navigation_generation(&self) -> u64 { self.navigation_generation }
+     pub(crate) fn install(&mut self, view: &WebView, rotate: bool) -> bool {
+@@ -87,11 +131,33 @@
+     #[cfg(test)]
+     pub(crate) fn set_test_script(&mut self, script: String) { self.test_script = Some(script); }
+     #[cfg(feature = "dev-logs")]
+-    pub(crate) fn diagnostic(&mut self, message: &str) -> Option<&'static str> {
++    pub(crate) fn diagnostic(&mut self, message: &str) -> Option<MonitorDiagnostic> {
+         let mut fields = message.split(':');
+-        let (Some(generation), Some("diag"), Some(code), None) = (fields.next(), fields.next(), fields.next(), fields.next()) else { return None };
+-        if generation != self.generation.to_string() { return None }
+-        self.report(code)
++        if fields.next()? != self.generation.to_string() { return None }
++        match fields.next()? {
++            "diag" => { let code=fields.next()?; if fields.next().is_some() { return None } self.report(code).map(MonitorDiagnostic::Code) },
++            "summary" => {
++                let window: u64 = fields.next()?.parse().ok()?;
++                if window == 0 || window > 9_007_199_254_740_991 { return None }
++                let complete = match fields.next()? { "complete" => true, "interrupted" => false, _ => return None };
++                let mut counts = [0u8; 8];
++                for count in &mut counts { *count=fields.next()?.parse().ok()?; }
++                if counts[..6].iter().any(|&count| count>2) || counts[6]>1 || counts[7]>60 || (complete && counts[7]<29) || (!complete && counts[..7].iter().any(|&count| count!=0)) || fields.next().is_some() { return None }
++                let run=self.summary.run?;
++                if self.summary.generation != self.generation {
++                    self.summary.generation=self.generation; self.summary.last_window=0;
++                    self.summary.complete_at=None; self.summary.interrupted_at=None;
++                }
++                if window<=self.summary.last_window { return None }
++                self.summary.last_window=window;
++                let last=if complete {&mut self.summary.complete_at} else {&mut self.summary.interrupted_at};
++                let now=std::time::Instant::now();
++                if last.is_some_and(|at| now.duration_since(at)<std::time::Duration::from_secs(20)) { return None }
++                *last=Some(now);
++                Some(MonitorDiagnostic::Window {run, view:self.summary.view, generation:self.generation, window, complete, counts})
++            },
++            _ => None,
++        }
+     }
+     #[cfg(feature = "dev-logs")]
+     pub(crate) fn report(&mut self, code: &str) -> Option<&'static str> {
+@@ -177,6 +243,21 @@
+     report('top_ready');
+     if (typeof window.__pokehubStop === 'function') window.__pokehubStop();
+     let dead=false, frame=null, epoch=0, challenge='', sequence=0, pending=false, timer, previous=null, start=null, primed=false, doc='', element='', attempted=false;
++    let observation=null, summaryTimer=null, windowNumber=0;
++    const count = index => { if(observation) observation.counts[index]=Math.min(2,observation.counts[index]+1); };
++    const beginWindow = () => {
++      if(!diagnostics || document.hidden || observation) return;
++      observation={number:++windowNumber, started:performance.now(), counts:[0,0,0,0,0,0]};
++      summaryTimer=setTimeout(()=>finishWindow(true),30000);
++    };
++    const finishWindow = complete => {
++      if(!observation) return;
++      const o=observation; observation=null; clearTimeout(summaryTimer);
++      const values=complete?o.counts:[0,0,0,0,0,0];
++      const seconds=Math.min(60,Math.floor((performance.now()-o.started)/1000));
++      try {window.webkit.messageHandlers.pokehubStall.postMessage(generation+':summary:'+o.number+':'+(complete?'complete':'interrupted')+':'+values.join(':')+':'+(complete && pending?1:0)+':'+seconds);} catch {}
++      if(complete) beginWindow();
++    };
+     const reset = () => { previous=null; start=null; primed=false; };
+     const single = () => {
+       const p=document.querySelector('#player');
+@@ -189,16 +270,16 @@
+       if (!f) { const n=document.querySelectorAll('iframe').length; report(n===0?'frame_none':n>1?'frame_multiple':'frame_other'); }
+       else report('frame_single');
+       if(document.hidden || !f || f!==frame || pending) { reset(); timer=setTimeout(issue,1000); return; }
+-      pending=true; challenge=random(); sequence++;
++      pending=true; challenge=random(); sequence++; count(0);
+       const current=epoch, token=challenge, seq=sequence;
+       f.contentWindow.postMessage({kind:'pokehub-challenge', challenge:token, seq},'https://player.twitch.tv');
+-      timer=setTimeout(()=>{if(epoch===current && challenge===token && sequence===seq && pending){pending=false;reset();}issue();},2500);
++      timer=setTimeout(()=>{if(epoch===current && challenge===token && sequence===seq && pending){count(1);pending=false;reset();}issue();},2500);
+     };
+-    const rotate=()=>{epoch++;pending=false;reset();doc='';element='';attempted=false;frame=single();
++    const rotate=()=>{finishWindow(false);epoch++;pending=false;reset();doc='';element='';attempted=false;frame=single();beginWindow();
+       if(frame) report('frame_single'); else { const n=document.querySelectorAll('iframe').length; report(n===0?'frame_none':n>1?'frame_multiple':'frame_other'); }
+       clearTimeout(timer);if(frame)timer=setTimeout(issue,100);};
+     const onLoad=e=>{if(e.target instanceof HTMLIFrameElement) rotate();};
+-    const onVisibility=()=>{if(document.hidden){epoch++;pending=false;reset();}else rotate();};
++    const onVisibility=()=>{if(document.hidden){finishWindow(false);epoch++;pending=false;reset();}else rotate();};
+     const onMessage=async e=>{
+       const f=single(), p=e.data, saved=epoch, c=challenge, seq=sequence;
+       if(dead || !pending || !f || f!==frame || e.source!==f.contentWindow || e.origin!=='https://player.twitch.tv' || !p || p.kind!=='pokehub-sample' || p.challenge!==c || p.seq!==seq || typeof p.doc!=='string' || !/^[0-9a-f]{32}$/.test(p.doc) || typeof p.element!=='string' || !/^[0-9a-f]{32}$/.test(p.element) || !Array.isArray(p.metrics) || p.metrics.length!==4 || p.metrics.some(x=>typeof x!=='number'||!Number.isFinite(x)||x<0) || typeof p.mac!=='string' || !/^[0-9a-f]{64}$/.test(p.mac)) return;
+@@ -206,14 +287,18 @@
+       if(!valid || dead || saved!==epoch || !pending || challenge!==c || sequence!==seq || single()!==f || e.source!==f.contentWindow || document.hidden) return;
+       pending=false; clearTimeout(timer);
+       report('sample_authenticated');
++      if((doc && doc!==p.doc) || (element && element!==p.element)) {finishWindow(false);beginWindow();}
+       if(doc && doc!==p.doc) {reset(); attempted=false;}
+       if(element && element!==p.element) reset();
+       doc=p.doc; element=p.element;
+       const [time,frames,buffer,active]=p.metrics, now=performance.now();
+-      if(active!==1 || !Number.isInteger(frames)) reset();
++      if(active!==1 || !Number.isInteger(frames)) {if(active===0)count(2);reset();}
+       else {
++        count(3);
+         report('sample_active');
+         if(previous && (now-previous.now>2500 || now<=previous.now || time<previous.time || frames<previous.frames || buffer<previous.buffer)) reset();
++        if(previous && time===previous.time && frames===previous.frames) count(4);
++        if(previous && (time>previous.time || frames>previous.frames)) count(5);
+         if(previous && (time>previous.time || frames>previous.frames)) {report('progress_seen');primed=true;start=null;}
+         else if(previous && primed && !start) {report('stall_window');start=previous;}
+         if(start && buffer>start.buffer) report('buffer_growing');
+@@ -233,7 +318,8 @@
+       if(n===0) report('frame_none'); else if(n>1) report('frame_multiple');
+     },{once:true});
+     if (document.readyState === 'complete') rotate();
+-    window.__pokehubStop=()=>{dead=true;epoch++;clearTimeout(timer);observer.disconnect();removeEventListener('message',onMessage);document.removeEventListener('load',onLoad,true);document.removeEventListener('visibilitychange',onVisibility);};
++    window.__pokehubStop=()=>{finishWindow(false);dead=true;epoch++;clearTimeout(timer);observer.disconnect();removeEventListener('message',onMessage);document.removeEventListener('load',onLoad,true);document.removeEventListener('visibilitychange',onVisibility);};
++    beginWindow();
+   } else {
+     if (location.origin !== 'https://player.twitch.tv') return;
+     report('child_ready');
+@@ -493,17 +579,242 @@
+ 
+     #[cfg(feature = "dev-logs")]
+     #[test]
++    fn diagnostic_summaries_distinguish_two_views() {
++        let first = super::TwitchMonitor::new().unwrap();
++        let second = super::TwitchMonitor::new().unwrap();
++        let a = first.borrow_mut().diagnostic("0:summary:1:complete:1:0:1:0:0:0:0:30").unwrap().to_string();
++        let b = second.borrow_mut().diagnostic("0:summary:1:complete:1:0:1:0:0:0:0:30").unwrap().to_string();
++        assert_ne!(a, b, "two views need different local references");
++    }
++
++    #[cfg(feature = "dev-logs")]
++    #[test]
++    fn diagnostic_first_summary_of_new_generation_is_not_suppressed() {
++        let monitor = super::TwitchMonitor::new().unwrap();
++        let mut monitor = monitor.borrow_mut();
++        assert!(monitor.diagnostic("0:summary:1:complete:1:0:1:0:0:0:0:30").is_some());
++        assert!(monitor.diagnostic("0:summary:1:complete:1:0:1:0:0:0:0:30").is_none(), "duplicate must be suppressed");
++        monitor.generation += 1;
++        assert!(monitor.diagnostic("1:summary:1:complete:1:0:1:0:0:0:0:30").is_some(), "first new-generation summary must not be lost");
++        assert!(monitor.diagnostic("0:summary:2:complete:1:0:1:0:0:0:0:30").is_none(), "late old generation must be rejected");
++        monitor.generation += 1;
++        assert!(monitor.diagnostic("2:summary:1:interrupted:0:0:0:0:0:0:0:1").is_some());
++        assert!(monitor.diagnostic("2:summary:2:complete:1:0:1:0:0:0:0:30").is_some(), "interruption must not suppress first complete window");
++    }
++
++    #[cfg(feature = "dev-logs")]
++    #[test]
++    #[ignore = "requires isolated GTK"]
++    fn diagnostic_correlates_two_views_and_new_generation_in_local_log() {
++        use gtk4::prelude::*;
++        use webkit6::prelude::*;
++        use std::{cell::RefCell, rc::Rc, time::{Duration, Instant}};
++        gtk4::init().unwrap();
++        let dir=std::env::temp_dir().join(format!("pokehub-summary-fixture-{}",std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let session=webkit6::NetworkSession::new_ephemeral();
++        let media=super::Media::with_session(&session);
++        let views=[media.player.clone(),media.chat.clone()];
++        let monitors=[super::TwitchMonitor::new().unwrap(),super::TwitchMonitor::new().unwrap()];
++        let box_=gtk4::Box::new(gtk4::Orientation::Vertical,0);
++        for view in &views {box_.append(view);}
++        let window=gtk4::Window::builder().default_width(640).default_height(600).child(&box_).build();
++        window.present();
++        let records=Rc::new(RefCell::new(Vec::<(u64,u64,u64,u64)>::new()));
++        let script=super::TWITCH_MONITOR.replace("finishWindow(true),30000)","finishWindow(true),2000)")
++            .replace("Math.min(60,Math.floor((performance.now()-o.started)/1000))", "30");
++        for i in 0..2 {
++            let manager=views[i].user_content_manager().unwrap();
++            assert!(manager.register_script_message_handler("pokehubStall",Some("pokehub-lives-v1")));
++            manager.connect_script_message_received(Some("pokehubStall"), {
++                let monitor=monitors[i].clone(); let records=records.clone(); let dir=dir.clone();
++                move |_,value| if let Some(d)=monitor.borrow_mut().diagnostic(&value.to_str()) {
++                    if let super::MonitorDiagnostic::Window {run,view,generation,window,complete:true,..}=&d {
++                        records.borrow_mut().push((*run,*view,*generation,*window));
++                        crate::chrome_activity::emit(&dir,None,"info","lives.video.monitor",&d.to_string());
++                    }
++                }
++            });
++            monitors[i].borrow_mut().set_test_script(script.clone());
++            monitors[i].borrow_mut().install(&views[i],false);
++            views[i].load_html("<div id='player'></div>",Some(EMBED_ORIGIN));
++        }
++        let until=|ready:&dyn Fn()->bool| {
++            let end=Instant::now()+Duration::from_secs(38);
++            while !ready() && Instant::now()<end {while gtk4::glib::MainContext::default().pending(){gtk4::glib::MainContext::default().iteration(false);} std::thread::sleep(Duration::from_millis(10));}
++            assert!(ready(),"summary missing");
++        };
++        until(&||records.borrow().len()>=2);
++        let view0=monitors[0].borrow().summary.view;
++        let view1=monitors[1].borrow().summary.view;
++        let first=*records.borrow().iter().find(|entry|entry.1==view0).unwrap();
++        let second=*records.borrow().iter().find(|entry|entry.1==view1).unwrap();
++        assert_eq!(first.0,second.0); assert_ne!(first.1,second.1);
++        assert_eq!((first.2,first.3),(second.2,second.3));
++        monitors[0].borrow_mut().install(&views[0],false);
++        until(&||records.borrow().iter().any(|entry|entry.1==first.1 && entry.2==2));
++        let mut m=monitors[0].borrow_mut();
++        assert!(m.diagnostic("1:summary:2:complete:0:0:0:0:0:0:0:30").is_none(),"old generation");
++        assert!(m.diagnostic("2:summary:1:complete:0:0:0:0:0:0:0:30").is_none(),"duplicate window");
++        drop(m);
++        monitors[0].borrow_mut().set_test_script(super::TWITCH_MONITOR.to_owned());
++        let started=Instant::now();
++        monitors[0].borrow_mut().install(&views[0],false);
++        until(&||records.borrow().iter().any(|entry|entry.1==first.1 && entry.2==3));
++        assert!(started.elapsed()>=Duration::from_secs(29),"actual complete window must span 30 seconds");
++        let log=std::fs::read_to_string(dir.join("atividade/eventos.jsonl")).unwrap();
++        assert!(!log.contains("http") && !log.contains("alpha") && !log.contains("mac"));
++        for event in log.lines() {let value:serde_json::Value=serde_json::from_str(event).unwrap();assert!(value["account"].is_null());}
++        eprintln!("PASS two local views, generation switch, stale and duplicate summaries");
++        window.close(); std::fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[test]
++    #[ignore = "requires isolated GTK and local loopback"]
++    fn transport_summaries_distinguish_expired_inactive_and_stationary() {
++        use gtk4::prelude::*;
++        use webkit6::prelude::*;
++        use std::{cell::{Cell, RefCell}, io::{Read, Write}, rc::Rc, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
++        gtk4::init().unwrap();
++        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++        listener.set_nonblocking(true).unwrap();
++        let origin = format!("http://{}", listener.local_addr().unwrap());
++        let stop = Arc::new(AtomicBool::new(false)); let done = stop.clone();
++        let server = std::thread::spawn(move || {
++            while !done.load(Ordering::Relaxed) {
++                match listener.accept() {
++                    Ok((mut stream, _)) => {
++                        stream.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
++                        let mut request = [0u8; 2048]; let _ = stream.read(&mut request);
++                        let body = "<!doctype html><title>synthetic child</title>";
++                        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
++                    },
++                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(10)),
++                    Err(_) => break,
++                }
++            }
++        });
++        let session = webkit6::NetworkSession::new_ephemeral();
++        let media = super::Media::with_session(&session);
++        let player = media.player.clone();
++        let window = gtk4::Window::builder().default_width(640).default_height(360).child(&player).build();
++        window.present();
++        let manager = player.user_content_manager().unwrap();
++        assert!(manager.register_script_message_handler("pokehubStall", Some("pokehub-lives-v1")));
++        let monitor = super::TwitchMonitor::new().unwrap();
++        let codes = Rc::new(RefCell::new(Vec::<String>::new()));
++        let stalls = Rc::new(Cell::new(0));
++        manager.connect_script_message_received(Some("pokehubStall"), {
++            let codes = codes.clone(); let stalls = stalls.clone();
++            #[cfg(feature = "dev-logs")]
++            let monitor = monitor.clone();
++            move |_, value| {
++                let message = value.to_str();
++                if message.ends_with(":stall") { stalls.set(stalls.get()+1); }
++                #[cfg(feature = "dev-logs")]
++                if let Some(code) = monitor.borrow_mut().diagnostic(&message) {
++                    if matches!(code, super::MonitorDiagnostic::Window {..}) { codes.borrow_mut().push(code.to_string()); }
++                }
++                #[cfg(not(feature = "dev-logs"))]
++                if message.contains(":summary:") { codes.borrow_mut().push("unexpected summary".to_owned()); }
++            }
++        });
++        let navs = Rc::new(Cell::new(0));
++        player.connect_load_changed({ let navs=navs.clone(); move |_, event| if event==webkit6::LoadEvent::Started { navs.set(navs.get()+1); } });
++        let source = super::TWITCH_MONITOR;
++        let start = source.find("      try {\n        const list=document.querySelectorAll('video')").unwrap();
++        let end = source[start..].find("      const sample=").unwrap() + start;
++        let sample = "      if(location.pathname==='/stationary'||location.pathname==='/single') metrics=[1,1,10,1]; else if(location.pathname==='/moving'){const n=window.__fixtureN=(window.__fixtureN||0)+1;metrics=[n,n,10+n,1];}\n";
++        let script = format!("{}{}{}", &source[..start], sample, &source[end..])
++            .replace("https://player.twitch.tv", &origin)
++            .replace("finishWindow(true),30000)", "finishWindow(true),3000)")
++            .replace("Math.min(60,Math.floor((performance.now()-o.started)/1000))", "30")
++            .replace("      const p=e.data;\n      if(!eligible()", "      const p=e.data;\n      if(location.pathname==='/single' && window.__answered)return;\n      if(location.pathname==='/single')window.__answered=true;\n      if(location.pathname==='/timeout'){parent.postMessage({kind:'pokehub-sample',challenge:p.challenge,seq:p.seq,doc:'0'.repeat(32),element:'1'.repeat(32),metrics:[1,1,10,1],mac:'0'.repeat(64)},'*');return;}\n      if(!eligible()");
++        let cases: &[(&str, &str, bool)] = if cfg!(feature = "dev-logs") {
++            &[("timeout", "expired=1", false), ("inactive", "inactive=2", false), ("single", "active=1", false), ("stationary", "stationary=", false), ("inactive", "", true)]
++        } else { &[("inactive", "", true)] };
++        for &(path, expected, public) in cases {
++            codes.borrow_mut().clear();
++            let fixture = if public && cfg!(feature = "dev-logs") { script.replace("__DIAG__", "false") } else { script.clone() };
++            monitor.borrow_mut().set_test_script(fixture);
++            monitor.borrow_mut().install(&player, false);
++            player.load_html(&format!("<div id='player'><iframe src='{origin}/{path}'></iframe></div>"), Some(EMBED_ORIGIN));
++            let deadline = Instant::now()+Duration::from_secs(10);
++            let public_until = Instant::now()+Duration::from_millis(4000);
++            while Instant::now()<deadline {
++                while gtk4::glib::MainContext::default().pending() { gtk4::glib::MainContext::default().iteration(false); }
++                if public && Instant::now()>=public_until { break; }
++                if !public && codes.borrow().iter().any(|code| code.contains("status=complete") && code.contains(expected) && (path!="stationary" || !code.contains("stationary=0"))) { break; }
++                std::thread::sleep(Duration::from_millis(10));
++            }
++            if public { assert!(codes.borrow().is_empty(), "public emits no summaries"); }
++            else { assert!(codes.borrow().iter().any(|code| code.contains("status=complete") && code.contains(expected) && (path!="stationary" || !code.contains("stationary=0"))), "{path}: {:?}", codes.borrow()); }
++            if path=="timeout" { assert!(!codes.borrow().iter().any(|code| code.contains("inactive=1") || code.contains("inactive=2") || code.contains("stationary=1") || code.contains("stationary=2")), "invalid authentication must not produce a valid sample"); }
++            if path=="single" { assert!(codes.borrow().iter().any(|code| code.contains("status=complete") && code.contains("active=1") && code.contains("stationary=0") && code.contains("progress=0")), "one active sample has no comparable pair"); }
++            assert_eq!(stalls.get(), 0, "diagnostics must not trigger recovery");
++            eprintln!("PASS synthetic transport {path} public={public}: {:?}", codes.borrow());
++        }
++        #[cfg(feature = "dev-logs")]
++        {
++            let mut summaries = Vec::new();
++            for path in ["no-frame", "moving"] {
++                codes.borrow_mut().clear();
++                monitor.borrow_mut().set_test_script(script.clone());
++                monitor.borrow_mut().install(&player, false);
++                let frame = if path == "no-frame" { String::new() } else { format!("<iframe src='{origin}/{path}'></iframe>") };
++                player.load_html(&format!("<div id='player'>{frame}</div>"), Some(EMBED_ORIGIN));
++                let deadline=Instant::now()+Duration::from_secs(10);
++                while !codes.borrow().iter().any(|code|code.contains("status=complete")) && Instant::now()<deadline {
++                    while gtk4::glib::MainContext::default().pending() { gtk4::glib::MainContext::default().iteration(false); }
++                    std::thread::sleep(Duration::from_millis(10));
++                }
++                summaries.push(codes.borrow().iter().find(|code| code.contains("status=complete")).cloned().expect("window summary missing"));
++            }
++            assert!(summaries[0].contains("issued=0") && summaries[0].contains("active=0"), "no observation: {:?}", summaries[0]);
++            assert!(summaries[1].contains("active=2") && !summaries[1].contains("progress=0"), "active progress: {:?}", summaries[1]);
++            codes.borrow_mut().clear();
++            monitor.borrow_mut().set_test_script(script.clone());
++            monitor.borrow_mut().install(&player, false);
++            player.load_html("<div id='player'></div>",Some(EMBED_ORIGIN));
++            let settle=Instant::now()+Duration::from_millis(600);
++            while Instant::now()<settle {while gtk4::glib::MainContext::default().pending(){gtk4::glib::MainContext::default().iteration(false);} std::thread::sleep(Duration::from_millis(10));}
++            codes.borrow_mut().clear();
++            monitor.borrow_mut().summary.interrupted_at = None;
++            player.evaluate_javascript(&format!("document.querySelector('#player').innerHTML=\"<iframe src='{origin}/moving'></iframe>\""),None,None,gtk4::gio::Cancellable::NONE, |_| {});
++            let rotation_deadline=Instant::now()+Duration::from_secs(2);
++            while !codes.borrow().iter().any(|s|s.contains("status=interrupted")) && Instant::now()<rotation_deadline {while gtk4::glib::MainContext::default().pending(){gtk4::glib::MainContext::default().iteration(false);} std::thread::sleep(Duration::from_millis(10));}
++            assert!(codes.borrow().iter().any(|s|s.contains("status=interrupted")), "rotation must interrupt the prior window");
++            codes.borrow_mut().clear();
++            window.set_visible(false);
++            let end=Instant::now()+Duration::from_secs(4);
++            while Instant::now()<end {while gtk4::glib::MainContext::default().pending(){gtk4::glib::MainContext::default().iteration(false);} std::thread::sleep(Duration::from_millis(10));}
++            assert!(!codes.borrow().iter().any(|s|s.contains("status=complete")), "hidden window cannot complete");
++            eprintln!("PASS rotation interrupts; hidden interval has no complete window");
++        }
++        assert_eq!(navs.get(), cases.len() + if cfg!(feature="dev-logs") {3} else {0}, "only fixture loads may navigate");
++        window.close(); stop.store(true, Ordering::Relaxed); server.join().unwrap();
++    }
++
++    #[cfg(feature = "dev-logs")]
++    #[test]
+     fn monitor_diagnostics_are_fixed_current_and_deduplicated() {
+         let state = super::TwitchMonitor::new().unwrap();
+         let mut state = state.borrow_mut();
+-        assert_eq!(state.diagnostic("0:diag:top_ready"), Some("top_ready"));
+-        assert_eq!(state.diagnostic("0:diag:top_ready"), None);
++        assert_eq!(state.diagnostic("0:diag:top_ready").map(|x|x.to_string()).as_deref(), Some("top_ready"));
++        assert!(state.diagnostic("0:diag:top_ready").is_none());
+         for message in ["1:diag:top_ready", "0:diag:https://example.test", "0:diag:top_ready:extra", "0:stall:top_ready", "0:diag:account-name"] {
+-            assert_eq!(state.diagnostic(message), None);
++            assert!(state.diagnostic(message).is_none());
+         }
+         assert_eq!(state.report("play_event"), Some("play_event"));
+         assert_eq!(state.report("play_event"), None);
+         assert_eq!(state.report("untrusted raw value"), None);
++        assert!(state.diagnostic("0:summary:1:complete:1:1:0:0:0:0:0:30").is_some());
++        assert!(state.diagnostic("0:summary:1:complete:1:1:0:0:0:0:0:30").is_none());
++        assert!(state.diagnostic("0:summary:2:complete:1:1:0:0:0:0:0:30").is_none(), "rate limit");
++        assert!(state.diagnostic("0:summary:3:complete:9:0:0:0:0:0:0:30").is_none(), "counts must be bounded");
++        let other=super::TwitchMonitor::new().unwrap(); let mut other=other.borrow_mut();
++        assert!(other.diagnostic("0:summary:9007199254740992:complete:0:0:0:0:0:0:0:30").is_none());
++        assert!(other.diagnostic("0:summary:9007199254740991:complete:0:0:0:0:0:0:0:30").is_some());
+     }
+ 
+     #[test]
+--- a/src/chrome_lives.rs
++++ b/src/chrome_lives.rs
+@@ -1723,9 +1723,10 @@
+                         let owned = page.account.get() == account && page.shown_account.get() == account
+                             && page.media.borrow().as_ref().is_some_and(|(owner, m)| *owner == account && m.player == view);
+                         if owned {
++                            if message.split(':').nth(1) == Some("summary") && !valid { return; }
+                             if let Some(code) = state.borrow_mut().diagnostic(&message) {
+                                 if let Some(dir) = page.media_dir.borrow().as_deref() {
+-                                    crate::chrome_activity::emit(dir, None, "info", "lives.video.monitor", code);
++                                    crate::chrome_activity::emit(dir, None, "info", "lives.video.monitor", &code.to_string());
+                                 }
+                                 return;
+                             }
