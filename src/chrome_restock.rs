@@ -1360,7 +1360,6 @@ pub(crate) fn live_catalog_discovery_ready(dir: &Path, account: u8, status: &Sta
     if !(1..=4).contains(&account)
         || status.busy
         || status.paused
-        || status.failed
         || status
             .session
             .as_deref()
@@ -4564,7 +4563,9 @@ fn serve_bridge(
                         }
                         live_discovery = Some(ticket);
                         status.busy = true;
-                        status.message = "Buscando lives parceiras…".into();
+                        if !status.failed {
+                            status.message = "Buscando lives parceiras…".into();
+                        }
                         atomic_write(&path, &status).map_err(|error| error.to_string())?;
                         return Ok((None, None, None));
                     }
@@ -4708,7 +4709,7 @@ fn serve_bridge(
             }
             result.map_err(|_| "Falha ao salvar o resultado da busca de lives.".to_owned())?;
             status.busy = false;
-            if status.connected {
+            if status.connected && !status.failed {
                 status.message = "Pronto para consultar".into();
             }
             atomic_write(&path, &status).map_err(|error| error.to_string())?;
@@ -6952,8 +6953,36 @@ mod tests {
         atomic_write(&status_file(&dir, 1), &missing_document).unwrap();
         assert!(request_live_discovery(&dir, 1).is_err());
 
-        atomic_write(&status_file(&dir, 1), &status).unwrap();
+        let failed = Status {
+            failed: true,
+            failure_notice: Some(FailureNotice::Purchase),
+            message: "Falha na compra.".into(),
+            ..status.clone()
+        };
+        atomic_write(&status_file(&dir, 1), &failed).unwrap();
+        let ticket = request_live_discovery(&dir, 1).unwrap();
+        assert!(live_discovery_request_file(&dir, 1).exists());
+        assert_eq!(ticket.document_token, failed.document_token);
+        cancel_live_discovery(&dir, &ticket).unwrap();
+
+        for (paused, return_pending, review) in [
+            (true, false, None),
+            (false, true, None),
+            (false, false, Some(Review::Purchase)),
+        ] {
+            edit_control(&dir, 1, "Atlas", |control| {
+                control.paused = paused;
+                control.return_pending = return_pending;
+                control.review = review;
+                Ok(())
+            })
+            .unwrap();
+            assert!(request_live_discovery(&dir, 1).is_err());
+            assert!(!live_discovery_request_file(&dir, 1).exists());
+        }
+
         edit_control(&dir, 1, "Atlas", |control| {
+            control.review = None;
             control.enabled = true;
             control.purchase_due = Some(epoch_seconds());
             Ok(())
