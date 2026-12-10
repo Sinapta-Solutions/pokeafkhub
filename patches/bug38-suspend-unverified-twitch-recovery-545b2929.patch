@@ -1,0 +1,33 @@
+--- a/src/chrome_lives.rs
++++ b/src/chrome_lives.rs
+@@ -1824,12 +1824,15 @@
+                                 && !page.video_cover.is_visible()
+                                 && view.uri().as_deref() == Some(crate::chrome_lives_media::EMBED_ORIGIN)
+                                 && page.media.borrow().as_ref().is_some_and(|(owner, m)| *owner == account && m.player == view);
+-                            let eligible = current && result.is_ok_and(|v| v.is_boolean() && v.to_boolean());
++                            let technically_eligible = current && result.is_ok_and(|v| v.is_boolean() && v.to_boolean());
+                             #[cfg(feature = "dev-logs")]
+-                            if current { page.trace_twitch(&check_state, if eligible { "eligible" } else { "ineligible" }); }
+-                            if !check_state.borrow_mut().finish_stall(&message, eligible) { return }
+-                            if eligible { page.resume_video(&channel, Some((check_state, message))); }
+-                            else if current { page.reset_twitch_observation(); }
++                            if current {
++                                let code = if technically_eligible { "program_phase_unknown" } else { "ineligible" };
++                                page.trace_twitch(&check_state, code);
++                            }
++                            // The SDK cannot verify the ad phase of this player.
++                            if !check_state.borrow_mut().finish_stall(&message, false) { return }
++                            if current && !technically_eligible { page.reset_twitch_observation(); }
+                         },
+                     );
+                 });
+--- a/src/chrome_lives_media.rs
++++ b/src/chrome_lives_media.rs
+@@ -173,6 +173,7 @@
+             "progress_seen" => "progress_seen", "stall_window" => "stall_window", "buffer_growing" => "buffer_growing",
+             "stall_confirmed" => "stall_confirmed", "scope_inactive" => "scope_inactive",
+             "eligible" => "eligible", "ineligible" => "ineligible", "pause_sent" => "pause_sent",
++            "program_phase_unknown" => "program_phase_unknown",
+             "pause_confirmed" => "pause_confirmed", "pause_unavailable" => "pause_unavailable",
+             "pause_rejected" => "pause_rejected", "play_sent" => "play_sent",
+             "play_event" => "play_event", "play_rejected" => "play_rejected",

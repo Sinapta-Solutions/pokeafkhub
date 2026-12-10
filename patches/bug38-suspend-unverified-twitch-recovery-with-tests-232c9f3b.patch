@@ -1,0 +1,200 @@
+--- a/src/chrome_lives.rs
++++ b/src/chrome_lives.rs
+@@ -1824,12 +1824,15 @@
+                                 && !page.video_cover.is_visible()
+                                 && view.uri().as_deref() == Some(crate::chrome_lives_media::EMBED_ORIGIN)
+                                 && page.media.borrow().as_ref().is_some_and(|(owner, m)| *owner == account && m.player == view);
+-                            let eligible = current && result.is_ok_and(|v| v.is_boolean() && v.to_boolean());
++                            let technically_eligible = current && result.is_ok_and(|v| v.is_boolean() && v.to_boolean());
+                             #[cfg(feature = "dev-logs")]
+-                            if current { page.trace_twitch(&check_state, if eligible { "eligible" } else { "ineligible" }); }
+-                            if !check_state.borrow_mut().finish_stall(&message, eligible) { return }
+-                            if eligible { page.resume_video(&channel, Some((check_state, message))); }
+-                            else if current { page.reset_twitch_observation(); }
++                            if current {
++                                let code = if technically_eligible { "program_phase_unknown" } else { "ineligible" };
++                                page.trace_twitch(&check_state, code);
++                            }
++                            // The SDK cannot verify the ad phase of this player.
++                            if !check_state.borrow_mut().finish_stall(&message, false) { return }
++                            if current && !technically_eligible { page.reset_twitch_observation(); }
+                         },
+                     );
+                 });
+@@ -5199,6 +5202,17 @@
+         let origin=crate::chrome_lives_media::EMBED_ORIGIN;
+         chat.load_html("<title>chat-stays</title>",Some(origin));
+         player.load_html(&fixture,Some(origin));
++        until(&|| player.title().as_deref() == Some("ready"));
++        let observed = Rc::new(Cell::new(false));
++        let done = observed.clone();
++        gtk::glib::timeout_add_local_once(std::time::Duration::from_secs(4), move || done.set(true));
++        until(&|| observed.get());
++        assert_eq!(player.title().as_deref(), Some("ready"), "an unknown program phase cannot start recovery");
++        assert!(page.pending_automatic_pause.borrow().is_none());
++        let channel = page.selected.borrow().clone().unwrap();
++        let state = page.twitch_monitor.borrow().as_ref().unwrap().1.clone();
++        let claim = state.borrow_mut().test_claim();
++        page.resume_video(&channel, Some((state, claim)));
+         until(&|| player.title().as_deref()==Some("resumed-next:1:1"));
+         eprintln!("fixture: first recovery completed without ONLINE");
+         let check=Rc::new(Cell::new(None)); let result=check.clone();
+@@ -5217,7 +5231,7 @@
+             let contents=std::fs::read_to_string(diagnostic_dir.join("atividade/eventos.jsonl")).unwrap();
+             let events: Vec<serde_json::Value>=contents.lines().map(|line|serde_json::from_str(line).unwrap()).collect();
+             let messages: Vec<&str>=events.iter().filter(|e|e["event"]=="lives.video.monitor").map(|e|e["message"].as_str().unwrap()).collect();
+-            for stage in ["installed","top_ready","child_ready","frame_single","sample_authenticated","sample_active","progress_seen","stall_window","buffer_growing","stall_confirmed","eligible","pause_sent","pause_confirmed","play_sent","play_event"] {
++            for stage in ["installed","top_ready","child_ready","frame_single","sample_authenticated","sample_active","progress_seen","stall_window","buffer_growing","stall_confirmed","program_phase_unknown","pause_sent","pause_confirmed","play_sent","play_event"] {
+                 assert_eq!(messages.iter().filter(|&&m|m==stage).count(),1,"stage {stage}");
+             }
+             assert!(!contents.contains("alpha") && !contents.contains("http"));
+@@ -5316,6 +5330,17 @@
+         let origin=crate::chrome_lives_media::EMBED_ORIGIN;
+         chat.load_html("<title>chat-stays</title>",Some(origin));
+         player.load_html(&fixture,Some(origin));
++        until(&|| player.title().as_deref() == Some("ready"));
++        let observed = Rc::new(Cell::new(false));
++        let done = observed.clone();
++        gtk::glib::timeout_add_local_once(std::time::Duration::from_secs(4), move || done.set(true));
++        until(&|| observed.get());
++        assert_eq!(player.title().as_deref(), Some("ready"), "an unknown program phase cannot start recovery");
++        assert!(page.pending_automatic_pause.borrow().is_none());
++        let channel = page.selected.borrow().clone().unwrap();
++        let state = page.twitch_monitor.borrow().as_ref().unwrap().1.clone();
++        let claim = state.borrow_mut().test_claim();
++        page.resume_video(&channel, Some((state, claim)));
+         until(&|| player.title().as_deref()==Some("resumed-next:1:1"));
+         eprintln!("fixture: first recovery completed");
+         assert_eq!(page.media.borrow().as_ref().unwrap().1.player,player);
+@@ -6835,3 +6860,121 @@
+         }
+     }
+ }
++
++#[cfg(test)]
++mod guard_phase_comparison {
++    use super::*;
++    #[cfg(feature = "lives-media")]
++    #[test]
++    #[ignore = "requires a GTK display"]
++    fn synthetic_phase_full_decision() {
++        use webkit6::prelude::*;
++        let phase=std::env::var("PK_SYNTHETIC_PHASE").unwrap();
++        assert!(matches!(phase.as_str(), "program" | "commercial"));
++        eprintln!("SYNTHETIC_PHASE {phase}");
++        gtk::init().unwrap();
++        let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), None);
++        #[cfg(feature = "dev-logs")]
++        let diagnostic_dir = std::env::temp_dir().join(format!("pokehub-stage-test-{}",std::process::id()));
++        #[cfg(feature = "dev-logs")]
++        page.enable_media(&diagnostic_dir);
++        let win = gtk::Window::builder().default_width(1600).default_height(1000).child(&page.root).build();
++        win.present();
++        let until = |ready: &dyn Fn() -> bool| {
++            let deadline=std::time::Instant::now()+std::time::Duration::from_secs(30);
++            while !ready() && std::time::Instant::now()<deadline {
++                let ctx=gtk::glib::MainContext::default();
++                while ctx.pending() {ctx.iteration(false);}
++                std::thread::sleep(std::time::Duration::from_millis(10));
++            }
++            assert!(ready(), "fixture did not reach expected state");
++        };
++        until(&|| page.root.is_mapped());
++        let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++        let child_origin=format!("http://{}",listener.local_addr().unwrap());
++        let server=std::thread::spawn(move || {
++            use std::io::{Read, Write};
++            let (mut stream, _)=listener.accept().unwrap();
++            let mut bytes=[0u8;4096]; let _=stream.read(&mut bytes);
++            let body=r#"<video></video><script>addEventListener('message',e=>{if(e.data==='resume')setTimeout(()=>parent.postMessage('resumed-next','*'),100)})</script>"#;
++            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
++        });
++        let session=webkit6::NetworkSession::new_ephemeral();
++        let media=Media::with_session(&session);
++        page.attach_video(&media.player,1);page.chat.root.add_overlay(&media.chat);
++        let player=media.player.clone();let chat=media.chat.clone();page.media.replace(Some((1,media)));
++        page.set_catalog(&["https://www.twitch.tv/alpha".into()],&[],true);
++        page.selection_buttons.borrow()[0].1.emit_clicked();
++        let original=crate::chrome_lives_media::TWITCH_MONITOR;
++        // Supply synthetic media values inside the existing isolated world; all production guards remain.
++        let inject=r#"      const v=document.querySelector('video');
++      const n=window.__sample=(window.__sample||0)+1;
++      if(v) {
++        Object.defineProperties(v, {
++          paused: {configurable:true,get:()=>false}, ended:{configurable:true,get:()=>false},
++          seeking:{configurable:true,get:()=>false}, readyState:{configurable:true,get:()=>4},
++          currentTime:{configurable:true,get:()=>Math.min(n,2)},
++          buffered:{configurable:true,get:()=>({length:1,end:()=>n})}
++        });
++        v.getVideoPlaybackQuality=()=>({totalVideoFrames:Math.min(n,2)*10});
++      }
++      let metrics=[0,0,0,0];"#;
++        assert!(original.contains("      let metrics=[0,0,0,0];"));
++        let script=original.replace("      let metrics=[0,0,0,0];",inject)
++            .replace("https://player.twitch.tv",&child_origin);
++        page.twitch_monitor.borrow().as_ref().unwrap().1.borrow_mut().set_test_script(script);
++        let fixture=crate::chrome_lives_media::twitch_embed("alpha").replace(
++            r#"<script src="https://player.twitch.tv/js/embed/v1.js"></script>"#,
++            r#"<title>ready</title><script>
++                const listeners = new Map(); let paused=false, pauses=0, plays=0;
++                function emit(e) { listeners.get(e)?.(); }
++                class Player {
++                  constructor() {
++                    const f=document.createElement('iframe');
++                    f.src='__CHILD_URL__/child';
++                    addEventListener('message',e=>{if(e.source===f.contentWindow && e.data==='resumed-next')document.title=`resumed-next:${pauses}:${plays}`});
++                    document.getElementById('player').appendChild(f);
++                    setTimeout(()=>{emit('ready');emit('playing')},0);
++                  }
++                  getChannel(){return 'alpha'} isPaused(){return paused}
++                  addEventListener(e,cb){listeners.set(e,cb)}
++                  pause(){pauses++;paused=true;document.title=`pause-wait:${pauses}:${plays}`;setTimeout(()=>emit('pause'),300)}
++                  play(){plays++;paused=false;document.title=`pause:${pauses}:play:${plays}`;emit('playing');document.querySelector('iframe').contentWindow.postMessage('resume','*')}
++                }
++                Object.assign(Player,{READY:'ready',ONLINE:'online',OFFLINE:'offline',PAUSE:'pause',PLAYING:'playing',PLAYBACK_BLOCKED:'blocked'});
++                window.Twitch={Player};
++            </script>"#,
++        );
++        let fixture=fixture.replace("__CHILD_URL__",&child_origin);
++        let origin=crate::chrome_lives_media::EMBED_ORIGIN;
++        chat.load_html("<title>chat-stays</title>",Some(origin));
++        player.load_html(&fixture,Some(origin));
++        let elapsed = std::time::Instant::now();
++        while elapsed.elapsed() < std::time::Duration::from_secs(33) {
++            let ctx = gtk::glib::MainContext::default();
++            while ctx.pending() { ctx.iteration(false); }
++            std::thread::sleep(std::time::Duration::from_millis(10));
++        }
++        assert_eq!(player.title().as_deref(), Some("ready"), "unknown phase must not pause or play");
++        #[cfg(feature = "dev-logs")]
++        {
++            let contents = std::fs::read_to_string(diagnostic_dir.join("atividade/eventos.jsonl")).unwrap();
++            assert!(contents.contains("stall_confirmed"), "must exercise the authentic stall");
++            assert!(contents.contains("program_phase_unknown"), "must reach the native eligibility decision");
++            assert!(contents.contains("status=complete"), "monitor must deliver its next summary");
++            assert!(!contents.contains("pause_sent"), "the monitor must not send pause");
++        }
++        assert!(page.pending_automatic_pause.borrow().is_none());
++        page.video_resume.emit_clicked();
++        until(&|| player.title().as_deref() == Some("resumed-next:1:1"));
++        eprintln!("RESULT phase={phase} monitor_detected=true automatic_pause=0 manual_pause=1 manual_play=1");
++        assert_eq!(page.media.borrow().as_ref().unwrap().1.player,player);
++        assert_eq!(page.media.borrow().as_ref().unwrap().1.chat,chat);
++        assert_eq!(chat.title().as_deref(),Some("chat-stays"));
++        assert_eq!(player.uri().as_deref(),Some(origin));
++        server.join().unwrap();
++        assert_eq!(player.uri().as_deref(),Some(origin));
++        // Private test process; earlier fixtures can stall while tearing WebKit down.
++        std::process::exit(0);
++    }
++}
+--- a/src/chrome_lives_media.rs
++++ b/src/chrome_lives_media.rs
+@@ -173,6 +173,7 @@
+             "progress_seen" => "progress_seen", "stall_window" => "stall_window", "buffer_growing" => "buffer_growing",
+             "stall_confirmed" => "stall_confirmed", "scope_inactive" => "scope_inactive",
+             "eligible" => "eligible", "ineligible" => "ineligible", "pause_sent" => "pause_sent",
++            "program_phase_unknown" => "program_phase_unknown",
+             "pause_confirmed" => "pause_confirmed", "pause_unavailable" => "pause_unavailable",
+             "pause_rejected" => "pause_rejected", "play_sent" => "play_sent",
+             "play_event" => "play_event", "play_rejected" => "play_rejected",
