@@ -64,20 +64,33 @@ const click = (element, origin) => {
 };
 const heading = () => [...document.querySelectorAll('h1,h2,h3,h4,h5,h6,[role="heading"]')]
     .find(element => shown(element) && /^poké mart$/i.test(label(element)));
-const itemButtons = name => [...document.querySelectorAll('button,[role="button"]')]
-    .filter(element => shown(element) && label(element).startsWith(name + " ")
-        && new RegExp("\\btem\\s+" + digits + "\\b", "i").test(label(element)));
+const martBalance = () => {
+    const wallet = exactly(textElements('.mart-mw .mart-head .mw-money[title="Seu dinheiro"] > span',
+        () => true), "O saldo do Poké Mart não apareceu.");
+    const amount = normalize(wallet.innerText).match(new RegExp("^₽\\s*(" + digits + ")$"));
+    if (!amount || !int(number(amount[1]))) throw new Error("O saldo do Poké Mart não foi identificado.");
+    return number(amount[1]);
+};
+const buyTabs = () => textElements('.mart-mw [data-mart="buy"][data-mart-top]', () => true);
+const buyPane = () => {
+    if (!buyTabs().some(tab => tab.getAttribute("aria-selected") === "true")) return null;
+    return textElements('.mart-mw .mart-pane[data-scroll-key="mart-buy"]', () => true)[0];
+};
+const itemButtons = name => [...(buyPane()?.querySelectorAll('button[data-mart-sel]') || [])]
+    .filter(button => shown(button) && normalize(button.querySelector(".mart-item-x > b")?.textContent) === name);
 const itemData = element => {
-    const text = normalize(element.innerText + " " + label(element));
-    const quantity = text.match(new RegExp("\\btem\\s+(" + digits + ")\\b", "i"));
-    const cost = text.match(new RegExp("₽\\s*(" + digits + ")"));
+    const tags = [...element.querySelectorAll(".mart-item-tags .mw-sub")];
+    const quantityPattern = new RegExp("^tem\\s+(" + digits + ")$", "i");
+    const quantity = tags.map(tag => normalize(tag.textContent).match(quantityPattern)).find(Boolean);
+    const priceText = normalize(element.querySelector(".mart-price")?.textContent);
+    const cost = priceText.match(new RegExp("^₽\\s*(" + digits + ")$"));
     if (!quantity || !cost || !int(number(quantity[1])) || !int(number(cost[1]))) {
         throw new Error("O preço ou o estoque do item não foi identificado.");
     }
     return {
         stock: number(quantity[1]),
         price: number(cost[1]),
-        available: enabled(element) && !/treinador\s+nv\./i.test(text),
+        available: enabled(element) && !/treinador\s+nv\./i.test(label(element)),
     };
 };
 const textElements = (selector, predicate) =>
@@ -89,10 +102,22 @@ const returnToGame = () => {
 };
 
 async function openMart(request) {
-    const opened = request.desktop === "wait" || !heading();
+    if (request.desktop === "stock") return readMartStock(request.items);
+    if (request.desktop === "buy_tab") {
+        const tab = await until(() => {
+            const tabs = buyTabs();
+            return tabs.length === 1 && tabs[0];
+        }, "O Poké Mart não mostrou a aba Comprar.");
+        return tab.getAttribute("aria-selected") === "true"
+            ? { selected: true }
+            : { pointer: pointFor(tab, request.origin) };
+    }
     if (request.desktop === "wait") {
         await until(heading, "O Poké Mart não abriu.");
-    } else if (opened) {
+        return { return_to: returnToGame(), stock: {} };
+    }
+    const opened = !heading();
+    if (opened) {
         const market = exactly(buttons("Poke Market"), "Entre no jogo ou abra o Poké Mart para consultar o estoque.");
         if (request.desktop === "locate") {
             const resume = buttons("PARAR CAÇA").length === 1 ? "hunt"
@@ -102,17 +127,39 @@ async function openMart(request) {
         click(market, request.origin);
         await until(heading, "O Poké Mart não abriu.");
     }
-    if (request.items.length && !request.items.some(name => itemButtons(name).length > 0)) {
-        const tabs = buttons("COMPRAR");
-        if (tabs.length === 1 && tabs[0].getAttribute("aria-selected") !== "true") click(tabs[0], request.origin);
+    if (request.desktop === "locate") return { opened: false };
+    if (request.items.length && !buyPane()) {
+        const tab = exactly(buyTabs(), "O Poké Mart não mostrou a aba Comprar.");
+        if (tab.getAttribute("aria-selected") !== "true") click(tab, request.origin);
     }
-    await until(() => request.items.every(name => itemButtons(name).length === 1),
-        "Os itens selecionados não apareceram na aba Comprar do Poké Mart.");
     return {
         opened,
         return_to: opened ? returnToGame() : null,
-        stock: Object.fromEntries(request.items.map(name => [name, itemData(itemButtons(name)[0])])),
+        ...(request.items.length ? await readMartStock(request.items) : { stock: {} }),
     };
+}
+
+async function readMartStock(items) {
+    await until(buyPane, "A aba Comprar do Poké Mart não abriu.");
+    const rows = () => items.map(name => [name, itemButtons(name)]);
+    const matches = await until(() => {
+        const current = rows();
+        return current.every(([, buttons]) => buttons.length === 1) && current;
+    }, "O estoque dos itens selecionados não apareceu.").catch(error => {
+        if (!buyPane()) throw new Error("A aba Comprar do Poké Mart ficou indisponível.");
+        const invalid = rows().filter(([, buttons]) => buttons.length !== 1);
+        if (!invalid.length) throw error;
+        throw new Error("Itens sem identificação na aba Comprar: "
+            + invalid.map(([name, matches]) => name + (matches.length ? " (duplicado)" : " (ausente)")).join(", ") + ".");
+    });
+    const stock = Object.fromEntries(matches.map(([name, [button]]) => {
+        try {
+            return [name, itemData(button)];
+        } catch (error) {
+            throw new Error(name + ": " + error.message);
+        }
+    }));
+    return { balance: martBalance(), stock };
 }
 
 function checkedItem({ name, before, quantity, total }) {
@@ -255,11 +302,39 @@ async function leaveMart(request) {
     return {};
 }
 
+async function openVote(request) {
+    const pane = () => textElements(".vt[data-vt-state]", () => true)[0];
+    if (request.desktop === "verify") {
+        await until(pane, "A tela de votação do TopIdle não abriu.");
+        return {};
+    }
+    if (pane()) return { ready: true };
+    if (heading() || textElements(".modal.open", () => true).length) {
+        throw new Error("Feche a janela aberta no jogo para votar.");
+    }
+    if (request.desktop === "menu") {
+        const menu = await until(() => textElements('.hud-player button[data-act="playerMenu"]', enabled)[0],
+            "O menu do treinador não está disponível.");
+        return { pointer: menu.getAttribute("aria-expanded") === "true" ? null : pointFor(menu, request.origin) };
+    }
+    const pointer = await until(() => {
+        const vote = textElements('#hud-pmenu.open button[data-act="vote"]', enabled)[0];
+        if (!vote) return null;
+        try {
+            return pointFor(vote, request.origin);
+        } catch {
+            // The expanding menu can expose the button before it receives pointer input.
+            return null;
+        }
+    }, "O botão do TopIdle não ficou disponível para clicar.", 2200);
+    return { pointer };
+}
+
 async function run(request) {
     try {
         sameOrigin(request.origin);
         if (request.action === "sale") return JSON.stringify({ ok: await runSales(request) });
-        const action = { open: openMart, buy, leave: leaveMart }[request.action];
+        const action = { open: openMart, buy, leave: leaveMart, vote: openVote }[request.action];
         return JSON.stringify({ ok: await action(request) });
     } catch (error) {
         return JSON.stringify({ error: error.message });

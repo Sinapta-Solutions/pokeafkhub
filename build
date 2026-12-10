@@ -12,7 +12,41 @@ if ! pkg-config --exists webkitgtk-6.0; then
   export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-L native=$lib"
 fi
 cd "$project"
+state="${POKEAFK_HUB_STATE:-${XDG_DATA_HOME:-$HOME/.local/share}/pokeafk-hub}"
 if [[ "$#" == 0 ]]; then
   set -- build
+  active="$state/hub-update/active"
+  if [[ -e "$active" || -L "$active" ]]; then
+    channel=$(jq -er '.channel | select(. == "public" or . == "dev")' "$active/bundle.json") || {
+      printf 'Não foi possível identificar a edição instalada em %s.\n' "$state" >&2
+      exit 1
+    }
+    if [[ "$channel" == dev ]]; then
+      set -- build --features dev-logs
+    fi
+  fi
 fi
-exec cargo "$@"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$project/target/local-hub}"
+if [[ "$1" != build && "$1" != b ]]; then
+  exec cargo "$@"
+fi
+
+# Keep Cargo's output and the installed executable in separate locations.
+report=$(mktemp)
+trap 'rm -f -- "$report"' EXIT
+install -d -- "$CARGO_TARGET_DIR"
+# Cargo releases its own lock before packaging starts.
+exec 9>"$CARGO_TARGET_DIR/.hub-package.lock"
+flock 9
+result=0
+cargo "$@" --message-format=json-render-diagnostics > "$report" || result=$?
+jq -r 'select(.reason == "compiler-message") | .message.rendered // empty' "$report" >&2
+if (( result != 0 )); then
+  exit "$result"
+fi
+
+exe=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "pokeafk-hub"
+  and .executable != null and (.profile.test | not) and (.features | index("toolbar"))) | .executable' "$report")
+if [[ -n "$exe" ]]; then
+  "$exe" --stage-local "$state" "$project/extension"
+fi

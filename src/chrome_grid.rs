@@ -1,6 +1,17 @@
+#[cfg(feature = "dev-logs")]
+mod chrome_activity;
+mod chrome_dashboard;
+#[cfg(all(feature = "toolbar", feature = "dev-logs"))]
+mod chrome_log;
+#[cfg(feature = "toolbar")]
+mod chrome_pages;
 mod chrome_restock;
 #[cfg(feature = "toolbar")]
+mod chrome_summary;
+#[cfg(feature = "toolbar")]
 mod chrome_toolbar;
+mod chrome_update;
+use chrome_update::Installation;
 use pokeafk_hub::restock;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -8,6 +19,7 @@ use std::env;
 use std::fs::{self, DirBuilder, File};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::thread;
@@ -34,6 +46,10 @@ const SWAY_CONFIG: &str = r#"
 struct Ready {
     pid: u32,
     profiles: PathBuf,
+    #[serde(default)]
+    server: u32,
+    #[serde(default)]
+    build: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -184,7 +200,11 @@ fn output(command: &mut Command) -> Result<String, String> {
 }
 
 fn hypr(args: &[&str]) -> Result<String, String> {
-    output(Command::new("hyprctl").args(args))
+    output(
+        Command::new("/usr/bin/timeout")
+            .args(["2s", "hyprctl"])
+            .args(args),
+    )
 }
 
 fn host_dispatch(action: &str) -> Result<(), String> {
@@ -257,9 +277,91 @@ fn sync_output(runtime: &Runtime, socket: &Path, host: &HostWindow) -> Result<()
     )
 }
 
-fn watch_output(runtime: &Runtime, socket: &Path, pid: u32) -> Result<(), String> {
+struct Restart {
+    id: String,
+    _launch: File,
+    _drained: File,
+}
+
+fn watch_output(
+    runtime: &Runtime,
+    socket: &Path,
+    pid: u32,
+    dir: &Path,
+    automation: &Path,
+    installation: Option<&Installation>,
+) -> Result<Option<Restart>, String> {
     let mut previous_error = None;
+    let mut seen = None;
+    let mut offered = None;
+    let cancel = dir.join(format!("cancel-{}", std::process::id()));
     while let Some(host) = host_window(pid)? {
+        if cancel.exists() {
+            break;
+        }
+        if let Some(installation) = installation {
+            let poll = (|| -> io::Result<Option<Restart>> {
+                use chrome_update::{ERROR, OFFER, REQUEST, RESTARTING, clear, publish};
+                if chrome_update::is_requested(automation)? {
+                    let id = fs::read_to_string(automation.join(REQUEST))?;
+                    if Some(&id) != offered.as_ref() {
+                        clear(automation, REQUEST)?;
+                        return Ok(None);
+                    }
+                    if let Some(drained) = chrome_update::drained(automation)?
+                        && let Ok(launch) = file_lock(&dir.join("launch.lock"))
+                    {
+                        if let Err(error) = installation.verify(&id) {
+                            clear(automation, OFFER)?;
+                            clear(automation, REQUEST)?;
+                            offered = None;
+                            publish(
+                                automation,
+                                ERROR,
+                                &format!("Pacote de atualização inválido: {error}"),
+                            )?;
+                            return Ok(None);
+                        }
+                        publish(automation, RESTARTING, "")?;
+                        return Ok(Some(Restart {
+                            id,
+                            _launch: launch,
+                            _drained: drained,
+                        }));
+                    }
+                } else {
+                    let candidate = installation.candidate();
+                    if candidate != seen {
+                        clear(automation, OFFER)?;
+                        offered = None;
+                        if let Some(ref id) = candidate {
+                            match installation.verify(id) {
+                                Ok(()) => {
+                                    publish(automation, OFFER, id)?;
+                                    offered = Some(id.clone());
+                                }
+                                Err(error) => eprintln!("Pacote ignorado: {error}"),
+                            }
+                        }
+                        seen = candidate;
+                    }
+                }
+                Ok(None)
+            })();
+            match poll {
+                Ok(Some(restart)) => return Ok(Some(restart)),
+                Ok(None) => {}
+                Err(error) => {
+                    eprintln!("Falha no atualizador: {error}");
+                    let _ = chrome_update::clear(automation, chrome_update::REQUEST);
+                    let _ = chrome_update::publish(
+                        automation,
+                        chrome_update::ERROR,
+                        "Falha ao preparar a atualização.",
+                    );
+                }
+            }
+        }
         let error = sync_output(runtime, socket, &host).err();
         if error != previous_error
             && let Some(message) = &error
@@ -269,7 +371,7 @@ fn watch_output(runtime: &Runtime, socket: &Path, pid: u32) -> Result<(), String
         previous_error = error;
         thread::sleep(Duration::from_millis(500));
     }
-    Ok(())
+    Ok(None)
 }
 
 fn wait_for<T>(
@@ -375,6 +477,7 @@ fn open_chrome_grid(
             .args([
                 "--no-first-run",
                 "--no-default-browser-check",
+                "--profile-directory=Default",
                 "--ozone-platform=wayland",
             ])
             .arg(format!("--app={GAME}"))
@@ -469,7 +572,13 @@ fn stop_sway(runtime: &Runtime, socket: &Path, sway: &mut Child, browsers: &mut 
     }
 }
 
-fn serve(dir: &Path, data: &Path, parent_display: &Path, profiles: &Path) -> Result<(), String> {
+fn serve(
+    dir: &Path,
+    data: &Path,
+    parent_display: &Path,
+    profiles: &Path,
+    installation: Option<&Installation>,
+) -> Result<Option<Restart>, String> {
     let _owner = file_lock(&dir.join("compositor.lock"))?;
     let runtime = Runtime::installed(data)?;
     for index in 1..=4 {
@@ -483,9 +592,32 @@ fn serve(dir: &Path, data: &Path, parent_display: &Path, profiles: &Path) -> Res
             ));
         }
     }
+    if let Some(installation) = installation {
+        installation
+            .verify_running_extension(profiles)
+            .map_err(|error| error.to_string())?;
+    }
     let automation = profiles.with_file_name("automacao");
     chrome_restock::prepare(&automation).map_err(|e| e.to_string())?;
-    chrome_restock::register_hosts(&env::current_exe().map_err(|e| e.to_string())?, profiles)?;
+    for marker in [
+        chrome_update::OFFER,
+        chrome_update::REQUEST,
+        chrome_update::RESTARTING,
+    ] {
+        chrome_update::clear(&automation, marker).map_err(|e| e.to_string())?;
+    }
+    #[cfg(feature = "dev-logs")]
+    if let Err(error) =
+        chrome_activity::record(&automation, None, "info", "Hub", "Sessão iniciada.")
+    {
+        eprintln!("Não foi possível gravar o log: {error}");
+    }
+    let executable = match installation {
+        Some(installation) => installation.executable(),
+        None => env::current_exe().map_err(|e| e.to_string())?,
+    };
+    let legacy = installation.and_then(|_| env::var_os("POKEAFK_HUB_LEGACY_EXECUTABLE"));
+    chrome_restock::register_hosts(&executable, legacy.as_deref().map(Path::new), profiles)?;
     let session = dir.join(format!("sway-{}", std::process::id()));
     private_dir(&session).map_err(|e| e.to_string())?;
     let config = dir.join("sway.conf");
@@ -552,6 +684,8 @@ fn serve(dir: &Path, data: &Path, parent_display: &Path, profiles: &Path) -> Res
         chrome_restock::register_desktop(&automation, &runtime, &socket, pid)
             .map_err(|e| e.to_string())?;
         #[cfg(feature = "toolbar")]
+        let mapped = session.join("toolbar-mapped");
+        #[cfg(feature = "toolbar")]
         {
             let log = File::create(dir.join("barra.log")).map_err(|e| e.to_string())?;
             let mut command = Command::new(env::current_exe().map_err(|e| e.to_string())?);
@@ -563,6 +697,7 @@ fn serve(dir: &Path, data: &Path, parent_display: &Path, profiles: &Path) -> Res
                 command
                     .arg("--toolbar")
                     .arg(&automation)
+                    .arg(&mapped)
                     .env("WAYLAND_DISPLAY", &display)
                     .env("GDK_BACKEND", "wayland")
                     .env_remove("WAYLAND_SOCKET")
@@ -583,22 +718,33 @@ fn serve(dir: &Path, data: &Path, parent_display: &Path, profiles: &Path) -> Res
             &chrome_log,
             &mut browsers,
         )?;
-        if let Some(ref mut toolbar) = toolbar
-            && let Some(status) = toolbar.try_wait().map_err(|e| e.to_string())?
+        #[cfg(feature = "toolbar")]
+        wait_for("a barra do Hub aparecer", 8, || {
+            if let Some(ref mut toolbar) = toolbar
+                && let Some(status) = toolbar.try_wait().map_err(|e| e.to_string())?
+            {
+                return Err(format!(
+                    "A barra do Hub terminou com {status}. Consulte {}.",
+                    dir.join("barra.log").display()
+                ));
+            }
+            Ok(mapped.is_file().then_some(()))
+        })?;
+        if dir.join(format!("cancel-{}", std::process::id())).exists()
+            || host_window(pid)?.is_none()
         {
-            return Err(format!(
-                "A barra do Hub terminou com {status}. Consulte {}.",
-                dir.join("barra.log").display()
-            ));
+            return Err("A abertura do Hub foi interrompida.".into());
         }
         write_status(
             dir,
             Ok(Ready {
                 pid,
                 profiles: profiles.to_owned(),
+                server: std::process::id(),
+                build: installation.map(|installation| installation.id.clone()),
             }),
         )?;
-        watch_output(&runtime, &socket, pid)
+        watch_output(&runtime, &socket, pid, dir, &automation, installation)
     })();
     stop_sway(&runtime, &socket, &mut sway, &mut browsers);
     let _ = fs::remove_file(automation.join("desktop.json"));
@@ -628,6 +774,101 @@ fn shell_arg(path: &Path) -> Result<String, String> {
     Ok(format!("'{}'", text.replace('\'', "'\\''")))
 }
 
+fn launch(
+    dir: &Path,
+    profiles: &Path,
+    executable: &Path,
+    build: Option<&str>,
+) -> Result<Ready, String> {
+    drop(file_lock(&dir.join("compositor.lock"))?);
+    chrome_update::clear(dir, "status.json").map_err(|e| e.to_string())?;
+    let log = File::options()
+        .create(true)
+        .append(true)
+        .open(dir.join("hub.log"))
+        .map_err(|e| e.to_string())?;
+    let mut child = Command::new(executable)
+        .arg("--serve")
+        .arg(profiles)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log))
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let result = wait_for("a versão do Hub iniciar", 100, || {
+        match read_status(dir)? {
+            Some(Ok(ready)) if ready.server == child.id() && ready.build.as_deref() == build => {
+                if host_window(ready.pid)?.is_some() {
+                    return Ok(Some(ready));
+                }
+            }
+            Some(Err(error)) => return Err(error),
+            _ => {}
+        }
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            return Err(format!("O processo do Hub terminou com {status}."));
+        }
+        Ok(None)
+    });
+    if result.is_err() && child.try_wait().map_err(|e| e.to_string())?.is_none() {
+        let cancel = format!("cancel-{}", child.id());
+        chrome_update::publish(dir, &cancel, "").map_err(|e| e.to_string())?;
+        wait_for("a tentativa de abertura encerrar", 20, || {
+            child.try_wait().map_err(|e| e.to_string())
+        })?;
+        chrome_update::clear(dir, &cancel).map_err(|e| e.to_string())?;
+    }
+    result
+}
+
+fn restart(
+    dir: &Path,
+    profiles: &Path,
+    installation: &Installation,
+    restart: Restart,
+) -> Result<(), String> {
+    let automation = profiles.with_file_name("automacao");
+    let applied = (|| {
+        installation
+            .activate(&restart.id)
+            .map_err(|e| e.to_string())?;
+        launch(dir, profiles, &installation.executable(), Some(&restart.id))
+    })();
+    let ready = match applied {
+        Ok(ready) => {
+            installation.commit().map_err(|e| e.to_string())?;
+            chrome_update::clear(&automation, chrome_update::ERROR).map_err(|e| e.to_string())?;
+            ready
+        }
+        Err(error) => {
+            // Do not redirect Native Messaging while a failed attempt still owns the compositor.
+            drop(file_lock(&dir.join("compositor.lock"))?);
+            eprintln!("Falha na atualização: {error}");
+            let previous = installation.recover().map_err(|e| e.to_string())?;
+            chrome_update::publish(
+                &automation,
+                chrome_update::ERROR,
+                "A atualização falhou. A versão anterior foi restaurada.",
+            )
+            .map_err(|e| e.to_string())?;
+            launch(
+                dir,
+                profiles,
+                &installation.executable(),
+                Some(previous.as_deref().unwrap_or(&installation.id)),
+            )?
+        }
+    };
+    if let Some(target) = host_window(ready.pid)? {
+        host_dispatch(&format!(
+            "hl.dsp.focus({{window='address:{}'}})",
+            target.address
+        ))?;
+    }
+    Ok(())
+}
+
 fn open(dir: &Path, profiles: &Path, background: bool) -> Result<(), String> {
     let _launch = file_lock(&dir.join("launch.lock"))?;
     let existing = match read_status(dir)? {
@@ -637,24 +878,33 @@ fn open(dir: &Path, profiles: &Path, background: bool) -> Result<(), String> {
     let ready = match existing {
         Some(ready) => ready,
         None => {
-            // Fence off the short interval between the outer window closing and Sway exiting.
             drop(file_lock(&dir.join("compositor.lock"))?);
-            if let Err(error) = fs::remove_file(dir.join("status.json"))
-                && error.kind() != io::ErrorKind::NotFound
-            {
-                return Err(error.to_string());
+            if let Some(installation) = Installation::running(profiles) {
+                let recovered = installation.recover().map_err(|e| e.to_string())?;
+                if recovered.is_some() {
+                    let automation = profiles.with_file_name("automacao");
+                    private_dir(&automation).map_err(|e| e.to_string())?;
+                    chrome_update::publish(
+                        &automation,
+                        chrome_update::ERROR,
+                        "Uma atualização interrompida foi revertida.",
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                launch(
+                    dir,
+                    profiles,
+                    &installation.executable(),
+                    Some(recovered.as_deref().unwrap_or(&installation.id)),
+                )?
+            } else {
+                launch(
+                    dir,
+                    profiles,
+                    &env::current_exe().map_err(|e| e.to_string())?,
+                    None,
+                )?
             }
-            let executable = env::current_exe().map_err(|e| e.to_string())?;
-            let cmd = format!(
-                "exec {} --serve {}",
-                shell_arg(&executable)?,
-                shell_arg(profiles)?
-            );
-            let literal = serde_json::to_string(&cmd).map_err(|e| e.to_string())?;
-            host_dispatch(&format!(
-                "hl.dsp.exec_cmd({literal}, {{workspace='{AREA} silent'}})"
-            ))?;
-            wait_for("o Hub iniciar", 85, || read_status(dir))??
         }
     };
     if ready.profiles != profiles {
@@ -677,11 +927,16 @@ fn run() -> Result<(), String> {
     {
         return chrome_restock::native_main(origin);
     }
+    if let [mode, state, extension] = args.as_slice()
+        && mode == "--stage-local"
+    {
+        return chrome_update::stage(Path::new(state), Path::new(extension));
+    }
     #[cfg(feature = "toolbar")]
-    if let [mode, automation] = args.as_slice()
+    if let [mode, automation, mapped @ ..] = args.as_slice()
         && mode == "--toolbar"
     {
-        return chrome_toolbar::run(Path::new(automation));
+        return chrome_toolbar::run(Path::new(automation), mapped.first().map(PathBuf::from));
     }
     let runtime = env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -701,16 +956,38 @@ fn run() -> Result<(), String> {
     if let [mode, profiles] = args.as_slice()
         && mode == "--serve"
     {
-        let result = serve(&dir, &data, &display, Path::new(profiles));
-        if let Err(error) = &result {
-            write_status(&dir, Err(error.clone()))?;
+        let profiles = Path::new(profiles);
+        let installation = Installation::running(profiles);
+        let result = serve(&dir, &data, &display, profiles, installation.as_ref());
+        #[cfg(feature = "dev-logs")]
+        {
+            let automation = profiles.with_file_name("automacao");
+            if automation.is_dir() {
+                let (level, message) = match &result {
+                    Ok(_) => ("info", "Sessão encerrada."),
+                    Err(error) => ("erro", error.as_str()),
+                };
+                if let Err(error) =
+                    chrome_activity::record(&automation, None, level, "Hub", message)
+                {
+                    eprintln!("Não foi possível gravar o log: {error}");
+                }
+            }
         }
-        return result;
+        return match result {
+            Ok(Some(update)) => restart(&dir, profiles, installation.as_ref().unwrap(), update),
+            Ok(None) => Ok(()),
+            Err(error) => {
+                write_status(&dir, Err(error.clone()))?;
+                Err(error)
+            }
+        };
     }
     let profiles = env::var_os("POKEAFK_HUB_STATE")
         .map(PathBuf::from)
         .unwrap_or_else(|| data.join("pokeafk-hub"))
         .join("chrome-app");
+    let profiles = std::path::absolute(profiles).map_err(|e| e.to_string())?;
     let test_item = match args.first().and_then(|mode| mode.to_str()) {
         Some("--testar-bola") => Some(chrome_restock::TestItem::Ball),
         Some("--testar-pocao") => Some(chrome_restock::TestItem::Potion),
