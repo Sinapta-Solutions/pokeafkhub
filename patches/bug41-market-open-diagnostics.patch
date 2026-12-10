@@ -1,0 +1,254 @@
+--- a/src/chrome_restock.rs
++++ b/src/chrome_restock.rs
+@@ -4314,6 +4314,9 @@
+ fn automation_stage(request: &Value) -> Option<&'static str> {
+     Some(match request["action"].as_str()? {
+         "open" => match request["desktop"].as_str() {
++            Some("locate") => "Localizar Poké Mart",
++            Some("locate_after_panel_close") => "Localizar Poké Mart após fechar painel",
++            Some("wait") => "Aguardar abertura do Poké Mart",
+             Some("buy_tab" | "stock") => "Estoque",
+             _ => "Abrir Poké Mart",
+         },
+@@ -5578,6 +5581,104 @@
+ 
+     #[cfg(feature = "dev-logs")]
+     #[test]
++    fn market_bridge_logs_fixed_open_phases_and_keeps_first_failure_during_return() {
++        let dir = env::temp_dir().join(format!("pokehub-open-phase-{}", std::process::id()));
++        fs::create_dir(&dir).unwrap();
++        let identity = Mutex::new(LiveIdentity {
++            profile: Some(AccountIdentity {
++                character: Some("Fixture".into()),
++                email: None,
++                avatar: None,
++                level: None,
++                lives: LiveHudSignal::default(),
++                href: None,
++                token: None,
++            }),
++            ..Default::default()
++        });
++        for (phase, stage) in [
++            ("locate", "Localizar Poké Mart"),
++            (
++                "locate_after_panel_close",
++                "Localizar Poké Mart após fechar painel",
++            ),
++            ("wait", "Aguardar abertura do Poké Mart"),
++        ] {
++            let run = chrome_activity::AutomationRun::new(None);
++            let run_id = run.id().to_owned();
++            let (send, replies) = std::sync::mpsc::channel();
++            send.send(Reply {
++                id: 1,
++                ok: None,
++                error: Some("conteúdo privado simulado".into()),
++            })
++            .unwrap();
++            send.send(Reply {
++                id: 2,
++                ok: Some(json!({"restored": true})),
++                error: None,
++            })
++            .unwrap();
++            let mut bridge = Bridge {
++                identity: &identity,
++                revision: 0,
++                character: "Fixture".into(),
++                output: Vec::new(),
++                replies,
++                sequence: 0,
++                failure: None,
++                last_stage: None,
++                failure_evidence: Some(FailureEvidence {
++                    dir: dir.clone(),
++                    account: 1,
++                    run,
++                    operation_visible: false,
++                    attempted: false,
++                }),
++            };
++            assert!(
++                bridge
++                    .send(json!({"action":"open", "desktop":phase, "items":[]}))
++                    .is_err()
++            );
++            assert_eq!(
++                bridge.failure,
++                Some((stage, "Falha da ponte sem motivo reconhecido"))
++            );
++            assert!(
++                bridge
++                    .send(json!({"action":"leave", "desktop":"verify"}))
++                    .is_ok()
++            );
++            assert_eq!(bridge.last_stage, Some(stage));
++            assert_eq!(
++                bridge.failure,
++                Some((stage, "Falha da ponte sem motivo reconhecido"))
++            );
++            let mut frames = bridge.output.as_slice();
++            assert_eq!(
++                read_frame(&mut frames).unwrap()["request"]["desktop"],
++                phase
++            );
++            assert_eq!(
++                read_frame(&mut frames).unwrap()["request"]["action"],
++                "leave"
++            );
++            assert!(frames.is_empty());
++            let events = chrome_activity::recent(&dir).unwrap();
++            let event = events
++                .iter()
++                .find(|event| event.run_id.as_deref() == Some(&run_id))
++                .unwrap();
++            assert_eq!(event.event, "automacao.evidencia");
++            assert!(event.message.contains(stage));
++            assert!(!event.message.contains("conteúdo privado simulado"));
++        }
++        fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[cfg(feature = "dev-logs")]
++    #[test]
+     fn failure_capture_policy_accepts_mocked_buy_and_sale_failures() {
+         let error = "O painel não respondeu. Confira o resultado no jogo antes de repetir.";
+         assert!(failure_capture_allowed(
+@@ -6012,7 +6113,7 @@
+                 events.iter().filter(|event| {
+                     event.event == "automacao.evidencia"
+                         && event.run_id.as_deref() == Some(&run_id)
+-                        && event.message.contains("Abrir Poké Mart")
++                        && event.message.contains("Localizar Poké Mart")
+                         && event.message.contains(&format!("{run_id}.png")) == expected_png
+                 }).count(),
+                 1
+@@ -6105,6 +6206,10 @@
+ 
+     #[test]
+     fn purchase_and_sale_failures_serialize_only_the_expected_notice_category() {
++        assert_eq!(FailureNotice::Purchase.title(), "Compra não concluída");
++        assert_eq!(FailureNotice::PurchaseReview.title(), "Compra sem confirmação");
++        assert_eq!(FailureNotice::Sale.title(), "Venda não concluída");
++        assert_eq!(FailureNotice::SaleReview.title(), "Venda sem confirmação");
+         let mut status = Status::default();
+         assert!(json!(status).get("failure_notice").is_none());
+         status.failure_notice = Some(FailureNotice::for_routine(Routine::Purchase, None));
+@@ -7207,50 +7312,73 @@
+     }
+ 
+     #[test]
+-    fn persistent_panel_defers_one_sale_without_clicking_or_repeating() {
++    fn persistent_panel_defers_purchase_and_sale_without_clicking_or_repeating() {
+         let now = 100;
+-        let mut requests = 0;
+-        let mut clicks = 0;
+-        let mut resume = Value::Null;
+-        let error = open_shop(
+-            json!({"action":"open", "items":[]}),
+-            &mut resume,
+-            |_, _| panic!("origin must not be changed before the market is reachable"),
+-            |_| panic!("the market was never opened"),
+-            |request| {
+-                requests += 1;
+-                assert_eq!(request["desktop"], "locate");
+-                Err(SCREEN_PANEL.to_owned())
+-            },
+-            |_| {
+-                clicks += 1;
+-                Ok(())
+-            },
+-        )
+-        .unwrap_err();
+-        assert_eq!((requests, clicks), (1, 0));
+-        assert!(resume.is_null());
+-        let mut control = Control {
+-            sales: Sales {
+-                pokemon: true,
+-                ..Sales::default()
+-            },
+-            sales_enabled: Some(true),
+-            sale_due: Some(now),
+-            ..Control::default()
+-        };
+-        let before = control;
+-        control.finished(
+-            before,
+-            now,
+-            Job::Sale,
+-            Some(Routine::Sale),
+-            false,
+-            temporary_market_block(&error),
+-        );
+-        assert_eq!(control.sale_due, Some(now + AUTO_RETRY_DELAY));
+-        assert_eq!(control.scheduled(now), None);
+-        assert!(!control.paused && control.review.is_none());
++        for (items, job, routine, review) in [
++            (json!([]), Job::Sale, Routine::Sale, Review::Sale),
++            (
++                json!(["Reviver"]),
++                Job::Refill,
++                Routine::Purchase,
++                Review::Purchase,
++            ),
++        ] {
++            let mut requests = 0;
++            let mut clicks = 0;
++            let mut resume = Value::Null;
++            let error = open_shop(
++                json!({"action":"open", "items":items}),
++                &mut resume,
++                |_, _| panic!("origin must not be changed before the market is reachable"),
++                |_| panic!("the market was never opened"),
++                |request| {
++                    requests += 1;
++                    assert_eq!(request["action"], "open");
++                    assert_eq!(request["items"], items);
++                    assert_eq!(request["desktop"], "locate");
++                    Err(SCREEN_PANEL.to_owned())
++                },
++                |_| {
++                    clicks += 1;
++                    Ok(())
++                },
++            )
++            .unwrap_err();
++            assert_eq!((requests, clicks), (1, 0));
++            assert!(resume.is_null());
++            let mut control = Control {
++                enabled: routine == Routine::Purchase,
++                purchase_due: (routine == Routine::Purchase).then_some(now),
++                sales: Sales {
++                    pokemon: routine == Routine::Sale,
++                    ..Sales::default()
++                },
++                sales_enabled: Some(routine == Routine::Sale),
++                sale_due: (routine == Routine::Sale).then_some(now),
++                ..Control::default()
++            };
++            let before = control;
++            control.finished(
++                before,
++                now,
++                job,
++                Some(routine),
++                false,
++                temporary_market_block(&error),
++            );
++            let due = if routine == Routine::Sale {
++                control.sale_due
++            } else {
++                control.purchase_due
++            };
++            assert_eq!(due, Some(now + AUTO_RETRY_DELAY));
++            assert_eq!(control.scheduled(now), None);
++            assert!(!control.paused && control.review.is_none());
++            control.finished(before, now, job, Some(routine), true, true);
++            assert!(control.paused);
++            assert_eq!(control.review, Some(review));
++            assert_eq!(control.scheduled(now + AUTO_RETRY_DELAY), None);
++        }
+     }
+ 
+     #[test]
