@@ -354,10 +354,11 @@ html,body {{ margin:0; width:100%; height:100%; overflow:hidden; background:#111
         if (document.hidden) return "waiting";
         if (!ready) return performance.now() >= readyDeadline ? "unavailable" : "waiting";
         if (player.getChannel() !== channel || (automatic && (online !== true || player.isPaused()))) return "waiting";
+        let request;
         const operation = new Promise(resolve => {{
             const id = crypto.randomUUID();
             const finish = status => {{ clear(); resolve(status); }};
-            pending = {{
+            pending = request = {{
                 id, phase: "pause", resolve, finish, automatic,
                 timeout: setTimeout(() => finish("blocked"), 4000),
             }};
@@ -373,7 +374,7 @@ html,body {{ margin:0; width:100%; height:100%; overflow:hidden; background:#111
             }}
         }});
         if (pending) pending.promise = operation;
-        return operation;
+        return automatic ? operation.then(status => request.automatic ? status : "interrupted") : operation;
     }};
     window.pendingTwitchAutomaticPause = async () => {{
         const request = pending;

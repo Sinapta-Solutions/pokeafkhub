@@ -292,6 +292,18 @@ fn record_site_check(
     }
 }
 
+#[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+fn record_login_diagnostic(
+    dir: Option<&Path>,
+    seen: &RefCell<std::collections::BTreeSet<&'static str>>,
+    event: &'static str,
+    message: &'static str,
+) {
+    if let Some(dir) = dir && seen.borrow_mut().insert(event) {
+        crate::chrome_activity::emit(dir, None, "erro", event, message);
+    }
+}
+
 fn balance_strip(points: Option<u64>) -> gtk::Overlay {
     let strip = gtk::Overlay::new();
     let plate = gtk::DrawingArea::new();
@@ -767,6 +779,8 @@ pub(crate) struct LivesPage {
     player: EmptySlot,
     chat: EmptySlot,
     video_toggle: gtk::Button,
+    #[cfg(feature = "lives-media")]
+    video_resume: gtk::Button,
     login_controls: [gtk::Button; 2],
     balance_rows: RefCell<Vec<(gtk::Label, gtk::Overlay)>>,
     #[cfg(feature = "lives-media")]
@@ -806,6 +820,8 @@ pub(crate) struct LivesPage {
     video_crash_retried: Cell<bool>,
     #[cfg(feature = "lives-media")]
     video_recovery_revision: Cell<u64>,
+    #[cfg(feature = "lives-media")]
+    manual_video_revision: Cell<Option<u64>>,
     #[cfg(feature = "lives-media")]
     pending_automatic_pause: RefCell<Option<PendingAutomaticPause>>,
     #[cfg(feature = "lives-media")]
@@ -954,6 +970,8 @@ impl LivesPage {
     fn show_selection(self: &Rc<Self>, _recover: bool) {
         let selection = self.selected.borrow();
         self.video_toggle.set_visible(selection.is_some());
+        #[cfg(feature = "lives-media")]
+        self.video_resume.set_visible(selection.as_ref().is_some_and(|c| c.platform == Platform::Twitch));
         self.chest.set_visible(selection.as_ref().is_some_and(|c| c.platform == Platform::Twitch));
         if selection.is_none() {
             self.set_video_hidden(false);
@@ -978,8 +996,10 @@ impl LivesPage {
             })]);
         }
         #[cfg(feature = "lives-media")]
-        if self.update_media(selection.as_ref(), _recover) {
-            return;
+        {
+            let ready = self.update_media(selection.as_ref(), _recover);
+            self.sync_video_resume();
+            if ready { return; }
         }
         if let Some(channel) = selection.as_ref() {
             self.player.set(
@@ -1006,8 +1026,11 @@ impl LivesPage {
         #[cfg(feature = "lives-media")]
         if hidden && changed {
             self.invalidate_video_visibility();
+            self.error.clear_action();
         }
         self.video_cover.set_visible(hidden);
+        #[cfg(feature = "lives-media")]
+        self.sync_video_resume();
         #[cfg(feature = "lives-media")]
         if changed { self.reset_twitch_observation(); if !hidden { self.resume_automatic_pause(); } }
         if hidden {
@@ -1026,6 +1049,17 @@ impl LivesPage {
         let title = if hidden { "Mostrar vídeo" } else { "Ocultar vídeo" };
         self.video_toggle.set_tooltip_text(Some(title));
         self.video_toggle.update_property(&[gtk::accessible::Property::Label(title)]);
+    }
+
+    #[cfg(feature = "lives-media")]
+    fn sync_video_resume(&self) {
+        let account = self.account.get();
+        let current = self.selected.borrow();
+        self.video_resume.set_sensitive(!self.video_cover.is_visible()
+            && self.root.is_mapped() && account == self.shown_account.get()
+            && current.as_ref().is_some_and(|channel| channel.platform == Platform::Twitch
+                && self.loaded_channel.borrow().as_ref() == Some(channel))
+            && self.media.borrow().as_ref().is_some_and(|(owner, media)| *owner == account && media.player.parent().is_some()));
     }
 
     #[cfg(feature = "lives-media")]
@@ -1071,6 +1105,9 @@ impl LivesPage {
         let title = format!("Entrar na {}", platform.title());
         let surface = self.login_surface.borrow().clone();
         let toast = if surface.is_some() { ErrorToast::new() } else { self.error.clone() };
+        let blocked_navigation = Rc::new(RefCell::new(None::<String>));
+        #[cfg(feature = "dev-logs")]
+        let diagnostic_seen = Rc::new(RefCell::new(std::collections::BTreeSet::new()));
         let window = if let Some(window) = surface.as_ref() {
             let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
             let header = gtk::HeaderBar::new();
@@ -1105,10 +1142,20 @@ impl LivesPage {
             let page = Rc::downgrade(self);
             let owned = window.downgrade();
             let toast = toast.clone();
+            #[cfg(feature = "dev-logs")]
+            let seen = diagnostic_seen.clone();
             move |view, _| {
                 if let (Some(page), Some(window)) = (page.upgrade(), owned.upgrade()) {
-                    if page.account.get() == account && page.is_current_login_view(&window, view) {
-                        toast.show("Não foi possível abrir o login.", "Esta janela de autenticação não é compatível.");
+                    if page.account.get() == account && page.is_current_login_view(&window, view)
+                        && (platform != Platform::Kick || page.login_owner.get() == Some((account, platform))) {
+                        if platform == Platform::Kick {
+                            toast.show("Janela bloqueada.", "Sem nova tentativa.");
+                            #[cfg(feature = "dev-logs")]
+                            record_login_diagnostic(page.media_dir.borrow().as_deref(), &seen,
+                                "lives.login.popup_bloqueado", "WebKit bloqueou uma janela adicional do login.");
+                        } else {
+                            toast.show("Não foi possível abrir o login.", "Esta janela de autenticação não é compatível.");
+                        }
                     }
                 }
                 None
@@ -1118,11 +1165,25 @@ impl LivesPage {
             let page = Rc::downgrade(self);
             let owned = window.downgrade();
             let toast = toast.clone();
-            move |view, _, _, cause| {
-                if !cause.matches(webkit6::NetworkError::Cancelled) {
+            let blocked_navigation = blocked_navigation.clone();
+            #[cfg(feature = "dev-logs")]
+            let seen = diagnostic_seen.clone();
+            move |view, _, failing_uri, cause| {
+                let already_reported = platform == Platform::Kick
+                    && cause.matches(webkit6::PolicyError::FrameLoadInterruptedByPolicyChange)
+                    && blocked_navigation.borrow_mut().take().as_deref() == Some(failing_uri);
+                if !cause.matches(webkit6::NetworkError::Cancelled) && !already_reported {
                     if let (Some(page), Some(window)) = (page.upgrade(), owned.upgrade()) {
-                        if page.account.get() == account && page.is_current_login_view(&window, view) {
-                            toast.show("Não foi possível carregar o login.", "Feche a janela e tente novamente.");
+                        if page.account.get() == account && page.is_current_login_view(&window, view)
+                            && (platform != Platform::Kick || page.login_owner.get() == Some((account, platform))) {
+                            if platform == Platform::Kick {
+                                toast.show("Falha no login.", "Sem nova tentativa.");
+                                #[cfg(feature = "dev-logs")]
+                                record_login_diagnostic(page.media_dir.borrow().as_deref(), &seen,
+                                    "lives.login.carga_nativa_falhou", "WebKit falhou ao carregar o documento principal do login.");
+                            } else {
+                                toast.show("Não foi possível carregar o login.", "Feche a janela e tente novamente.");
+                            }
                         }
                     }
                 }
@@ -1132,6 +1193,10 @@ impl LivesPage {
         view.connect_decide_policy({
             let page = Rc::downgrade(self);
             let owned = window.downgrade();
+            let toast = toast.clone();
+            let blocked_navigation = blocked_navigation.clone();
+            #[cfg(feature = "dev-logs")]
+            let seen = diagnostic_seen.clone();
             move |view, decision, kind| {
                 if kind != webkit6::PolicyDecisionType::NavigationAction { return false; }
                 if let (Some(page), Some(window)) = (page.upgrade(), owned.upgrade()) {
@@ -1139,8 +1204,9 @@ impl LivesPage {
                         page.login_generation.set(page.login_generation.get().wrapping_add(1));
                     }
                 }
-                let uri = decision.downcast_ref::<webkit6::NavigationPolicyDecision>()
-                    .and_then(|d| d.navigation_action()).and_then(|a| a.request()).and_then(|r| r.uri());
+                let action = decision.downcast_ref::<webkit6::NavigationPolicyDecision>()
+                    .and_then(|d| d.navigation_action());
+                let uri = action.and_then(|a| a.request()).and_then(|r| r.uri());
                 let allowed = uri.as_deref().and_then(|uri| gtk::glib::Uri::parse(uri, gtk::glib::UriFlags::NONE).ok())
                     .is_some_and(|uri| {
                         let host = uri.host().map(|h| h.to_ascii_lowercase());
@@ -1148,14 +1214,24 @@ impl LivesPage {
                         uri.scheme() == "https" && host.as_deref().is_some_and(|h| h == domain || h.ends_with(&format!(".{domain}")))
                     });
                 if !allowed {
-                    decision.ignore();
                     if let (Some(page), Some(window)) = (page.upgrade(), owned.upgrade()) {
-                        if page.account.get() == account && page.is_current_login_view(&window, view) {
-                            toast.show("Não foi possível continuar o login.", "A autenticação solicitou uma página não suportada.");
+                        if page.account.get() == account && page.is_current_login_view(&window, view)
+                            && (platform != Platform::Kick || page.login_owner.get() == Some((account, platform))) {
+                            if platform == Platform::Kick {
+                                blocked_navigation.replace(uri.as_ref().map(|uri| uri.to_string()));
+                                toast.show("Navegação bloqueada.", "Sem nova tentativa.");
+                                #[cfg(feature = "dev-logs")]
+                                record_login_diagnostic(page.media_dir.borrow().as_deref(), &seen,
+                                    "lives.login.politica_bloqueada", "O Hub bloqueou navegação fora da origem autorizada.");
+                            } else {
+                                toast.show("Não foi possível continuar o login.", "A autenticação solicitou uma página não suportada.");
+                            }
                         }
                     }
+                    decision.ignore();
                     return true;
                 }
+                blocked_navigation.borrow_mut().take();
                 false
             }
         });
@@ -1441,6 +1517,7 @@ impl LivesPage {
         view.connect_load_failed({
             let toast = self.error.clone();
             let pending_uri = pending_uri.clone();
+            let page = Rc::downgrade(self);
             let clear_balance_on_error = clear_balance_on_error.clone();
             move |view, _, uri, error| {
                 if error.matches(webkit6::NetworkError::Cancelled) {
@@ -1449,10 +1526,16 @@ impl LivesPage {
                 let pending = pending_uri.borrow();
                 let current = pending.as_deref().map_or_else(|| view.uri().as_deref() == Some(uri), |pending| pending == uri);
                 if view.parent().is_some() && current && uri != "about:blank" {
-                    if view.is_mapped() {
-                        toast.show(message, "Selecione o canal para tentar de novo.");
-                    }
+                    let was_mapped = view.is_mapped();
                     view.set_visible(false);
+                    if was_mapped {
+                        let offered = code == "video" && page.upgrade().is_some_and(|page| {
+                            page.offer_video_retry(view, account, message)
+                        });
+                        if !offered {
+                            toast.show(message, "Selecione o canal para tentar de novo.");
+                        }
+                    }
                     clear_balance_on_error(view);
                 }
                 true
@@ -1508,9 +1591,56 @@ impl LivesPage {
                     });
                     return;
                 }
-                toast.show(message, "Selecione o canal para tentar de novo.");
+                let offered = code == "video"
+                    && matches!(reason, webkit6::WebProcessTerminationReason::Crashed | webkit6::WebProcessTerminationReason::ExceededMemoryLimit)
+                    && page.upgrade().is_some_and(|page| page.offer_video_retry(view, account, message));
+                if !offered {
+                    toast.show(message, "Selecione o canal para tentar de novo.");
+                }
             }
         });
+    }
+
+    #[cfg(feature = "lives-media")]
+    fn offer_video_retry(self: &Rc<Self>, view: &webkit6::WebView, account: u8, message: &str) -> bool {
+        let Some(uri) = view.uri().map(|uri| uri.to_string()).filter(|uri| uri != "about:blank") else {
+            return false;
+        };
+        let Some(channel) = self.selected.borrow().clone()
+            .filter(|channel| self.loaded_channel.borrow().as_ref() == Some(channel)) else {
+            return false;
+        };
+        let current_view = self.media.try_borrow().is_ok_and(|slot| slot.as_ref().is_some_and(|(owner, media)| {
+            *owner == account && media.player == *view
+        }));
+        if self.account.get() != account || self.shown_account.get() != account
+            || !self.root.is_mapped() || self.video_cover.is_visible()
+            || view.parent().is_none() || view.is_visible() || !current_view
+        {
+            return false;
+        }
+        let revision = self.video_recovery_revision.get();
+        self.error.show_action(message, "Tentar novamente o vídeo", {
+            let page = Rc::downgrade(self);
+            let failed = view.downgrade();
+            move || {
+                let (Some(page), Some(view)) = (page.upgrade(), failed.upgrade()) else { return };
+                let current_view = page.media.try_borrow().is_ok_and(|slot| slot.as_ref().is_some_and(|(owner, media)| {
+                    *owner == account && media.player == view
+                }));
+                let valid = page.account.get() == account && page.shown_account.get() == account
+                    && page.root.is_mapped() && !page.video_cover.is_visible()
+                    && page.video_recovery_revision.get() == revision
+                    && page.selected.borrow().as_ref() == Some(&channel)
+                    && page.loaded_channel.borrow().as_ref() == Some(&channel)
+                    && view.parent().is_some() && !view.is_visible() && !view.is_loading()
+                    && view.uri().as_deref() == Some(uri.as_str()) && current_view;
+                if valid {
+                    page.retry_video(&channel);
+                }
+            }
+        });
+        true
     }
 
     #[cfg(feature = "lives-media")]
@@ -1532,6 +1662,7 @@ impl LivesPage {
                 if event == webkit6::LoadEvent::Started && view.parent().is_some() {
                     if let Some(page) = page.upgrade() {
                         page.invalidate_video_recovery();
+                        page.error.clear_action();
                     }
                 }
             }
@@ -1673,6 +1804,7 @@ impl LivesPage {
     #[cfg(feature = "lives-media")]
     fn invalidate_video_visibility(&self) {
         self.video_recovery_revision.set(self.video_recovery_revision.get().wrapping_add(1));
+        self.manual_video_revision.set(None);
         if let Some(pending) = self.pending_automatic_pause.borrow_mut().as_mut() { pending.checking = false; }
     }
 
@@ -1740,8 +1872,9 @@ impl LivesPage {
         use webkit6::prelude::*;
 
         let automatic = auto_attempt.is_some();
-        if !automatic { self.invalidate_video_recovery(); self.reset_twitch_observation(); }
+        if !automatic && self.manual_video_revision.get() == Some(self.video_recovery_revision.get()) { return; }
         if channel.platform != Platform::Twitch {
+            if !automatic { self.invalidate_video_recovery(); self.reset_twitch_observation(); }
             self.retry_video(channel);
             return;
         }
@@ -1764,6 +1897,8 @@ impl LivesPage {
         let view = player.downgrade();
         let channel = channel.clone();
         let revision = self.video_recovery_revision.get();
+        if !automatic { self.manual_video_revision.set(Some(revision)); }
+        let active_revision = Rc::new(Cell::new(revision));
         if let Some((monitor, _)) = auto_attempt.as_ref() {
             let id = self.automatic_pause_serial.get().wrapping_add(1);
             self.automatic_pause_serial.set(id);
@@ -1783,11 +1918,12 @@ impl LivesPage {
         }
         let callback_channel = channel.clone();
         let auto_scope = auto_attempt.clone();
+        let scope_revision = active_revision.clone();
         let current = move || {
             let (page, view) = (page.upgrade()?, view.upgrade()?);
             (page.account.get() == account && page.shown_account.get() == account
                 && page.selected.borrow().as_ref() == Some(&callback_channel)
-                && page.video_recovery_revision.get() == revision
+                && page.video_recovery_revision.get() == scope_revision.get()
                 && auto_scope.as_ref().is_none_or(|(state, message)| state.borrow().is_current_attempt(message))
                 && view.is_mapped() && !page.video_cover.is_visible() && !view.is_loading()
                 && view.uri().as_deref() == Some(origin)
@@ -1796,12 +1932,21 @@ impl LivesPage {
         };
         #[cfg(feature = "dev-logs")]
         if let Some((state, _)) = auto_attempt.as_ref() { self.trace_twitch(state, "pause_sent"); }
+        let manual_page = Rc::downgrade(self);
         player.call_async_javascript_function(
             if automatic { "return await (window.pauseTwitchForRecovery?.(true) ?? 'unavailable');" }
             else { "return await (window.pauseTwitchForRecovery?.() ?? 'unavailable');" },
             None, None, None, gtk::gio::Cancellable::NONE,
             move |result| {
-                let Some((page, view)) = current() else { return };
+                let finish_revision = active_revision.clone();
+                let finish_manual = move || {
+                    if !automatic {
+                        if let Some(page) = manual_page.upgrade() {
+                            if page.manual_video_revision.get() == Some(finish_revision.get()) { page.manual_video_revision.set(None); }
+                        }
+                    }
+                };
+                let Some((page, view)) = current() else { finish_manual(); return };
                 if automatic { page.pending_automatic_pause.borrow_mut().take(); }
                 let status = result.ok().map(|value| value.to_str());
                 #[cfg(feature = "dev-logs")]
@@ -1827,14 +1972,22 @@ impl LivesPage {
                             state.borrow_mut().release_attempt(message);
                             page.reset_twitch_observation();
                         }
+                        finish_manual();
                     },
-                    Some("interrupted") => { if let Some((state, message)) = auto_attempt.as_ref() { state.borrow_mut().mark_attempt(message); } },
+                    Some("interrupted") => { if let Some((state, message)) = auto_attempt.as_ref() { state.borrow_mut().mark_attempt(message); } finish_manual(); },
                     Some("unavailable") => {
                         if let Some((state, message)) = auto_attempt.as_ref() { state.borrow_mut().release_attempt(message); }
-                        else { page.retry_video(&channel); }
+                        else { report("Player indisponível para retomada."); }
+                        finish_manual();
                     },
                     Some(id) if gtk::glib::uuid_string_is_valid(id) => {
                         if let Some((state, message)) = auto_attempt.as_ref() { state.borrow_mut().mark_attempt(message); }
+                        else {
+                            page.invalidate_video_recovery();
+                            page.reset_twitch_observation();
+                            active_revision.set(page.video_recovery_revision.get());
+                            page.manual_video_revision.set(Some(active_revision.get()));
+                        }
                         let args = gtk::glib::VariantDict::new(None);
                         args.insert("request", id);
                         #[cfg(feature = "dev-logs")]
@@ -1844,6 +1997,7 @@ impl LivesPage {
                             else { "return await (window.playTwitchAfterRecoveryPause?.(request) ?? 'interrupted');" },
                             Some(&args.end()), None, None, gtk::gio::Cancellable::NONE,
                             move |result| {
+                                finish_manual();
                                 if let Some((page, _)) = current() {
                                     #[cfg(feature = "dev-logs")]
                                     if let Some((state, _)) = auto_attempt.as_ref() {
@@ -1867,6 +2021,7 @@ impl LivesPage {
                     _ => {
                         if let Some((state, message)) = auto_attempt.as_ref() { state.borrow_mut().mark_attempt(message); }
                         report("Pausa sem confirmação.");
+                        finish_manual();
                     },
                 }
             },
@@ -2441,6 +2596,17 @@ pub(crate) fn build(
     actions.set_halign(gtk::Align::End);
     actions.set_valign(gtk::Align::Center);
     actions.set_margin_end(12);
+    #[cfg(feature = "lives-media")]
+    let video_resume = {
+        let button = gtk::Button::from_icon_name("view-refresh-symbolic");
+        button.add_css_class("lives-video-action");
+        button.set_cursor_from_name(Some("pointer"));
+        button.set_tooltip_text(Some("Tentar retomar vídeo"));
+        button.update_property(&[gtk::accessible::Property::Label("Tentar retomar vídeo")]);
+        button.set_visible(false);
+        actions.append(&button);
+        button
+    };
     let video_toggle = gtk::Button::new();
     let chest = gtk::Button::new();
     chest.add_css_class("lives-chest");
@@ -2606,6 +2772,8 @@ pub(crate) fn build(
         player,
         chat,
         video_toggle,
+        #[cfg(feature = "lives-media")]
+        video_resume,
         login_controls,
         balance_rows: RefCell::new(Vec::new()),
         #[cfg(feature = "lives-media")]
@@ -2645,6 +2813,8 @@ pub(crate) fn build(
         video_crash_retried: Cell::new(false),
         #[cfg(feature = "lives-media")]
         video_recovery_revision: Cell::new(0),
+        #[cfg(feature = "lives-media")]
+        manual_video_revision: Cell::new(None),
         #[cfg(feature = "lives-media")]
         pending_automatic_pause: RefCell::new(None),
         #[cfg(feature = "lives-media")]
@@ -2718,6 +2888,19 @@ pub(crate) fn build(
                 page.open_login(platform);
                 #[cfg(not(feature = "lives-media"))]
                 (page.open_official)(page.account.get(), platform.login_url().to_owned(), &page.error);
+            }
+        });
+    }
+    #[cfg(feature = "lives-media")]
+    {
+        let weak = Rc::downgrade(&page);
+        page.video_resume.connect_clicked(move |button| {
+            let Some(page) = weak.upgrade().filter(|page| page.root.is_mapped() && button.is_mapped()
+                && page.account.get() == page.shown_account.get() && !page.video_cover.is_visible()) else { return };
+            let channel = page.selected.borrow().clone();
+            if let Some(channel) = channel.filter(|channel| channel.platform == Platform::Twitch
+                && page.loaded_channel.borrow().as_ref() == Some(channel)) {
+                page.resume_video(&channel, None);
             }
         });
     }
@@ -2814,6 +2997,259 @@ pub(crate) fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "lives-media")]
+    #[test]
+    #[ignore = "requires isolated GTK and network namespace"]
+    fn kick_login_reports_unhandled_policy_failure() {
+        gtk::init().unwrap();
+        let css = gtk::CssProvider::new();
+        css.load_from_data(crate::chrome_pages::TOAST_STYLE);
+        gtk::style_context_add_provider_for_display(&gtk::gdk::Display::default().unwrap(), &css,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        let dir = std::env::temp_dir().join(format!("pokehub-kick-policy-{}", std::process::id()));
+        let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), None);
+        page.enable_media(&dir);
+        let main = gtk::Window::builder().default_width(800).default_height(600).child(&page.root).build();
+        let surface = gtk::Window::builder().default_width(540).default_height(760).build();
+        page.set_login_surface(&surface);
+        main.present();
+        page.open_login(Platform::Kick);
+        let content = surface.child().unwrap();
+        let view = content.first_child().unwrap().last_child().unwrap().downcast::<webkit6::WebView>().unwrap();
+        view.stop_loading();
+        view.load_html("<title>fixture</title>", Some("https://kick.com/login"));
+        let until = |ready: &dyn Fn() -> bool| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while !ready() && std::time::Instant::now() < end {
+                while gtk::glib::MainContext::default().pending() { gtk::glib::MainContext::default().iteration(false); }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(ready(), "fixture timeout");
+        };
+        until(&|| view.title().as_deref() == Some("fixture") && !view.is_loading());
+        let toast = content.last_child().unwrap();
+        let labels = || {
+            let copy = toast.last_child().unwrap().first_child().unwrap().next_sibling().unwrap();
+            let title = copy.first_child().unwrap();
+            let detail = title.next_sibling().unwrap();
+            (title.downcast::<gtk::Label>().unwrap(), detail.downcast::<gtk::Label>().unwrap())
+        };
+        let fits = || {
+            until(&|| surface.width() == 540 && labels().0.width() > 0
+                && labels().0.attributes().is_some() && !labels().0.layout().is_ellipsized());
+            for label in [labels().0, labels().1] {
+                let layout = label.layout();
+                assert!(!layout.is_ellipsized(), "toast text must fit at 540px: {}", label.text());
+                assert!(layout.pixel_size().0 <= 166, "toast line exceeds available width: {}", label.text());
+            }
+        };
+        assert!(!toast.is_visible());
+        let cause = gtk::glib::Error::new(webkit6::PolicyError::FrameLoadInterruptedByPolicyChange, "fixture");
+        view.emit_by_name::<bool>("load-failed", &[&webkit6::LoadEvent::Committed, &"https://kick.com/login", &cause]);
+        assert!(toast.is_visible(), "unreported main-document interruption needs an error");
+        assert_eq!(labels().0.text(), "Falha no login.");
+        fits();
+        let transport = gtk::glib::Error::new(webkit6::NetworkError::Transport, "fixture");
+        view.emit_by_name::<bool>("load-failed", &[&webkit6::LoadEvent::Started, &"https://kick.com/login", &transport]);
+        assert_eq!(labels().0.text(), "Falha no login.");
+        let blocked = "http://127.0.0.1:9/blocked";
+        view.load_uri(blocked);
+        until(&|| labels().0.text() == "Navegação bloqueada.");
+        fits();
+        view.emit_by_name::<bool>("load-failed", &[&webkit6::LoadEvent::Started, &blocked, &cause]);
+        assert_eq!(labels().0.text(), "Navegação bloqueada.", "the reported decision must not show a second error");
+        view.load_html("<title>popup fixture</title>", Some("https://kick.com/login"));
+        until(&|| view.title().as_deref() == Some("popup fixture") && !view.is_loading());
+        webkit6::prelude::WebViewExt::settings(&view).unwrap().set_javascript_can_open_windows_automatically(true);
+        view.evaluate_javascript("window.open('about:blank')", None, None, gtk::gio::Cancellable::NONE, |_| {});
+        until(&|| labels().0.text() == "Janela bloqueada.");
+        fits();
+        toast.set_visible(false);
+        for title in ["HTTP 200 fixture", "HTTP 429 fixture"] {
+            view.load_html(&format!("<title>{title}</title><p>Too many attempts</p>"), Some("https://kick.com/login"));
+            until(&|| view.title().as_deref() == Some(title) && !view.is_loading());
+            assert!(!toast.is_visible(), "page content must not create a native failure");
+        }
+        page.open_login(Platform::Kick);
+        let next = surface.child().unwrap();
+        let next_view = next.first_child().unwrap().last_child().unwrap().downcast::<webkit6::WebView>().unwrap();
+        next_view.stop_loading();
+        let next_toast = next.last_child().unwrap();
+        view.emit_by_name::<bool>("load-failed", &[&webkit6::LoadEvent::Committed, &"https://kick.com/login", &cause]);
+        assert!(!next_toast.is_visible(), "stale view cannot report on the reopened login");
+        #[cfg(feature = "dev-logs")]
+        {
+            let entries = crate::chrome_activity::recent(&dir).unwrap();
+            for event in ["lives.login.carga_nativa_falhou", "lives.login.politica_bloqueada", "lives.login.popup_bloqueado"] {
+                assert!(entries.iter().any(|entry| entry.event == event && entry.account.is_none()), "missing {event}");
+            }
+        }
+        surface.close(); main.close(); drop(page);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "lives-media")]
+    #[test]
+    #[ignore = "requires isolated GTK and loopback"]
+    fn loopback_http_refusals_stay_pages_and_subframe_failures_stay_secondary() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            sync::{Arc, atomic::{AtomicBool, Ordering}},
+            thread,
+            time::{Duration, Instant},
+        };
+        use webkit6::prelude::*;
+
+        gtk::init().unwrap();
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_address = closed.local_addr().unwrap();
+        drop(closed);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let frame_requested = Arc::new(AtomicBool::new(false));
+        let server_frame_requested = frame_requested.clone();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let server_stopping = stopping.clone();
+        let server = thread::spawn(move || {
+            while !server_stopping.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut bytes = [0; 4096];
+                        let n = stream.read(&mut bytes).unwrap_or(0);
+                        let request = String::from_utf8_lossy(&bytes[..n]);
+                        let path = request.lines().next().and_then(|line| line.split_whitespace().nth(1)).unwrap_or("/");
+                        if path == "/frame" {
+                            server_frame_requested.store(true, Ordering::Relaxed);
+                            continue;
+                        }
+                        let (status, body) = if path.starts_with("/login?status=429") {
+                            ("429 Too Many Requests", "<title>limit-429</title><p>Too many attempts</p>".to_owned())
+                        } else if path.starts_with("/login?status=200") {
+                            ("200 OK", "<title>limit-200</title><p>Too many attempts</p>".to_owned())
+                        } else if path.starts_with("/login?status=frame") {
+                            ("200 OK", "<title>frame-page</title><iframe src='/frame'></iframe>".to_owned())
+                        } else {
+                            ("200 OK", "<title>local</title>".to_owned())
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nSet-Cookie: fixture=kept; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len(),
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
+                    Err(_) => break,
+                }
+            }
+        });
+        struct StopServer(Arc<AtomicBool>);
+        impl Drop for StopServer {
+            fn drop(&mut self) { self.0.store(true, Ordering::Relaxed); }
+        }
+        let _stop_server = StopServer(stopping.clone());
+
+        let session = webkit6::NetworkSession::new_ephemeral();
+        let view = Media::new_view(&session);
+        let failures = Rc::new(RefCell::new(Vec::<String>::new()));
+        let statuses = Rc::new(RefCell::new(Vec::<u32>::new()));
+        let finished = Rc::new(Cell::new(0));
+        view.connect_load_changed({
+            let finished = finished.clone();
+            move |_, event| if event == webkit6::LoadEvent::Finished { finished.set(finished.get() + 1); }
+        });
+        view.connect_decide_policy({
+            let statuses = statuses.clone();
+            move |_, decision, kind| {
+                if kind == webkit6::PolicyDecisionType::Response {
+                    if let Some(response) = decision.downcast_ref::<webkit6::ResponsePolicyDecision>().and_then(|d| d.response()) {
+                        statuses.borrow_mut().push(response.status_code());
+                    }
+                }
+                false
+            }
+        });
+        view.connect_load_failed({
+            let failures = failures.clone();
+            move |_, _, uri, _| {
+                failures.borrow_mut().push(uri.to_owned());
+                true
+            }
+        });
+        let window = gtk::Window::builder().default_width(640).default_height(480).child(&view).build();
+        window.present();
+        let until = |ready: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !ready() && Instant::now() < deadline {
+                while gtk::glib::MainContext::default().pending() {
+                    gtk::glib::MainContext::default().iteration(false);
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(ready(), "loopback WebKit fixture timed out");
+        };
+        let evaluate = |view: &webkit6::WebView, script: &str| {
+            let value = Rc::new(RefCell::new(None::<String>));
+            let done = Rc::new(Cell::new(false));
+            view.evaluate_javascript(script, None, None, gtk::gio::Cancellable::NONE, {
+                let value = value.clone();
+                let done = done.clone();
+                move |result| {
+                    *value.borrow_mut() = result.ok().map(|value| value.to_str().to_string());
+                    done.set(true);
+                }
+            });
+            until(&|| done.get());
+            value.borrow().clone().unwrap()
+        };
+
+        for (status, title, code) in [("429", "limit-429", 429), ("200", "limit-200", 200)] {
+            view.load_uri(&format!("http://{address}/login?status={status}"));
+            until(&|| view.title().as_deref() == Some(title) && !view.is_loading());
+            assert!(evaluate(&view, "document.body.innerText").contains("Too many attempts"));
+            assert_eq!(statuses.borrow().last(), Some(&code));
+            assert!(failures.borrow().is_empty(), "HTTP {status} must remain page content, not a transport failure");
+        }
+        assert!(evaluate(&view, "document.cookie").contains("fixture=kept"));
+        let before_reload = finished.get();
+        view.reload();
+        until(&|| finished.get() > before_reload && !view.is_loading());
+        assert!(evaluate(&view, "document.cookie").contains("fixture=kept"), "reload must preserve the session");
+        assert!(failures.borrow().is_empty());
+
+        let transport_uri = format!("http://{closed_address}/login?status=transport");
+        view.load_uri(&transport_uri);
+        until(&|| failures.borrow().iter().any(|uri| uri == &transport_uri));
+
+        failures.borrow_mut().clear();
+        view.load_uri(&format!("http://{address}/login?status=frame"));
+        until(&|| view.title().as_deref() == Some("frame-page") && !view.is_loading());
+        assert!(frame_requested.load(Ordering::Relaxed), "fixture must request and disconnect the iframe");
+        assert!(failures.borrow().is_empty(), "iframe failure must not emit WebView load-failed");
+        assert_eq!(view.title().as_deref(), Some("frame-page"), "frame failure must leave the login document open");
+
+        window.close();
+        stopping.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+    }
+
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    #[test]
+    fn login_diagnostics_use_fixed_account_free_messages() {
+        let dir = std::env::temp_dir().join(format!("pokehub-login-diagnostic-{}", std::process::id()));
+        crate::private_dir(&dir).unwrap();
+        let seen = RefCell::new(std::collections::BTreeSet::new());
+        record_login_diagnostic(Some(&dir), &seen, "lives.login.carga_nativa_falhou", "WebKit falhou ao carregar o documento principal do login.");
+        record_login_diagnostic(Some(&dir), &seen, "lives.login.carga_nativa_falhou", "texto bruto deve ser ignorado");
+        let entries = crate::chrome_activity::recent(&dir).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].account, None);
+        assert_eq!(entries[0].message, "WebKit falhou ao carregar o documento principal do login.");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     #[ignore = "requires an isolated GTK display"]
@@ -4093,6 +4529,172 @@ mod tests {
     #[cfg(feature = "lives-media")]
     #[test]
     #[ignore = "requires a GTK display"]
+    fn twitch_manual_click_preserves_automatic_play_outcome() {
+        use webkit6::prelude::*;
+        gtk::init().unwrap();
+        let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), None);
+        let win = gtk::Window::builder().default_width(1600).default_height(1000).child(&page.root).build();
+        win.present();
+        let until = |ready: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(7);
+            while !ready() && std::time::Instant::now() < deadline {
+                while gtk::glib::MainContext::default().pending() { gtk::glib::MainContext::default().iteration(false); }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(ready(), "fixture did not reach expected state");
+        };
+        let wait = |ms| {
+            let done = Rc::new(Cell::new(false)); let flag = done.clone();
+            gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(ms), move || flag.set(true));
+            until(&|| done.get());
+        };
+        until(&|| page.root.is_mapped());
+        let session = webkit6::NetworkSession::new_ephemeral();
+        let proxy = webkit6::NetworkProxySettings::new(Some("http://127.0.0.1:9"), &[]);
+        session.set_proxy_settings(webkit6::NetworkProxyMode::Custom, Some(&proxy));
+        let media = Media::with_session(&session);
+        page.attach_video(&media.player, 1); page.chat.root.add_overlay(&media.chat);
+        let player = media.player.clone(); let chat = media.chat.clone();
+        page.media.replace(Some((1, media)));
+        page.set_catalog(&["https://www.twitch.tv/alpha".into()], &[], true);
+        let row = page.selection_buttons.borrow()[0].1.clone(); row.emit_clicked();
+        let origin = crate::chrome_lives_media::EMBED_ORIGIN;
+        chat.load_html("<title>chat-stays</title>", Some(origin));
+        until(&|| !chat.is_loading() && chat.title().as_deref() == Some("chat-stays"));
+        let starts = Rc::new(Cell::new(0));
+        for view in [&player, &chat] {
+            view.connect_load_changed({ let starts = starts.clone(); move |_, event| if event == webkit6::LoadEvent::Started { starts.set(starts.get() + 1); } });
+        }
+        let fixture = crate::chrome_lives_media::twitch_embed("alpha").replace(
+            r#"<script src="https://player.twitch.tv/js/embed/v1.js"></script>"#,
+            r#"<title>fixture</title><script>
+                const listeners=new Map(); let paused=false, plays=0;
+                window.fixtureEmit=e=>listeners.get(e)?.();
+                class Player {
+                    constructor(){setTimeout(()=>{fixtureEmit('ready');fixtureEmit('online');document.title='ready'},0)}
+                    getChannel(){return 'alpha'} isPaused(){return paused}
+                    addEventListener(e,cb){listeners.set(e,cb)}
+                    pause(){paused=true;document.title='pause-sent';setTimeout(()=>fixtureEmit('pause'),300)}
+                    play(){paused=false;plays++;document.title='play-sent:'+plays}
+                }
+                Object.assign(Player,{READY:'ready',ONLINE:'online',OFFLINE:'offline',PAUSE:'pause',PLAYING:'playing',PLAYBACK_BLOCKED:'blocked'});
+                window.Twitch={Player};
+            </script>"#);
+        player.load_html(&fixture, Some(origin));
+        until(&|| !player.is_loading() && player.title().as_deref() == Some("ready"));
+        starts.set(0);
+        let channel = page.selected.borrow().clone().unwrap();
+        let monitor = page.twitch_monitor.borrow().as_ref().unwrap().1.clone();
+        let claim = monitor.borrow_mut().test_claim();
+        page.resume_video(&channel, Some((monitor, claim)));
+        until(&|| player.title().as_deref() == Some("pause-sent"));
+        page.video_resume.emit_clicked();
+        until(&|| player.title().as_deref() == Some("play-sent:1"));
+        player.evaluate_javascript("fixtureEmit('playing');document.title='takeover-complete'", None, None, gtk::gio::Cancellable::NONE, |_| {});
+        until(&|| player.title().as_deref() == Some("takeover-complete"));
+        wait(250);
+        assert_eq!(player.title().as_deref(), Some("takeover-complete"), "takeover must not issue a second play");
+        assert!(!page.error.root.is_visible());
+        assert_eq!(starts.get(), 0, "manual takeover must not navigate");
+        eprintln!("PASS manual takeover of automatic pause sends one play");
+        #[cfg(feature = "dev-logs")]
+        {
+            let log_dir = std::env::temp_dir().join(format!("pokehub-pause-takeover-{}", std::process::id()));
+            std::fs::create_dir_all(&log_dir).unwrap();
+            page.media_dir.replace(Some(log_dir.clone()));
+            let stalled = fixture.replace("setTimeout(()=>fixtureEmit('pause'),300)", "void 0");
+            assert_ne!(stalled, fixture);
+            player.load_html(&stalled, Some(origin));
+            until(&|| !player.is_loading() && player.title().as_deref() == Some("ready"));
+            starts.set(0);
+            let monitor = page.twitch_monitor.borrow().as_ref().unwrap().1.clone();
+            let claim = monitor.borrow_mut().test_claim();
+            page.resume_video(&channel, Some((monitor, claim)));
+            until(&|| player.title().as_deref() == Some("pause-sent"));
+            page.video_resume.emit_clicked();
+            until(&|| page.error.root.is_visible());
+            wait(300);
+            let log = std::fs::read_to_string(log_dir.join("atividade/eventos.jsonl")).unwrap();
+            assert_eq!(log.lines().filter(|line| line.contains("Pausa sem confirmação.")).count(), 1,
+                "only the owner of the pause must report its timeout");
+            assert_eq!(player.title().as_deref(), Some("pause-sent"));
+            assert_eq!(starts.get(), 0);
+            assert_eq!(page.media.borrow().as_ref().unwrap().1.player, player);
+            assert_eq!(page.media.borrow().as_ref().unwrap().1.chat, chat);
+            assert_eq!(player.network_session(), Some(session.clone()));
+            page.error.hide();
+            player.load_html(&stalled, Some(origin));
+            until(&|| !player.is_loading() && player.title().as_deref() == Some("ready"));
+            starts.set(0);
+            let monitor = page.twitch_monitor.borrow().as_ref().unwrap().1.clone();
+            let claim = monitor.borrow_mut().test_claim();
+            page.resume_video(&channel, Some((monitor, claim)));
+            until(&|| page.error.root.is_visible());
+            wait(300);
+            let log = std::fs::read_to_string(log_dir.join("atividade/eventos.jsonl")).unwrap();
+            assert_eq!(log.lines().filter(|line| line.contains("Pausa sem confirmação.")).count(), 2,
+                "an unclaimed automatic pause must still report its own timeout");
+            assert_eq!(starts.get(), 0);
+            page.error.hide(); page.media_dir.borrow_mut().take();
+            std::fs::remove_dir_all(log_dir).unwrap();
+            eprintln!("PASS automatic pause takeover timeout reported once");
+        }
+        for (index, outcome) in ["success", "blocked", "timeout", "account", "document", "hidden"].iter().enumerate() {
+            player.load_html(&fixture, Some(origin));
+            until(&|| !player.is_loading() && player.title().as_deref() == Some("ready"));
+            player.set_visible(true); chat.set_visible(true);
+            player.evaluate_javascript("const original=window.playTwitchAfterRecoveryPause; window.playTwitchAfterRecoveryPause=async(...args)=>{const r=await original(...args);document.title='settled:'+r;return r}; document.title='wrapped'", None, None, gtk::gio::Cancellable::NONE, |_| {});
+            until(&|| player.title().as_deref() == Some("wrapped"));
+            starts.set(0);
+            let channel = page.selected.borrow().clone().unwrap();
+            let monitor = page.twitch_monitor.borrow().as_ref().unwrap().1.clone();
+            let claim = monitor.borrow_mut().test_claim();
+            page.resume_video(&channel, Some((monitor.clone(), claim.clone())));
+            until(&|| player.title().as_deref() == Some("play-sent:1"));
+            let revision = page.video_recovery_revision.get();
+            if index % 2 == 0 { page.video_resume.emit_clicked(); } else { row.emit_clicked(); }
+            wait(200);
+            assert_eq!(page.video_recovery_revision.get(), revision, "{outcome}: busy click must preserve revision");
+            assert!(monitor.borrow().is_current_attempt(&claim), "{outcome}: automatic ownership must remain current");
+            assert!(!page.error.root.is_visible(), "{outcome}: busy is not a failure");
+            match *outcome {
+                "account" => page.account.set(2),
+                "document" => { player.load_html("<title>new-document</title>", Some(origin)); },
+                "hidden" => page.video_toggle.emit_clicked(),
+                _ => {},
+            }
+            if *outcome != "timeout" && *outcome != "document" {
+                let event = if *outcome == "success" { "playing" } else { "blocked" };
+                player.evaluate_javascript(&format!("fixtureEmit('{event}')"), None, None, gtk::gio::Cancellable::NONE, |_| {});
+                until(&|| player.title().as_deref().is_some_and(|title| title.starts_with("settled:")));
+            } else if *outcome == "timeout" {
+                until(&|| player.title().as_deref() == Some("settled:blocked"));
+            } else { until(&|| player.title().as_deref() == Some("new-document")); }
+            wait(250);
+            match *outcome {
+                "success" => { assert_eq!(player.title().as_deref(), Some("settled:requested")); assert!(!page.error.root.is_visible()); },
+                "blocked" | "timeout" => { assert_eq!(player.title().as_deref(), Some("settled:blocked")); assert!(page.error.root.is_visible()); },
+                _ => assert!(!page.error.root.is_visible(), "{outcome}: stale result must not display"),
+            }
+            if !matches!(*outcome, "account" | "document") { assert_eq!(starts.get(), 0, "{outcome}: no video or chat navigation"); }
+            assert_eq!(page.media.borrow().as_ref().unwrap().1.player, player);
+            assert_eq!(page.media.borrow().as_ref().unwrap().1.chat, chat);
+            assert_eq!(player.network_session(), Some(session.clone()));
+            page.error.hide(); page.account.set(1);
+            if *outcome == "account" {
+                page.loaded_channel.replace(Some(channel));
+                chat.load_html("<title>chat-stays</title>", Some(origin));
+                until(&|| !chat.is_loading() && chat.title().as_deref() == Some("chat-stays"));
+            }
+            if *outcome == "hidden" { page.video_toggle.emit_clicked(); }
+            eprintln!("PASS automatic outcome after busy manual click: {outcome}");
+        }
+        win.close();
+    }
+
+    #[cfg(feature = "lives-media")]
+    #[test]
+    #[ignore = "requires a GTK display"]
     fn twitch_recovery_resumes_only_the_current_video() {
         use webkit6::prelude::*;
 
@@ -4123,6 +4725,18 @@ mod tests {
         page.set_catalog(&["https://www.twitch.tv/alpha".into()], &[], true);
         let row = page.selection_buttons.borrow()[0].1.clone();
         row.emit_clicked();
+        chat.load_html("<title>local chat</title>", Some(crate::chrome_lives_media::EMBED_ORIGIN));
+        until(&|| !chat.is_loading() && chat.title().as_deref() == Some("local chat"));
+        let chat_starts = Rc::new(Cell::new(0));
+        chat.connect_load_changed({
+            let starts = chat_starts.clone();
+            move |_, event| if event == webkit6::LoadEvent::Started { starts.set(starts.get() + 1); }
+        });
+        let video_starts = Rc::new(Cell::new(0));
+        player.connect_load_changed({
+            let starts = video_starts.clone();
+            move |_, event| if event == webkit6::LoadEvent::Started { starts.set(starts.get() + 1); }
+        });
         let fixture = crate::chrome_lives_media::twitch_embed("alpha").replace(
             r#"<script src="https://player.twitch.tv/js/embed/v1.js"></script>"#,
             r#"<title>ready</title><script>
@@ -4155,16 +4769,106 @@ mod tests {
         let origin = crate::chrome_lives_media::EMBED_ORIGIN;
         player.load_html(&fixture, Some(origin));
         until(&|| !player.is_loading() && player.title().as_deref() == Some("ready"));
-        row.emit_clicked();
-        row.emit_clicked();
+        assert!(page.video_resume.is_visible() && page.video_resume.is_mapped());
+        assert_eq!(page.video_resume.tooltip_text().as_deref(), Some("Tentar retomar vídeo"));
+        let done = Rc::new(Cell::new(false));
+        let complete = done.clone();
+        gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(700), move || complete.set(true));
+        until(&|| done.get());
+        assert_eq!(player.title().as_deref(), Some("ready"), "no gesture must cause no new action");
+        player.evaluate_javascript("document.title = state.pauses + ':' + state.plays", None, None, gtk::gio::Cancellable::NONE, |_| {});
+        until(&|| player.title().as_deref() == Some("0:0"));
+        page.video_resume.emit_clicked();
         until(&|| player.title().as_deref() == Some("1:1"));
         assert_eq!(page.media.borrow().as_ref().unwrap().1.player, player);
         assert_eq!(page.media.borrow().as_ref().unwrap().1.chat, chat);
+        eprintln!("manual control: playing recovery passed");
+
         player.load_html(&fixture, Some(origin));
         until(&|| !player.is_loading() && player.title().as_deref() == Some("ready"));
+        player.evaluate_javascript("state.paused = true; document.title = 'paused-ready'", None, None, gtk::gio::Cancellable::NONE, |_| {});
+        until(&|| player.title().as_deref() == Some("paused-ready"));
+        page.video_resume.emit_clicked();
+        until(&|| player.title().as_deref() == Some("0:1"));
+        eprintln!("manual control: paused recovery passed");
+
+        let delayed_block = fixture.replace(
+            "document.title = state.pauses + \":\" + state.plays;\n                        emit(\"playing\");",
+            "document.title = 'play-sent'; setTimeout(() => { emit('blocked'); document.title = 'blocked-once'; }, 600);");
+        assert_ne!(delayed_block, fixture);
+        player.load_html(&delayed_block, Some(origin));
+        until(&|| !player.is_loading() && player.title().as_deref() == Some("ready"));
+        video_starts.set(0);
+        let notices = Rc::new(Cell::new(0));
+        page.error.root.connect_visible_notify({
+            let notices = notices.clone();
+            move |widget| if widget.is_visible() { notices.set(notices.get() + 1); }
+        });
+        page.video_resume.emit_clicked();
+        until(&|| player.title().as_deref() == Some("play-sent"));
         row.emit_clicked();
-        page.set_video_hidden(true);
-        page.set_video_hidden(false);
+        until(&|| player.title().as_deref() == Some("blocked-once"));
+        until(&|| page.error.root.is_visible());
+        assert_eq!(notices.get(), 1, "one refusal must produce one notice");
+        assert_eq!(video_starts.get(), 0);
+        player.evaluate_javascript("document.title = state.plays", None, None, gtk::gio::Cancellable::NONE, |_| {});
+        until(&|| player.title().as_deref() == Some("1"));
+        assert_eq!(page.media.borrow().as_ref().unwrap().1.player, player, "a late refusal must not reload");
+        assert_eq!(page.media.borrow().as_ref().unwrap().1.chat, chat);
+        page.error.hide();
+        eprintln!("manual control: shared in-flight refusal reported");
+
+        let rejected = fixture.replace("emit(\"playing\");", "emit(\"blocked\");");
+        player.load_html(&rejected, Some(origin));
+        until(&|| !player.is_loading() && player.title().as_deref() == Some("ready"));
+        page.video_resume.emit_clicked();
+        until(&|| player.title().as_deref() == Some("1:1"));
+        until(&|| page.error.root.is_visible());
+        let done = Rc::new(Cell::new(false));
+        let complete = done.clone();
+        gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(900), move || complete.set(true));
+        until(&|| done.get());
+        assert_eq!(page.media.borrow().as_ref().unwrap().1.player, player, "a refusal must not recreate the video");
+        assert_eq!(page.media.borrow().as_ref().unwrap().1.chat, chat);
+        page.error.hide();
+        eprintln!("manual control: refusal passed");
+
+        for scope in ["channel", "document"] {
+            eprintln!("manual control: checking {scope}");
+            player.load_html(&fixture, Some(origin));
+            until(&|| !player.is_loading() && player.title().as_deref() == Some("ready"));
+            eprintln!("manual control: {scope} fixture ready");
+            page.video_resume.emit_clicked();
+            match scope {
+                "channel" => { page.selected.replace(Channel::named(Platform::Twitch, "other")); },
+                _ => player.load_html("<title>new-document</title>", Some(origin)),
+            }
+            let done = Rc::new(Cell::new(false));
+            let complete = done.clone();
+            gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(900), move || complete.set(true));
+            until(&|| done.get());
+            eprintln!("manual control: {scope} callback elapsed, title {:?}, uri {:?}, loading {}, visible {}, parent {}", player.title(), player.uri(), player.is_loading(), player.is_visible(), player.parent().is_some());
+            if scope == "document" {
+                assert_eq!(player.title().as_deref(), Some("new-document"), "old request must not play a new document");
+            } else {
+                player.evaluate_javascript("document.title = state.pauses + ':' + state.plays", None, None, gtk::gio::Cancellable::NONE, |_| {});
+                until(&|| player.title().as_deref().is_some_and(|title| title.ends_with(":0")));
+            }
+            assert_eq!(page.media.borrow().as_ref().unwrap().1.player, player);
+            assert_eq!(page.media.borrow().as_ref().unwrap().1.chat, chat);
+            page.account.set(1);
+            page.selected.replace(Channel::named(Platform::Twitch, "alpha"));
+        }
+
+        player.load_html(&fixture, Some(origin));
+        until(&|| !player.is_loading() && player.title().as_deref() == Some("ready"));
+        page.video_resume.emit_clicked();
+        page.video_toggle.emit_clicked();
+        assert!(!page.video_resume.is_sensitive());
+        assert!(!page.video_resume.grab_focus(), "hidden action must not accept focus");
+        page.video_toggle.emit_clicked();
+        assert!(page.video_resume.is_sensitive());
+        assert!(page.video_resume.grab_focus(), "current shown action must accept focus");
         let done = Rc::new(Cell::new(false));
         let callback = done.clone();
         gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(900), move || callback.set(true));
@@ -4175,18 +4879,79 @@ mod tests {
         let done = cleanup.clone();
         gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(3900), move || done.set(true));
         until(&|| cleanup.get());
-        row.emit_clicked();
+        page.video_resume.emit_clicked();
         until(&|| player.title().as_deref() == Some("1:1"));
         assert_eq!(page.media.borrow().as_ref().unwrap().1.chat, chat);
 
         let previous_revision = page.video_recovery_revision.get();
-        player.load_html("<title>unavailable</title>", Some(origin));
+        let missing = crate::chrome_lives_media::twitch_embed("alpha").replace(
+            r#"<script src="https://player.twitch.tv/js/embed/v1.js"></script>"#,
+            "<title>unavailable</title>");
+        player.load_html(&missing, Some(origin));
         until(&|| !player.is_loading() && player.title().as_deref() == Some("unavailable"));
+        player.evaluate_javascript("document.title = document.querySelector('iframe') ? 'fallback-iframe' : 'missing-iframe'", None, None, gtk::gio::Cancellable::NONE, |_| {});
+        until(&|| player.title().as_deref() == Some("fallback-iframe"));
+        video_starts.set(0);
         assert_ne!(page.video_recovery_revision.get(), previous_revision,
             "a new document in the same WebView must invalidate stale recovery callbacks");
-        row.emit_clicked();
-        until(&|| page.media.borrow().as_ref().unwrap().1.player != player);
+        page.video_resume.emit_clicked();
+        until(&|| page.error.root.is_visible());
         assert_eq!(page.media.borrow().as_ref().unwrap().1.chat, chat);
+        let replacement = page.media.borrow().as_ref().unwrap().1.player.clone();
+        assert_eq!(replacement, player, "missing SDK must preserve the video");
+        assert_eq!(replacement.network_session(), Some(session.clone()));
+        let done = Rc::new(Cell::new(false));
+        let complete = done.clone();
+        gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(500), move || complete.set(true));
+        until(&|| done.get());
+        assert_eq!(page.media.borrow().as_ref().unwrap().1.player, replacement, "missing SDK must not reload");
+        assert_eq!(video_starts.get(), 0);
+        assert_eq!(chat_starts.get(), 0, "manual recovery must not navigate the chat");
+        eprintln!("manual control: unavailable preserved player, session and chat");
+        page.error.hide();
+
+        let slow = fixture.replace("setTimeout(() => emit(\"ready\"), 0);", "");
+        assert_ne!(slow, fixture);
+        player.load_html(&slow, Some(origin));
+        until(&|| !player.is_loading() && player.title().as_deref() == Some("ready"));
+        let elapsed = Rc::new(Cell::new(false));
+        let complete = elapsed.clone();
+        gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(15_300), move || complete.set(true));
+        while !elapsed.get() {
+            let ctx = gtk::glib::MainContext::default();
+            while ctx.pending() { ctx.iteration(false); }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        video_starts.set(0);
+        page.video_resume.emit_clicked();
+        until(&|| page.error.root.is_visible());
+        assert_eq!(page.media.borrow().as_ref().unwrap().1.player, player, "slow readiness must not reload");
+        assert_eq!(page.media.borrow().as_ref().unwrap().1.chat, chat);
+        assert_eq!(player.network_session(), Some(session));
+        assert_eq!(video_starts.get(), 0);
+        assert_eq!(chat_starts.get(), 0);
+        page.error.hide();
+        eprintln!("manual control: SDK not ready after 15 seconds preserved player, session and chat");
+
+        let account_fixture = fixture.replace("state.pauses += 1;", "state.pauses += 1; document.title = 'pause-sent';");
+        replacement.load_html(&account_fixture, Some(origin));
+        until(&|| !replacement.is_loading() && replacement.title().as_deref() == Some("ready"));
+        let late_play = Rc::new(Cell::new(false));
+        replacement.connect_title_notify({
+            let late_play = late_play.clone();
+            move |view| if view.title().as_deref() == Some("1:1") { late_play.set(true); }
+        });
+        page.video_resume.emit_clicked();
+        until(&|| replacement.title().as_deref() == Some("pause-sent"));
+        assert!(page.select_account(2));
+        let done = Rc::new(Cell::new(false));
+        let complete = done.clone();
+        gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(900), move || complete.set(true));
+        until(&|| done.get());
+        assert!(!late_play.get(), "the prior account must not receive a late play");
+        assert!(replacement.parent().is_none(), "account switch must detach its prior video");
+        assert!(page.media.borrow().is_none());
+        eprintln!("manual control: account switch cancelled late play");
         win.close();
     }
 
@@ -4422,11 +5187,22 @@ mod tests {
             }
         }
         assert!(replacement.is_mapped());
+        replacement.emit_by_name::<()>("web-process-terminated", &[&webkit6::WebProcessTerminationReason::TerminatedByApi]);
+        assert!(!page.error.action_button().is_visible(), "an intentional API termination must not expose retry");
+        replacement.set_visible(true);
+        wait(200);
         replacement.emit_by_name::<()>("web-process-terminated", &[&crash]);
         wait(850);
         assert_eq!(current_media().0, replacement, "no retry loop after a second crash");
         assert!(!replacement.is_visible());
         assert!(page.error.root.is_visible());
+        let retry = page.error.action_button();
+        assert!(retry.is_visible());
+        retry.emit_clicked();
+        let (manual, same_chat) = current_media();
+        assert_ne!(manual, replacement, "the user can retry after the capped crash attempt");
+        assert_eq!(same_chat, chat);
+        assert_eq!(manual.network_session(), replacement.network_session());
         window.close();
         std::fs::remove_dir_all(temp).unwrap();
     }
@@ -4463,18 +5239,21 @@ mod tests {
         player.connect_load_changed(|view, event| {
             eprintln!("fixture load {event:?} target={} local_fixture={}", view.uri().as_deref() == Some("http://127.0.0.1:9/kick-video"), view.uri().as_deref() == Some("http://localhost/"));
         });
-        let failed = Rc::new(Cell::new(false));
-        player.connect_load_failed({ let failed = failed.clone(); move |view, _, uri, error| {
+        let failures = Rc::new(Cell::new(0));
+        player.connect_load_failed({ let failures = failures.clone(); move |view, _, uri, error| {
             eprintln!("fixture failure current_present={} matches={} cancelled={}", view.uri().is_some(), view.uri().as_deref() == Some(uri), error.matches(webkit6::NetworkError::Cancelled));
-            if uri == "http://127.0.0.1:9/kick-video" && !error.matches(webkit6::NetworkError::Cancelled) { failed.set(true); }
+            if uri.starts_with("http://127.0.0.1:9/kick-video") && !error.matches(webkit6::NetworkError::Cancelled) { failures.set(failures.get() + 1); }
             false
         }});
         page.attach_video(&player, 1);
         page.chat.root.add_overlay(&chat);
         page.observe_media_errors(&chat, 1, "chat", "Não foi possível carregar o chat.");
         page.media.replace(Some((1, media)));
-        player.load_html("<title>fixture video</title>", Some("http://localhost/"));
-        wait("video local ready", &|| player.title().as_deref() == Some("fixture video"));
+        page.show_selection(false);
+        player.load_html("<title>fixture video</title><iframe src='http://127.0.0.1:9/subframe'></iframe>", Some("http://localhost/"));
+        wait("video local ready", &|| player.title().as_deref() == Some("fixture video") && !player.is_loading());
+        assert!(player.is_visible(), "a failed subframe must not hide the main video");
+        assert!(!page.error.action_button().is_visible(), "a failed subframe must not expose retry");
         chat.stop_loading();
         chat.load_html("<title>fixture chat</title>", Some("http://localhost/"));
         wait("chat local ready", &|| chat.title().as_deref() == Some("fixture chat"));
@@ -4486,9 +5265,14 @@ mod tests {
         player.emit_by_name::<bool>("load-failed", &[&webkit6::LoadEvent::Started, &"http://localhost/old", &stale_error]);
         assert!(player.is_visible(), "old navigation failure must not hide the current video");
         assert!(!page.error.root.is_visible());
+        assert!(!page.error.action_button().is_visible(), "stale failures must not expose retry");
         player.emit_by_name::<bool>("load-failed", &[&webkit6::LoadEvent::Started, &"about:blank", &stale_error]);
         assert!(player.is_visible(), "about:blank failures must not hide the current video");
-        failed.set(false);
+        assert!(!page.error.action_button().is_visible(), "about:blank must not expose retry");
+        let cancelled = gtk::glib::Error::new(webkit6::NetworkError::Cancelled, "fixture cancellation");
+        player.emit_by_name::<bool>("load-failed", &[&webkit6::LoadEvent::Started, &"http://localhost/", &cancelled]);
+        assert!(player.is_visible());
+        assert!(!page.error.action_button().is_visible(), "cancelled navigation must not expose retry");
         let stale_denied = Rc::new(Cell::new(false));
         player.connect_load_changed({ let page = page.clone(); let stale_denied = stale_denied.clone(); move |view, event| {
             if event == webkit6::LoadEvent::Started && view.uri().as_deref() == Some("http://127.0.0.1:9/kick-video") {
@@ -4498,18 +5282,94 @@ mod tests {
             }
         }});
         player.load_uri("http://127.0.0.1:9/kick-video");
-        wait("network load failure", &|| failed.get());
+        wait("network load failure", &|| failures.get() == 1 && !player.is_loading());
         assert!(stale_denied.get(), "late A failure during B must not hide B");
         assert!(!player.is_visible(), "actual failed navigation must make the video unavailable");
-        assert!(page.error.root.is_visible(), "actual failed navigation must show recovery instruction");
-        page.selection_buttons.borrow()[0].1.emit_clicked();
+        assert!(page.error.root.is_visible(), "actual failed navigation must show the native error");
+        let obsolete_action = page.error.action_button();
+        assert!(obsolete_action.is_visible());
+        assert!(page.video_toggle.is_visible());
+        assert!(page.video_toggle.is_mapped(), "the hide control must be on the displayed page");
+        page.video_toggle.emit_clicked();
+        assert!(page.video_cover.is_visible());
+        assert!(!obsolete_action.is_visible(), "hiding must remove the invalidated retry");
+        page.video_toggle.emit_clicked();
+        assert!(!page.video_cover.is_visible());
+        assert!(!page.error.root.is_visible());
+        obsolete_action.emit_clicked();
+        assert_eq!(page.media.borrow().as_ref().unwrap().1.player, player);
+        assert_eq!(page.media.borrow().as_ref().unwrap().1.chat, chat);
+        assert_eq!(chat_starts.get(), 0);
+
+        player.set_visible(true);
+        player.load_uri("http://127.0.0.1:9/kick-video?channel-stale");
+        wait("channel failure", &|| failures.get() == 2 && !player.is_loading());
+        let stale_channel_action = page.error.action_button();
+        assert!(stale_channel_action.is_visible());
+        assert_eq!(stale_channel_action.label().as_deref(), Some("Tentar novamente o vídeo"));
+        page.selected.replace(Some(Channel::named(Platform::Kick, "gamma").unwrap()));
+        stale_channel_action.emit_clicked();
+        assert_eq!(page.media.borrow().as_ref().unwrap().1.player, player,
+            "a retry captured for beta must not run after selection changes");
+        assert!(!page.error.root.is_visible());
+        page.selected.replace(Some(Channel::named(Platform::Kick, "beta").unwrap()));
+
+        player.set_visible(true);
+        player.load_uri("http://127.0.0.1:9/kick-video?account-stale");
+        wait("account network load failure", &|| failures.get() == 3 && !player.is_loading());
+        let stale_account_action = page.error.action_button();
+        assert!(stale_account_action.is_visible());
+        page.account.set(2);
+        stale_account_action.emit_clicked();
+        assert_eq!(page.media.borrow().as_ref().unwrap().1.player, player,
+            "a retry captured for account 1 must not run after account changes");
+        assert!(!page.error.root.is_visible());
+        page.account.set(1);
+
+        player.set_visible(true);
+        player.load_uri("http://127.0.0.1:9/kick-video?revision-stale");
+        wait("revision network load failure", &|| failures.get() == 4 && !player.is_loading());
+        let stale_revision_action = page.error.action_button();
+        assert!(stale_revision_action.is_visible());
+        page.invalidate_video_recovery();
+        stale_revision_action.emit_clicked();
+        assert_eq!(page.media.borrow().as_ref().unwrap().1.player, player,
+            "a retry from an earlier revision must not replace the player");
+
+        player.set_visible(true);
+        player.load_uri("http://127.0.0.1:9/kick-video?navigation-stale");
+        wait("navigation network load failure", &|| failures.get() == 5 && !player.is_loading());
+        let stale_navigation_action = page.error.action_button();
+        assert!(stale_navigation_action.is_visible());
+        player.load_html("<title>new document</title>", Some("http://localhost/new"));
+        wait("new document", &|| player.title().as_deref() == Some("new document"));
+        assert!(!stale_navigation_action.is_visible());
+        stale_navigation_action.emit_clicked();
+        assert_eq!(page.media.borrow().as_ref().unwrap().1.player, player,
+            "an old action must not replace a new document");
+
+        player.set_visible(true);
+        player.load_uri("http://127.0.0.1:9/kick-video?confirmed-retry");
+        wait("retry network load failure", &|| failures.get() == 6 && !player.is_loading());
+        let retry = page.error.action_button();
+        assert!(retry.is_visible());
+        assert_eq!(page.selected.borrow().as_ref().unwrap().name, "beta");
+        assert_eq!(page.loaded_channel.borrow().as_ref().unwrap().name, "beta");
+        retry.emit_clicked();
         let slot = page.media.borrow();
-        let (_, current) = slot.as_ref().unwrap();
-        assert_ne!(current.player, player, "manual retry replaces only the video");
+        let (owner, current) = slot.as_ref().unwrap();
+        assert_eq!(*owner, 1);
+        assert_ne!(current.player, player, "retry replaces only the video");
         assert_eq!(current.chat, chat);
         assert_eq!(chat_starts.get(), 0, "retry must not initiate a chat load");
         assert_eq!(current.player.network_session(), player.network_session());
+        assert_eq!(page.selected.borrow().as_ref().unwrap().name, "beta");
+        assert_eq!(page.loaded_channel.borrow().as_ref().unwrap().name, "beta");
+        let replacement = current.player.clone();
         drop(slot);
+        retry.emit_clicked();
+        assert_eq!(page.media.borrow().as_ref().unwrap().1.player, replacement,
+            "the same action cannot start a second retry");
         window.close();
         drop(page);
         let _ = std::fs::remove_dir_all(temp);
@@ -4698,6 +5558,8 @@ mod tests {
         assert!(click.borrow().is_none());
         assert!(page.video_toggle.is_visible());
         assert!(!page.chest.is_visible());
+        #[cfg(feature = "lives-media")]
+        assert!(!page.video_resume.is_visible(), "the manual Twitch action must not appear for Kick");
         let item = page.list.first_child().unwrap();
         let strip = item.last_child().unwrap();
         let reading = |strip: gtk::Widget| {
@@ -4738,6 +5600,8 @@ mod tests {
         twitch_button.emit_clicked();
         paint();
         assert!(page.chest.is_visible());
+        #[cfg(feature = "lives-media")]
+        assert!(page.video_resume.is_visible() && page.video_resume.is_mapped());
         for action in [&page.video_toggle, &page.chest] {
             let rect = action.compute_bounds(&page.root).unwrap();
             assert_eq!((rect.width(), rect.height()), (32.0, 32.0));
@@ -4773,6 +5637,8 @@ mod tests {
         assert!(!page.video_cover.is_visible());
         assert!(!page.video_toggle.is_visible());
         assert!(!page.chest.is_visible());
+        #[cfg(feature = "lives-media")]
+        assert!(!page.video_resume.is_visible());
         assert!(!page.counts[0].is_visible());
         assert!(page.manual.borrow()[1].is_empty());
         assert!(page.selected.borrow().is_none());
@@ -4816,14 +5682,32 @@ mod tests {
             .build();
         compact_window.present();
         paint();
-        compact_toast.show("Não foi possível ler os canais.", "Vamos tentar de novo.");
+        compact_toast.show_action("Não foi possível carregar o vídeo.", "Tentar novamente o vídeo", || {});
         paint();
         let title = compact_toast.root.last_child().unwrap().first_child().unwrap()
             .next_sibling().unwrap().first_child().unwrap().downcast::<gtk::Label>().unwrap();
+        let action = compact_toast.action_button();
         assert_eq!(compact.width(), 320);
         assert_eq!(title.layout().line_count(), 1);
         assert!(!title.layout().is_ellipsized());
+        assert!(action.is_visible());
+        assert_eq!(action.label().as_deref(), Some("Tentar novamente o vídeo"));
+        let action_label = action.child().unwrap().downcast::<gtk::Label>().unwrap();
+        for (name, state) in [("normal", gtk::StateFlags::NORMAL), ("hover", gtk::StateFlags::PRELIGHT),
+            ("focus", gtk::StateFlags::FOCUSED | gtk::StateFlags::FOCUS_VISIBLE)] {
+            action.set_state_flags(state, true);
+            paint();
+            let color = action_label.color();
+            eprintln!("retry label {name}: {color:?}");
+            assert!(color.red() > 0.98 && color.green() > 0.98 && color.blue() > 0.98 && color.alpha() > 0.98,
+                "retry label must be white in {name}: {color:?}");
+        }
+        action.unset_state_flags(gtk::StateFlags::PRELIGHT | gtk::StateFlags::FOCUSED | gtk::StateFlags::FOCUS_VISIBLE);
         assert!(compact_toast.root.width() < 300);
+        let toast_bounds = compact_toast.root.compute_bounds(&compact).unwrap();
+        let action_bounds = action.compute_bounds(&compact).unwrap();
+        assert!(action_bounds.x() >= toast_bounds.x());
+        assert!(action_bounds.x() + action_bounds.width() <= toast_bounds.x() + toast_bounds.width());
         compact_toast.hide();
         compact_window.close();
         page.tabs[1].emit_clicked();
@@ -4849,7 +5733,21 @@ mod tests {
             window.present();
             paint();
             assert_eq!(page.root.width(), width);
-            page.error.show("Não foi possível ler os canais.", "Vamos tentar de novo.");
+            #[cfg(feature = "lives-media")]
+            {
+                let resume = page.video_resume.compute_bounds(&page.root).unwrap();
+                let hide = page.video_toggle.compute_bounds(&page.root).unwrap();
+                let chest = page.chest.compute_bounds(&page.root).unwrap();
+                assert!(page.video_resume.is_mapped());
+                assert!(resume.x() + resume.width() <= hide.x(), "{width}: {resume:?} {hide:?}");
+                assert!(hide.x() + hide.width() <= chest.x(), "{width}: {hide:?} {chest:?}");
+                eprintln!("resume control {width}: {resume:?}");
+            }
+            if width == 1024 {
+                page.error.show_action("Não foi possível carregar o vídeo.", "Tentar novamente o vídeo", || {});
+            } else {
+                page.error.show("Não foi possível ler os canais.", "Vamos tentar de novo.");
+            }
             paint();
             let title = page.error.root.last_child().unwrap().first_child().unwrap()
                 .next_sibling().unwrap().first_child().unwrap().downcast::<gtk::Label>().unwrap();
@@ -4857,6 +5755,14 @@ mod tests {
             assert!(!title.layout().is_ellipsized(), "{width}: {}", title.text());
             assert!(page.error.root.width() <= width - 24);
             assert!(page.error.root.width() >= previous_toast_width);
+            if width == 1024 {
+                let action = page.error.action_button();
+                assert!(action.is_visible());
+                let toast = page.error.root.compute_bounds(&page.root).unwrap();
+                let bounds = action.compute_bounds(&page.root).unwrap();
+                assert!(bounds.x() >= toast.x());
+                assert!(bounds.x() + bounds.width() <= toast.x() + toast.width());
+            }
             previous_toast_width = page.error.root.width();
             page.error.hide();
             let content_bounds = content.compute_bounds(&page.root).unwrap();

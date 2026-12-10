@@ -9,6 +9,11 @@ pub(crate) const TOAST_STYLE: &str = "
 .hub-error-toast button { padding: 0; min-width: 24px; min-height: 24px;
     border: 0; border-radius: 0; background: none; box-shadow: none; color: #18191c; }
 .hub-error-toast button:hover { background: #18191c24; }
+.hub-error-toast button.hub-toast-action { padding: 4px 8px; min-height: 30px;
+    border-radius: 3px; background: #18191c; color: #fff; font: 700 12px sans-serif; }
+.hub-error-toast button.hub-toast-action label { color: #fff; }
+.hub-error-toast button.hub-toast-action:hover { background: #363a42; }
+.hub-error-toast button.hub-toast-action:focus-visible { outline: 2px solid #fff; outline-offset: -2px; }
 ";
 
 #[derive(Clone)]
@@ -16,6 +21,8 @@ pub(crate) struct ErrorToast {
     pub(crate) root: gtk::Overlay,
     title: gtk::Label,
     detail: gtk::Label,
+    action: gtk::Button,
+    action_callback: Rc<RefCell<Option<Box<dyn FnOnce()>>>>,
     timer: Rc<RefCell<Option<gtk::glib::SourceId>>>,
 }
 
@@ -91,6 +98,12 @@ impl ErrorToast {
         }
         copy.append(&title);
         copy.append(&detail);
+        let action = gtk::Button::with_label("");
+        action.add_css_class("hub-toast-action");
+        action.set_halign(gtk::Align::Start);
+        action.set_valign(gtk::Align::Start);
+        action.set_visible(false);
+        copy.append(&action);
         row.append(&copy);
         let close = gtk::Button::from_icon_name("window-close-symbolic");
         close.set_valign(gtk::Align::Start);
@@ -132,19 +145,42 @@ impl ErrorToast {
             gtk::glib::ControlFlow::Continue
         });
         let timer = Rc::new(RefCell::new(None::<gtk::glib::SourceId>));
-        close.connect_clicked({
+        let action_callback = Rc::new(RefCell::new(None::<Box<dyn FnOnce()>>));
+        action.connect_clicked({
             let root = root.downgrade();
+            let action_callback = action_callback.clone();
             let timer = timer.clone();
-            move |_| {
+            move |action| {
+                let callback = action_callback.borrow_mut().take();
+                action.set_visible(false);
                 if let Some(source) = timer.borrow_mut().take() {
                     source.remove();
                 }
                 if let Some(root) = root.upgrade() {
                     root.set_visible(false);
                 }
+                if let Some(callback) = callback {
+                    callback();
+                }
             }
         });
-        Self { root, title, detail, timer }
+        close.connect_clicked({
+            let root = root.downgrade();
+            let action = action.clone();
+            let action_callback = action_callback.clone();
+            let timer = timer.clone();
+            move |_| {
+                if let Some(source) = timer.borrow_mut().take() {
+                    source.remove();
+                }
+                action.set_visible(false);
+                action_callback.borrow_mut().take();
+                if let Some(root) = root.upgrade() {
+                    root.set_visible(false);
+                }
+            }
+        });
+        Self { root, title, detail, action, action_callback, timer }
     }
 
     pub(crate) fn show(&self, title: &str, detail: &str) {
@@ -157,7 +193,19 @@ impl ErrorToast {
         self.show_message(title, "");
     }
 
+    pub(crate) fn show_action(&self, title: &str, label: &str, callback: impl FnOnce() + 'static) {
+        self.show(title, "");
+        if let Some(source) = self.timer.borrow_mut().take() {
+            source.remove();
+        }
+        self.action.set_label(label);
+        self.action.update_property(&[gtk::accessible::Property::Label(label)]);
+        self.action_callback.replace(Some(Box::new(callback)));
+        self.action.set_visible(true);
+    }
+
     fn show_message(&self, title: &str, detail: &str) {
+        self.clear_action();
         if let Some(source) = self.timer.borrow_mut().take() {
             source.remove();
         }
@@ -168,20 +216,40 @@ impl ErrorToast {
         self.root.last_child().unwrap().first_child().unwrap().queue_draw();
         self.root.set_visible(true);
         let root = self.root.downgrade();
+        let action = self.action.clone();
+        let action_callback = self.action_callback.clone();
         let timer = self.timer.clone();
         self.timer.replace(Some(gtk::glib::timeout_add_local_once(Duration::from_secs(6), move || {
             timer.borrow_mut().take();
+            action.set_visible(false);
+            action_callback.borrow_mut().take();
             if let Some(root) = root.upgrade() {
                 root.set_visible(false);
             }
         })));
     }
 
+    pub(crate) fn clear_action(&self) {
+        if self.action.is_visible() {
+            self.root.set_visible(false);
+        }
+        self.action.set_visible(false);
+        self.action.set_label("");
+        self.action.update_property(&[gtk::accessible::Property::Label("")]);
+        self.action_callback.borrow_mut().take();
+    }
+
     pub(crate) fn hide(&self) {
+        self.clear_action();
         if let Some(source) = self.timer.borrow_mut().take() {
             source.remove();
         }
         self.root.set_visible(false);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn action_button(&self) -> gtk::Button {
+        self.action.clone()
     }
 }
 
