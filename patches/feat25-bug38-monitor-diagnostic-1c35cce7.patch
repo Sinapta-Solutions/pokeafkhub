@@ -1,0 +1,238 @@
+--- a/src/chrome_lives_media.rs
++++ b/src/chrome_lives_media.rs
+@@ -47,8 +47,19 @@
+     reported: std::collections::BTreeSet<&'static str>,
+     #[cfg(feature = "dev-logs")]
+     summary: SummaryState,
++    #[cfg(feature = "dev-logs")]
++    install_reason: InstallReason,
+     #[cfg(test)]
+     test_script: Option<String>,
++}
++
++#[cfg(feature = "dev-logs")]
++#[derive(Clone, Copy)]
++pub(crate) enum InstallReason { Initial, Navigation, Visibility, Reset }
++
++#[cfg(feature = "dev-logs")]
++impl InstallReason {
++    fn name(self) -> &'static str { match self { Self::Initial => "initial", Self::Navigation => "navigation", Self::Visibility => "visibility", Self::Reset => "reset" } }
+ }
+ 
+ #[cfg(feature = "dev-logs")]
+@@ -61,7 +72,7 @@
+ #[cfg(feature = "dev-logs")]
+ pub(crate) enum MonitorDiagnostic {
+     Code(&'static str),
+-    Window { run: u64, view: u64, generation: u64, window: u64, complete: bool, counts: [u8; 8] },
++    Window { run: u64, view: u64, generation: u64, window: u64, complete: bool, reason: InstallReason, counts: [u8; 10] },
+ }
+ 
+ #[cfg(feature = "dev-logs")]
+@@ -69,10 +80,10 @@
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         match self {
+             Self::Code(code) => f.write_str(code),
+-            Self::Window {run, view, generation, window, complete, counts} => {
++            Self::Window {run, view, generation, window, complete, reason, counts} => {
+                 let bucket=|value| match value {0=>"0",1=>"1",_=>"2+"};
+-                write!(f, "window run={run} view={view} generation={generation} window={window} status={} issued={} expired={} inactive={} active={} stationary={} progress={} pending={} seconds={}",
+-                    if *complete { "complete" } else { "interrupted" }, bucket(counts[0]), bucket(counts[1]), bucket(counts[2]), bucket(counts[3]), bucket(counts[4]), bucket(counts[5]), counts[6], counts[7])
++                write!(f, "window run={run} view={view} generation={generation} window={window} status={} reason={} issued={} expired={} inactive={} active={} stationary={} progress={} correlated={} verify_rejected={} pending={} seconds={}",
++                    if *complete { "complete" } else { "interrupted" }, reason.name(), bucket(counts[0]), bucket(counts[1]), bucket(counts[2]), bucket(counts[3]), bucket(counts[4]), bucket(counts[5]), bucket(counts[6]), bucket(counts[7]), counts[8], counts[9])
+             },
+         }
+     }
+@@ -96,9 +107,11 @@
+     pub(crate) fn new() -> Option<Rc<RefCell<Self>>> {
+         let mut seed = [0; 32];
+         std::fs::File::open("/dev/urandom").ok()?.read_exact(&mut seed).ok()?;
+-        Some(Rc::new(RefCell::new(Self { generation: 0, navigation_generation: 0, seed, attempted_doc: None, checking: false, #[cfg(feature = "dev-logs")] reported: Default::default(), #[cfg(feature = "dev-logs")] summary: SummaryState::new(), #[cfg(test)] test_script: None })))
++        Some(Rc::new(RefCell::new(Self { generation: 0, navigation_generation: 0, seed, attempted_doc: None, checking: false, #[cfg(feature = "dev-logs")] reported: Default::default(), #[cfg(feature = "dev-logs")] summary: SummaryState::new(), #[cfg(feature = "dev-logs")] install_reason: InstallReason::Initial, #[cfg(test)] test_script: None })))
+     }
+     pub(crate) fn navigation_generation(&self) -> u64 { self.navigation_generation }
++    #[cfg(feature = "dev-logs")]
++    pub(crate) fn set_install_reason(&mut self, reason: InstallReason) { self.install_reason = reason; }
+     pub(crate) fn install(&mut self, view: &WebView, rotate: bool) -> bool {
+         if rotate { self.navigation_generation = self.navigation_generation.wrapping_add(1); }
+         if rotate && std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut self.seed)).is_err() {
+@@ -113,6 +126,10 @@
+         let source = self.test_script.as_deref().unwrap_or(TWITCH_MONITOR);
+         #[cfg(not(test))]
+         let source = TWITCH_MONITOR;
++        #[cfg(feature = "dev-logs")]
++        let diagnostic_source = diagnostic_script(source);
++        #[cfg(feature = "dev-logs")]
++        let source = diagnostic_source.as_str();
+         let script = source.replace("__SEED__", &secret).replace("__GEN__", &self.generation.to_string())
+             .replace("__DIAG__", if cfg!(feature = "dev-logs") { "true" } else { "false" });
+         manager.remove_all_scripts();
+@@ -140,9 +157,9 @@
+                 let window: u64 = fields.next()?.parse().ok()?;
+                 if window == 0 || window > 9_007_199_254_740_991 { return None }
+                 let complete = match fields.next()? { "complete" => true, "interrupted" => false, _ => return None };
+-                let mut counts = [0u8; 8];
++                let mut counts = [0u8; 10];
+                 for count in &mut counts { *count=fields.next()?.parse().ok()?; }
+-                if counts[..6].iter().any(|&count| count>2) || counts[6]>1 || counts[7]>60 || (complete && counts[7]<29) || (!complete && counts[..7].iter().any(|&count| count!=0)) || fields.next().is_some() { return None }
++                if counts[..8].iter().any(|&count| count>2) || counts[7]>counts[6] || counts[8]>1 || counts[9]>60 || (complete && counts[9]<29) || (!complete && counts[..9].iter().any(|&count| count!=0)) || fields.next().is_some() { return None }
+                 let run=self.summary.run?;
+                 if self.summary.generation != self.generation {
+                     self.summary.generation=self.generation; self.summary.last_window=0;
+@@ -154,7 +171,7 @@
+                 let now=std::time::Instant::now();
+                 if last.is_some_and(|at| now.duration_since(at)<std::time::Duration::from_secs(20)) { return None }
+                 *last=Some(now);
+-                Some(MonitorDiagnostic::Window {run, view:self.summary.view, generation:self.generation, window, complete, counts})
++                Some(MonitorDiagnostic::Window {run, view:self.summary.view, generation:self.generation, window, complete, reason:self.install_reason, counts})
+             },
+             _ => None,
+         }
+@@ -223,6 +240,17 @@
+         true
+     }
+ 
++}
++
++#[cfg(feature = "dev-logs")]
++fn diagnostic_script(source: &str) -> String {
++    source
++        .replace(r#"started:performance.now(), counts:[0,0,0,0,0,0]"#, r#"started:performance.now(), counts:[0,0,0,0,0,0,0,0]"#)
++        .replace(r#"complete?o.counts:[0,0,0,0,0,0]"#, r#"complete?o.counts:[0,0,0,0,0,0,0,0]"#)
++        .replace(r#"      let valid=false; try { valid=await crypto.subtle.verify('HMAC',await key,unhex(p.mac),bytes(JSON.stringify([p.challenge,p.seq,p.doc,p.element,p.metrics]))); } catch {};"#, r#"      const observed=observation;
++      const countCurrent = index => { try { if(observed && observation===observed && !dead && saved===epoch && pending && challenge===c && sequence===seq && single()===f && e.source===f.contentWindow && !document.hidden) { count(index); return true; } } catch {} return false; };
++      let valid=false, verified=false, counted=false, resolvedKey; try { valid=await crypto.subtle.verify('HMAC',(resolvedKey=await key,counted=countCurrent(6),resolvedKey),unhex(p.mac),bytes(JSON.stringify([p.challenge,p.seq,p.doc,p.element,p.metrics]))); verified=true; } catch {};
++      if(verified && !valid && counted) countCurrent(7);"#)
+ }
+ 
+ pub(super) const TWITCH_MONITOR: &str = r##"(() => {
+@@ -581,11 +609,25 @@
+ 
+     #[cfg(feature = "dev-logs")]
+     #[test]
++    fn diagnostic_rejects_unbounded_or_inconsistent_verification_counts() {
++        let monitor=super::TwitchMonitor::new().unwrap();
++        let mut state=monitor.borrow_mut();
++        for invalid in ["0:summary:1:complete:2:0:0:0:0:0:0:1:0:30", "0:summary:1:complete:2:0:0:0:0:0:3:0:0:30", "0:summary:1:interrupted:0:0:0:0:0:0:1:0:0:1"] {
++            assert!(state.diagnostic(invalid).is_none());
++        }
++        state.set_install_reason(super::InstallReason::Reset);
++        let result=state.diagnostic("0:summary:1:complete:2:1:0:0:0:0:2:1:0:30").unwrap().to_string();
++        assert!(result.contains("reason=reset") && result.contains("correlated=2+") && result.contains("verify_rejected=1"));
++        assert!(!result.contains("http"));
++    }
++
++    #[cfg(feature = "dev-logs")]
++    #[test]
+     fn diagnostic_summaries_distinguish_two_views() {
+         let first = super::TwitchMonitor::new().unwrap();
+         let second = super::TwitchMonitor::new().unwrap();
+-        let a = first.borrow_mut().diagnostic("0:summary:1:complete:1:0:1:0:0:0:0:30").unwrap().to_string();
+-        let b = second.borrow_mut().diagnostic("0:summary:1:complete:1:0:1:0:0:0:0:30").unwrap().to_string();
++        let a = first.borrow_mut().diagnostic("0:summary:1:complete:1:0:1:0:0:0:0:0:0:30").unwrap().to_string();
++        let b = second.borrow_mut().diagnostic("0:summary:1:complete:1:0:1:0:0:0:0:0:0:30").unwrap().to_string();
+         assert_ne!(a, b, "two views need different local references");
+     }
+ 
+@@ -594,14 +636,14 @@
+     fn diagnostic_first_summary_of_new_generation_is_not_suppressed() {
+         let monitor = super::TwitchMonitor::new().unwrap();
+         let mut monitor = monitor.borrow_mut();
+-        assert!(monitor.diagnostic("0:summary:1:complete:1:0:1:0:0:0:0:30").is_some());
+-        assert!(monitor.diagnostic("0:summary:1:complete:1:0:1:0:0:0:0:30").is_none(), "duplicate must be suppressed");
++        assert!(monitor.diagnostic("0:summary:1:complete:1:0:1:0:0:0:0:0:0:30").is_some());
++        assert!(monitor.diagnostic("0:summary:1:complete:1:0:1:0:0:0:0:0:0:30").is_none(), "duplicate must be suppressed");
+         monitor.generation += 1;
+-        assert!(monitor.diagnostic("1:summary:1:complete:1:0:1:0:0:0:0:30").is_some(), "first new-generation summary must not be lost");
+-        assert!(monitor.diagnostic("0:summary:2:complete:1:0:1:0:0:0:0:30").is_none(), "late old generation must be rejected");
++        assert!(monitor.diagnostic("1:summary:1:complete:1:0:1:0:0:0:0:0:0:30").is_some(), "first new-generation summary must not be lost");
++        assert!(monitor.diagnostic("0:summary:2:complete:1:0:1:0:0:0:0:0:0:30").is_none(), "late old generation must be rejected");
+         monitor.generation += 1;
+-        assert!(monitor.diagnostic("2:summary:1:interrupted:0:0:0:0:0:0:0:1").is_some());
+-        assert!(monitor.diagnostic("2:summary:2:complete:1:0:1:0:0:0:0:30").is_some(), "interruption must not suppress first complete window");
++        assert!(monitor.diagnostic("2:summary:1:interrupted:0:0:0:0:0:0:0:0:0:1").is_some());
++        assert!(monitor.diagnostic("2:summary:2:complete:1:0:1:0:0:0:0:0:0:30").is_some(), "interruption must not suppress first complete window");
+     }
+ 
+     #[cfg(feature = "dev-logs")]
+@@ -656,8 +698,8 @@
+         monitors[0].borrow_mut().install(&views[0],false);
+         until(&||records.borrow().iter().any(|entry|entry.1==first.1 && entry.2==2));
+         let mut m=monitors[0].borrow_mut();
+-        assert!(m.diagnostic("1:summary:2:complete:0:0:0:0:0:0:0:30").is_none(),"old generation");
+-        assert!(m.diagnostic("2:summary:1:complete:0:0:0:0:0:0:0:30").is_none(),"duplicate window");
++        assert!(m.diagnostic("1:summary:2:complete:0:0:0:0:0:0:0:0:0:30").is_none(),"old generation");
++        assert!(m.diagnostic("2:summary:1:complete:0:0:0:0:0:0:0:0:0:30").is_none(),"duplicate window");
+         drop(m);
+         monitors[0].borrow_mut().set_test_script(super::TWITCH_MONITOR.to_owned());
+         let started=Instant::now();
+@@ -810,13 +852,13 @@
+         assert_eq!(state.report("play_event"), Some("play_event"));
+         assert_eq!(state.report("play_event"), None);
+         assert_eq!(state.report("untrusted raw value"), None);
+-        assert!(state.diagnostic("0:summary:1:complete:1:1:0:0:0:0:0:30").is_some());
+-        assert!(state.diagnostic("0:summary:1:complete:1:1:0:0:0:0:0:30").is_none());
+-        assert!(state.diagnostic("0:summary:2:complete:1:1:0:0:0:0:0:30").is_none(), "rate limit");
+-        assert!(state.diagnostic("0:summary:3:complete:9:0:0:0:0:0:0:30").is_none(), "counts must be bounded");
++        assert!(state.diagnostic("0:summary:1:complete:1:1:0:0:0:0:0:0:0:30").is_some());
++        assert!(state.diagnostic("0:summary:1:complete:1:1:0:0:0:0:0:0:0:30").is_none());
++        assert!(state.diagnostic("0:summary:2:complete:1:1:0:0:0:0:0:0:0:30").is_none(), "rate limit");
++        assert!(state.diagnostic("0:summary:3:complete:9:0:0:0:0:0:0:0:0:30").is_none(), "counts must be bounded");
+         let other=super::TwitchMonitor::new().unwrap(); let mut other=other.borrow_mut();
+-        assert!(other.diagnostic("0:summary:9007199254740992:complete:0:0:0:0:0:0:0:30").is_none());
+-        assert!(other.diagnostic("0:summary:9007199254740991:complete:0:0:0:0:0:0:0:30").is_some());
++        assert!(other.diagnostic("0:summary:9007199254740992:complete:0:0:0:0:0:0:0:0:0:30").is_none());
++        assert!(other.diagnostic("0:summary:9007199254740991:complete:0:0:0:0:0:0:0:0:0:30").is_some());
+     }
+ 
+     #[test]
+--- a/src/chrome_lives.rs
++++ b/src/chrome_lives.rs
+@@ -1853,6 +1853,8 @@
+                 let page = Rc::downgrade(self);
+                 player.connect_decide_policy(move |view, _, kind| {
+                     if kind == webkit6::PolicyDecisionType::NavigationAction {
++                        #[cfg(feature = "dev-logs")]
++                        state.borrow_mut().set_install_reason(crate::chrome_lives_media::InstallReason::Navigation);
+                         let installed = state.borrow_mut().install(view, true);
+                         #[cfg(feature = "dev-logs")]
+                         if !installed { if let Some(page) = page.upgrade() { page.trace_twitch(&state, "install_failed"); } }
+@@ -1861,13 +1863,19 @@
+                     }
+                     false
+                 });
++                #[cfg(feature = "dev-logs")]
++                monitor.borrow_mut().set_install_reason(crate::chrome_lives_media::InstallReason::Initial);
+                 let installed = monitor.borrow_mut().install(player, false);
+                 #[cfg(feature = "dev-logs")]
+                 self.trace_twitch(&monitor, if installed { "installed" } else { "install_failed" });
+                 #[cfg(not(feature = "dev-logs"))]
+                 let _ = installed;
+                 let state = monitor.clone();
+-                player.connect_visible_notify(move |view| { state.borrow_mut().install(view, false); });
++                player.connect_visible_notify(move |view| {
++                    #[cfg(feature = "dev-logs")]
++                    state.borrow_mut().set_install_reason(crate::chrome_lives_media::InstallReason::Visibility);
++                    state.borrow_mut().install(view, false);
++                });
+                 self.twitch_monitor.replace(Some((player.clone(), monitor)));
+             } else {
+                 #[cfg(feature = "dev-logs")]
+@@ -1913,6 +1921,8 @@
+     #[cfg(feature = "lives-media")]
+     fn reset_twitch_observation(&self) {
+         if let Some((view, monitor)) = self.twitch_monitor.borrow().as_ref() {
++            #[cfg(feature = "dev-logs")]
++            monitor.borrow_mut().set_install_reason(crate::chrome_lives_media::InstallReason::Reset);
+             monitor.borrow_mut().install(view, false);
+         }
+     }
+@@ -5504,7 +5514,7 @@
+         let manager=player.user_content_manager().unwrap();
+         let context=webkit6::javascriptcore::Context::new();
+         let signal=|text:&str| {let value=webkit6::javascriptcore::Value::new_string(&context,Some(text));manager.emit_by_name_with_details::<()>("script-message-received",gtk::glib::Quark::from_str("pokehubStall"),&[&value]);};
+-        let summary=|generation:u64, window:u64, phase:&str| format!("{generation}:summary:{window}:{phase}:0:0:0:0:0:0:0:{}",if phase=="complete"{30}else{1});
++        let summary=|generation:u64, window:u64, phase:&str| format!("{generation}:summary:{window}:{phase}:0:0:0:0:0:0:0:0:0:{}",if phase=="complete"{30}else{1});
+         let current=generation();assert!(current>0);
+         signal(&summary(current-1,1,"complete"));
+         assert!(records().is_empty(),"stale generation must not log");
