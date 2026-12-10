@@ -816,6 +816,8 @@ pub(crate) struct LivesPage {
     login_generation: Cell<u64>,
     #[cfg(feature = "lives-media")]
     loaded_channel: RefCell<Option<Channel>>,
+    #[cfg(all(test, feature = "lives-media"))]
+    fixture_media_loads: Cell<(u32, u32)>,
     #[cfg(feature = "lives-media")]
     video_crash_retried: Cell<bool>,
     #[cfg(feature = "lives-media")]
@@ -840,6 +842,7 @@ pub(crate) struct LivesPage {
     viewers: RefCell<BTreeMap<String, u32>>,
     manual: RefCell<[Vec<Channel>; 4]>,
     selected: RefCell<Option<Channel>>,
+    saved_selection: RefCell<[Option<Channel>; 4]>,
     filter: Cell<Option<Platform>>,
     expanded: [Cell<bool>; 2],
     complete: Cell<bool>,
@@ -857,11 +860,26 @@ impl LivesPage {
         if self.account.replace(account) == account {
             return false;
         }
-        self.reset(account);
+        let old = self.account_index();
+        if let Some(channel) = self.selected.borrow().clone() {
+            self.saved_selection.borrow_mut()[old] = self.auto_scope.borrow().as_ref().map(|_| channel);
+        }
+        self.clear_view(account);
         true
     }
 
+    pub(crate) fn forget_saved_selection(&self, account: u8) {
+        if let Some(index) = account.checked_sub(1).map(usize::from).filter(|index| *index < 4) {
+            self.saved_selection.borrow_mut()[index] = None;
+        }
+    }
+
     pub(crate) fn reset(self: &Rc<Self>, account: u8) {
+        self.forget_saved_selection(account);
+        self.clear_view(account);
+    }
+
+    fn clear_view(self: &Rc<Self>, account: u8) {
         #[cfg(feature = "lives-media")]
         {
             self.close_login();
@@ -912,8 +930,17 @@ impl LivesPage {
             .chain(kick)
             .filter_map(|url| Channel::link(url))
             .collect();
+        let restored = if complete && self.auto_scope.borrow().is_some()
+            && self.shown_account.get() == self.account.get() && self.selected.borrow().is_none()
+        {
+            let saved = self.saved_selection.borrow_mut()[self.account_index()].take();
+            if let Some(channel) = saved.filter(|channel| catalog.contains(channel)) {
+                self.selected.replace(Some(channel));
+                true
+            } else { false }
+        } else { false };
         let same_catalog = *self.catalog.borrow() == catalog;
-        if same_catalog && *self.viewers.borrow() == *viewers && self.complete.get() == complete {
+        if same_catalog && !restored && *self.viewers.borrow() == *viewers && self.complete.get() == complete {
             self.refresh_empty();
             return;
         }
@@ -928,6 +955,7 @@ impl LivesPage {
                 metric.set_visible(count.is_some());
                 open.set_hexpand(count.is_none());
             }
+            if restored { self.show_selection(false); }
             return;
         }
         *self.catalog.borrow_mut() = catalog;
@@ -2084,10 +2112,14 @@ impl LivesPage {
         if changed || (recover && !media.player.is_visible()) {
             media.player.set_visible(true);
             media.load_video(twitch, &channel.name);
+            #[cfg(test)]
+            self.fixture_media_loads.set((self.fixture_media_loads.get().0 + 1, self.fixture_media_loads.get().1));
         }
         if changed || (recover && !media.chat.is_visible()) {
             media.chat.set_visible(true);
             media.load_chat(twitch, &channel.name);
+            #[cfg(test)]
+            self.fixture_media_loads.set((self.fixture_media_loads.get().0, self.fixture_media_loads.get().1 + 1));
         }
         if changed {
             self.video_crash_retried.set(false);
@@ -2247,6 +2279,7 @@ impl LivesPage {
             if let Some(page) = weak.upgrade().filter(|page| {
                 page.shown_account.get() == page.account.get() && button.is_ancestor(&page.list)
             }) {
+                page.forget_saved_selection(page.shown_account.get());
                 if page.selected.borrow().as_ref() == Some(&item) {
                     #[cfg(feature = "lives-media")]
                     {
@@ -2809,6 +2842,8 @@ pub(crate) fn build(
         login_generation: Cell::new(0),
         #[cfg(feature = "lives-media")]
         loaded_channel: RefCell::new(None),
+        #[cfg(all(test, feature = "lives-media"))]
+        fixture_media_loads: Cell::new((0, 0)),
         #[cfg(feature = "lives-media")]
         video_crash_retried: Cell::new(false),
         #[cfg(feature = "lives-media")]
@@ -2833,6 +2868,7 @@ pub(crate) fn build(
         viewers: RefCell::new(BTreeMap::new()),
         manual: RefCell::new(std::array::from_fn(|_| Vec::new())),
         selected: RefCell::new(None),
+        saved_selection: RefCell::new(std::array::from_fn(|_| None)),
         filter: Cell::new(None),
         expanded: [Cell::new(true), Cell::new(false)],
         complete: Cell::new(false),
@@ -2997,6 +3033,133 @@ pub(crate) fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "lives-media")]
+    #[test]
+    #[ignore = "requires private GTK and network namespace"]
+    fn return_to_account_restores_current_valid_catalog_selection() {
+        gtk::init().unwrap();
+        let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), None);
+        let window = gtk::Window::builder().default_width(1024).default_height(900).child(&page.root).build();
+        window.present();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !page.root.is_mapped() && std::time::Instant::now() < end {
+            gtk::glib::MainContext::default().iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(page.root.is_mapped());
+        let new_session = || {
+            let session = webkit6::NetworkSession::new_ephemeral();
+            let proxy = webkit6::NetworkProxySettings::new(Some("http://127.0.0.1:9"), &[]);
+            session.set_proxy_settings(webkit6::NetworkProxyMode::Custom, Some(&proxy));
+            session
+        };
+        page.login_session.replace(Some((1, new_session())));
+        page.set_auto_scope(1, Some(("fixture-a", "session-a")));
+        let twitch = ["https://www.twitch.tv/alpha".to_string()];
+        let kick = ["https://kick.com/beta".to_string()];
+        page.set_catalog(&twitch, &kick, true);
+        page.tabs[2].emit_clicked();
+        let stale_row = page.selection_buttons.borrow().iter().find(|(channel, _)| channel.name == "beta").unwrap().1.clone();
+        stale_row.emit_clicked();
+        assert_eq!(page.fixture_media_loads.get(), (1, 1));
+        assert_eq!(page.loaded_channel.borrow().as_ref().map(|c| c.name.as_str()), Some("beta"));
+        let (old_player, old_chat) = {
+            let media = page.media.borrow(); let (_, media) = media.as_ref().unwrap();
+            (media.player.clone(), media.chat.clone())
+        };
+        assert!(page.select_account(2));
+        assert!(old_player.parent().is_none() && old_chat.parent().is_none());
+        stale_row.emit_clicked();
+        assert!(page.selected.borrow().is_none(), "old row must not select in account B");
+        assert!(page.select_account(1));
+        page.login_session.replace(Some((1, new_session())));
+        page.set_auto_scope(1, Some(("fixture-a", "session-a")));
+        page.set_catalog(&twitch, &kick, false);
+        assert!(page.selected.borrow().is_none(), "incomplete catalog must not restore");
+        assert!(page.select_account(2));
+        assert!(page.selected.borrow().is_none(), "account B must remain empty");
+        assert_eq!(page.saved_selection.borrow()[0].as_ref().map(|c| c.name.as_str()), Some("beta"), "pending choice must survive departure while catalog is incomplete");
+        assert!(page.select_account(1));
+        assert!(page.selected.borrow().is_none());
+        assert!(page.select_account(2)); // leave before this account receives a new scope observation
+        assert!(page.selected.borrow().is_none());
+        assert_eq!(page.saved_selection.borrow()[0].as_ref().map(|c| c.name.as_str()), Some("beta"), "pending choice must survive an immediate return and departure");
+        assert!(page.select_account(1));
+        page.login_session.replace(Some((1, new_session())));
+        page.set_auto_scope(1, Some(("fixture-a", "session-a")));
+        page.set_catalog(&twitch, &kick, false);
+        assert!(page.selected.borrow().is_none());
+        page.set_catalog(&twitch, &kick, true);
+        assert_eq!(page.selected.borrow().as_ref().map(|c| c.name.as_str()), Some("beta"), "valid account selection must return");
+        assert_eq!(page.loaded_channel.borrow().as_ref().map(|c| c.name.as_str()), Some("beta"));
+        let media = page.media.borrow(); let (owner, new) = media.as_ref().unwrap();
+        assert_eq!(*owner, 1); assert_ne!(old_player, new.player); assert_ne!(old_chat, new.chat);
+        drop(media);
+        assert_eq!(page.fixture_media_loads.get(), (2, 2), "one load per view on return");
+        page.set_catalog(&twitch, &kick, true);
+        assert_eq!(page.fixture_media_loads.get(), (2, 2), "unchanged catalog must not reload");
+        eprintln!("RETURN_RAPID account=1 channel=beta account2=empty fresh_media=true video_loads=1 chat_loads=1");
+
+        assert!(page.select_account(2));
+        assert!(page.select_account(1));
+        page.set_auto_scope(1, Some(("fixture-a", "session-a")));
+        page.set_catalog(&twitch, &kick, false);
+        assert!(page.select_account(2));
+        page.forget_saved_selection(1); // toolbar observed an account/document/session scope change
+        assert!(page.select_account(1));
+        page.set_auto_scope(1, Some(("fixture-a", "new-session")));
+        page.set_catalog(&twitch, &kick, true);
+        assert!(page.selected.borrow().is_none(), "scope change must discard the old selection");
+        assert_eq!(page.fixture_media_loads.get(), (2, 2));
+        eprintln!("RETURN_SCOPE_LOST selection=none stale_row=refused");
+
+        page.login_session.replace(Some((1, new_session())));
+        page.selection_buttons.borrow().iter().find(|(channel, _)| channel.name == "beta").unwrap().1.emit_clicked();
+        assert!(page.select_account(2));
+        assert!(page.select_account(1));
+        page.set_auto_scope(1, Some(("fixture-a", "new-session")));
+        page.set_catalog(&twitch, &kick, false);
+        assert!(page.select_account(2));
+        assert!(page.select_account(1));
+        page.set_auto_scope(1, Some(("fixture-a", "new-session")));
+        page.set_catalog(&twitch, &kick, false);
+        page.tabs[1].emit_clicked();
+        page.selection_buttons.borrow().iter().find(|(channel, _)| channel.name == "alpha").unwrap().1.emit_clicked();
+        page.set_catalog(&twitch, &kick, true);
+        assert_eq!(page.selected.borrow().as_ref().map(|c| c.name.as_str()), Some("alpha"), "manual choice takes precedence over pending restore");
+        eprintln!("RETURN_PENDING manual_choice=preserved");
+        page.tabs[2].emit_clicked();
+        page.login_session.replace(Some((1, new_session())));
+        page.selection_buttons.borrow().iter().find(|(channel, _)| channel.name == "beta").unwrap().1.emit_clicked();
+        assert!(page.select_account(2));
+        assert!(page.select_account(1));
+        page.set_auto_scope(1, Some(("fixture-a", "new-session")));
+        page.set_catalog(&twitch, &[], false);
+        assert!(page.selected.borrow().is_none(), "incomplete catalog must not restore");
+        assert!(page.select_account(2));
+        assert!(page.select_account(1));
+        page.set_auto_scope(1, Some(("fixture-a", "new-session")));
+        page.set_catalog(&twitch, &[], false);
+        page.set_catalog(&twitch, &[], true);
+        assert!(page.selected.borrow().is_none(), "missing channel must discard saved selection");
+        page.set_catalog(&twitch, &kick, true);
+        assert!(page.selected.borrow().is_none(), "later reappearance must not revive discarded selection");
+        eprintln!("RETURN_CATALOG incomplete=wait missing=discard reappearance=no_restore");
+
+        page.input.set_text("https://kick.com/manual");
+        page.add();
+        page.selection_buttons.borrow().iter().find(|(channel, _)| channel.name == "manual").unwrap().1.emit_clicked();
+        assert_eq!(page.selected.borrow().as_ref().map(|c| c.name.as_str()), Some("manual"));
+        assert!(page.select_account(2));
+        assert!(page.select_account(1));
+        page.set_auto_scope(1, Some(("fixture-a", "new-session")));
+        page.set_catalog(&twitch, &kick, true);
+        assert!(page.selected.borrow().is_none(), "manual channel absent from complete catalog must not restore");
+        assert!(page.manual.borrow()[0].iter().any(|c| c.name == "manual"), "manual entry remains available");
+        eprintln!("RETURN_MANUAL absent=no_restore entry=preserved");
+        window.close();
+    }
 
     #[cfg(feature = "lives-media")]
     #[test]

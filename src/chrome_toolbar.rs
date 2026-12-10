@@ -2464,6 +2464,9 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
             let scope = LiveListScope::current(index as u8 + 1, &statuses[index]);
             catalogs[index].sync_scope(&catalog_dir, scope)
         });
+        for (index, changed) in scope_changed.iter().enumerate() {
+            if *changed { lives.forget_saved_selection(index as u8 + 1); }
+        }
         let account_changed = lives_account_changed.replace(false);
 
         #[cfg(feature = "dev-logs")]
@@ -2840,9 +2843,18 @@ mod tests {
         let mut changed_session = status.clone();
         changed_session.session = Some("100:2".into());
         assert_ne!(scope, LiveListScope::current(1, &changed_session).unwrap());
-        let mut changed_document = status;
+        let mut changed_character = status.clone();
+        changed_character.character = Some("Other".into());
+        assert_ne!(scope, LiveListScope::current(1, &changed_character).unwrap());
+        let mut changed_document = status.clone();
         changed_document.document_token = Some("document-2".into());
         assert_ne!(scope, LiveListScope::current(1, &changed_document).unwrap());
+        let mut missing_document = status.clone();
+        missing_document.document_token = None;
+        assert!(LiveListScope::current(1, &missing_document).is_none());
+        let mut disconnected = status;
+        disconnected.connected = false;
+        assert!(LiveListScope::current(1, &disconnected).is_none());
     }
 
     #[test]
