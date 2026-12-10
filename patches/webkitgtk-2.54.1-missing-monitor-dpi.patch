@@ -1,0 +1,14 @@
+--- a/Source/WebKit/UIProcess/gtk/ScreenManagerGtk.cpp
++++ b/Source/WebKit/UIProcess/gtk/ScreenManagerGtk.cpp
+@@ -149,7 +149,10 @@
+         static const double millimetresPerInch = 25.4;
+         double diagonalInPixels = std::hypot(geometry.width, geometry.height);
+         double diagonalInInches = std::hypot(data.screenSize.width(), data.screenSize.height()) / millimetresPerInch;
+-        data.dpi = diagonalInPixels / diagonalInInches;
++        if (diagonalInPixels > 0 && diagonalInInches > 0)
++            data.dpi = diagonalInPixels / diagonalInInches;
++        else
++            data.dpi = 96;
+         properties.screenDataMap.add(iter.value, WTF::move(data));
+     }
+ 

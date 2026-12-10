@@ -1,25 +1,482 @@
-use crate::restock::{BALLS, ItemStock, POTIONS, Preferences, REVIVER, order};
+use crate::chrome_activity;
+use crate::chrome_dashboard::{
+    self, OrderEntry, PokemonSale, ReceiptDetails, ReceiptLine, Telemetry,
+};
+use crate::chrome_telemetry::{self, Diagnostic};
+use crate::restock::{
+    BALLS, ItemStock, POTIONS, Preferences, REVIVER, limit_order_to_budget, order,
+};
 use crate::{APP_ID, HostWindow, Node, Runtime, chrome_update};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashSet};
+#[cfg(feature = "dev-logs")]
+use std::fs::OpenOptions;
+use std::fs::{self, TryLockError};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+#[cfg(feature = "dev-logs")]
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-#[cfg(feature = "toolbar")]
+#[cfg(any(feature = "toolbar", feature = "dev-logs"))]
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use std::{env, fs, thread};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::{env, thread};
 
 pub const EXTENSION_ORIGIN: &str = "chrome-extension://nfhekdjmacjhgnpdjmafikijidkkamhp/";
 const HOST: &str = "io.pokeafk.hub";
 const GAME: &str = "https://pokeafk.io";
 const IDENTITY_TYPE: &str = "pokeafk.hub.account.identity";
+const SUMMARY_TYPE: &str = "pokeafk.hub.account.summary";
 const CONTROL_TYPE: &str = "pokeafk.hub.control";
+const ACTIVITY_TYPE: &str = "pokeafk.hub.dev.activity";
 const MAX_FRAME: usize = 256 * 1024;
+const MAX_POKEMON_ROSTER_ROWS: usize = 64;
+const MAX_SAFE_JS_INTEGER: u64 = 9_007_199_254_740_991;
+const MARKET_UNAVAILABLE: &str = "O Poké Mart ainda não está disponível.";
+const SCREEN_PANEL: &str = "A tela do jogo tem um painel que precisa ser conferido.";
+const SCREEN_COVERED: &str = "A tela do jogo está cobrindo o controle esperado.";
+#[cfg(feature = "dev-logs")]
+const SCREEN_PENDING: &str = "O jogo está com uma confirmação pendente.";
+#[cfg(feature = "dev-logs")]
+const SCREEN_NOT_CLOSED: &str = "O painel do jogo continuou aberto após clicar em Fechar.";
+const NOTICE_COVERED: &str = "O aviso do jogo ainda está cobrindo a tela.";
+const AUTO_RETRY_DELAY: u64 = 5 * 60;
+const RETURN_CHECK_DELAY: Duration = Duration::from_secs(5);
+const LIVE_DISCOVERY_TTL: u64 = 45;
+const CHECKOUT_DIAGNOSTIC: &str =
+    "A confirmação da compra não apareceu. Confira o estoque antes de repetir.";
 const REPLY_TIMEOUT: Duration = Duration::from_secs(35);
+
+fn activity(dir: &Path, account: u8, level: &str, event: &str, message: &str) {
+    chrome_activity::emit(dir, Some(account), level, event, message);
+}
+
+fn log_live_discovery_failure(dir: &Path, account: u8, code: &'static str) {
+    activity(dir, account, "erro", "lives.descoberta", code);
+}
+
+const LIVE_DISCOVERY_CODES: &[&str] = &[
+    "live_discovery.request.invalid_envelope",
+    "live_discovery.content.invalid_envelope",
+    "live_discovery.request.duplicate",
+    "live_discovery.request.invalid",
+    "live_discovery.request.expired",
+    "live_discovery.scope.document_changed",
+    "live_discovery.scope.account_changed",
+    "live_discovery.game.hidden",
+    "live_discovery.game.busy",
+    "live_discovery.route.tab_query_failed",
+    "live_discovery.route.tab_missing",
+    "live_discovery.route.tab_multiple",
+    "live_discovery.route.tab_loading",
+    "live_discovery.route.tab_unavailable",
+    "live_discovery.content.prepare_failed",
+    "live_discovery.content.unavailable",
+    "live_discovery.bridge.content_send_failed",
+    "live_discovery.bridge.content_reply_invalid",
+    "live_discovery.bridge.game_request_failed",
+    "live_discovery.bridge.disconnected",
+    "live_discovery.bridge.timeout",
+    "live_discovery.panel.locate.ambiguous",
+    "live_discovery.panel.locate.unrecognized",
+    "live_discovery.panel.read.twitch",
+    "live_discovery.panel.read.kick",
+    "live_discovery.preflight.identity_changed",
+    "live_discovery.preflight.account_changed",
+    "live_discovery.preflight.document_missing",
+    "live_discovery.preflight.document_changed",
+    "live_discovery.preflight.state_unavailable",
+    "live_discovery.final_scope.identity_changed",
+    "live_discovery.final_scope.account_changed",
+    "live_discovery.final_scope.document_missing",
+    "live_discovery.final_scope.document_changed",
+    "live_discovery.final_scope.state_unavailable",
+    "live_discovery.result.scope_changed",
+    "live_discovery.result.invalid_schema",
+    "live_discovery.result.invalid_catalog",
+    "live_discovery.result.not_restored",
+];
+
+fn live_discovery_bridge_code(error: &str) -> &'static str {
+    match error {
+        "A extensão foi desconectada." => "live_discovery.bridge.disconnected",
+        "O painel não respondeu. Confira o resultado no jogo antes de repetir." => {
+            "live_discovery.bridge.timeout"
+        }
+        "A conta mudou ou foi desconectada durante a rodada."
+        | "A conta mudou ou está desconectada." => "live_discovery.scope.account_changed",
+        "Deixe a aba do PokéAFK ativa para continuar." => "live_discovery.game.hidden",
+        "Já há uma ação da loja em andamento." => "live_discovery.game.busy",
+        "Mantenha apenas uma aba do PokéAFK aberta." => "live_discovery.route.tab_multiple",
+        "Abra o PokéAFK em uma aba antes de usar a loja." => "live_discovery.route.tab_missing",
+        "A aba do PokéAFK ainda está carregando." => "live_discovery.route.tab_loading",
+        "A aba do PokéAFK mudou antes de preparar a extensão."
+        | "A extensão não conseguiu preparar a página do PokéAFK."
+        | "A página do PokéAFK mudou antes de preparar a extensão."
+        | "A página do PokéAFK mudou antes do pedido."
+        | "A página do PokéAFK mudou durante o pedido."
+        | "A página do jogo mudou durante o pedido." => "live_discovery.scope.document_changed",
+        "A página do jogo retornou uma resposta inválida." => {
+            "live_discovery.bridge.content_reply_invalid"
+        }
+        "A busca de lives não está disponível." => "live_discovery.content.unavailable",
+        "Pedido da extensão desconhecido ou inválido." => {
+            "live_discovery.request.invalid_envelope"
+        }
+        "Pedido da loja inválido." => "live_discovery.request.invalid",
+        "Já há um pedido da loja em andamento." => "live_discovery.game.busy",
+        _ => LIVE_DISCOVERY_CODES
+            .iter()
+            .copied()
+            .find(|code| *code == error)
+            .unwrap_or("live_discovery.bridge.game_request_failed"),
+    }
+}
+
+fn live_discovery_log_code(code: &str) -> Option<&'static str> {
+    if code == "live_discovery.game.busy" {
+        None
+    } else {
+        Some(
+            LIVE_DISCOVERY_CODES
+                .iter()
+                .copied()
+                .find(|known| *known == code)
+                .unwrap_or("live_discovery.scan.failed"),
+        )
+    }
+}
+
+fn log_queue_wait(
+    dir: &Path,
+    account: u8,
+    waiting: Routine,
+    return_pending: bool,
+    review: Option<Review>,
+) {
+    let routine = match waiting {
+        Routine::Purchase => "Compras",
+        Routine::Sale => "Vendas",
+    };
+    let message = if return_pending {
+        format!("{routine} na fila · aguardando confirmação do retorno à Hunt.")
+    } else if review.is_some() {
+        format!("{routine} na fila · aguardando conferência do resultado da operação anterior.")
+    } else {
+        format!("{routine} na fila · aguardando conclusão da operação anterior e retorno à Hunt.")
+    };
+    activity(dir, account, "info", "automacao.fila", &message);
+}
+
+fn save_sale(dir: &Path, account: u8, phase: &str, result: &Value) -> io::Result<()> {
+    let (kind, rows) = match phase {
+        "protect" => ("favorito", "favorites"),
+        "pokemon_result" if result["pokemon"].is_array() => ("venda", "pokemon"),
+        "pokemon_result" => ("venda", "tier_one"),
+        "pokemon_details" => ("venda", "pokemon"),
+        "loot_result" => ("venda", ""),
+        "pc_collection" => ("", ""),
+        _ => return Ok(()),
+    };
+    let mut orders = Vec::new();
+    if kind == "venda"
+        && let Some(quantity) = result["quantity"]
+            .as_u64()
+            .and_then(|count| u32::try_from(count).ok())
+            .filter(|count| *count > 0)
+    {
+        let partial = result["partial"] == true;
+        let lines: Vec<ReceiptLine> = serde_json::from_value(result["lines"].clone())
+            .ok()
+            .filter(|lines: &Vec<ReceiptLine>| {
+                lines.len() <= if phase == "loot_result" { 512 } else { 6 }
+                    && lines.iter().all(|row| {
+                        row.quantity > 0
+                            && !row.name.is_empty()
+                            && row.name.len() <= 96
+                            && !row.name.chars().any(char::is_control)
+                    })
+                    && {
+                        let sum: u64 = lines.iter().map(|row| u64::from(row.quantity)).sum();
+                        if phase == "loot_result" {
+                            sum == u64::from(quantity)
+                        } else {
+                            sum <= u64::from(quantity)
+                        }
+                    }
+            })
+            .unwrap_or_default();
+        orders.push(OrderEntry {
+            ts: 0,
+            kind: kind.into(),
+            name: if phase == "loot_result" {
+                "Loot"
+            } else {
+                "Pokémon"
+            }
+            .into(),
+            quantity,
+            amount: result["amount"].as_u64(),
+            iv: None,
+            minimum_iv: None,
+            pokemon: None,
+            receipt: (partial || !lines.is_empty()).then_some(ReceiptDetails {
+                partial,
+                lines,
+                ..Default::default()
+            }),
+        });
+    }
+    let bounded_text = |value: &Value, max| {
+        value
+            .as_str()
+            .filter(|text| {
+                !text.is_empty() && text.len() <= max && !text.chars().any(char::is_control)
+            })
+            .map(str::to_owned)
+    };
+    if let Some(entries) = result.get(rows).and_then(Value::as_array) {
+        for entry in entries {
+            let Some(name) = bounded_text(&entry["name"], 96) else {
+                continue;
+            };
+            let Some(iv) = entry["iv"].as_u64().filter(|iv| *iv <= 100) else {
+                continue;
+            };
+            let pokemon = if rows == "pokemon" || (rows == "favorites" && !entry["tier"].is_null())
+            {
+                let Some(tier) = entry["tier"].as_u64().filter(|tier| (1..=5).contains(tier))
+                else {
+                    continue;
+                };
+                let Some(shiny) = entry["shiny"]
+                    .as_bool()
+                    .or((rows == "favorites").then_some(false))
+                else {
+                    continue;
+                };
+                Some(PokemonSale {
+                    tier: tier as u8,
+                    shiny,
+                    nature: bounded_text(&entry["nature"], 64),
+                    sprite: entry["sprite"]
+                        .as_str()
+                        .filter(|path| chrome_dashboard::sprite_path(path))
+                        .map(str::to_owned),
+                    price: entry["price"].as_u64(),
+                    level: entry["level"]
+                        .as_u64()
+                        .and_then(|level| u32::try_from(level).ok())
+                        .filter(|level| *level > 0),
+                })
+            } else {
+                None
+            };
+            orders.push(OrderEntry {
+                ts: 0,
+                kind: kind.into(),
+                name,
+                quantity: 1,
+                amount: None,
+                iv: Some(iv as u8),
+                minimum_iv: entry["minimum_iv"]
+                    .as_u64()
+                    .filter(|iv| *iv <= 100)
+                    .map(|iv| iv as u8),
+                pokemon,
+                receipt: None,
+            });
+        }
+    }
+    if phase == "pc_collection"
+        && let Ok(counts) =
+            serde_json::from_value::<Vec<u32>>(result["sold_without_details"].clone())
+        && matches!(counts.len(), 2 | 5)
+    {
+        for (index, quantity) in counts
+            .into_iter()
+            .enumerate()
+            .filter(|(_, count)| *count > 0)
+        {
+            let tier = index as u8 + 1;
+            orders.push(OrderEntry {
+                ts: 0,
+                kind: "venda_tier".into(),
+                name: format!("T{tier}"),
+                quantity,
+                amount: None,
+                iv: None,
+                minimum_iv: None,
+                pokemon: Some(PokemonSale {
+                    tier,
+                    shiny: false,
+                    nature: None,
+                    sprite: None,
+                    price: None,
+                    level: None,
+                }),
+                receipt: None,
+            });
+        }
+    }
+    let history = chrome_dashboard::record_orders(dir, account, orders);
+    let collection = serde_json::from_value::<[u64; 2]>(result["in_pc"].clone())
+        .ok()
+        .map_or(Ok(()), |counts| {
+            chrome_dashboard::record_collection(dir, account, counts)
+        });
+    history.and(collection)
+}
+
+fn collect_pokemon_roster_chunk(
+    result: &Value,
+    seen: &mut HashSet<String>,
+    roster: &mut Vec<Value>,
+) -> Result<(), String> {
+    let rows = result["pokemon_roster"]
+        .as_array()
+        .filter(|rows| !rows.is_empty() && rows.len() <= MAX_POKEMON_ROSTER_ROWS)
+        .ok_or("O PC enviou um lote de fichas inválido.")?;
+    let size = serde_json::to_vec(rows)
+        .map_err(|_| "Não foi possível conferir o lote de fichas.")?
+        .len();
+    if size >= MAX_FRAME / 2 {
+        return Err("O lote de fichas excedeu o limite seguro de mensagem.".into());
+    }
+    for row in rows {
+        let Some(fields) = row.as_object() else {
+            return Err("O PC enviou uma ficha inválida.".into());
+        };
+        if fields.keys().any(|key| {
+            ![
+                "id", "name", "iv", "tier", "shiny", "nature", "level", "sprite", "price",
+            ]
+            .contains(&key.as_str())
+        }) {
+            return Err("O PC enviou campos de ficha inesperados.".into());
+        }
+        let id = row["id"]
+            .as_str()
+            .filter(|text| {
+                !text.is_empty() && text.len() <= 128 && !text.chars().any(char::is_control)
+            })
+            .ok_or("O PC não mostrou um ID de ficha válido.")?;
+        let name = row["name"].as_str().filter(|text| {
+            !text.is_empty() && text.len() <= 96 && !text.chars().any(char::is_control)
+        });
+        let valid = name.is_some()
+            && row["iv"].as_u64().is_some_and(|iv| iv <= 100)
+            && row["tier"]
+                .as_u64()
+                .is_some_and(|tier| (1..=5).contains(&tier))
+            && row["shiny"] == false
+            && row.get("nature").is_none_or(|value| {
+                value.is_null()
+                    || value.as_str().is_some_and(|text| {
+                        !text.is_empty() && text.len() <= 64 && !text.chars().any(char::is_control)
+                    })
+            })
+            && row.get("level").is_none_or(|value| {
+                value.is_null()
+                    || value
+                        .as_u64()
+                        .is_some_and(|level| level > 0 && u32::try_from(level).is_ok())
+            })
+            && row.get("sprite").is_none_or(|value| {
+                value.is_null()
+                    || value.as_str().is_some_and(|text| {
+                        text.len() <= 512 && chrome_dashboard::sprite_path(text)
+                    })
+            });
+        if !valid || !seen.insert(id.to_owned()) {
+            return Err("O roster do PC contém uma ficha inválida ou duplicada.".into());
+        }
+        let price = row
+            .get("price")
+            .and_then(Value::as_u64)
+            .filter(|price| (1..=MAX_SAFE_JS_INTEGER).contains(price));
+        let mut row = row.clone();
+        if let Some(price) = price {
+            row["price"] = json!(price);
+        } else if let Some(fields) = row.as_object_mut() {
+            fields.remove("price");
+        }
+        roster.push(row);
+    }
+    Ok(())
+}
+
+fn attach_prepared_pokemon(
+    result: &mut Value,
+    roster: &mut Vec<Value>,
+    expected: Option<u64>,
+    expected_amount: Option<u64>,
+) -> bool {
+    let Some(quantity) = result["quantity"].as_u64() else {
+        return false;
+    };
+    if result["partial"] == true
+        || expected != Some(quantity)
+        || usize::try_from(quantity).ok() != Some(roster.len())
+        || !result["pokemon"].is_array()
+    {
+        return false;
+    }
+    let prices_total = roster.iter().try_fold(0_u64, |total, pokemon| {
+        total.checked_add(pokemon["price"].as_u64()?)
+    });
+    let card_prices_valid = expected_amount.is_some_and(|amount| amount > 0)
+        && result["amount"].as_u64() == expected_amount
+        && prices_total == expected_amount;
+    if !card_prices_valid {
+        for pokemon in roster.iter_mut() {
+            if let Some(fields) = pokemon.as_object_mut() {
+                fields.remove("price");
+            }
+        }
+    }
+    let specials = result["pokemon"].as_array().cloned().unwrap_or_default();
+    let hints = result["pokemon_price_hints"]
+        .as_array()
+        .filter(|rows| rows.len() <= 6)
+        .cloned()
+        .unwrap_or_default();
+    let mut priced = HashSet::new();
+    for pokemon in roster.iter_mut() {
+        let id = pokemon["id"].as_str().unwrap_or_default();
+        if let Some(sample) = specials.iter().chain(&hints).find(|row| {
+            let tier = row["tier"].as_u64();
+            let correct_tier = if tier == Some(1) {
+                pokemon["tier"] == 1
+            } else {
+                tier.is_some_and(|tier| (2..=5).contains(&tier)) && pokemon["tier"] == row["tier"]
+            };
+            correct_tier
+                && row["id"].as_str() == Some(id)
+                && row["name"] == pokemon["name"]
+                && row["iv"] == pokemon["iv"]
+                && row["tier"] == pokemon["tier"]
+                && row
+                    .get("level")
+                    .is_some_and(|level| level.as_u64().is_some() && level == &pokemon["level"])
+                && row["price"].as_u64().is_some_and(|price| price > 0)
+        }) && priced.insert(id.to_owned())
+        {
+            if !card_prices_valid {
+                pokemon["price"] = sample["price"].clone();
+            }
+        }
+        if let Some(fields) = pokemon.as_object_mut() {
+            fields.remove("id");
+        }
+    }
+    result["pokemon"] = Value::Array(std::mem::take(roster));
+    true
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -27,13 +484,21 @@ pub struct Control {
     pub prefs: Preferences,
     pub enabled: bool,
     drawer_left: bool,
-    pub inspect: u64,
     sales: Sales,
     #[serde(skip_serializing_if = "Option::is_none")]
     sales_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sales_hours: Option<u32>,
-    sale_preview: u64,
+    purchase_due: Option<u64>,
+    sale_due: Option<u64>,
+    paused: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    review: Option<Review>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    queue_waiting: Option<Routine>,
+    return_pending: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    return_activity: Option<ActivityKind>,
 }
 
 impl Control {
@@ -41,7 +506,7 @@ impl Control {
         self.sales_enabled.unwrap_or(self.sales.active())
     }
 
-    fn runs_sales(self) -> bool {
+    pub(crate) fn runs_sales(self) -> bool {
         self.sales_enabled() && self.sales.active()
     }
 
@@ -51,6 +516,328 @@ impl Control {
 
     fn sales_interval(self) -> Duration {
         Duration::from_secs(u64::from(self.sales_hours()) * 3600)
+    }
+
+    fn set_auto(&mut self, routine: Routine, enabled: bool, now: u64) -> Result<(), String> {
+        let was_enabled = match routine {
+            Routine::Purchase => self.enabled,
+            Routine::Sale => self.sales_enabled(),
+        };
+        match routine {
+            Routine::Purchase if self.enabled != enabled => {
+                self.enabled = enabled;
+                self.purchase_due = enabled.then_some(now);
+            }
+            Routine::Sale if self.sales_enabled() != enabled => {
+                if enabled && !self.sales.active() {
+                    return Err("Selecione Pokémon ou Loot antes de ligar o Auto de vendas.".into());
+                }
+                self.sales_enabled = Some(enabled);
+                self.sale_due = enabled.then_some(now);
+            }
+            _ => {}
+        }
+        if was_enabled != enabled && self.queue_waiting == Some(routine) {
+            self.queue_waiting = None;
+        }
+        Ok(())
+    }
+
+    fn stop_auto(&mut self, routine: Routine) {
+        match routine {
+            Routine::Purchase => {
+                self.enabled = false;
+                self.purchase_due = None;
+            }
+            Routine::Sale => {
+                self.sales_enabled = Some(false);
+                self.sale_due = None;
+            }
+        }
+    }
+
+    fn finished(
+        &mut self,
+        started: Self,
+        now: u64,
+        job: Job,
+        failed: Option<Routine>,
+        unconfirmed: bool,
+        retry: bool,
+    ) {
+        if job.auto_routine().is_none() {
+            let checked = match job {
+                Job::Inspect => Some(Review::Purchase),
+                Job::SalePreview => Some(Review::Sale),
+                Job::Review(routine) => Some(Review::from(routine)),
+                _ => None,
+            };
+            if failed.is_none() && checked.is_some() && self.review == checked
+                && (!matches!(job, Job::Review(_)) || (started.review == checked
+                    && !self.return_pending && !self.enabled && !self.sales_enabled()))
+            {
+                self.review = None;
+                self.paused = false;
+                self.resume(now);
+            }
+            return;
+        }
+
+        self.review = failed.filter(|_| unconfirmed).map(Review::from);
+        self.paused = self.review.is_some();
+        if let Some(routine) = failed {
+            if retry && !unconfirmed {
+                match routine {
+                    Routine::Purchase
+                        if self.enabled && self.purchase_due == started.purchase_due =>
+                    {
+                        self.purchase_due = Some(now + AUTO_RETRY_DELAY);
+                    }
+                    Routine::Sale if self.runs_sales() && self.sale_due == started.sale_due => {
+                        self.sale_due = Some(now + AUTO_RETRY_DELAY);
+                    }
+                    _ => {}
+                }
+            } else {
+                self.stop_auto(routine);
+            }
+        }
+        if job == Job::Sale
+            && failed != Some(Routine::Sale)
+            && self.runs_sales()
+            && self.sale_due == started.sale_due
+        {
+            self.sale_due = Some(now + self.sales_interval().as_secs());
+        }
+        if job == Job::Refill
+            && failed.is_none()
+            && self.enabled
+            && self.purchase_due == started.purchase_due
+        {
+            self.purchase_due = Some(now + self.prefs.interval().as_secs());
+        }
+    }
+
+    fn return_check_due(self, now: u64, manual: Option<Job>, has_test: bool) -> bool {
+        self.return_pending
+            && (self.queued_for_return(now).is_some()
+                || manual.is_some_and(Job::requires_hunt_return)
+                || has_test)
+    }
+
+    fn confirm_return(&mut self) {
+        self.return_pending = false;
+        self.return_activity = None;
+    }
+
+    fn finish_return(
+        &mut self,
+        job: Job,
+        visit: &MarketVisit,
+        previous_activity: Option<ActivityKind>,
+        verified: bool,
+        now: u64,
+    ) -> Option<Routine> {
+        if job.requires_hunt_return() || job == Job::VerifyReturn {
+            let idle_check = matches!(job, Job::Inspect | Job::Review(_) | Job::SalePreview)
+                && visit.closed
+                && visit.activity().is_none()
+                && previous_activity.is_none();
+            if verified || (idle_check && self.queued_for_return(now).is_none()) {
+                self.confirm_return();
+            } else {
+                self.return_pending = true;
+                if job.requires_hunt_return() {
+                    self.return_activity = Some(
+                        visit
+                            .activity()
+                            .or(previous_activity)
+                            .unwrap_or(ActivityKind::Hunt),
+                    );
+                }
+            }
+        }
+        if job.auto_routine().is_none() && (job.requires_hunt_return() || job == Job::VerifyReturn)
+        {
+            self.note_return_wait(now)
+        } else {
+            None
+        }
+    }
+
+    fn queued_behind(self, job: Job, now: u64) -> Option<Routine> {
+        match job {
+            Job::Sale if self.enabled && self.purchase_due.is_some_and(|due| due <= now) => {
+                Some(Routine::Purchase)
+            }
+            Job::Refill if self.runs_sales() && self.sale_due.is_some_and(|due| due <= now) => {
+                Some(Routine::Sale)
+            }
+            _ => None,
+        }
+    }
+
+    fn queued_during(self, started: Self, job: Job, now: u64) -> Option<Routine> {
+        match job {
+            Job::Sale
+                if self.enabled
+                    && self.purchase_due == started.purchase_due
+                    && self.purchase_due.is_some_and(|due| due <= now) =>
+            {
+                Some(Routine::Purchase)
+            }
+            Job::Refill
+                if self.runs_sales()
+                    && self.sale_due == started.sale_due
+                    && self.sale_due.is_some_and(|due| due <= now) =>
+            {
+                Some(Routine::Sale)
+            }
+            _ => None,
+        }
+    }
+
+    fn queued_for_return(self, now: u64) -> Option<Routine> {
+        let sale = self.sale_due.filter(|due| self.runs_sales() && *due <= now);
+        let purchase = self.purchase_due.filter(|due| self.enabled && *due <= now);
+        match (sale, purchase) {
+            (Some(sale), Some(purchase)) if sale <= purchase => Some(Routine::Sale),
+            (Some(_), Some(_)) => Some(Routine::Purchase),
+            (Some(_), None) => Some(Routine::Sale),
+            (None, Some(_)) => Some(Routine::Purchase),
+            (None, None) => None,
+        }
+    }
+
+    fn note_return_wait(&mut self, now: u64) -> Option<Routine> {
+        if self.queue_waiting.is_some() {
+            None
+        } else {
+            self.note_queue_transition(self.queued_for_return(now))
+        }
+    }
+
+    fn admit(&mut self, job: Job, now: u64) -> Option<Routine> {
+        if let Some(routine) = job.auto_routine()
+            && self.queue_waiting == Some(routine)
+        {
+            self.queue_waiting = None;
+        }
+        self.note_queue_transition(self.queued_behind(job, now))
+    }
+
+    fn note_queue_transition(&mut self, waiting: Option<Routine>) -> Option<Routine> {
+        if self.queue_waiting == waiting {
+            return None;
+        }
+        self.queue_waiting = waiting;
+        waiting
+    }
+
+    fn review_instruction(self) -> &'static str {
+        match self.review {
+            Some(Review::Purchase) => {
+                "Confira o resultado no jogo e use Checar em Compras antes de reativar."
+            }
+            Some(Review::Sale) => {
+                "Confira o resultado no jogo e use Checar em Vendas antes de reativar."
+            }
+            Some(Review::LegacyUnknown) | None => {
+                "Confira o resultado da rodada antes de reativar."
+            }
+        }
+    }
+
+    fn update_schedule(&mut self, previous: Self, now: u64) {
+        if !self.enabled {
+            self.purchase_due = None;
+        } else if self.prefs != previous.prefs {
+            self.purchase_due = Some(now + self.prefs.interval().as_secs());
+        }
+        if !self.runs_sales() {
+            self.sale_due = None;
+        } else if self.sales != previous.sales || self.sales_hours() != previous.sales_hours() {
+            self.sale_due = Some(now + self.sales_interval().as_secs());
+        }
+        if !self.enabled
+            && !self.sales_enabled()
+            && matches!(self.review, None | Some(Review::LegacyUnknown))
+        {
+            self.review = None;
+            self.paused = false;
+        }
+        if self.purchase_due != previous.purchase_due
+            && self.queue_waiting == Some(Routine::Purchase)
+        {
+            self.queue_waiting = None;
+        }
+        if self.sale_due != previous.sale_due && self.queue_waiting == Some(Routine::Sale) {
+            self.queue_waiting = None;
+        }
+    }
+
+    fn reconnect(&mut self, now: u64) {
+        if self.paused {
+            let previous = (self.enabled, self.sales_enabled());
+            let review = *self.review.get_or_insert_with(|| match previous {
+                (true, false) => Review::Purchase,
+                (false, true) => Review::Sale,
+                _ => Review::LegacyUnknown,
+            });
+            match review {
+                Review::Purchase => self.stop_auto(Routine::Purchase),
+                Review::Sale => self.stop_auto(Routine::Sale),
+                Review::LegacyUnknown => {}
+            }
+        }
+        if !self.return_pending {
+            self.resume(now);
+        }
+    }
+
+    fn resume(&mut self, now: u64) {
+        if self.paused || self.return_pending || self.queue_waiting.is_some() {
+            return;
+        }
+        if self.enabled && self.purchase_due.is_none_or(|due| due <= now) {
+            self.purchase_due = Some(now + self.prefs.interval().as_secs());
+        }
+        if self.runs_sales() && self.sale_due.is_none_or(|due| due <= now) {
+            self.sale_due = Some(now + self.sales_interval().as_secs());
+        }
+    }
+
+    fn scheduled(self, now: u64) -> Option<Job> {
+        if self.paused || self.return_pending {
+            return None;
+        }
+        let sale = self.sale_due.filter(|due| self.runs_sales() && *due <= now);
+        let purchase = self.purchase_due.filter(|due| self.enabled && *due <= now);
+        match (sale, purchase) {
+            (Some(sale), Some(purchase)) if sale <= purchase => Some(Job::Sale),
+            (Some(_), Some(_)) => Some(Job::Refill),
+            (Some(_), None) => Some(Job::Sale),
+            (None, Some(_)) => Some(Job::Refill),
+            (None, None) => None,
+        }
+    }
+
+    fn next(self) -> Option<u64> {
+        if self.paused {
+            return None;
+        }
+        self.sale_due
+            .filter(|_| self.runs_sales())
+            .into_iter()
+            .chain(self.purchase_due.filter(|_| self.enabled))
+            .min()
+    }
+
+    fn publish(self, status: &mut Status) {
+        status.next = self.next();
+        status.purchase_next = self.purchase_due.filter(|_| self.enabled && !self.paused);
+        status.sale_next = self.sale_due.filter(|_| self.runs_sales() && !self.paused);
+        status.paused = self.paused && !status.busy;
     }
 }
 
@@ -78,24 +865,50 @@ impl Sales {
     fn active(self) -> bool {
         self.pokemon || self.loot
     }
+
+    fn normalized(mut self) -> Self {
+        self.shiny = true;
+        self.minimum_iv[2..].fill(None);
+        self
+    }
+
+    fn validate_drawer_change(self) -> Result<Self, &'static str> {
+        if self.minimum_iv.iter().flatten().any(|&value| value > 100) {
+            return Err("O IV mínimo deve estar entre 0 e 100.");
+        }
+        if self.minimum_iv[2..].iter().any(Option::is_some) {
+            return Err("Escolha um IV mínimo para T1 ou T2.");
+        }
+        Ok(self.normalized())
+    }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Status {
     pub connected: bool,
     pub busy: bool,
     pub paused: bool,
     pub failed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure_notice: Option<FailureNotice>,
     pub message: String,
     pub next: Option<u64>,
+    pub purchase_next: Option<u64>,
+    pub sale_next: Option<u64>,
     pub character: Option<String>,
+    pub(crate) session: Option<String>,
+    pub(crate) document_href: Option<String>,
+    pub(crate) document_token: Option<String>,
+    pub(crate) live: LiveHudSignal,
     pub email: Option<String>,
     pub level: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub quotes: BTreeMap<String, ItemStock>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    results: Vec<ToastEvent>,
 }
 
 impl Default for Status {
@@ -105,14 +918,89 @@ impl Default for Status {
             busy: false,
             paused: false,
             failed: false,
+            failure_notice: None,
             message: "Extensão desconectada".into(),
             next: None,
+            purchase_next: None,
+            sale_next: None,
             character: None,
+            session: None,
+            document_href: None,
+            document_token: None,
+            live: LiveHudSignal::default(),
             email: None,
             level: None,
             avatar: None,
             quotes: BTreeMap::new(),
+            results: Vec::new(),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LiveHudState {
+    #[default]
+    Unknown,
+    NotEligible,
+    Eligible,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LiveHudSignal {
+    pub(crate) twitch: LiveHudState,
+    pub(crate) kick: LiveHudState,
+}
+
+impl LiveHudSignal {
+    pub(crate) fn has_eligible(self) -> bool {
+        self.twitch == LiveHudState::Eligible || self.kick == LiveHudState::Eligible
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ToastVariant {
+    Success,
+    Partial,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct ToastEvent {
+    id: u64,
+    #[serde(flatten)]
+    toast: ToastDraft,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct ToastDraft {
+    variant: ToastVariant,
+    title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+}
+
+#[derive(Debug)]
+struct OperationResult {
+    message: String,
+    toast: Option<ToastDraft>,
+}
+
+impl std::fmt::Display for OperationResult {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+fn publish_results(status: &mut Status, drafts: Vec<ToastDraft>) {
+    let mut id = status.results.last().map_or(0, |event| event.id);
+    for toast in drafts {
+        id += 1;
+        status.results.push(ToastEvent { id, toast });
+    }
+    if status.results.len() > 16 {
+        status.results.drain(..status.results.len() - 16);
     }
 }
 
@@ -133,14 +1021,42 @@ fn control_file(dir: &Path, account: u8) -> PathBuf {
     dir.join(format!("conta-{account}.json"))
 }
 
-fn lock_control(dir: &Path, account: u8) -> io::Result<fs::File> {
+fn lock_control(dir: &Path) -> io::Result<fs::File> {
     let lock = fs::File::options()
         .write(true)
         .create(true)
         .truncate(false)
-        .open(dir.join(format!("conta-{account}-controle.lock")))?;
+        .open(dir.join("identidades-controle.lock"))?;
     lock.lock()?;
     Ok(lock)
+}
+
+fn try_lock_control(dir: &Path) -> io::Result<fs::File> {
+    let lock = fs::File::options().write(true).create(true).truncate(false)
+        .open(dir.join("identidades-controle.lock"))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(TryLockError::WouldBlock) => Err(io::ErrorKind::WouldBlock.into()),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
+fn try_seat_job(dir: &Path) -> io::Result<Option<fs::File>> {
+    let lock = fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(dir.join("seat-job.lock"))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(lock)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
+fn native_host_lock(dir: &Path, account: u8) -> PathBuf {
+    dir.join(format!("conta-{account}.lock"))
 }
 
 fn status_file(dir: &Path, account: u8) -> PathBuf {
@@ -225,22 +1141,28 @@ pub fn queue_test_purchase(
         .map_err(|e| e.to_string())?;
     lock.try_lock()
         .map_err(|_| "Já há um pedido de teste em preparação.")?;
-    let _control_lock = lock_control(dir, account).map_err(|e| e.to_string())?;
     let status = load_status(dir, account);
-    let mut control = load_control(dir, account);
+    let character = status.character.ok_or("A conta está desconectada.")?;
+    let session = status.session.ok_or("A conta está desconectada.")?;
     let path = test_file(dir, account);
-    if !status.connected || status.busy || status.paused || control.enabled || path.exists() {
-        return Err("A conta precisa estar conectada, livre e com Auto desligado.".into());
-    }
     let test = TestPurchase {
         item,
         stock,
         max_total,
         expires: UNIX_EPOCH.elapsed().map_err(|e| e.to_string())?.as_secs() + 90,
     };
-    item.set_target(&mut control.prefs, stock + 1);
-    save_control(dir, account, control).map_err(|e| e.to_string())?;
-    atomic_write(&path, &test).map_err(|e| e.to_string())?;
+    edit_control(dir, account, &character, |control| {
+        if !status.connected || status.busy || control.paused || control.enabled || path.exists() {
+            return Err("A conta precisa estar conectada, livre e com Auto desligado.".into());
+        }
+        item.set_target(&mut control.prefs, stock + 1);
+        Ok(())
+    })?;
+    atomic_write(
+        &path,
+        &json!({"character": character, "session": session, "test": test}),
+    )
+    .map_err(|e| e.to_string())?;
     println!(
         "Conta {account} · teste de uma {}, meta {} e teto ₽{max_total}.",
         item.name(),
@@ -249,34 +1171,765 @@ pub fn queue_test_purchase(
     Ok(())
 }
 
-fn claim_test(dir: &Path, account: u8) -> io::Result<Option<TestPurchase>> {
+fn claim_test(
+    dir: &Path,
+    account: u8,
+    character: &str,
+    session: &str,
+) -> io::Result<Option<TestPurchase>> {
     let path = test_file(dir, account);
     match fs::read(&path) {
         Ok(bytes) => {
             // Consume the request before sending any browser action, including after a reconnect.
             fs::remove_file(&path)?;
-            Ok(Some(serde_json::from_slice(&bytes)?))
+            let request: Value = serde_json::from_slice(&bytes)?;
+            if request["character"] != character || request["session"] != session {
+                return Ok(None);
+            }
+            Ok(Some(serde_json::from_value(request["test"].clone())?))
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
 }
 
-pub fn load_control(dir: &Path, account: u8) -> Control {
-    let mut control: Control = read(&control_file(dir, account));
+fn read_controls(dir: &Path) -> io::Result<BTreeMap<String, Control>> {
+    match fs::read(dir.join("identidades.json")) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(error) => Err(error),
+    }
+}
+
+fn control_for(dir: &Path, account: u8, saved: Option<&Control>) -> Control {
+    let mut control = saved.copied().unwrap_or_else(|| Control {
+        drawer_left: read::<Control>(&control_file(dir, account)).drawer_left,
+        ..Control::default()
+    });
     control.prefs = control.prefs.normalized();
-    control.sales.minimum_iv[2..].fill(None);
-    control.sales_enabled = Some(control.sales_enabled());
+    control.sales = control.sales.normalized();
+    control.sales_enabled = Some(saved.is_some() && control.sales_enabled());
     control.sales_hours = Some(control.sales_hours());
     control
 }
 
-pub fn save_control(dir: &Path, account: u8, control: Control) -> io::Result<()> {
-    atomic_write(&control_file(dir, account), &control)
+fn edit_control<T>(
+    dir: &Path,
+    account: u8,
+    character: &str,
+    edit: impl FnOnce(&mut Control) -> Result<T, String>,
+) -> Result<(Control, T), String> {
+    let _lock = lock_control(dir).map_err(|e| e.to_string())?;
+    let mut controls = read_controls(dir).map_err(|e| e.to_string())?;
+    let original = control_for(dir, account, controls.get(character));
+    let mut control = original;
+    let result = edit(&mut control)?;
+    if control != original {
+        controls.insert(character.to_owned(), control);
+        atomic_write(&dir.join("identidades.json"), &controls).map_err(|e| e.to_string())?;
+    }
+    Ok((control, result))
 }
 
 pub fn load_status(dir: &Path, account: u8) -> Status {
     read(&status_file(dir, account))
+}
+
+#[cfg(feature = "toolbar")]
+pub(crate) fn load_lives_status(dir: &Path, account: u8) -> Status {
+    let status = load_status(dir, account);
+    if !status.connected {
+        return status;
+    }
+    let Some(pid) = status.session.as_deref()
+        .and_then(|session| session.split_once(':'))
+        .and_then(|(pid, _)| pid.parse::<u32>().ok())
+        .filter(|pid| *pid != 0)
+    else {
+        return Status::default();
+    };
+    // A forced exit releases the writer's lock but can leave connected status on disk.
+    let running = fs::File::open(native_host_lock(dir, account)).is_ok_and(|lock| {
+        matches!(lock.try_lock_shared(), Err(TryLockError::WouldBlock))
+            && Path::new("/proc").join(pid.to_string()).exists()
+    });
+    if running { status } else { Status::default() }
+}
+
+#[cfg(feature = "toolbar")]
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct LivePlaybackPreference {
+    account: u8,
+    character: String,
+    enabled: bool,
+}
+
+#[cfg(feature = "toolbar")]
+fn live_playback_preference_file(dir: &Path, account: u8) -> PathBuf {
+    // The old lives-auto file belongs to the channel discovery flow and strict older readers.
+    dir.join(format!("conta-{account}-lives-playback.json"))
+}
+
+#[cfg(feature = "toolbar")]
+pub(crate) fn live_playback_preference(dir: &Path, account: u8, character: &str) -> bool {
+    if !(1..=4).contains(&account) {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    let Ok(file) = fs::File::open(live_playback_preference_file(dir, account)) else {
+        return false;
+    };
+    if file.take(1025).read_to_end(&mut bytes).is_err() || bytes.len() > 1024 {
+        return false;
+    }
+    serde_json::from_slice::<LivePlaybackPreference>(&bytes).is_ok_and(|preference| {
+        preference.enabled && preference.account == account && preference.character == character
+    })
+}
+
+#[cfg(feature = "toolbar")]
+pub(crate) fn save_live_playback_preference(
+    dir: &Path,
+    account: u8,
+    character: &str,
+    session: &str,
+    enabled: bool,
+) -> io::Result<()> {
+    if !(1..=4).contains(&account)
+        || character.is_empty()
+        || character.chars().count() > 80
+        || character.chars().any(char::is_control)
+        || session.is_empty()
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let current = load_status(dir, account);
+    if !current.connected
+        || current.character.as_deref() != Some(character)
+        || current.session.as_deref() != Some(session)
+    {
+        return Err(io::ErrorKind::NotConnected.into());
+    }
+    atomic_write(
+        &live_playback_preference_file(dir, account),
+        &LivePlaybackPreference {
+            account,
+            character: character.to_owned(),
+            enabled,
+        },
+    )
+}
+
+#[cfg(all(test, feature = "toolbar"))]
+#[test]
+fn live_playback_preference_ignores_legacy_files_and_rejects_wrong_scope() {
+    let dir = env::temp_dir().join(format!("pokehub-auto-state-{}", std::process::id()));
+    crate::private_dir(&dir).unwrap();
+    let legacy = dir.join("conta-1-lives-auto.json");
+    let legacy_value = json!({"account":1,"character":"Treinador A","enabled":true,
+        "session":"session-a","last_scan":null,"seen_urls":[]});
+    atomic_write(&legacy, &legacy_value).unwrap();
+    assert!(!live_playback_preference(&dir, 1, "Treinador A"));
+    let first = Status {
+        connected: true,
+        character: Some("Treinador A".into()),
+        session: Some("session-a".into()),
+        ..Status::default()
+    };
+    atomic_write(&status_file(&dir, 1), &first).unwrap();
+    assert!(save_live_playback_preference(&dir, 1, "Treinador A", "old-session", true).is_err());
+    save_live_playback_preference(&dir, 1, "Treinador A", "session-a", true).unwrap();
+    assert!(live_playback_preference(&dir, 1, "Treinador A"));
+    assert!(!live_playback_preference(&dir, 1, "Outro treinador"));
+    assert!(!live_playback_preference(&dir, 2, "Treinador A"));
+    assert_eq!(read::<Value>(&legacy), legacy_value);
+    let path = live_playback_preference_file(&dir, 1);
+    fs::write(&path, vec![b' '; 1025]).unwrap();
+    assert!(!live_playback_preference(&dir, 1, "Treinador A"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(feature = "toolbar")]
+pub(crate) fn load_control(dir: &Path, account: u8, status: &Status) -> io::Result<Control> {
+    let Some(character) = status.character.as_deref().filter(|_| status.connected) else {
+        return Ok(Control::default());
+    };
+    Ok(control_for(
+        dir,
+        account,
+        read_controls(dir)?.get(character),
+    ))
+}
+
+#[cfg(feature = "toolbar")]
+pub(crate) fn live_catalog_discovery_ready(dir: &Path, account: u8, status: &Status) -> bool {
+    let Some(character) = status.character.as_deref().filter(|_| status.connected) else {
+        return false;
+    };
+    if !(1..=4).contains(&account)
+        || status.busy
+        || status.paused
+        || status
+            .session
+            .as_deref()
+            .is_none_or(|session| session.is_empty() || session.len() > 128)
+        || !matches!((&status.document_href, &status.document_token), (Some(href), Some(token))
+            if valid_discovery_document(&LiveDiscoveryDocument { href: href.clone(), token: token.clone() }))
+        || (1..=4).filter(|slot| *slot != account).any(|slot| {
+            let other = load_status(dir, slot);
+            other.busy && other.character.as_deref() == Some(character)
+        })
+        || identity_busy(dir, character)
+        || test_file(dir, account).exists()
+        || vote_file(dir, account).exists()
+        || chrome_update::is_requested(dir).unwrap_or(true)
+    {
+        return false;
+    }
+    load_control(dir, account, status).is_ok_and(|control| {
+        !control.paused
+            && !control.return_pending
+            && control.review.is_none()
+            && control.scheduled(epoch_seconds()).is_none()
+    })
+}
+
+fn vote_file(dir: &Path, account: u8) -> PathBuf {
+    dir.join(format!("conta-{account}-voto.json"))
+}
+
+#[cfg(feature = "toolbar")]
+pub(crate) fn open_topidle(dir: &Path, account: u8) -> io::Result<()> {
+    let _admission = chrome_update::admit(dir)?;
+    let _lock = lock_control(dir)?;
+    let status = load_status(dir, account);
+    let session = status
+        .session
+        .filter(|_| status.connected && !status.busy)
+        .ok_or_else(|| {
+            io::Error::other("A conta precisa estar no jogo e disponível para votar.")
+        })?;
+    atomic_write(&vote_file(dir, account), &session)
+}
+
+fn claim_vote(dir: &Path, account: u8, session: &str) -> io::Result<bool> {
+    let path = vote_file(dir, account);
+    match fs::read(&path) {
+        Ok(bytes) => {
+            fs::remove_file(&path)?;
+            Ok(serde_json::from_slice::<String>(&bytes)? == session)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LiveDiscoveryTicket {
+    pub(crate) id: String,
+    pub(crate) account: u8,
+    pub(crate) session: String,
+    #[serde(default)]
+    document_href: Option<String>,
+    #[serde(default)]
+    document_token: Option<String>,
+    expires: u64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LiveDiscoveryStatus {
+    Complete,
+    Unknown,
+    Failed,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LiveCatalogTimes {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) twitch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) kick: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LiveDiscoveryResult {
+    pub(crate) id: String,
+    pub(crate) account: u8,
+    pub(crate) session: String,
+    pub(crate) expires: u64,
+    pub(crate) document_href: String,
+    pub(crate) document_token: String,
+    pub(crate) status: LiveDiscoveryStatus,
+    pub(crate) restored: bool,
+    pub(crate) twitch: Vec<String>,
+    pub(crate) kick: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) viewers: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub(crate) platform_captured_at: LiveCatalogTimes,
+}
+
+#[cfg(all(test, feature = "toolbar"))]
+impl LiveDiscoveryResult {
+    // Valid only for the currently connected document until this request's deadline.
+    pub(crate) fn confirmed_until(&self, account: u8, status: &Status, now: u64) -> Option<u64> {
+        (self.expires > now
+            && self.account == account
+            && status.connected
+            && status.session.as_deref() == Some(self.session.as_str())
+            && status.document_href.as_deref() == Some(self.document_href.as_str())
+            && status.document_token.as_deref() == Some(self.document_token.as_str())
+            && self.status == LiveDiscoveryStatus::Complete
+            && self.restored).then_some(self.expires)
+    }
+}
+
+fn live_discovery_request_file(dir: &Path, account: u8) -> PathBuf {
+    dir.join(format!("conta-{account}-buscar-lives.json"))
+}
+
+fn live_discovery_result_file(dir: &Path, account: u8) -> PathBuf {
+    dir.join(format!("conta-{account}-buscar-lives-resultado.json"))
+}
+
+fn live_discovery_cancel_file(dir: &Path, account: u8) -> PathBuf {
+    dir.join(format!("conta-{account}-buscar-lives-cancelamento.json"))
+}
+
+fn live_discovery_completed_file(dir: &Path, account: u8) -> PathBuf {
+    dir.join(format!("conta-{account}-buscar-lives-concluido.json"))
+}
+
+fn live_discovery_completed(dir: &Path, ticket: &LiveDiscoveryTicket) -> io::Result<bool> {
+    match fs::read(live_discovery_completed_file(dir, ticket.account)) {
+        Ok(bytes) => serde_json::from_slice::<String>(&bytes).map(|id| id == ticket.id)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn live_discovery_owner_file(dir: &Path, account: u8) -> PathBuf {
+    dir.join(format!("conta-{account}-buscar-lives-dono.json"))
+}
+
+#[cfg(test)]
+fn lock_live_discovery(dir: &Path, account: u8) -> io::Result<fs::File> {
+    let lock = fs::File::options().write(true).create(true).truncate(false).mode(0o600)
+        .open(dir.join(format!("conta-{account}-buscar-lives.lock")))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+fn try_lock_live_discovery(dir: &Path, account: u8) -> io::Result<fs::File> {
+    let lock = fs::File::options().write(true).create(true).truncate(false).mode(0o600)
+        .open(dir.join(format!("conta-{account}-buscar-lives.lock")))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(TryLockError::WouldBlock) => Err(io::ErrorKind::WouldBlock.into()),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
+fn live_discovery_owner(dir: &Path, account: u8) -> io::Result<Option<LiveDiscoveryTicket>> {
+    match fs::read(live_discovery_owner_file(dir, account)) {
+        Ok(bytes) => {
+            let owner: LiveDiscoveryTicket = serde_json::from_slice(&bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            if owner.account != account || !live_discovery_id(&owner.id) || owner.session.is_empty() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "Dono de busca inválido."));
+            }
+            Ok(Some(owner))
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn live_discovery_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+fn valid_live_channel_urls(platform: &str, urls: &[String]) -> bool {
+    if urls.len() > 64 {
+        return false;
+    }
+    let prefix = match platform {
+        "twitch" => "https://www.twitch.tv/",
+        "kick" => "https://kick.com/",
+        _ => return false,
+    };
+    let mut seen = HashSet::new();
+    urls.iter().all(|url| {
+        let Some(channel) = url.strip_prefix(prefix) else {
+            return false;
+        };
+        !channel.is_empty()
+            && channel.len() <= 25
+            && channel.bytes().all(|byte| match platform {
+                "twitch" => byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_',
+                "kick" => {
+                    byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || matches!(byte, b'_' | b'-')
+                }
+                _ => false,
+            })
+            && seen.insert(channel)
+    })
+}
+
+fn live_ticket_matches(left: &LiveDiscoveryTicket, right: &LiveDiscoveryTicket) -> bool {
+    left.id == right.id && left.account == right.account && left.session == right.session
+        && left.document_href == right.document_href && left.document_token == right.document_token
+        && left.expires == right.expires
+}
+
+#[derive(Debug)]
+pub(crate) enum LiveDiscoveryRequestError { Busy, ScopeChanged, Failed }
+
+impl From<&str> for LiveDiscoveryRequestError {
+    fn from(_: &str) -> Self { Self::Failed }
+}
+
+fn request_lock_error(error: io::Error) -> LiveDiscoveryRequestError {
+    if error.kind() == io::ErrorKind::WouldBlock { LiveDiscoveryRequestError::Busy }
+    else { LiveDiscoveryRequestError::Failed }
+}
+
+pub(crate) fn request_live_discovery(
+    dir: &Path,
+    account: u8,
+    expected: &Status,
+) -> Result<LiveDiscoveryTicket, LiveDiscoveryRequestError> {
+    if !(1..=4).contains(&account) {
+        return Err("Selecione uma Conta disponível.".into());
+    }
+    let _admission = chrome_update::try_job(dir).map_err(|_| LiveDiscoveryRequestError::Failed)?
+        .ok_or(LiveDiscoveryRequestError::Busy)?;
+    let _control = try_lock_control(dir).map_err(request_lock_error)?;
+    let _seat = try_seat_job(dir).map_err(|_| LiveDiscoveryRequestError::Failed)?
+        .ok_or(LiveDiscoveryRequestError::Busy)?;
+    let _mailbox = try_lock_live_discovery(dir, account).map_err(request_lock_error)?;
+    let status = load_status(dir, account);
+    if status.character != expected.character || status.session != expected.session
+        || status.document_href != expected.document_href || status.document_token != expected.document_token
+    {
+        return Err(LiveDiscoveryRequestError::ScopeChanged);
+    }
+    if !live_catalog_discovery_ready(dir, account, &status) {
+        return Err("A Conta ou o Jogo ainda não está livre para atualizar as lives.".into());
+    }
+    let session = status
+        .session
+        .filter(|session| {
+            status.connected && !status.busy && !session.is_empty() && session.len() <= 128
+        })
+        .ok_or("A Conta precisa estar conectada e livre para buscar lives.")?;
+    let (document_href, document_token) = match (&status.document_href, &status.document_token) {
+        (Some(href), Some(token))
+            if valid_discovery_document(&LiveDiscoveryDocument {
+                href: href.clone(),
+                token: token.clone(),
+            }) =>
+        {
+            (Some(href.clone()), Some(token.clone()))
+        }
+        (None, None) => return Err("A página do jogo ainda não está confirmada.".into()),
+        _ => return Err("A página do jogo ainda não está confirmada.".into()),
+    };
+    let now = epoch_seconds();
+    let previous_owner = live_discovery_owner(dir, account).map_err(|_| "Não foi possível verificar a busca anterior.")?;
+    let request = live_discovery_request_file(dir, account);
+    if request.exists() {
+        let bytes = fs::read(&request).map_err(|_| "Não foi possível verificar a busca anterior.")?;
+        let fresh = serde_json::from_slice::<LiveDiscoveryTicket>(&bytes).ok()
+            .is_some_and(|ticket| ticket.expires > now);
+        if fresh {
+            return Err("Já há uma busca de lives em andamento.".into());
+        }
+        fs::remove_file(&request).map_err(|_| "Não foi possível limpar uma busca expirada.")?;
+    }
+    let result = live_discovery_result_file(dir, account);
+    if result.exists() {
+        let bytes = fs::read(&result).map_err(|_| "Não foi possível verificar o resultado anterior.")?;
+        let old = serde_json::from_slice::<LiveDiscoveryResult>(&bytes)
+            .map_err(|_| "Não foi possível verificar o resultado anterior.")?;
+        if old.expires > now {
+            let found = old;
+            let owner_matches = previous_owner.as_ref().filter(|owner|
+                owner.id == found.id && owner.account == found.account
+                    && owner.session == found.session && owner.expires == found.expires);
+            if previous_owner.as_ref().is_some_and(|owner| owner.id == found.id
+                && (owner_matches.is_none() || (found.status != LiveDiscoveryStatus::Failed
+                    && (owner.document_href.as_deref() != Some(found.document_href.as_str())
+                        || owner.document_token.as_deref() != Some(found.document_token.as_str()))))) {
+                return Err("Não foi possível verificar o resultado anterior.".into());
+            }
+            let old_document_valid = found.status != LiveDiscoveryStatus::Failed && found.restored
+                && valid_discovery_document(&LiveDiscoveryDocument {
+                    href: found.document_href.clone(), token: found.document_token.clone(),
+                });
+            let superseded = found.account == account && !found.session.is_empty() && (found.session != session
+                || (old_document_valid
+                    && (Some(found.document_href.as_str()) != document_href.as_deref()
+                        || Some(found.document_token.as_str()) != document_token.as_deref()))
+                || owner_matches.is_some_and(|owner|
+                    owner.document_href.as_ref().zip(owner.document_token.as_ref()).is_some_and(|(href, token)|
+                        valid_discovery_document(&LiveDiscoveryDocument { href: href.clone(), token: token.clone() })
+                            && (owner.document_href != document_href || owner.document_token != document_token))));
+            if !superseded { return Err("Já há um resultado de lives aguardando leitura.".into()); }
+            if previous_owner.as_ref().is_some_and(|owner| owner.id != found.id
+                && owner.expires > now && !live_discovery_cancelled(dir, owner)) {
+                return Err("Já há uma busca de lives em andamento.".into());
+            }
+            if !live_discovery_id(&found.id) { return Err("Não foi possível verificar o resultado anterior.".into()); }
+            atomic_write(&live_discovery_completed_file(dir, account), &found.id)
+                .map_err(|_| "Não foi possível concluir a busca anterior.")?;
+            fs::remove_file(&result).map_err(|_| "Não foi possível limpar um resultado anterior.")?;
+        } else {
+            fs::remove_file(&result).map_err(|_| "Não foi possível limpar um resultado expirado.")?;
+        }
+    }
+    let ticket = LiveDiscoveryTicket {
+        id: format!(
+            "{:x}-{:x}-{account}",
+            std::process::id(),
+            UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos()
+        ),
+        account,
+        session,
+        document_href,
+        document_token,
+        expires: now + LIVE_DISCOVERY_TTL,
+    };
+    if !live_discovery_id(&ticket.id) {
+        return Err("Não foi possível iniciar a busca de lives.".into());
+    }
+    let owner = live_discovery_owner_file(dir, account);
+    atomic_write(&owner, &ticket).map_err(|_| "Não foi possível iniciar a busca de lives.")?;
+    if atomic_write(&request, &ticket).is_err() {
+        let rollback = match previous_owner {
+            Some(previous) => atomic_write(&owner, &previous),
+            None => fs::remove_file(&owner),
+        };
+        if rollback.is_err() { return Err("Não foi possível restaurar a busca anterior.".into()); }
+        return Err("Não foi possível iniciar a busca de lives.".into());
+    }
+    Ok(ticket)
+}
+
+fn live_result_matches(result: &LiveDiscoveryResult, ticket: &LiveDiscoveryTicket) -> bool {
+    result.id == ticket.id && result.account == ticket.account && result.session == ticket.session
+        && result.expires == ticket.expires
+        && (result.status == LiveDiscoveryStatus::Failed
+            || (Some(result.document_href.as_str()) == ticket.document_href.as_deref()
+                && Some(result.document_token.as_str()) == ticket.document_token.as_deref()))
+}
+
+#[cfg(test)]
+static LIVE_POLL_TEST_BARRIER: std::sync::Mutex<Option<(PathBuf, std::sync::Arc<std::sync::Barrier>, std::sync::Arc<std::sync::Barrier>)>> = std::sync::Mutex::new(None);
+
+pub(crate) fn poll_live_discovery(
+    dir: &Path,
+    ticket: &LiveDiscoveryTicket,
+) -> io::Result<Option<LiveDiscoveryResult>> {
+    let _mailbox = try_lock_live_discovery(dir, ticket.account)?;
+    let owner = live_discovery_owner(dir, ticket.account)?;
+    if owner.as_ref().is_some_and(|owner| !live_ticket_matches(owner, ticket)) {
+        return Ok(None);
+    }
+    let path = live_discovery_result_file(dir, ticket.account);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let result: LiveDiscoveryResult = serde_json::from_slice(&bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if !live_result_matches(&result, ticket)
+        || (result.status == LiveDiscoveryStatus::Failed && owner.is_none()) { return Ok(None); }
+    #[cfg(test)]
+    let test_barrier = LIVE_POLL_TEST_BARRIER.lock().unwrap().as_ref()
+        .filter(|(watched, _, _)| watched == &path).map(|(_, a, b)| (a.clone(), b.clone()));
+    #[cfg(test)]
+    if let Some((entered, resume)) = test_barrier {
+        entered.wait();
+        resume.wait();
+    }
+    atomic_write(&live_discovery_completed_file(dir, ticket.account), &ticket.id)?;
+    fs::remove_file(path)?;
+    let current = load_status(dir, ticket.account);
+    let connected_session_matches =
+        current.connected && current.session.as_deref() == Some(ticket.session.as_str());
+    let document_matches = if result.status == LiveDiscoveryStatus::Failed {
+        match (
+            ticket.document_href.as_deref(),
+            ticket.document_token.as_deref(),
+        ) {
+            (Some(href), Some(token)) => {
+                current.document_href.as_deref() == Some(href)
+                    && current.document_token.as_deref() == Some(token)
+            }
+            (None, None) => current.document_href.is_none() && current.document_token.is_none(),
+            _ => false,
+        }
+    } else {
+        match (
+            ticket.document_href.as_deref(),
+            ticket.document_token.as_deref(),
+        ) {
+            (Some(href), Some(token)) => {
+                result.document_href == href
+                    && result.document_token == token
+                    && current.document_href.as_deref() == Some(href)
+                    && current.document_token.as_deref() == Some(token)
+            }
+            (None, None) => match (
+                current.document_href.as_deref(),
+                current.document_token.as_deref(),
+            ) {
+                (Some(href), Some(token)) => {
+                    result.document_href == href && result.document_token == token
+                }
+                (None, None) => true,
+                _ => false,
+            },
+            _ => false,
+        }
+    };
+    let valid = result.expires == ticket.expires
+        && result.expires > epoch_seconds()
+        && live_discovery_id(&result.id)
+        && (1..=4).contains(&result.account)
+        && result.session == ticket.session
+        && connected_session_matches
+        && document_matches
+        && result.viewers.len() <= 128
+        && [result.platform_captured_at.twitch, result.platform_captured_at.kick].into_iter().flatten()
+            .all(|at| at > 0 && at <= epoch_seconds().saturating_mul(1000).saturating_add(5_000))
+        && result.viewers.keys().all(|url| result.twitch.contains(url) || result.kick.contains(url))
+        && match result.status {
+            LiveDiscoveryStatus::Complete => {
+                result.restored
+                    && valid_discovery_document(&LiveDiscoveryDocument {
+                        href: result.document_href.clone(),
+                        token: result.document_token.clone(),
+                    })
+                    && valid_live_channel_urls("twitch", &result.twitch)
+                    && valid_live_channel_urls("kick", &result.kick)
+            }
+            LiveDiscoveryStatus::Unknown => {
+                result.restored
+                    && valid_discovery_document(&LiveDiscoveryDocument {
+                        href: result.document_href.clone(),
+                        token: result.document_token.clone(),
+                    })
+                    && valid_live_channel_urls("twitch", &result.twitch)
+                    && valid_live_channel_urls("kick", &result.kick)
+            }
+            LiveDiscoveryStatus::Failed => {
+                !result.restored
+                    && result.twitch.is_empty()
+                    && result.kick.is_empty()
+                    && result.document_href.is_empty()
+                    && result.document_token.is_empty()
+            }
+        };
+    Ok(valid.then_some(result))
+}
+
+#[cfg(test)]
+static LIVE_CANCEL_TEST_BARRIER: std::sync::Mutex<Option<(PathBuf, String, std::sync::Arc<std::sync::Barrier>, std::sync::Arc<std::sync::Barrier>)>> = std::sync::Mutex::new(None);
+
+pub(crate) fn cancel_live_discovery(dir: &Path, ticket: &LiveDiscoveryTicket) -> io::Result<()> {
+    let _mailbox = try_lock_live_discovery(dir, ticket.account)?;
+    let owner = live_discovery_owner(dir, ticket.account)?;
+    if owner.as_ref().is_some_and(|owner| !live_ticket_matches(owner, ticket)) {
+        return Ok(());
+    }
+    if owner.is_none() {
+        match fs::read(live_discovery_cancel_file(dir, ticket.account)) {
+            Ok(bytes) if serde_json::from_slice::<String>(&bytes).ok().as_deref() != Some(ticket.id.as_str()) =>
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Cancelamento anterior aguardando confirmação.")),
+            Ok(_) => {},
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+            Err(error) => return Err(error),
+        }
+    }
+    #[cfg(test)]
+    let test_barrier = LIVE_CANCEL_TEST_BARRIER.lock().unwrap().as_ref()
+        .filter(|(watched, id, _, _)| watched == dir && id == &ticket.id)
+        .map(|(_, _, a, b)| (a.clone(), b.clone()));
+    #[cfg(test)]
+    if let Some((entered, resume)) = test_barrier { entered.wait(); resume.wait(); }
+    let request = live_discovery_request_file(dir, ticket.account);
+    let result = live_discovery_result_file(dir, ticket.account);
+    let read = |path: &Path| -> io::Result<Option<Vec<u8>>> {
+        match fs::read(path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    };
+    let request_bytes = read(&request)?;
+    let result_bytes = read(&result)?;
+    let remove_request = if let Some(bytes) = request_bytes.as_ref() {
+        let found: LiveDiscoveryTicket = serde_json::from_slice(bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        if found.id == ticket.id && !live_ticket_matches(&found, ticket) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Pedido de busca ambíguo."));
+        }
+        live_ticket_matches(&found, ticket)
+    } else { false };
+    let remove_result = if let Some(bytes) = result_bytes.as_ref() {
+        let found: LiveDiscoveryResult = serde_json::from_slice(bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        if found.id == ticket.id && (!live_result_matches(&found, ticket)
+            || (found.status == LiveDiscoveryStatus::Failed && owner.is_none())) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Resultado de busca ambíguo."));
+        }
+        live_result_matches(&found, ticket)
+    } else { false };
+    atomic_write(&live_discovery_cancel_file(dir, ticket.account), &ticket.id)?;
+    if remove_request { fs::remove_file(request)?; }
+    if remove_result { fs::remove_file(result)?; }
+    Ok(())
+}
+
+fn live_discovery_cancelled(dir: &Path, ticket: &LiveDiscoveryTicket) -> bool {
+    fs::read(live_discovery_cancel_file(dir, ticket.account))
+        .ok()
+        .filter(|bytes| bytes.len() <= 128)
+        .and_then(|bytes| serde_json::from_slice::<String>(&bytes).ok())
+        .is_some_and(|id| id == ticket.id)
+}
+
+fn clear_live_discovery_cancel(dir: &Path, ticket: &LiveDiscoveryTicket) -> io::Result<()> {
+    let _mailbox = try_lock_live_discovery(dir, ticket.account)?;
+    if live_discovery_owner(dir, ticket.account)?.as_ref().is_some_and(|owner| live_ticket_matches(owner, ticket)) {
+        return Ok(());
+    }
+    clear_live_discovery_cancel_locked(dir, ticket)
+}
+
+fn clear_live_discovery_cancel_locked(dir: &Path, ticket: &LiveDiscoveryTicket) -> io::Result<()> {
+    if live_discovery_cancelled(dir, ticket) {
+        match fs::remove_file(live_discovery_cancel_file(dir, ticket.account)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -284,10 +1937,103 @@ pub fn load_status(dir: &Path, account: u8) -> Status {
 enum DrawerRequest {
     State {},
     Set { field: DrawerField, value: Value },
+    Auto { routine: Routine, enabled: bool },
     Inspect {},
+    Review { routine: Routine },
     Sales { settings: Sales },
     SalePreview {},
     Asset { name: DrawerAsset },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Routine {
+    Purchase,
+    Sale,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ActivityKind {
+    Hunt,
+    Fish,
+}
+
+impl ActivityKind {
+    fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "hunt" => Some(Self::Hunt),
+            "fish" => Some(Self::Fish),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReturnVerification {
+    restored: bool,
+    activity: ActivityKind,
+    market_open: bool,
+    return_visible: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Review {
+    Purchase,
+    Sale,
+    LegacyUnknown,
+}
+
+impl From<Routine> for Review {
+    fn from(routine: Routine) -> Self {
+        match routine {
+            Routine::Purchase => Self::Purchase,
+            Routine::Sale => Self::Sale,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum FailureNotice {
+    Purchase,
+    PurchaseReview,
+    Sale,
+    SaleReview,
+}
+
+impl FailureNotice {
+    fn for_routine(routine: Routine, review: Option<Review>) -> Self {
+        match (routine, review) {
+            (Routine::Purchase, Some(Review::Purchase)) => Self::PurchaseReview,
+            (Routine::Sale, Some(Review::Sale)) => Self::SaleReview,
+            (Routine::Purchase, _) => Self::Purchase,
+            (Routine::Sale, _) => Self::Sale,
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Purchase => "Compra não concluída",
+            Self::PurchaseReview => "Compra sem confirmação",
+            Self::Sale => "Venda não concluída",
+            Self::SaleReview => "Venda sem confirmação",
+        }
+    }
+
+    fn diagnostic(self, checkout_failed: bool) -> Diagnostic {
+        match self {
+            Self::Purchase | Self::PurchaseReview if checkout_failed => {
+                Diagnostic::PurchaseCheckout
+            }
+            Self::Purchase => Diagnostic::Purchase,
+            Self::PurchaseReview => Diagnostic::PurchaseReceipt,
+            Self::Sale => Diagnostic::Sale,
+            Self::SaleReview => Diagnostic::SaleReceipt,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -300,8 +2046,6 @@ enum DrawerField {
     PotionKind,
     PotionTarget,
     ReviveTarget,
-    Enabled,
-    SalesEnabled,
     DrawerLeft,
 }
 
@@ -322,12 +2066,6 @@ impl DrawerField {
             Self::PotionKind => control.prefs.potion_kind = number(0, POTIONS.len() as u64 - 1)?,
             Self::PotionTarget => control.prefs.potion_target = number(0, 100_000)?,
             Self::ReviveTarget => control.prefs.revive_target = number(0, 100_000)?,
-            Self::Enabled => {
-                control.enabled = value.as_bool().ok_or("Estado de Auto inválido.")?;
-            }
-            Self::SalesEnabled => {
-                control.sales_enabled = Some(value.as_bool().ok_or("Estado de Auto inválido.")?);
-            }
             Self::DrawerLeft => {
                 control.drawer_left = value.as_bool().ok_or("Lado da gaveta inválido.")?;
             }
@@ -390,63 +2128,137 @@ impl DrawerAsset {
     }
 }
 
-fn drawer_request(dir: &Path, account: u8, request: DrawerRequest) -> Result<Value, String> {
-    let _admission = match request {
-        DrawerRequest::State {} | DrawerRequest::Asset { .. } => None,
-        _ => Some(chrome_update::admit(dir).map_err(|e| e.to_string())?),
-    };
-    match request {
-        DrawerRequest::State {} => {}
-        DrawerRequest::Set { field, value } => {
-            let _lock = lock_control(dir, account).map_err(|error| error.to_string())?;
-            let mut control = load_control(dir, account);
-            field.set(&mut control, value)?;
-            save_control(dir, account, control).map_err(|error| error.to_string())?;
-        }
-        DrawerRequest::Inspect {} => {
-            let _lock = lock_control(dir, account).map_err(|error| error.to_string())?;
-            let mut control = load_control(dir, account);
-            control.inspect = control.inspect.saturating_add(1);
-            save_control(dir, account, control).map_err(|error| error.to_string())?;
-        }
-        DrawerRequest::Sales { settings } => {
-            if settings
-                .minimum_iv
-                .iter()
-                .flatten()
-                .any(|&value| value > 100)
-            {
-                return Err("O IV mínimo deve estar entre 0 e 100.".into());
-            }
-            if settings.minimum_iv[2..].iter().any(Option::is_some) {
-                return Err("Escolha um IV mínimo para T1 ou T2.".into());
-            }
-            let _lock = lock_control(dir, account).map_err(|error| error.to_string())?;
-            let mut control = load_control(dir, account);
-            control.sales = settings;
-            save_control(dir, account, control).map_err(|error| error.to_string())?;
-        }
-        DrawerRequest::SalePreview {} => {
-            let _lock = lock_control(dir, account).map_err(|error| error.to_string())?;
-            let mut control = load_control(dir, account);
-            control.sale_preview = control.sale_preview.saturating_add(1);
-            save_control(dir, account, control).map_err(|error| error.to_string())?;
-        }
-        DrawerRequest::Asset { name } => {
-            return name
-                .read(&dir.with_file_name("visor"))
-                .map_err(|_| "Recurso visual indisponível.".into());
-        }
+fn drawer_request(
+    dir: &Path,
+    account: u8,
+    request: DrawerRequest,
+    character: Option<&str>,
+    session: Option<&str>,
+    live_session: &str,
+    manual: &mut Option<Job>,
+) -> Result<Value, String> {
+    if let DrawerRequest::Asset { name } = request {
+        return name
+            .read(&dir.with_file_name("visor"))
+            .map_err(|_| "Recurso visual indisponível.".into());
     }
-    let control = load_control(dir, account);
     let status = load_status(dir, account);
+    let connected = character.is_some()
+        && status.connected
+        && status.character.as_deref() == character
+        && status.session.as_deref() == Some(live_session);
+    let control = if matches!(request, DrawerRequest::State {}) {
+        let controls = read_controls(dir).map_err(|e| e.to_string())?;
+        control_for(
+            dir,
+            account,
+            character
+                .filter(|_| connected)
+                .and_then(|key| controls.get(key)),
+        )
+    } else {
+        let character = character
+            .filter(|_| connected && session == Some(live_session))
+            .ok_or("A conta mudou ou está desconectada. Abra os controles novamente.")?;
+        let _admission = chrome_update::admit(dir).map_err(|e| e.to_string())?;
+        let (control, message) = edit_control(dir, account, character, |control| {
+            let previous = *control;
+            let protection = matches!(request, DrawerRequest::Sales { .. });
+            let now = epoch_seconds();
+            match request {
+                DrawerRequest::Set { field, value } => field.set(control, value)?,
+                DrawerRequest::Auto { routine, enabled } => {
+                    let already_enabled = match routine {
+                        Routine::Purchase => control.enabled,
+                        Routine::Sale => control.sales_enabled(),
+                    };
+                    if already_enabled == enabled {
+                        return Ok(None);
+                    }
+                    if enabled && (control.paused || identity_busy(dir, character)) {
+                        return Err(
+                            "Confira a rodada em andamento ou pausada antes de ligar o Auto."
+                                .into(),
+                        );
+                    }
+                    control.set_auto(routine, enabled, now)?;
+                }
+                DrawerRequest::Inspect {} => {
+                    if matches!(manual, Some(Job::Review(_))) {
+                        return Err("A conferência já está aguardando execução.".into());
+                    }
+                    *manual = Some(Job::Inspect);
+                }
+                DrawerRequest::Review { routine } => {
+                    if !control.paused || control.review != Some(Review::from(routine))
+                        || control.return_pending || control.enabled || control.sales_enabled()
+                        || status.busy || identity_busy(dir, character) || manual.is_some()
+                    {
+                        return Err("Não foi possível iniciar a conferência desta revisão.".into());
+                    }
+                    *manual = Some(Job::Review(routine));
+                }
+                DrawerRequest::SalePreview {} => {
+                    if matches!(manual, Some(Job::Review(_))) {
+                        return Err("A conferência já está aguardando execução.".into());
+                    }
+                    *manual = Some(Job::SalePreview);
+                }
+                DrawerRequest::Sales { settings } => {
+                    control.sales = settings.validate_drawer_change()?;
+                }
+                DrawerRequest::State {} | DrawerRequest::Asset { .. } => unreachable!(),
+            }
+            control.update_schedule(previous, now);
+            let message = if *control == previous {
+                None
+            } else if protection {
+                Some("Regras de proteção e vendas atualizadas.".to_owned())
+            } else if control.drawer_left != previous.drawer_left {
+                Some(format!(
+                    "Gaveta movida para a {}.",
+                    if control.drawer_left {
+                        "esquerda"
+                    } else {
+                        "direita"
+                    }
+                ))
+            } else {
+                let switch = |enabled| if enabled { "ligado" } else { "desligado" };
+                let goals = control
+                    .prefs
+                    .items()
+                    .map(|(name, quantity)| format!("{name} até {}", localized(quantity)))
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                Some(format!(
+                    "Auto de Compras {} ({} h) · {goals} · Auto de Vendas {} ({} h)",
+                    switch(control.enabled),
+                    control.prefs.hours,
+                    switch(control.runs_sales()),
+                    control.sales_hours()
+                ))
+            };
+            Ok(message)
+        })?;
+        if let Some(message) = message {
+            activity(dir, account, "info", "Configuração", &message);
+        }
+        control
+    };
     Ok(json!({
-        "account": account, "prefs": control.prefs, "enabled": control.enabled, "sales": control.sales,
-        "sales_enabled": control.sales_enabled(),
-        "sales_hours": control.sales_hours(),
-        "drawer_left": control.drawer_left,
-        "connected": status.connected, "busy": status.busy, "paused": status.paused, "failed": status.failed,
-        "message": status.message, "next": status.next
+        "account": account, "character": character.filter(|_| connected),
+        "session": connected.then_some(live_session),
+        "prefs": control.prefs, "enabled": control.enabled, "sales": control.sales,
+        "sales_enabled": control.sales_enabled(), "sales_hours": control.sales_hours(),
+        "drawer_left": control.drawer_left, "connected": connected, "busy": connected && status.busy,
+        "paused": connected && control.paused && !status.busy, "failed": connected && status.failed,
+        "failure_notice": if connected { status.failure_notice } else { None },
+        "review": if connected { control.review } else { None },
+        "return_pending": connected && control.return_pending,
+        "message": if connected { status.message } else { "Conta desconectada".into() },
+        "results": if connected { status.results } else { Vec::new() },
+        "next": connected.then(|| control.next()).flatten()
     }))
 }
 
@@ -487,10 +2299,6 @@ pub fn prepare(dir: &Path) -> io::Result<()> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => (),
             Err(error) => return Err(error),
         }
-        let mut control = load_control(dir, account);
-        control.enabled = false;
-        control.sales_enabled = Some(false);
-        save_control(dir, account, control)?;
         atomic_write(&status_file(dir, account), &Status::default())?;
     }
     match fs::remove_file(dir.join("desktop.json")) {
@@ -515,7 +2323,52 @@ struct Desktop {
     pid: u32,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum LiveDiscoveryPlatform {
+    Twitch,
+    Kick,
+}
+
 #[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+enum LiveDiscoveryReply {
+    Catalog {
+        scan_id: String,
+        document_href: String,
+        document_token: String,
+        restored: bool,
+        twitch: Vec<String>,
+        kick: Vec<String>,
+        #[serde(default)]
+        viewers: BTreeMap<String, u32>,
+        unknown_platforms: Vec<LiveDiscoveryPlatform>,
+        captured_at: u64,
+        #[serde(default)]
+        platform_captured_at: Option<LiveCatalogTimes>,
+    },
+}
+
+impl LiveDiscoveryReply {
+    fn scope(&self) -> (&str, &str, &str) {
+        match self {
+            Self::Catalog {
+                scan_id,
+                document_href,
+                document_token,
+                ..
+            } => (scan_id, document_href, document_token),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LiveDiscoveryDocument {
+    href: String,
+    token: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 struct Pointer {
     x: f64,
     y: f64,
@@ -523,35 +2376,406 @@ struct Pointer {
     height: f64,
 }
 
-fn click_inside_hub(dir: &Path, account: u8, point: Value) -> Result<(), String> {
-    let desktop: Desktop =
-        serde_json::from_slice(&fs::read(dir.join("desktop.json")).map_err(|e| e.to_string())?)
-            .map_err(|_| "A sessão gráfica do Hub não está disponível.")?;
-    let point: Pointer =
-        serde_json::from_value(point).map_err(|_| "O painel retornou uma posição inválida.")?;
-    if !(0.0..point.width).contains(&point.x) || !(0.0..point.height).contains(&point.y) {
-        return Err("O controle está fora do painel da conta.".into());
+fn claim_live_discovery(
+    dir: &Path,
+    account: u8,
+    session: &str,
+) -> io::Result<Option<LiveDiscoveryTicket>> {
+    let _mailbox = try_lock_live_discovery(dir, account)?;
+    let path = live_discovery_request_file(dir, account);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let Ok(ticket) = serde_json::from_slice::<LiveDiscoveryTicket>(&bytes) else {
+        fs::remove_file(path)?;
+        return Ok(None);
+    };
+    let owner = live_discovery_owner(dir, account)?;
+    if ticket.account != account || ticket.session != session { return Ok(None); }
+    let now = epoch_seconds();
+    let replacing = owner.as_ref().is_some_and(|owner| !live_ticket_matches(owner, &ticket));
+    if replacing && owner.as_ref().is_some_and(|owner| owner.expires > now && !live_discovery_cancelled(dir, owner)) {
+        return Ok(None);
     }
-    let lock = fs::File::options()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join("ponteiro.lock"))
-        .map_err(|e| e.to_string())?;
-    lock.lock().map_err(|e| e.to_string())?;
-    let notice = chrome_update::notice_access(dir).map_err(|e| e.to_string())?;
-    crate::wait_for("o aviso liberar o ponteiro", 3, || {
-        match notice.try_lock() {
-            Ok(()) => Ok(Some(())),
-            Err(fs::TryLockError::WouldBlock) => Ok(None),
-            Err(fs::TryLockError::Error(error)) => Err(error.to_string()),
+    if owner.is_none() || replacing {
+        match fs::read(live_discovery_result_file(dir, account)) {
+            Ok(bytes) => {
+                let result: LiveDiscoveryResult = serde_json::from_slice(&bytes)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                if result.expires > now { return Ok(None); }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+            Err(error) => return Err(error),
         }
-    })?;
-    let profile = dir
-        .with_file_name("chrome-app")
-        .join(format!("conta-{account}"));
-    let pid = crate::profile_pid(&profile)?.ok_or("O Chrome da conta foi fechado.")?;
-    let tree: Node = desktop.runtime.msg(&desktop.socket, &["-t", "get_tree"])?;
+    }
+    if live_discovery_cancelled(dir, &ticket) {
+        fs::remove_file(path)?;
+        return Ok(None);
+    }
+    let valid = ticket.account == account
+        && ticket.session == session
+        && live_discovery_id(&ticket.id)
+        && ticket.expires > now
+        && ticket.expires <= now + LIVE_DISCOVERY_TTL
+        && match (
+            ticket.document_href.as_deref(),
+            ticket.document_token.as_deref(),
+        ) {
+            (Some(href), Some(token)) => valid_discovery_document(&LiveDiscoveryDocument {
+                href: href.to_owned(),
+                token: token.to_owned(),
+            }),
+            (None, None) => false,
+            _ => false,
+        }
+        && (1..=4).contains(&ticket.account);
+    if valid && (owner.is_none() || replacing) {
+        atomic_write(&live_discovery_owner_file(dir, account), &ticket)?;
+    }
+    fs::remove_file(path)?;
+    Ok(valid.then_some(ticket))
+}
+
+#[cfg(test)]
+fn save_live_discovery_result(
+    dir: &Path,
+    ticket: &LiveDiscoveryTicket,
+    status: LiveDiscoveryStatus,
+    restored: bool,
+    document: Option<&LiveDiscoveryDocument>,
+    twitch: Vec<String>,
+    kick: Vec<String>,
+    viewers: BTreeMap<String, u32>,
+    platform_captured_at: LiveCatalogTimes,
+) -> io::Result<()> {
+    let _mailbox = lock_live_discovery(dir, ticket.account)?;
+    save_live_discovery_result_locked(dir, ticket, status, restored, document, twitch, kick, viewers, platform_captured_at)
+}
+
+fn try_save_live_discovery_result(
+    dir: &Path,
+    ticket: &LiveDiscoveryTicket,
+    status: LiveDiscoveryStatus,
+    restored: bool,
+    document: Option<&LiveDiscoveryDocument>,
+    twitch: Vec<String>,
+    kick: Vec<String>,
+    viewers: BTreeMap<String, u32>,
+    platform_captured_at: LiveCatalogTimes,
+) -> io::Result<()> {
+    let _mailbox = try_lock_live_discovery(dir, ticket.account)?;
+    save_live_discovery_result_locked(dir, ticket, status, restored, document, twitch, kick, viewers, platform_captured_at)
+}
+
+fn save_live_discovery_result_locked(
+    dir: &Path,
+    ticket: &LiveDiscoveryTicket,
+    status: LiveDiscoveryStatus,
+    restored: bool,
+    document: Option<&LiveDiscoveryDocument>,
+    twitch: Vec<String>,
+    kick: Vec<String>,
+    viewers: BTreeMap<String, u32>,
+    platform_captured_at: LiveCatalogTimes,
+) -> io::Result<()> {
+    let owner = live_discovery_owner(dir, ticket.account)?;
+    if ticket.expires <= epoch_seconds() || !live_discovery_id(&ticket.id) || live_discovery_cancelled(dir, ticket) {
+        return Ok(());
+    }
+    let Some(owner) = owner else {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "Dono da busca indisponível."));
+    };
+    if !live_ticket_matches(&owner, ticket) || live_discovery_completed(dir, ticket)? { return Ok(()); }
+    match fs::read(live_discovery_result_file(dir, ticket.account)) {
+        Ok(bytes) => {
+            let existing: LiveDiscoveryResult = serde_json::from_slice(&bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            if existing.id == ticket.id && existing.account == ticket.account && existing.session == ticket.session
+                && existing.expires == ticket.expires
+                && (existing.status == LiveDiscoveryStatus::Failed
+                    || (Some(existing.document_href.as_str()) == ticket.document_href.as_deref()
+                        && Some(existing.document_token.as_str()) == ticket.document_token.as_deref())) {
+                return Ok(());
+            }
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Resultado anterior aguardando confirmação."));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+        Err(error) => return Err(error),
+    }
+    let current = load_status(dir, ticket.account);
+    if !current.connected || current.session.as_deref() != Some(ticket.session.as_str()) {
+        return Ok(());
+    }
+    if status != LiveDiscoveryStatus::Failed
+        && let (Some(expected_href), Some(expected_token)) = (
+            ticket.document_href.as_deref(),
+            ticket.document_token.as_deref(),
+        )
+        && (document.is_none_or(|document| {
+            document.href != expected_href || document.token != expected_token
+        }) || current.document_href.as_deref() != Some(expected_href)
+            || current.document_token.as_deref() != Some(expected_token))
+    {
+        return Ok(());
+    }
+    let valid = viewers.len() <= 128
+        && viewers.keys().all(|url| twitch.contains(url) || kick.contains(url))
+        && match status {
+        LiveDiscoveryStatus::Complete => {
+            restored
+                && document.is_some_and(valid_discovery_document)
+                && valid_live_channel_urls("twitch", &twitch)
+                && valid_live_channel_urls("kick", &kick)
+        }
+        LiveDiscoveryStatus::Unknown => {
+            restored
+                && document.is_some_and(valid_discovery_document)
+                && valid_live_channel_urls("twitch", &twitch)
+                && valid_live_channel_urls("kick", &kick)
+        }
+        LiveDiscoveryStatus::Failed => !restored && twitch.is_empty() && kick.is_empty(),
+    };
+    if !valid {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Resultado de busca inválido.",
+        ));
+    }
+    let result = LiveDiscoveryResult {
+        id: ticket.id.clone(),
+        account: ticket.account,
+        session: ticket.session.clone(),
+        expires: ticket.expires,
+        document_href: document.map_or_else(String::new, |document| document.href.clone()),
+        document_token: document.map_or_else(String::new, |document| document.token.clone()),
+        status,
+        restored,
+        twitch,
+        kick,
+        viewers,
+        platform_captured_at,
+    };
+    atomic_write(&live_discovery_result_file(dir, ticket.account), &result)
+}
+
+fn valid_discovery_document(document: &LiveDiscoveryDocument) -> bool {
+    document.href.len() <= 2048
+        && document.href.starts_with("https://pokeafk.io/")
+        && !document.href.contains('@')
+        && !document.href.contains('\n')
+        && !document.token.is_empty()
+        && document.token.len() <= 128
+        && document
+            .token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+fn live_discovery_guard(
+    dir: &Path,
+    account: u8,
+    character: &str,
+    ticket: &LiveDiscoveryTicket,
+    bridge: &Bridge<'_, impl Write>,
+    phase: &'static str,
+) -> Result<(), String> {
+    let failure = |reason: &str| format!("live_discovery.{phase}.{reason}");
+    if !(1..=4).contains(&account) || ticket.account != account || !live_discovery_id(&ticket.id) {
+        return Err("live_discovery.request.invalid".into());
+    }
+    if ticket.expires <= epoch_seconds() {
+        return Err("live_discovery.request.expired".into());
+    }
+    bridge
+        .require_identity()
+        .map_err(|_| failure("identity_changed"))?;
+    let live = bridge
+        .identity
+        .lock()
+        .map_err(|_| failure("identity_changed"))?;
+    if live.session() != ticket.session
+        || live.character() != Some(character)
+        || live.manual.is_some()
+    {
+        return Err(failure("account_changed"));
+    }
+    let (Some(href), Some(token)) = (
+        ticket.document_href.as_deref(),
+        ticket.document_token.as_deref(),
+    ) else {
+        return Err(failure("document_missing"));
+    };
+    if !live.profile.as_ref().is_some_and(|profile| {
+        profile.href.as_deref() == Some(href) && profile.token.as_deref() == Some(token)
+    }) {
+        return Err(failure("document_changed"));
+    }
+    drop(live);
+    let status = load_status(dir, account);
+    if !status.connected
+        || status.session.as_deref() != Some(ticket.session.as_str())
+        || status.character.as_deref() != Some(character)
+        || status.document_href.as_deref() != Some(href)
+        || status.document_token.as_deref() != Some(token)
+    {
+        return Err(failure("account_changed"));
+    }
+    if (1..=4).filter(|slot| *slot != account).any(|slot| {
+        let other = load_status(dir, slot);
+        other.busy && other.character.as_deref() == Some(character)
+    }) {
+        return Err("live_discovery.game.busy".into());
+    }
+    let controls = read_controls(dir).map_err(|_| failure("state_unavailable"))?;
+    let control = control_for(dir, account, controls.get(character));
+    if control.paused
+        || control.return_pending
+        || control.scheduled(epoch_seconds()).is_some()
+        || test_file(dir, account).exists()
+        || vote_file(dir, account).exists()
+        || chrome_update::is_requested(dir).unwrap_or(true)
+    {
+        return Err("live_discovery.game.busy".into());
+    }
+    Ok(())
+}
+
+fn valid_live_catalog_times(times: Option<&LiveCatalogTimes>, unknown: &[LiveDiscoveryPlatform], captured_at: u64, now: u64) -> bool {
+    captured_at > 0 && captured_at <= now.saturating_add(5_000) && times.is_some_and(|times| {
+        [(LiveDiscoveryPlatform::Twitch, times.twitch), (LiveDiscoveryPlatform::Kick, times.kick)]
+            .into_iter().all(|(platform, at)| {
+                (at.is_some() != unknown.contains(&platform))
+                    && at.is_none_or(|at| at > 0 && at <= captured_at && at <= now.saturating_add(5_000))
+            })
+    })
+}
+
+fn send_live_catalog(
+    dir: &Path,
+    account: u8,
+    character: &str,
+    ticket: &LiveDiscoveryTicket,
+    bridge: &mut Bridge<'_, impl Write>,
+    document: &LiveDiscoveryDocument,
+) -> Result<LiveDiscoveryReply, String> {
+    live_discovery_guard(dir, account, character, ticket, bridge, "preflight")?;
+    let request = json!({
+        "action":"live_discovery",
+        "step":"catalog",
+        "scan_id":ticket.id,
+        "document_href":document.href,
+        "document_token":document.token,
+    });
+    let response = bridge
+        .send(request)
+        .map_err(|error| live_discovery_bridge_code(&error).to_owned())?;
+    let reply: LiveDiscoveryReply = serde_json::from_value(response)
+        .map_err(|_| "live_discovery.result.invalid_schema".to_owned())?;
+    let (scan_id, href, token) = reply.scope();
+    let returned = LiveDiscoveryDocument {
+        href: href.to_owned(),
+        token: token.to_owned(),
+    };
+    if scan_id != ticket.id
+        || !valid_discovery_document(&returned)
+        || ticket
+            .document_href
+            .as_deref()
+            .is_some_and(|href| href != returned.href.as_str())
+        || ticket
+            .document_token
+            .as_deref()
+            .is_some_and(|token| token != returned.token.as_str())
+        || document != &returned
+    {
+        return Err("live_discovery.result.scope_changed".into());
+    }
+    let LiveDiscoveryReply::Catalog {
+        restored,
+        twitch,
+        kick,
+        viewers,
+        unknown_platforms,
+        captured_at,
+        platform_captured_at,
+        ..
+    } = &reply;
+    if !restored
+        || !valid_live_channel_urls("twitch", twitch)
+        || !valid_live_channel_urls("kick", kick)
+        || viewers.len() > 128
+        || viewers.keys().any(|url| !twitch.contains(url) && !kick.contains(url))
+        || unknown_platforms.len() > 2
+        || unknown_platforms
+            .iter()
+            .enumerate()
+            .any(|(index, platform)| unknown_platforms[..index].contains(platform))
+        || unknown_platforms.iter().any(|platform| match platform {
+            LiveDiscoveryPlatform::Twitch => !twitch.is_empty(),
+            LiveDiscoveryPlatform::Kick => !kick.is_empty(),
+        })
+        || !valid_live_catalog_times(platform_captured_at.as_ref(), unknown_platforms, *captured_at, epoch_seconds().saturating_mul(1000))
+    {
+        return Err("live_discovery.result.invalid_catalog".into());
+    }
+    live_discovery_guard(dir, account, character, ticket, bridge, "final_scope")?;
+    Ok(reply)
+}
+
+fn run_live_discovery(
+    dir: &Path,
+    account: u8,
+    character: &str,
+    ticket: &LiveDiscoveryTicket,
+    bridge: &mut Bridge<'_, impl Write>,
+) -> Result<LiveDiscoveryResult, String> {
+    let document = LiveDiscoveryDocument {
+        href: ticket
+            .document_href
+            .clone()
+            .ok_or("live_discovery.preflight.document_missing")?,
+        token: ticket
+            .document_token
+            .clone()
+            .ok_or("live_discovery.preflight.document_missing")?,
+    };
+    let reply = send_live_catalog(dir, account, character, ticket, bridge, &document)?;
+    let LiveDiscoveryReply::Catalog {
+        restored,
+        twitch,
+        kick,
+        viewers,
+        unknown_platforms,
+        platform_captured_at,
+        ..
+    } = reply;
+    if !restored {
+        return Err("live_discovery.result.not_restored".into());
+    }
+    live_discovery_guard(dir, account, character, ticket, bridge, "final_scope")?;
+    Ok(LiveDiscoveryResult {
+        id: ticket.id.clone(),
+        account,
+        session: ticket.session.clone(),
+        expires: ticket.expires,
+        document_href: document.href,
+        document_token: document.token,
+        status: if unknown_platforms.is_empty() {
+            LiveDiscoveryStatus::Complete
+        } else {
+            LiveDiscoveryStatus::Unknown
+        },
+        restored,
+        twitch,
+        kick,
+        viewers,
+        platform_captured_at: platform_captured_at.ok_or("live_discovery.result.invalid_catalog")?,
+    })
+}
+
+fn pointer_target(tree: &Node, pid: u32) -> Result<&Node, String> {
     if tree
         .descendants()
         .any(|n| n.app_id.as_deref().is_some_and(|id| id != APP_ID))
@@ -565,6 +2789,61 @@ fn click_inside_hub(dir: &Path, account: u8, point: Value) -> Result<(), String>
     if matches.next().is_some() {
         return Err("Há mais de um painel para esta conta.".into());
     }
+    if window.visible != Some(true) || window.rect.width <= 0 || window.rect.height <= 0 {
+        return Err(SCREEN_COVERED.into());
+    }
+    if game_quadrant_is_overlapped(tree, window) {
+        return Err(SCREEN_COVERED.into());
+    }
+    Ok(window)
+}
+
+fn game_quadrant_is_overlapped(tree: &Node, target: &Node) -> bool {
+    tree.chrome().any(|window| {
+        window.id != target.id
+            && window.visible != Some(false)
+            && overlaps(window.rect, target.rect)
+    })
+}
+
+fn click_inside_hub(
+    dir: &Path,
+    account: u8,
+    point: Value,
+    authorize: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let lock = fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("ponteiro.lock"))
+        .map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    let access = chrome_dashboard::overlay_access(dir).map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while access.try_lock().is_err() {
+        if Instant::now() >= deadline {
+            #[cfg(feature = "dev-logs")]
+            return Err("O Resumo ou o Log está cobrindo os controles do jogo.".into());
+            #[cfg(not(feature = "dev-logs"))]
+            return Err("O Resumo está cobrindo os controles do jogo.".into());
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    let desktop: Desktop =
+        serde_json::from_slice(&fs::read(dir.join("desktop.json")).map_err(|e| e.to_string())?)
+            .map_err(|_| "A sessão gráfica do Hub não está disponível.")?;
+    let point: Pointer =
+        serde_json::from_value(point).map_err(|_| "O painel retornou uma posição inválida.")?;
+    if !(0.0..point.width).contains(&point.x) || !(0.0..point.height).contains(&point.y) {
+        return Err("O controle está fora do painel da conta.".into());
+    }
+    let profile = dir
+        .with_file_name("chrome-app")
+        .join(format!("conta-{account}"));
+    let pid = crate::profile_pid(&profile)?.ok_or("O Chrome da conta foi fechado.")?;
+    let tree: Node = desktop.runtime.msg(&desktop.socket, &["-t", "get_tree"])?;
+    let window = pointer_target(&tree, pid)?;
     let scale_x = f64::from(window.rect.width) / point.width;
     let scale_y = f64::from(window.rect.height) / point.height;
     if !(0.25..=5.0).contains(&scale_x)
@@ -586,6 +2865,7 @@ fn click_inside_hub(dir: &Path, account: u8, point: Value) -> Result<(), String>
     if let Some((old_x, old_y)) = cursor_inside_host(desktop.pid) {
         commands.push_str(&format!("; seat seat0 cursor set {old_x} {old_y}"));
     }
+    authorize()?;
     desktop.runtime.dispatch(&desktop.socket, &commands)
 }
 
@@ -700,12 +2980,16 @@ struct Reply {
     error: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct AccountIdentity {
     character: Option<String>,
     email: Option<String>,
     avatar: Option<String>,
     level: Option<u32>,
+    #[serde(default)]
+    lives: LiveHudSignal,
+    href: Option<String>,
+    token: Option<String>,
 }
 
 pub fn valid_avatar(value: &str) -> bool {
@@ -730,13 +3014,28 @@ impl AccountIdentity {
             || fields.keys().any(|key| {
                 !matches!(
                     key.as_str(),
-                    "type" | "character" | "email" | "avatar" | "level"
+                    "type"
+                        | "character"
+                        | "email"
+                        | "avatar"
+                        | "level"
+                        | "lives"
+                        | "href"
+                        | "token"
                 )
             })
         {
             return None;
         }
         let identity: Self = serde_json::from_value(frame).ok()?;
+        let document_valid = match (identity.href.as_deref(), identity.token.as_deref()) {
+            (Some(href), Some(token)) => valid_discovery_document(&LiveDiscoveryDocument {
+                href: href.to_owned(),
+                token: token.to_owned(),
+            }),
+            (None, None) => true,
+            _ => false,
+        };
         let valid_text = |text: &str, max_len| {
             !text.is_empty()
                 && text == text.trim()
@@ -762,8 +3061,10 @@ impl AccountIdentity {
             && identity
                 .avatar
                 .as_deref()
-                .is_none_or(|avatar| identity.character.is_some() && valid_avatar(avatar)))
-        .then_some(identity)
+                .is_none_or(|avatar| identity.character.is_some() && valid_avatar(avatar))
+            && (identity.character.is_some() || !identity.lives.has_eligible())
+            && document_valid)
+            .then_some(identity)
     }
 }
 
@@ -795,21 +3096,185 @@ fn write_frame(output: &mut impl Write, value: &Value) -> io::Result<()> {
     output.flush()
 }
 
-struct Bridge<W> {
+#[derive(Default)]
+struct LiveIdentity {
+    revision: u64,
+    profile: Option<AccountIdentity>,
+    manual: Option<Job>,
+}
+
+impl LiveIdentity {
+    fn character(&self) -> Option<&str> {
+        self.profile.as_ref()?.character.as_deref()
+    }
+
+    fn session(&self) -> String {
+        format!("{}:{}", std::process::id(), self.revision)
+    }
+
+    fn require_revision(&self, revision: u64) -> Result<(), String> {
+        if self.revision == revision && self.character().is_some() {
+            Ok(())
+        } else {
+            Err("A conta mudou ou foi desconectada durante a rodada.".into())
+        }
+    }
+
+    fn update(&mut self, profile: AccountIdentity) {
+        if self.character() != profile.character.as_deref() {
+            self.revision += 1;
+            self.manual = None;
+        }
+        self.profile = Some(profile);
+    }
+}
+
+struct Bridge<'a, W> {
+    identity: &'a Mutex<LiveIdentity>,
+    revision: u64,
+    character: String,
     output: W,
     replies: Receiver<Reply>,
     sequence: u64,
+    #[cfg(feature = "dev-logs")]
+    failure: Option<(&'static str, &'static str)>,
+    #[cfg(feature = "dev-logs")]
+    last_stage: Option<&'static str>,
+    #[cfg(feature = "dev-logs")]
+    failure_evidence: Option<FailureEvidence>,
 }
 
-impl<W: Write> Bridge<W> {
+#[cfg(feature = "dev-logs")]
+#[derive(Clone)]
+struct FailureEvidence {
+    dir: PathBuf,
+    account: u8,
+    run: chrome_activity::AutomationRun,
+    operation_visible: bool,
+    attempted: bool,
+}
+
+#[cfg(feature = "dev-logs")]
+impl FailureEvidence {
+    fn take_attempt(&mut self, error: Option<&str>) -> bool {
+        if self.attempted || error.is_some_and(no_failure_image_for) {
+            return false;
+        }
+        self.attempted = true;
+        true
+    }
+}
+
+impl<W: Write> Bridge<'_, W> {
+    fn require_identity(&self) -> Result<(), String> {
+        self.identity
+            .lock()
+            .map_err(|e| e.to_string())?
+            .require_revision(self.revision)
+    }
+
     fn send(&mut self, mut request: Value) -> Result<Value, String> {
-        self.sequence += 1;
         request["origin"] = json!(GAME);
+        let result = self.exchange(&request);
+        #[cfg(feature = "dev-logs")]
+        if let Some(stage) = automation_stage(&request) {
+            if request["action"] != "leave"
+                && !matches!(request["phase"].as_str(), Some("pc_cleanup" | "pc_closed"))
+            {
+                self.last_stage = Some(stage);
+            }
+            if let Ok(reply) = &result
+                && request["action"] == "open"
+                && ((matches!(
+                    request["desktop"].as_str(),
+                    Some("locate" | "locate_after_panel_close")
+                ) && request["origin"] == GAME
+                    && reply.get("pointer").is_some_and(Value::is_object)
+                    && reply.get("resume").is_some()
+                    && reply.get("return_to").is_some())
+                    || (request["desktop"] == "wait"
+                        && reply.get("return_to").is_some()
+                        && reply["stock"].is_object()))
+                && let Some(evidence) = &mut self.failure_evidence
+            {
+                evidence.operation_visible = true;
+            }
+            if self.failure.is_none()
+                && let Err(error) = &result
+            {
+                let reason = screen_failure(error)
+                    .or_else(|| automation_failure(error))
+                    .unwrap_or("Falha da ponte sem motivo reconhecido");
+                self.failure = Some((stage, reason));
+                if failure_capture_allowed(&request, error) {
+                    // These replies come from the guarded game document itself.
+                    self.capture_failure_evidence(
+                        stage,
+                        Some(error),
+                        game_panel_block(error),
+                    );
+                }
+            }
+        }
+        result
+    }
+
+    #[cfg(feature = "dev-logs")]
+    fn capture_failure_evidence(
+        &mut self,
+        stage: &'static str,
+        error: Option<&str>,
+        panel_confirmed: bool,
+    ) {
+        let Some(evidence) = &mut self.failure_evidence else {
+            return;
+        };
+        if !evidence.take_attempt(error) {
+            return;
+        }
+        let evidence = evidence.clone();
+        let result = if !evidence.operation_visible && !panel_confirmed {
+            Err("não houve confirmação da tela e operação esperadas")
+        } else {
+            capture_failure_png(
+                &evidence.dir,
+                evidence.account,
+                evidence.run.id(),
+                self.identity,
+                self.revision,
+            )
+        };
+        match result {
+            Ok(path) => evidence.run.emit(
+                &evidence.dir,
+                evidence.account,
+                "info",
+                "automacao.evidencia",
+                &format!("Falha em {stage} · captura local salva: {}", path.display()),
+            ),
+            Err(reason) => evidence.run.emit(
+                &evidence.dir,
+                evidence.account,
+                "aviso",
+                "automacao.evidencia",
+                &format!("Falha em {stage} · captura ignorada: {reason}."),
+            ),
+        }
+    }
+
+    fn exchange(&mut self, request: &Value) -> Result<Value, String> {
+        self.require_identity()?;
+        self.sequence += 1;
         let id = self.sequence;
-        write_frame(&mut self.output, &json!({"id": id, "request": request}))
-            .map_err(|_| "A extensão foi desconectada.".to_owned())?;
+        write_frame(
+            &mut self.output,
+            &json!({"id": id, "character": self.character, "request": request}),
+        )
+        .map_err(|_| "A extensão foi desconectada.".to_owned())?;
         let timeout = if request["action"] == "sale" {
             Duration::from_secs(90)
+        } else if request["action"] == "live_discovery" {
+            Duration::from_secs(2)
         } else {
             REPLY_TIMEOUT
         };
@@ -822,6 +3287,7 @@ impl<W: Write> Bridge<W> {
                     |_| "O painel não respondeu. Confira o resultado no jogo antes de repetir.",
                 )?;
             if response.id == id {
+                self.require_identity()?;
                 return response.ok.ok_or_else(|| {
                     response
                         .error
@@ -832,54 +3298,801 @@ impl<W: Write> Bridge<W> {
     }
 }
 
-fn shop_action(
-    bridge: &mut Bridge<impl Write>,
-    dir: &Path,
-    account: u8,
-    resume: &mut Value,
-    can_buy: &impl Fn() -> bool,
-    mut request: Value,
-) -> Result<Value, String> {
-    let buy = request["action"] == "buy";
-    let phases: &[&str] = match request["action"].as_str() {
-        Some("open") => &["locate", "wait"],
-        Some("leave") => {
-            request["resume"] = resume.clone();
-            &["locate", "after_close", "verify"]
-        }
-        Some("buy") => &["item", "cart", "confirm", "receipt"],
-        _ => return Err("Ação da loja desconhecida.".into()),
-    };
-    for (index, phase) in phases.iter().enumerate() {
-        request["desktop"] = json!(phase);
-        let mut reply = bridge.send(request.clone())?;
-        if let Some(pointer) = reply
-            .as_object_mut()
-            .and_then(|data| data.remove("pointer"))
+#[cfg(feature = "dev-logs")]
+fn no_failure_image_for(error: &str) -> bool {
+    error.contains("Saldo insuficiente")
+        || error.contains(LIMITED_AT_CHECKOUT)
+        || error.ends_with(MARKET_UNAVAILABLE)
+}
+
+#[cfg(feature = "dev-logs")]
+fn game_panel_block(error: &str) -> bool {
+    matches!(
+        error,
+        SCREEN_PANEL | SCREEN_COVERED | SCREEN_PENDING | SCREEN_NOT_CLOSED | NOTICE_COVERED
+    )
+}
+
+#[cfg(feature = "dev-logs")]
+fn failure_capture_allowed(request: &Value, error: &str) -> bool {
+    request["phase"] != "pc_collection" && !no_failure_image_for(error)
+}
+
+#[cfg(feature = "dev-logs")]
+const MAX_FAILURE_PNG_BYTES: u64 = 8 * 1024 * 1024;
+#[cfg(feature = "dev-logs")]
+const MAX_FAILURE_PNGS: usize = 12;
+
+#[cfg(feature = "dev-logs")]
+#[derive(Deserialize)]
+struct CaptureOutput {
+    active: bool,
+    rect: crate::Rect,
+}
+
+#[cfg(feature = "dev-logs")]
+fn capture_target(tree: &Node, pid: u32) -> Result<&Node, &'static str> {
+    if tree
+        .descendants()
+        .any(|node| node.app_id.as_deref().is_some_and(|id| id != APP_ID))
+    {
+        return Err("há uma janela que não pertence ao jogo do Hub");
+    }
+    let mut matches = tree.chrome().filter(|node| node.pid == Some(pid));
+    let target = matches
+        .next()
+        .ok_or("a janela da conta não está disponível")?;
+    if matches.next().is_some() {
+        return Err("há mais de uma janela para a conta");
+    }
+    if target.visible != Some(true) {
+        return Err("a janela da conta não está visível");
+    }
+    if target.rect.width <= 0 || target.rect.height <= 0 {
+        return Err("a região da janela é inválida");
+    }
+    target
+        .foreign_toplevel_identifier
+        .as_deref()
+        .filter(|id| {
+            !id.is_empty()
+                && id.len() <= 128
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+        })
+        .ok_or("o compositor não confirmou a superfície isolada")?;
+    if game_quadrant_is_overlapped(tree, target) {
+        return Err("outra janela visível sobrepõe a região do jogo");
+    }
+    Ok(target)
+}
+
+fn overlaps(left: crate::Rect, right: crate::Rect) -> bool {
+    let left_right = i64::from(left.x) + i64::from(left.width);
+    let left_bottom = i64::from(left.y) + i64::from(left.height);
+    let right_right = i64::from(right.x) + i64::from(right.width);
+    let right_bottom = i64::from(right.y) + i64::from(right.height);
+    i64::from(left.x) < right_right
+        && i64::from(right.x) < left_right
+        && i64::from(left.y) < right_bottom
+        && i64::from(right.y) < left_bottom
+}
+
+#[cfg(feature = "dev-logs")]
+fn contains(outer: crate::Rect, inner: crate::Rect) -> bool {
+    outer.width > 0
+        && outer.height > 0
+        && inner.width > 0
+        && inner.height > 0
+        && i64::from(inner.x) >= i64::from(outer.x)
+        && i64::from(inner.y) >= i64::from(outer.y)
+        && i64::from(inner.x) + i64::from(inner.width)
+            <= i64::from(outer.x) + i64::from(outer.width)
+        && i64::from(inner.y) + i64::from(inner.height)
+            <= i64::from(outer.y) + i64::from(outer.height)
+}
+
+#[cfg(feature = "dev-logs")]
+fn png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
+    if png.len() < 24 || !png.starts_with(b"\x89PNG\r\n\x1a\n") || &png[12..16] != b"IHDR" {
+        return None;
+    }
+    Some((
+        u32::from_be_bytes(png[16..20].try_into().ok()?),
+        u32::from_be_bytes(png[20..24].try_into().ok()?),
+    ))
+}
+
+#[cfg(feature = "dev-logs")]
+fn matches_capture_size(png: &[u8], rect: crate::Rect) -> bool {
+    // Chromium's attached surface buffers can extend a few pixels beyond the tile.
+    png_dimensions(png).is_some_and(|(width, height)| {
+        width > 0
+            && height > 0
+            && width.abs_diff(rect.width as u32) <= 8
+            && height.abs_diff(rect.height as u32) <= 8
+    })
+}
+
+#[cfg(feature = "dev-logs")]
+fn private_directory(path: &Path, owner: u32) -> Result<(), &'static str> {
+    match fs::create_dir(path) {
+        Ok(()) => (),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(_) => return Err("o diretório privado não está disponível"),
+    }
+    let metadata =
+        fs::symlink_metadata(path).map_err(|_| "o diretório privado não está disponível")?;
+    if !metadata.file_type().is_dir() || metadata.uid() != owner {
+        return Err("o caminho privado não é um diretório");
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .map_err(|_| "não foi possível proteger o diretório de evidências")
+}
+
+#[cfg(feature = "dev-logs")]
+fn trim_failure_pngs(dir: &Path, keep: usize) -> io::Result<()> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry
+            .path()
+            .extension()
+            .is_some_and(|extension| extension == "png")
         {
-            if index + 1 == phases.len() {
-                return Err("O painel pediu um clique fora da etapa esperada.".into());
+            let metadata = fs::symlink_metadata(entry.path())?;
+            if metadata.file_type().is_file() {
+                files.push((metadata.modified().unwrap_or(UNIX_EPOCH), entry.path()));
             }
-            if request["action"] == "open" {
-                *resume = reply
-                    .as_object_mut()
-                    .and_then(|data| data.remove("resume"))
-                    .unwrap_or(Value::Null);
-            }
-            if buy && !can_buy() {
-                return Err(
-                    "A reposição foi interrompida por uma alteração na configuração.".into(),
-                );
-            }
-            click_inside_hub(dir, account, pointer)?;
-        } else if !phases
-            .get(index + 1)
-            .is_some_and(|next| reply["advance"].as_str() == Some(*next))
-        {
-            return Ok(reply);
         }
     }
-    Err("A loja não confirmou o resultado da operação.".into())
+    files.sort_by_key(|(modified, _)| *modified);
+    let excess = files.len().saturating_sub(keep);
+    for (_, path) in files.into_iter().take(excess) {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "dev-logs")]
+fn capture_failure_png(
+    dir: &Path,
+    account: u8,
+    run_id: &str,
+    identity: &Mutex<LiveIdentity>,
+    revision: u64,
+) -> Result<PathBuf, &'static str> {
+    if run_id.is_empty()
+        || run_id.len() > 48
+        || !run_id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+    {
+        return Err("o identificador local da rodada é inválido");
+    }
+    identity
+        .lock()
+        .map_err(|_| "a identidade da conta não pôde ser confirmada")?
+        .require_revision(revision)
+        .map_err(|_| "a conta mudou durante a captura")?;
+    let pointer = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(dir.join("ponteiro.lock"))
+        .map_err(|_| "o controle de ponteiro está indisponível")?;
+    pointer
+        .try_lock()
+        .map_err(|_| "há uma interação do jogo em andamento")?;
+    let overlay = chrome_dashboard::overlay_access(dir)
+        .map_err(|_| "o bloqueio das telas do Hub está indisponível")?;
+    overlay
+        .try_lock()
+        .map_err(|_| chrome_dashboard::overlay_capture_blocked(&overlay))?;
+
+    let png = capture_game_surface(dir, account, || {
+        identity.lock().map_err(|_| "a identidade da conta não pôde ser confirmada")?
+            .require_revision(revision).map_err(|_| "a conta mudou durante a captura")
+    })?;
+    let owner = fs::symlink_metadata(dir)
+        .map_err(|_| "o diretório privado da conta não está disponível")?.uid();
+    let activity = dir.join("atividade");
+    private_directory(&activity, owner)?;
+    let captures = activity.join("falhas");
+    private_directory(&captures, owner)?;
+    let file_name = format!("{run_id}.png");
+    let path = captures.join(file_name);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|_| "não foi possível criar o arquivo privado")?;
+    let written = file.write_all(&png).and_then(|()| file.sync_all());
+    if written.is_err()
+        || file
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .is_err()
+    {
+        drop(file);
+        let _ = fs::remove_file(&path);
+        return Err("não foi possível proteger o PNG privado");
+    }
+    drop(file);
+    if trim_failure_pngs(&captures, MAX_FAILURE_PNGS).is_err() {
+        let _ = fs::remove_file(&path);
+        return Err("não foi possível limitar o armazenamento local");
+    }
+    Ok(PathBuf::from("falhas").join(format!("{run_id}.png")))
+}
+
+#[cfg(feature = "dev-logs")]
+fn capture_game_surface(
+    dir: &Path,
+    account: u8,
+    verify_account: impl Fn() -> Result<(), &'static str>,
+) -> Result<Vec<u8>, &'static str> {
+    verify_account()?;
+    let state_meta = fs::symlink_metadata(dir)
+        .map_err(|_| "o diretório privado da conta não está disponível")?;
+    if !state_meta.file_type().is_dir() || state_meta.permissions().mode() & 0o077 != 0 {
+        return Err("o diretório privado da conta não é seguro");
+    }
+    let owner = state_meta.uid();
+    if fs::metadata("/proc/self")
+        .map_err(|_| "o usuário do processo não pôde ser confirmado")?
+        .uid()
+        != owner
+    {
+        return Err("o diretório privado pertence a outro usuário");
+    }
+    let desktop_path = dir.join("desktop.json");
+    let desktop_meta =
+        fs::symlink_metadata(&desktop_path).map_err(|_| "a sessão Wayland não está disponível")?;
+    if !desktop_meta.file_type().is_file()
+        || desktop_meta.uid() != owner
+        || desktop_meta.permissions().mode() & 0o022 != 0
+    {
+        return Err("os dados privados da sessão Wayland não são seguros");
+    }
+    let desktop: Desktop = serde_json::from_slice(
+        &fs::read(&desktop_path).map_err(|_| "a sessão Wayland não está disponível")?,
+    )
+    .map_err(|_| "os dados da sessão Wayland são inválidos")?;
+    let session = desktop
+        .socket
+        .parent()
+        .ok_or("o socket não pertence à sessão do Hub")?;
+    let server_pid = session
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("sway-"))
+        .and_then(|pid| pid.parse::<u32>().ok())
+        .filter(|pid| *pid > 0)
+        .ok_or("o socket não pertence à sessão do Hub")?;
+    let runtime_root = session
+        .parent()
+        .filter(|path| path.file_name().and_then(|name| name.to_str()) == Some("pokeafk-hub"))
+        .ok_or("o diretório de runtime do Hub é inválido")?;
+    let runtime_meta = fs::symlink_metadata(runtime_root)
+        .map_err(|_| "o diretório de runtime do Hub não está disponível")?;
+    if !runtime_meta.file_type().is_dir()
+        || runtime_meta.uid() != owner
+        || runtime_meta.permissions().mode() & 0o777 != 0o700
+    {
+        return Err("o diretório de runtime do Hub não é privado");
+    }
+    let server_meta = fs::metadata(Path::new("/proc").join(server_pid.to_string()))
+        .map_err(|_| "o processo da sessão do Hub não está ativo")?;
+    if server_meta.uid() != owner {
+        return Err("a sessão do Hub pertence a outro usuário");
+    }
+    let session_meta =
+        fs::symlink_metadata(session).map_err(|_| "a sessão privada do Hub não está disponível")?;
+    if !session_meta.file_type().is_dir()
+        || session_meta.uid() != owner
+        || session_meta.permissions().mode() & 0o777 != 0o700
+    {
+        return Err("a sessão Wayland não é privada");
+    }
+    let socket_name = desktop
+        .socket
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("o socket do Hub é inválido")?;
+    let socket_meta =
+        fs::symlink_metadata(&desktop.socket).map_err(|_| "o socket do Hub é inválido")?;
+    if !socket_name.starts_with("sway-ipc.")
+        || !socket_name.ends_with(&format!(".{}.sock", desktop.pid))
+        || !socket_meta.file_type().is_socket()
+        || socket_meta.uid() != owner
+    {
+        return Err("o socket não pertence à sessão do Hub");
+    }
+    let compositor_meta = fs::metadata(Path::new("/proc").join(desktop.pid.to_string()))
+        .map_err(|_| "o compositor interno não está ativo")?;
+    let compositor_exe =
+        fs::read_link(Path::new("/proc").join(desktop.pid.to_string()).join("exe"))
+            .map_err(|_| "o compositor interno não pôde ser confirmado")?;
+    let configured_exe = fs::canonicalize(&desktop.runtime.sway)
+        .map_err(|_| "o runtime do Hub não pôde ser confirmado")?;
+    if compositor_meta.uid() != owner || compositor_exe != configured_exe {
+        return Err("o socket não pertence ao compositor interno do Hub");
+    }
+    let mut displays = fs::read_dir(session)
+        .map_err(|_| "a sessão privada do Hub não está disponível")?
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix("wayland-"))
+                .is_some_and(|suffix| {
+                    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+                })
+                && fs::symlink_metadata(entry.path()).is_ok_and(|metadata| {
+                    metadata.file_type().is_socket() && metadata.uid() == owner
+                })
+        });
+    let display = displays
+        .next()
+        .ok_or("o socket Wayland interno não está disponível")?;
+    if displays.next().is_some() {
+        return Err("a sessão Wayland tem mais de um socket interno");
+    }
+
+    let profile = dir
+        .with_file_name("chrome-app")
+        .join(format!("conta-{account}"));
+    let profile_meta = fs::symlink_metadata(&profile)
+        .map_err(|_| "a identidade da janela não pôde ser confirmada")?;
+    if !profile_meta.file_type().is_dir()
+        || profile_meta.uid() != owner
+        || profile_meta.permissions().mode() & 0o077 != 0
+    {
+        return Err("o perfil da conta não é privado");
+    }
+    let pid = crate::profile_pid(&profile)
+        .map_err(|_| "a identidade da janela não pôde ser confirmada")?
+        .ok_or("a janela da conta não está disponível")?;
+    let process_meta = fs::metadata(Path::new("/proc").join(pid.to_string()))
+        .map_err(|_| "o processo da conta não está disponível")?;
+    if process_meta.uid() != owner {
+        return Err("o processo pertence a outra conta do sistema");
+    }
+    let tree: Node = desktop
+        .runtime
+        .msg(&desktop.socket, &["-t", "get_tree"])
+        .map_err(|_| "não foi possível consultar as janelas do Hub")?;
+    let target = capture_target(&tree, pid)?;
+    let target_id = target
+        .foreign_toplevel_identifier
+        .as_deref()
+        .ok_or("o compositor não confirmou a superfície isolada")?;
+    let target_rect = target.rect;
+    let outputs: Vec<CaptureOutput> = desktop
+        .runtime
+        .msg(&desktop.socket, &["-t", "get_outputs"])
+        .map_err(|_| "não foi possível confirmar a saída do Hub")?;
+    let outputs = outputs
+        .iter()
+        .filter(|output| output.active && contains(output.rect, target_rect))
+        .count();
+    if outputs != 1 {
+        return Err("a região não pertence a uma única saída ativa do Hub");
+    }
+    verify_account()?;
+
+    let mut child = Command::new("/usr/bin/timeout")
+        .args([
+            "--foreground",
+            "--signal=TERM",
+            "--kill-after=1s",
+            "5s",
+            "/usr/bin/grim",
+            "-s",
+            "1",
+            "-t",
+            "png",
+            "-T",
+            target_id,
+            "-",
+        ])
+        .env_clear()
+        .env("XDG_RUNTIME_DIR", session)
+        .env("WAYLAND_DISPLAY", display.file_name())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "o capturador Wayland não está disponível")?;
+    let mut png = Vec::new();
+    let read = child
+        .stdout
+        .take()
+        .ok_or("a saída PNG não foi aberta")?
+        .take(MAX_FAILURE_PNG_BYTES + 1)
+        .read_to_end(&mut png);
+    if read.is_err() || png.len() as u64 > MAX_FAILURE_PNG_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("a captura excedeu o limite de tamanho");
+    }
+    if !child.wait().is_ok_and(|status| status.success()) {
+        return Err("o compositor não forneceu a superfície isolada");
+    }
+    if !matches_capture_size(&png, target_rect) {
+        return Err("a região PNG não corresponde ao retângulo verificado");
+    }
+    verify_account()?;
+
+    let profile_pid_after = crate::profile_pid(&profile)
+        .map_err(|_| "a identidade da janela não pôde ser confirmada")?;
+    let tree_after: Node = desktop
+        .runtime
+        .msg(&desktop.socket, &["-t", "get_tree"])
+        .map_err(|_| "não foi possível confirmar a janela após a captura")?;
+    let target_after = capture_target(&tree_after, pid)?;
+    if profile_pid_after != Some(pid)
+        || target_after.foreign_toplevel_identifier.as_deref() != Some(target_id)
+        || !contains(target_rect, target_after.rect)
+        || !contains(target_after.rect, target_rect)
+    {
+        return Err("a janela da conta mudou durante a captura");
+    }
+    verify_account()?;
+
+    Ok(png)
+}
+
+#[derive(Default)]
+struct MarketVisit {
+    resume: Value,
+    return_to: Value,
+    pending: Value,
+    returned: bool,
+    closed: bool,
+}
+
+impl MarketVisit {
+    fn activity(&self) -> Option<ActivityKind> {
+        self.resume
+            .as_str()
+            .and_then(ActivityKind::from_str)
+            .or_else(|| {
+                self.return_to["name"]
+                    .as_str()
+                    .and_then(ActivityKind::from_str)
+            })
+    }
+}
+
+fn shop_action(
+    bridge: &mut Bridge<'_, impl Write>,
+    dir: &Path,
+    account: u8,
+    visit: &mut MarketVisit,
+    can_buy: &impl Fn() -> bool,
+    unconfirmed: &Cell<bool>,
+    mut request: Value,
+) -> Result<Value, String> {
+    let identity = bridge.identity;
+    let revision = bridge.revision;
+    let authorize = || {
+        identity
+            .lock()
+            .map_err(|e| e.to_string())?
+            .require_revision(revision)
+    };
+    if matches!(request["action"].as_str(), Some("open" | "reopen")) {
+        let temporary = request["action"] == "reopen";
+        request["action"] = json!("open");
+        let mut resume = Value::Null;
+        let character = bridge.character.clone();
+        let reply = open_shop(
+            request,
+            &mut resume,
+            |resume, return_to| {
+                if !temporary {
+                    visit.resume = resume.clone();
+                    visit.return_to = return_to.clone();
+                    if let Some(activity) = resume
+                        .as_str()
+                        .and_then(ActivityKind::from_str)
+                        .or_else(|| return_to["name"].as_str().and_then(ActivityKind::from_str))
+                    {
+                        edit_control(dir, account, &character, |control| {
+                            if control.return_pending {
+                                control.return_activity = Some(activity);
+                            }
+                            Ok(())
+                        })?;
+                    }
+                }
+                Ok(())
+            },
+            |returned| {
+                if !temporary {
+                    visit.closed = true;
+                    visit.returned = returned;
+                }
+            },
+            |request| bridge.send(request),
+            |pointer| click_inside_hub(dir, account, pointer, authorize),
+        )?;
+        if !temporary {
+            *visit = MarketVisit {
+                resume,
+                return_to: reply["return_to"].clone(),
+                pending: Value::Null,
+                returned: false,
+                closed: false,
+            };
+        }
+        return Ok(reply);
+    }
+    if request["action"] == "leave" {
+        request["desktop"] = json!("locate");
+        request["resume"] = visit.resume.clone();
+        request["return_to"] = visit.return_to.clone();
+        if !visit.pending.is_null() {
+            request["pending"] = visit.pending.clone();
+        }
+        visit.returned = leave_shop(
+            request,
+            |request| bridge.send(request),
+            |pointer| click_inside_hub(dir, account, pointer, authorize),
+        )?;
+        visit.closed = true;
+        visit.pending = Value::Null;
+        return Ok(json!({}));
+    }
+    if request["action"] != "buy" {
+        return Err("Ação da loja desconhecida.".into());
+    }
+    let phases = ["item", "cart", "confirm", "receipt"];
+    (|| {
+        let mut cart_quantity = None;
+        for (index, phase) in phases.iter().enumerate() {
+            request["desktop"] = json!(phase);
+            let mut reply = bridge.send(request.clone())?;
+            if *phase == "cart"
+                && let Some(quantity) = reply.get("quantity")
+            {
+                let requested = request["quantity"]
+                    .as_u64()
+                    .filter(|&quantity| quantity > 0)
+                    .ok_or("Quantidade de compra inválida.")?;
+                let quantity = quantity
+                    .as_u64()
+                    .filter(|&quantity| quantity <= requested)
+                    .ok_or("O limite de compra retornado pela loja é inválido.")?;
+                if quantity == 0 && reply.get("pointer").is_none() {
+                    return Ok(json!({"stock": request["before"], "quantity": 0}));
+                }
+                if quantity == 0 || reply.get("pointer").is_none() {
+                    return Err("A loja não confirmou a quantidade antes do clique.".into());
+                }
+                if quantity < requested {
+                    let total = request["total"]
+                        .as_u64()
+                        .ok_or("Valor de compra inválido.")?;
+                    request["quantity"] = json!(quantity);
+                    request["total"] = json!(total / requested * quantity);
+                }
+                cart_quantity = Some(quantity);
+            }
+            if let Some(pointer) = reply
+                .as_object_mut()
+                .and_then(|data| data.remove("pointer"))
+            {
+                if index + 1 == phases.len() {
+                    return Err("O painel pediu um clique fora da etapa esperada.".into());
+                }
+                if *phase == "confirm" {
+                    // A validated, separate confirmation proves the cart has not submitted.
+                    unconfirmed.set(false);
+                }
+                click_inside_hub(dir, account, pointer, || {
+                    authorize()?;
+                    if !can_buy() {
+                        return Err(
+                            "A reposição foi interrompida por uma alteração na configuração."
+                                .into(),
+                        );
+                    }
+                    // The cart can finalize a purchase without another confirmation.
+                    if index >= 1 {
+                        unconfirmed.set(true);
+                        if *phase == "cart" {
+                            visit.pending = json!({
+                                "name":request["name"],
+                                "quantity":request["quantity"],
+                                "total":request["total"],
+                                "origin":GAME
+                            });
+                        } else {
+                            visit.pending = Value::Null;
+                        }
+                    }
+                    Ok(())
+                })?;
+            } else if !phases
+                .get(index + 1)
+                .is_some_and(|next| reply["advance"].as_str() == Some(*next))
+            {
+                if reply.get("stock").is_some() {
+                    visit.pending = Value::Null;
+                }
+                if let Some(fields) = reply.as_object_mut() {
+                    fields.remove("quantity");
+                    if let Some(quantity) = cart_quantity {
+                        fields.insert("quantity".into(), json!(quantity));
+                    }
+                }
+                return Ok(reply);
+            }
+        }
+        Err("A loja não confirmou o resultado da operação.".into())
+    })()
+}
+
+fn temporary_market_block(error: &str) -> bool {
+    !error.contains("Falha ao voltar ao jogo")
+        && [MARKET_UNAVAILABLE, NOTICE_COVERED, SCREEN_PANEL, SCREEN_COVERED]
+            .iter()
+            .any(|reason| error.ends_with(reason))
+}
+
+fn after_market<T: std::fmt::Display>(
+    result: Result<T, String>,
+    restored: Result<(), String>,
+) -> Result<T, String> {
+    match (result, restored) {
+        (result, Ok(())) => result,
+        (Ok(message), Err(restore)) => {
+            Err(format!("{message} · Falha ao voltar ao jogo: {restore}"))
+        }
+        (Err(message), Err(restore)) => {
+            Err(format!("{message} · Falha ao voltar ao jogo: {restore}"))
+        }
+    }
+}
+
+fn open_shop(
+    mut request: Value,
+    resume: &mut Value,
+    mut before_open: impl FnMut(&Value, &Value) -> Result<(), String>,
+    mut after_leave: impl FnMut(bool),
+    mut send: impl FnMut(Value) -> Result<Value, String>,
+    mut click: impl FnMut(Value) -> Result<(), String>,
+) -> Result<Value, String> {
+    *resume = Value::Null;
+    request["desktop"] = json!("locate");
+    let mut located = send(request.clone())?;
+    if let Some(close) = located.get("close_panel") {
+        click(close.clone())?;
+        request["desktop"] = json!("locate_after_panel_close");
+        located = send(request.clone())?;
+    }
+    let opened = if let Some(pointer) = located.get("pointer") {
+        *resume = located["resume"].clone();
+        before_open(resume, &located["return_to"])?;
+        click(pointer.clone())?;
+        true
+    } else if located["opened"] == false {
+        false
+    } else {
+        return Err("O painel não localizou o Poké Mart.".into());
+    };
+    request["desktop"] = json!("wait");
+    let mut return_to = Value::Null;
+    let stock = (|| {
+        let observed = send(request.clone())?;
+        return_to = observed["return_to"].clone();
+        if resume.is_null() {
+            before_open(resume, &return_to)?;
+        }
+        if !resume.is_null() && return_to.is_null() {
+            return Err("O retorno original do Poké Mart não foi identificado.".into());
+        }
+        if request["items"].as_array().is_some_and(Vec::is_empty) {
+            return Ok(json!({"opened": opened, "return_to": return_to, "stock": {}}));
+        }
+        request["desktop"] = json!("buy_tab");
+        let tab = send(request.clone())?;
+        if let Some(pointer) = tab.get("pointer") {
+            click(pointer.clone())?;
+        } else if tab["selected"] != true {
+            return Err("O painel não localizou a aba Comprar.".into());
+        }
+        request["desktop"] = json!("stock");
+        let mut response = send(request)?;
+        let fields = response
+            .as_object_mut()
+            .ok_or("A leitura do estoque não pôde ser validada.")?;
+        fields.insert("opened".into(), json!(opened));
+        fields.insert("return_to".into(), return_to.clone());
+        serde_json::from_value::<Mart>(response.clone())
+            .map_err(|_| "A leitura do estoque não pôde ser validada.")?;
+        Ok(response)
+    })();
+    match stock {
+        Err(error) if opened || !return_to.is_null() => {
+            let close = json!({
+                "action": "leave", "desktop": "locate", "return_to": return_to, "resume": resume,
+            });
+            match leave_shop(close, send, click) {
+                Ok(returned) => {
+                    after_leave(returned);
+                    Err(error)
+                }
+                Err(restore) => Err(format!("{error} · Falha ao voltar ao jogo: {restore}")),
+            }
+        }
+        result => result,
+    }
+}
+
+fn leave_shop(
+    mut request: Value,
+    mut send: impl FnMut(Value) -> Result<Value, String>,
+    mut click: impl FnMut(Value) -> Result<(), String>,
+) -> Result<bool, String> {
+    let close = send(request.clone())?;
+    if let Some(pointer) = close.get("pointer") {
+        click(pointer.clone())?;
+    } else if close["advance"] != "after_close" {
+        return Err("O painel não localizou o botão de fechar.".into());
+    }
+    if let Some(fields) = request.as_object_mut() {
+        fields.remove("pending");
+    }
+    request["desktop"] = json!("after_close");
+    let back = send(request.clone())?;
+    if let Some(pointer) = back.get("pointer") {
+        click(pointer.clone())?;
+    } else if (!request["resume"].is_null() || !request["return_to"].is_null())
+        && back["restored"] != true
+    {
+        return Err("O painel não localizou o botão de retorno à atividade.".into());
+    }
+    let return_verified = if let Some(activity) = request["resume"]
+        .as_str()
+        .or_else(|| request["return_to"]["name"].as_str())
+        .and_then(ActivityKind::from_str)
+    {
+        verify_return_activity(activity, request["return_to"].clone(), &mut send)?;
+        true
+    } else {
+        false
+    };
+    Ok(return_verified)
+}
+
+fn verify_return_activity(
+    expected: ActivityKind,
+    return_to: Value,
+    mut send: impl FnMut(Value) -> Result<Value, String>,
+) -> Result<(), String> {
+    let response = send(json!({
+        "action":"leave",
+        "desktop":"verify",
+        "resume":expected,
+        "return_to":return_to
+    }))?;
+    let verified: ReturnVerification = serde_json::from_value(response)
+        .map_err(|_| "O retorno à atividade não pôde ser verificado.")?;
+    if !verified.restored
+        || verified.activity != expected
+        || verified.market_open
+        || verified.return_visible
+    {
+        return Err("O retorno à atividade não foi confirmado.".into());
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -887,19 +4100,24 @@ struct Mart {
     opened: bool,
     return_to: Option<Value>,
     stock: BTreeMap<String, ItemStock>,
+    balance: Option<u64>,
 }
 
 #[derive(Deserialize)]
 struct Purchase {
     stock: u32,
+    quantity: Option<u32>,
 }
+
+const LIMITED_AT_CHECKOUT: &str = "Reposição limitada pelo saldo disponível";
 
 fn run_cycle(
     prefs: Preferences,
     refill: bool,
     mut ask: impl FnMut(Value) -> Result<Value, String>,
     can_buy: impl Fn() -> bool,
-) -> Result<String, String> {
+    mut record_purchase: impl FnMut(OrderEntry),
+) -> Result<OperationResult, String> {
     let items: Vec<_> = prefs
         .items()
         .filter(|(_, target)| !refill || *target > 0)
@@ -910,133 +4128,290 @@ fn run_cycle(
     let names: Vec<_> = items.iter().map(|(name, _)| *name).collect();
     let mart: Mart = serde_json::from_value(ask(json!({"action": "open", "items": names}))?)
         .map_err(|_| "A leitura do estoque não pôde ser validada.")?;
-    let mut results = Vec::new();
-    for (name, target) in items {
-        let item = mart
-            .stock
-            .get(name)
-            .ok_or_else(|| format!("Estoque de {name} ausente."))?;
-        if refill && let Some(plan) = order(target, item).map_err(|e| format!("{name}: {e}"))? {
-            if !can_buy() {
-                return Err(
-                    "A reposição foi interrompida por uma alteração na configuração.".into(),
-                );
+    let result = (|| {
+        let mut plans = Vec::with_capacity(items.len());
+        let mut total_requested = 0_u128;
+        for (name, target) in items {
+            let item = mart
+                .stock
+                .get(name)
+                .ok_or_else(|| format!("Estoque de {name} ausente."))?;
+            let plan = if refill {
+                order(target, item).map_err(|e| format!("{name}: {e}"))?
+            } else {
+                None
+            };
+            if let Some(plan) = &plan {
+                total_requested += u128::from(plan.total);
             }
-            let response = ask(json!({"action": "buy", "name": name, "before": item.stock,
-                "quantity": plan.quantity, "total": plan.total}))?;
-            let received: Purchase = serde_json::from_value(response)
-                .map_err(|_| "O estoque após a compra não pôde ser validado.")?;
-            if received.stock != target {
-                return Err(format!(
-                    "Estoque de {name} após a compra está diferente da meta."
-                ));
-            }
-            results.push(format!(
-                "{name}: +{} → {}",
-                localized(plan.quantity),
-                localized(received.stock)
-            ));
-        } else {
-            results.push(format!("{name}: {}", localized(item.stock)));
+            plans.push((name, target, item, plan));
         }
-    }
+        let balance = if total_requested > 0 {
+            mart.balance
+                .ok_or("O Poké Mart não mostrou o saldo disponível.")?
+        } else {
+            0
+        };
+        let partial = u128::from(balance) < total_requested;
+        if partial {
+            let item_count = plans
+                .iter()
+                .filter(|(_, _, _, plan)| plan.is_some())
+                .count() as u64;
+            let item_budget = balance / item_count;
+            for (_, _, item, plan) in &mut plans {
+                if let Some(order) = plan.take() {
+                    *plan = limit_order_to_budget(order, item.price, item_budget);
+                }
+            }
+        }
+        let mut results = Vec::new();
+        let mut limited_at_checkout = false;
+        let mut confirmed = false;
+        let mut receipts_validated = true;
+        if partial {
+            results.push("Saldo insuficiente para completar a compra".into());
+        } else if !refill && let Some(balance) = mart.balance {
+            results.push(format!("Saldo: ₽{balance}"));
+        }
+        for (name, target, item, plan) in plans {
+            let quantity = plan.map_or(0, |plan| plan.quantity);
+            if quantity > 0 {
+                let failure = |error| {
+                    let detail = format!("{name}: {error}");
+                    if results.is_empty() {
+                        detail
+                    } else {
+                        format!("{} · {detail}", results.join(" · "))
+                    }
+                };
+                if !can_buy() {
+                    return Err(failure(
+                        "A reposição foi interrompida por uma alteração na configuração.".into(),
+                    ));
+                }
+                let total = u64::from(item.price) * u64::from(quantity);
+                let response = ask(json!({"action": "buy", "name": name, "before": item.stock,
+                "quantity": quantity, "total": total}))
+                .map_err(failure)?;
+                let received: Purchase = serde_json::from_value(response).map_err(|_| {
+                    failure("O estoque após a compra não pôde ser validado.".into())
+                })?;
+                receipts_validated &= received.quantity.is_some();
+                let purchased = received.quantity.unwrap_or(quantity);
+                if purchased > quantity || item.stock.checked_add(purchased) != Some(received.stock)
+                {
+                    return Err(failure(
+                        "O estoque após a compra não corresponde ao recibo.".into(),
+                    ));
+                }
+                limited_at_checkout |= purchased < quantity;
+                if purchased == 0 {
+                    results.push(format!(
+                        "{name}: {} (meta {}, sem saldo)",
+                        localized(item.stock),
+                        localized(target),
+                    ));
+                    continue;
+                }
+                confirmed = true;
+                let total = u64::from(item.price) * u64::from(purchased);
+                record_purchase(OrderEntry {
+                    ts: 0,
+                    kind: "compra".into(),
+                    name: name.into(),
+                    quantity: purchased,
+                    amount: Some(total),
+                    iv: None,
+                    minimum_iv: None,
+                    pokemon: None,
+                    receipt: Some(ReceiptDetails {
+                        stock_after: Some(received.stock),
+                        ..Default::default()
+                    }),
+                });
+                results.push(format!(
+                    "{name}: +{} → {} (meta {}, ₽{total})",
+                    localized(purchased),
+                    localized(received.stock),
+                    localized(target),
+                ));
+            } else if partial && item.stock < target {
+                results.push(format!(
+                    "{name}: {} (meta {}, sem saldo)",
+                    localized(item.stock),
+                    localized(target)
+                ));
+            } else {
+                results.push(format!("{name}: {}", localized(item.stock)));
+            }
+        }
+        if limited_at_checkout && !partial {
+            results.insert(0, LIMITED_AT_CHECKOUT.into());
+        }
+        let toast = (confirmed && receipts_validated).then(|| {
+            let detail = if partial {
+                Some("Saldo insuficiente para completar a compra")
+            } else if limited_at_checkout {
+                Some("Quantidade confirmada abaixo da meta")
+            } else {
+                None
+            };
+            let (variant, title) = if detail.is_some() {
+                (ToastVariant::Partial, "Compra parcial")
+            } else {
+                (ToastVariant::Success, "Compra concluída")
+            };
+            ToastDraft {
+                variant,
+                title: title.into(),
+                detail: detail.map(str::to_owned),
+            }
+        });
+        Ok(OperationResult {
+            message: results.join(" · "),
+            toast,
+        })
+    })();
     if mart.opened
-        && let Err(error) = ask(json!({"action": "leave", "return_to": mart.return_to}))
+        || mart
+            .return_to
+            .as_ref()
+            .is_some_and(|target| !target.is_null())
     {
-        return Err(format!("{} · {error}", results.join(" · ")));
+        let restored = ask(json!({"action":"leave","return_to":mart.return_to})).map(|_| ());
+        return after_market(result, restored);
     }
-    Ok(results.join(" · "))
+    result
 }
 
 fn run_sales(
     sales: Sales,
     preview: bool,
+    unconfirmed: &Cell<bool>,
     mut ask: impl FnMut(Value) -> Result<Value, String>,
-) -> Result<String, String> {
-    let keep_mart_open = if preview {
-        ask(json!({"action":"sale", "phase":"preview_close_mart"}))?["opened"]
-            .as_bool()
-            .ok_or("Não foi possível verificar se o Poké Mart estava aberto.")?
-    } else {
-        false
-    };
-    let pokemon = preview || sales.pokemon;
-    let protection = if pokemon {
-        let phase = if keep_mart_open {
-            "preview_pc_locate"
-        } else {
-            "pc_locate"
-        };
-        ask(json!({"action":"sale", "phase":phase}))?;
-        let result = ask(json!({"action":"sale", "phase":"protect", "settings":sales}))?;
-        ask(json!({"action":"sale", "phase":"pc_closed"}))?;
-        result["message"]
-            .as_str()
-            .ok_or("A proteção não foi confirmada.")?
-            .to_owned()
-    } else {
-        String::new()
-    };
+) -> Result<OperationResult, String> {
     let mart = ask(json!({"action":"open", "items":[]}))?;
-    ask(json!({"action":"sale", "phase":"sell_tab"}))?;
-    let mut messages = Vec::new();
-    if pokemon {
-        ask(json!({"action":"sale", "phase":"pokemon_tab"}))?;
-        let phase = if preview {
-            "pokemon_preview"
-        } else {
-            "pokemon_prepare"
-        };
-        let selected = ask(json!({"action":"sale", "phase":phase}))?;
-        let count = selected["count"]
-            .as_u64()
-            .ok_or("A seleção de Pokémon não foi confirmada.")?;
-        messages.push(protection);
-        if count > 0 {
-            ask(json!({"action":"sale", "phase":"pokemon_checked"}))?;
-        }
-        if preview || count == 0 {
-            if count > 0 {
-                ask(json!({"action":"sale", "phase":"pokemon_preview_done"}))?;
-            }
-            messages.push(format!("{count} Pokémon elegíveis"));
-        } else {
-            ask(json!({"action":"sale", "phase":"pokemon_confirm"}))?;
-            let mut result = ask(json!({"action":"sale", "phase":"pokemon_result"}))?;
-            if result["special"] == true {
-                ask(json!({"action":"sale", "phase":"pokemon_special"}))?;
-                result = ask(json!({"action":"sale", "phase":"pokemon_result"}))?;
-            }
-            messages.push(
-                result["message"]
-                    .as_str()
-                    .ok_or("Faltou conferir a venda de Pokémon.")?
-                    .to_owned(),
-            );
-        }
-    }
-    if !preview && sales.loot {
-        ask(json!({"action":"sale", "phase":"loot_tab"}))?;
-        let offer = ask(json!({"action":"sale", "phase":"loot_prepare"}))?;
-        let count = offer["count"]
-            .as_u64()
-            .ok_or("A cotação do loot não foi confirmada.")?;
-        let message = if count == 0 {
-            "Sem loot para vender".to_owned()
-        } else {
-            ask(json!({"action":"sale", "phase":"loot_confirm"}))?;
-            let result = ask(json!({"action":"sale", "phase":"loot_result"}))?;
-            result["message"]
+    let opened = mart["opened"]
+        .as_bool()
+        .ok_or("Não foi possível verificar se o Poké Mart estava aberto.")?;
+    let mut suspended = false;
+    let mut pc_pending = false;
+    let result = (|| {
+        let mut messages = Vec::new();
+        let mut sold = false;
+        let mut complete = true;
+        if preview || sales.pokemon {
+            ask(json!({"action":"sale", "phase":"close_mart"}))?;
+            suspended = true;
+            ask(json!({"action":"sale", "phase":"pc_locate"}))?;
+            pc_pending = true;
+            let result = ask(json!({"action":"sale", "phase":"protect", "settings":sales}))?;
+            let protection = result["message"]
                 .as_str()
-                .ok_or("Faltou conferir a venda de loot.")?
-                .to_owned()
-        };
-        messages.push(message);
+                .ok_or("A proteção não foi confirmada.")?
+                .to_owned();
+            messages.push(protection);
+            let phase = if preview {
+                "pokemon_preview"
+            } else {
+                "pokemon_prepare"
+            };
+            let selected = ask(json!({"action":"sale", "phase":phase}))?;
+            let count = selected["count"]
+                .as_u64()
+                .ok_or("A seleção de Pokémon não foi confirmada.")?;
+            if preview || count == 0 {
+                messages.push(format!("{count} Pokémon elegíveis"));
+            } else {
+                ask(json!({"action":"sale", "phase":"pokemon_confirm"}))?;
+                let mut result = ask(json!({"action":"sale", "phase":"pokemon_result"}))?;
+                if result["special"] == true {
+                    ask(json!({"action":"sale", "phase":"pokemon_special"}))?;
+                    result = ask(json!({"action":"sale", "phase":"pokemon_result"}))?;
+                }
+                if result["partial"] == true {
+                    return Err(format!(
+                        "Venda parcial de Pokémon · {} vendidos por ₽{} · confira o PC antes de repetir.",
+                        result["quantity"], result["amount"]
+                    ));
+                }
+                messages.push(
+                    result["message"]
+                        .as_str()
+                        .ok_or("Faltou conferir a venda de Pokémon.")?
+                        .to_owned(),
+                );
+                sold = true;
+                complete &= result["quantity"].as_u64() == Some(count);
+                unconfirmed.set(false);
+                if ask(json!({"action":"sale", "phase":"pc_collection"})).is_err() {
+                    messages.push("O PC não confirmou a contagem após a venda".into());
+                }
+            }
+            ask(json!({"action":"sale", "phase":"pc_cleanup"}))?;
+            ask(json!({"action":"sale", "phase":"pc_closed"}))?;
+            pc_pending = false;
+        }
+        if !preview && sales.loot {
+            if suspended {
+                let reopened = ask(json!({"action":"reopen", "items":[]}))?;
+                if reopened["return_to"] != mart["return_to"] {
+                    return Err("O retorno original do Poké Mart mudou.".into());
+                }
+                suspended = false;
+            }
+            ask(json!({"action":"sale", "phase":"sell_tab"}))?;
+            ask(json!({"action":"sale", "phase":"loot_tab"}))?;
+            let offer = ask(json!({"action":"sale", "phase":"loot_prepare"}))?;
+            let count = offer["count"]
+                .as_u64()
+                .ok_or("A cotação do loot não foi confirmada.")?;
+            let message = if count == 0 {
+                "Sem loot para vender".to_owned()
+            } else {
+                ask(json!({"action":"sale", "phase":"loot_confirm"}))?;
+                let result = ask(json!({"action":"sale", "phase":"loot_result"}))?;
+                let message = result["message"]
+                    .as_str()
+                    .ok_or("Faltou conferir a venda de loot.")?
+                    .to_owned();
+                sold = true;
+                complete &= result["quantity"].as_u64() == Some(count) && result["partial"] != true;
+                unconfirmed.set(false);
+                message
+            };
+            messages.push(message);
+        }
+        Ok(OperationResult {
+            message: messages.join(" · "),
+            toast: (sold && complete).then(|| ToastDraft {
+                variant: ToastVariant::Success,
+                title: "Venda concluída".into(),
+                detail: None,
+            }),
+        })
+    })();
+    let has_return_target = !mart["return_to"].is_null();
+    if !opened && !has_return_target && !suspended {
+        return result;
     }
-    if mart["opened"] == true && !keep_mart_open {
-        ask(json!({"action":"leave", "return_to":mart["return_to"]}))?;
-    }
-    Ok(messages.join(" · "))
+    let restored = (|| {
+        if pc_pending {
+            ask(json!({"action":"sale", "phase":"pc_cleanup"}))?;
+            ask(json!({"action":"sale", "phase":"pc_closed"}))?;
+        }
+        if opened || has_return_target {
+            ask(json!({"action":"leave", "return_to":mart["return_to"]}))?;
+        } else if suspended {
+            let reopened = ask(json!({"action":"reopen", "items":[]}))?;
+            if reopened["return_to"] != mart["return_to"] {
+                return Err("O retorno original do Poké Mart mudou.".into());
+            }
+        }
+        Ok(())
+    })();
+    after_market(result, restored)
 }
 
 fn localized(number: u32) -> String {
@@ -1054,11 +4429,29 @@ fn localized(number: u32) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Job {
     Inspect,
+    Review(Routine),
     Refill,
     Sale,
-    SaleAndRefill,
+    VerifyReturn,
     TestPurchase,
     SalePreview,
+    Vote,
+}
+
+impl Job {
+    #[cfg(feature = "dev-logs")]
+    fn name(self) -> &'static str {
+        match self {
+            Self::Inspect => "Checar compras",
+            Self::Review(_) => "Conferir revisão",
+            Self::Refill => "Reabastecimento",
+            Self::Sale => "Vendas",
+            Self::VerifyReturn => "Conferência do retorno",
+            Self::TestPurchase => "Compra de teste",
+            Self::SalePreview => "Checar vendas",
+            Self::Vote => "TopIdle",
+        }
+    }
 }
 
 enum CycleStage {
@@ -1070,189 +4463,572 @@ fn run_job(
     job: Job,
     mut run: impl FnMut(CycleStage) -> Result<String, String>,
 ) -> Result<String, String> {
-    let mut messages = Vec::new();
-    if matches!(job, Job::SalePreview | Job::Sale | Job::SaleAndRefill) {
-        messages.push(run(CycleStage::Sales)?);
-    }
-    if matches!(
-        job,
-        Job::Inspect | Job::TestPurchase | Job::Refill | Job::SaleAndRefill
-    ) {
-        match run(CycleStage::Purchase) {
-            Ok(message) => messages.push(message),
-            Err(error) => {
-                messages.push(error);
-                return Err(messages.join(" · "));
-            }
-        }
-    }
-    Ok(messages.join(" · "))
+    let stage = match job {
+        Job::Sale | Job::SalePreview => CycleStage::Sales,
+        Job::Inspect | Job::Review(_) | Job::TestPurchase | Job::Refill => CycleStage::Purchase,
+        Job::VerifyReturn | Job::Vote => return Ok(String::new()),
+    };
+    run(stage)
 }
 
-struct Schedule {
-    previous: Control,
-    purchase_due: Option<Instant>,
-    sale_due: Option<Instant>,
-    paused: bool,
+fn epoch_seconds() -> u64 {
+    UNIX_EPOCH.elapsed().unwrap_or_default().as_secs()
 }
 
-impl Schedule {
-    fn new(control: Control, paused: bool) -> Self {
-        Self {
-            previous: control,
-            purchase_due: None,
-            sale_due: None,
-            paused,
+fn identity_busy(dir: &Path, character: &str) -> bool {
+    (1..=4).any(|slot| {
+        let status = load_status(dir, slot);
+        status.busy && status.character.as_deref() == Some(character)
+    })
+}
+
+impl Job {
+    fn auto_routine(self) -> Option<Routine> {
+        match self {
+            Self::Sale => Some(Routine::Sale),
+            Self::Refill => Some(Routine::Purchase),
+            _ => None,
         }
     }
 
-    fn poll(&mut self, now: Instant, control: Control) -> Option<Job> {
-        let runs_sales = control.runs_sales();
-        if !control.enabled && !runs_sales {
-            self.paused = false;
-        }
-        if !control.enabled {
-            self.purchase_due = None;
-        } else if !self.paused
-            && (self.purchase_due.is_none() || self.previous.prefs != control.prefs)
-        {
-            self.purchase_due = Some(now + control.prefs.interval());
-        }
-        if !runs_sales {
-            self.sale_due = None;
-        } else if !self.paused
-            && (self.sale_due.is_none()
-                || self.previous.sales_hours() != control.sales_hours()
-                || self.previous.sales != control.sales)
-        {
-            self.sale_due = Some(now + control.sales_interval());
-        }
-        let inspect = self.previous.inspect != control.inspect;
-        let sale_preview = self.previous.sale_preview != control.sale_preview;
-        self.previous = control;
-        if sale_preview {
-            Some(Job::SalePreview)
-        } else if inspect {
-            Some(Job::Inspect)
-        } else {
-            match (
-                self.sale_due.is_some_and(|due| due <= now),
-                self.purchase_due.is_some_and(|due| due <= now),
-            ) {
-                (true, true) => Some(Job::SaleAndRefill),
-                (true, false) => Some(Job::Sale),
-                (false, true) => Some(Job::Refill),
-                (false, false) => None,
-            }
-        }
-    }
-
-    fn finished(&mut self, now: Instant, job: Job, failed: bool) {
-        let sales = matches!(job, Job::Sale | Job::SaleAndRefill);
-        let purchases = matches!(job, Job::Refill | Job::SaleAndRefill);
-        if sales || purchases {
-            self.paused = failed;
-            if failed {
-                self.sale_due = None;
-                self.purchase_due = None;
-            } else {
-                if sales {
-                    self.sale_due = Some(now + self.previous.sales_interval());
-                }
-                if purchases {
-                    self.purchase_due = Some(now + self.previous.prefs.interval());
-                }
-            }
-        }
-    }
-
-    fn next_due(&self) -> Option<Instant> {
-        self.sale_due.into_iter().chain(self.purchase_due).min()
-    }
-
-    fn next_time(&self) -> Option<u64> {
-        let duration = self.next_due()?.saturating_duration_since(Instant::now());
-        Some(
-            (SystemTime::now() + duration)
-                .duration_since(UNIX_EPOCH)
-                .ok()?
-                .as_secs(),
+    fn requires_hunt_return(self) -> bool {
+        matches!(
+            self,
+            Self::Inspect | Self::Review(_) | Self::Refill | Self::Sale | Self::TestPurchase | Self::SalePreview
         )
     }
 }
 
+#[cfg(feature = "dev-logs")]
+impl Status {
+    fn log_next(&self) -> String {
+        let now = epoch_seconds();
+        let delay = |due: Option<u64>| {
+            due.map(|time| format!("em {} min", time.saturating_sub(now).div_ceil(60)))
+                .unwrap_or_else(|| "sem agendamento".into())
+        };
+        if self.paused {
+            "Automação pausada para conferir o resultado. Sem próximo agendamento.".into()
+        } else {
+            format!(
+                "Compras {} · vendas {}.",
+                delay(self.purchase_next),
+                delay(self.sale_next)
+            )
+        }
+    }
+}
+
+#[cfg(feature = "dev-logs")]
+fn screen_failure(error: &str) -> Option<&'static str> {
+    Some(match error {
+        SCREEN_COVERED => "Controle coberto",
+        "O Resumo ou o Log está cobrindo os controles do jogo."
+        | "O Resumo está cobrindo os controles do jogo." => "O Hub não liberou a entrada do jogo",
+        NOTICE_COVERED => "Aviso persistente",
+        SCREEN_PENDING => "Confirmação pendente",
+        SCREEN_PANEL => "Painel aberto",
+        "O painel do jogo não fechou com Escape."
+        | SCREEN_NOT_CLOSED => "Painel não fechou",
+        "Uma interação mudou a tela durante a preparação." => "Tela mudou durante a preparação",
+        "Deixe a aba do PokéAFK ativa para continuar." => "Aba do jogo inativa",
+        "A página do jogo mudou durante o pedido."
+        | "A página do jogo mudou. Envie o pedido novamente."
+        | "A página do PokéAFK mudou antes do pedido."
+        | "A página do PokéAFK mudou durante o pedido."
+        | "A aba do PokéAFK mudou durante o pedido." => "Aba ou documento mudou",
+        "A conta mudou ou está desconectada." => "Identidade diferente ou desconectada",
+        "O controle esperado está indisponível." => "Controle indisponível",
+        _ if error.starts_with("Controle de venda indisponível: ") => {
+            "Controle de venda indisponível"
+        }
+        _ if error.starts_with("Outro elemento está cobrindo “") => "Controle coberto",
+        _ => return None,
+    })
+}
+
+#[cfg(feature = "dev-logs")]
+fn automation_stage(request: &Value) -> Option<&'static str> {
+    Some(match request["action"].as_str()? {
+        "open" => match request["desktop"].as_str() {
+            Some("locate") => "Localizar Poké Mart",
+            Some("locate_after_panel_close") => "Localizar Poké Mart após fechar painel",
+            Some("wait") => "Aguardar abertura do Poké Mart",
+            Some("buy_tab" | "stock") => "Estoque",
+            _ => "Abrir Poké Mart",
+        },
+        "buy" => match request["desktop"].as_str() {
+            Some("cart" | "confirm") => "Confirmar compra",
+            Some("receipt") => "Conferir recibo da compra",
+            _ => "Preparar compra",
+        },
+        "sale" => match request["phase"].as_str() {
+            Some("pc_locate") => "Localizar PC",
+            Some("protect") => "Verificar proteções do PC",
+            Some("pc_step") => "Aplicar filtros do PC",
+            Some("pc_closed") => "Confirmar fechamento do PC",
+            Some("pc_cleanup") => "Fechar PC",
+            Some("pc_collection") => "Conferir totais do PC",
+            Some("close_mart") => "Fechar Poké Mart",
+            Some("pokemon_confirm" | "pokemon_special" | "loot_confirm") => "Confirmar venda",
+            Some("pokemon_result" | "loot_result") => "Conferir recibo da venda",
+            _ => "Preparar venda",
+        },
+        "leave" => "Voltar ao jogo",
+        _ => return None,
+    })
+}
+
+#[cfg(feature = "dev-logs")]
+fn automation_failure(message: &str) -> Option<&'static str> {
+    if let Some(code) = message
+        .strip_prefix("O PC não confirmou os filtros de proteção. [")
+        .and_then(|value| value.strip_suffix(']'))
+    {
+        return Some(match code {
+            "PH-SALE-PC-FILTER-COUNT" => "Contagem dos filtros do PC inválida",
+            "PH-SALE-PC-FILTER-PANEL-OPEN" => "Painel de filtros do PC não abriu",
+            "PH-SALE-PC-FILTER-PANEL-CLOSE" => "Painel de filtros do PC não fechou",
+            "PH-SALE-PC-FILTER-CLEAR" => "Limpeza dos filtros do PC não foi confirmada",
+            "PH-SALE-PC-FILTER-CONTROL" => "Controle de filtro do PC indisponível",
+            "PH-SALE-PC-FILTER-OPTION" => "Opção de filtro do PC indisponível",
+            "PH-SALE-PC-FILTER-TIER" => "Filtro de tier não confirmado",
+            "PH-SALE-PC-FILTER-IV" => "Filtro de IV não confirmado",
+            "PH-SALE-PC-FILTER-SHINY" => "Filtro de brilho não confirmado",
+            "PH-SALE-PC-FILTER-FAVORITE" => "Filtro de favorito não confirmado",
+            "PH-SALE-PC-PAGINATION" => "Paginação do PC não foi confirmada",
+            "PH-SALE-PC-ROSTER" => "Leitura da caixa do PC inconsistente",
+            "PH-SALE-PC-ROSTER-SIZE" => "Lote local de Pokémon excedeu o limite",
+            _ => return None,
+        });
+    }
+    const PUBLIC_REASONS: &[&str] = &[
+        CHECKOUT_DIAGNOSTIC,
+        "A compra pode ter sido aceita, mas o recibo não apareceu.",
+        "A confirmação pendente não corresponde a esta compra.",
+        "A loja ainda está processando a operação.",
+        "O PC ainda está processando a venda.",
+        "Falha ao gravar no Resumo. Confira o resultado no jogo.",
+        "Venda parcial de Pokémon",
+        "A extensão foi desconectada.",
+        "O painel não respondeu. Confira o resultado no jogo antes de repetir.",
+        "O Resumo está cobrindo os controles do jogo.",
+        SCREEN_COVERED,
+        "Feche a janela auxiliar do Chrome para continuar a consulta.",
+        "O tamanho do painel mudou. Tente consultar novamente.",
+        "O painel não localizou o Poké Mart.",
+        "O controle de ida ao Poké Mart não está disponível.",
+        "Conclua a operação aberta no Poké Mart antes de fechar.",
+        "O Poké Mart ainda não está disponível.",
+        "A saída da caça ou pesca no Poké Mart não foi confirmada.",
+        "O retorno original do Poké Mart não foi identificado.",
+        "O retorno original do Poké Mart mudou.",
+        "Uma atividade já estava ativa antes do retorno.",
+        "O retorno à atividade não foi confirmado.",
+        "A loja não confirmou o resultado da operação.",
+        "Compra enviada. O recibo não apareceu. Confira o estoque antes de repetir.",
+        "O estoque, o preço ou a disponibilidade mudou.",
+        "A leitura do estoque não pôde ser validada.",
+        "Defina a meta de pelo menos um item.",
+        "O Poké Mart não mostrou o saldo disponível.",
+        "A proteção não foi confirmada.",
+        "O PC não confirmou os filtros de proteção.",
+        "A proteção do PC precisa ser verificada antes da seleção.",
+        "O PC não mostrou o tier e o IV de todos os Pokémon.",
+        "O Poké Mart não mostrou a aba da venda.",
+        "O Poké Mart não mostrou a aba Comprar.",
+        "A caixa, a equipe ou os favoritos mudaram durante a venda.",
+        "A seleção do PC não corresponde ao lote esperado.",
+        "O PC não confirmou o início da seleção.",
+        "A contagem de Marcar filtrados difere do lote esperado.",
+        "O PC não confirmou a quantidade selecionada por Marcar filtrados.",
+        "O PC não confirmou o fim da seleção.",
+        "O PC não confirmou a quantidade e o valor da venda.",
+        "O PC não confirmou toda a venda. Confira o resultado antes de repetir.",
+        "O jogo não confirmou todos os favoritos.",
+        "Já há uma seleção ou confirmação aberta no PC.",
+        "O PC repetiu uma página.",
+        "A caixa do PC mudou durante a leitura.",
+        "A cobertura da caixa do PC mudou durante a paginação.",
+        "O total da caixa do PC mudou durante a leitura.",
+        "A equipe mudou durante a leitura do PC.",
+        "A página do PC mudou antes de favoritar.",
+        "A página do PC mudou ao confirmar os favoritos.",
+        "A página do PC mudou após a verificação dos favoritos.",
+        "A seleção de favoritos do PC mudou antes de salvar.",
+        "O controle da próxima página do PC não estabilizou.",
+        "O PC não mostrou uma página legível e estável.",
+        "O jogo não confirmou todas as estrelas.",
+        "A seleção de Pokémon não foi confirmada.",
+        "Faltou conferir a venda de Pokémon.",
+        "A cotação do loot não foi confirmada.",
+        "Faltou conferir a venda de loot.",
+        "A configuração de vendas mudou durante o ciclo.",
+        "O estoque ou preço mudou. A compra de teste foi interrompida.",
+        "A cotação do estoque não pôde ser validada.",
+        "Compra de teste não realizada",
+        "Falha ao voltar ao jogo",
+    ];
+    PUBLIC_REASONS
+        .iter()
+        .copied()
+        .find(|reason| message.contains(reason))
+}
+
+#[cfg(test)]
+static LIVE_PUBLISH_TEST_EVENTS: std::sync::Mutex<Option<(PathBuf, std::sync::mpsc::Sender<u8>)>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+static LIVE_SAVE_GATE: std::sync::Mutex<Option<(PathBuf, std::sync::mpsc::Sender<u8>, std::sync::mpsc::Receiver<()>)>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+static LIVE_CLAIM_STARTED: std::sync::Mutex<Option<(PathBuf, std::sync::mpsc::Sender<()>)>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+static LIVE_CLAIM_TEST_EVENTS: std::sync::Mutex<Option<(PathBuf, std::sync::mpsc::Sender<u8>)>> = std::sync::Mutex::new(None);
+
 fn serve_bridge(
     dir: &Path,
     account: u8,
-    bridge: &mut Bridge<impl Write>,
-    identity: &Mutex<Option<AccountIdentity>>,
+    bridge: &mut Bridge<'_, impl Write>,
 ) -> Result<(), String> {
     let path = status_file(dir, account);
-    let previous = load_status(dir, account);
-    let control = load_control(dir, account);
-    let mut schedule = Schedule::new(
-        control,
-        (control.enabled || control.runs_sales()) && (previous.paused || previous.busy),
-    );
-    let mut status = Status {
-        connected: true,
-        paused: schedule.paused,
-        message: if schedule.paused {
-            "Confira o estoque antes de reativar.".into()
-        } else {
-            "Pronto para consultar".into()
-        },
-        ..Status::default()
-    };
-    atomic_write(&path, &status).map_err(|e| e.to_string())?;
+    let mut status = Status::default();
+    if chrome_dashboard::begin(dir, account).is_err() {
+        activity(
+            dir,
+            account,
+            "erro",
+            "Resumo",
+            "Falha ao iniciar o histórico.",
+        );
+    }
+    activity(dir, account, "info", "Extensão", "Extensão conectada.");
+    let mut return_probe_after = None;
+    let mut claim_failure_logged = false;
+    let mut publication_failure_logged = false;
+    let mut pending_discovery: Option<(LiveDiscoveryTicket, Option<LiveDiscoveryResult>)> = None;
     loop {
-        let identity_update = identity.lock().map_err(|e| e.to_string())?.take();
-        if let Some(next) = identity_update {
-            status.character = next.character;
-            status.email = next.email;
-            status.avatar = next.avatar;
-            status.level = next.level;
-            atomic_write(&path, &status).map_err(|e| e.to_string())?;
-        }
-        let control = load_control(dir, account);
-        let due_before = schedule.next_due();
-        let paused_before = schedule.paused;
-        let admission = chrome_update::try_job(dir).map_err(|e| e.to_string())?;
-        let (test, job) = if admission.is_some() {
-            let test = claim_test(dir, account).map_err(|e| e.to_string())?;
-            let scheduled = schedule.poll(Instant::now(), control);
-            (test, test.map(|_| Job::TestPurchase).or(scheduled))
-        } else {
-            (None, None)
+        let before = status.clone();
+        let (revision, session, profile) = {
+            let live = bridge.identity.lock().map_err(|e| e.to_string())?;
+            (live.revision, live.session(), live.profile.clone())
         };
-        if due_before != schedule.next_due() || paused_before != schedule.paused {
-            status.next = schedule.next_time();
-            status.paused = schedule.paused;
-            atomic_write(&path, &status).map_err(|e| e.to_string())?;
+        let character = profile
+            .as_ref()
+            .and_then(|profile| profile.character.as_deref());
+        let changed = status.session.as_deref() != Some(&session);
+        if changed {
+            return_probe_after = None;
+            status = Status {
+                connected: character.is_some(),
+                session: Some(session.clone()),
+                message: if character.is_some() {
+                    "Pronto para consultar".into()
+                } else {
+                    "Conta desconectada".into()
+                },
+                ..Status::default()
+            };
         }
-        if let Some(job) = job {
+        let mut admission = None;
+        let mut seat_job_guard = None;
+        let mut intervals = None;
+        let mut live_discovery = None;
+        let work = if let Some(profile) = profile
+            && let Some(character) = profile.character
+        {
+            status.character = Some(character.clone());
+            status.email = profile.email;
+            status.avatar = profile.avatar;
+            status.level = profile.level;
+            status.live = profile.lives;
+            status.document_href = profile.href.clone();
+            status.document_token = profile.token.clone();
+            bridge.revision = revision;
+            bridge.character.clone_from(&character);
+            if changed {
+                edit_control(dir, account, &character, |control| {
+                    if !(1..=4).filter(|slot| *slot != account).any(|slot| {
+                        let other = load_status(dir, slot);
+                        other.connected && other.character.as_deref() == Some(&character)
+                    }) {
+                        control.reconnect(epoch_seconds());
+                    }
+                    Ok(())
+                })?;
+                atomic_write(&path, &status).map_err(|e| e.to_string())?;
+            }
+            admission = chrome_update::try_job(dir).map_err(|e| e.to_string())?;
+            let (control, (test, job, queue_notice)) = {
+                let mut live = bridge.identity.lock().map_err(|e| e.to_string())?;
+                edit_control(dir, account, &character, |control| {
+                    let now = epoch_seconds();
+                    let has_test = test_file(dir, account).exists();
+                    let has_vote = vote_file(dir, account).exists();
+                    #[cfg(test)]
+                    if let Some((_, sender)) = LIVE_CLAIM_STARTED.lock().unwrap().as_ref().filter(|(path, _)| path == dir) { let _ = sender.send(()); }
+                    let claim = if pending_discovery.is_none() { claim_live_discovery(dir, account, &session) } else { Ok(None) };
+                    #[cfg(test)]
+                    if let Some((_, sender)) = LIVE_CLAIM_TEST_EVENTS.lock().unwrap().as_ref().filter(|(path, _)| path == dir) {
+                        let _ = sender.send(match &claim { Err(_) => 0, Ok(None) => 1, Ok(Some(_)) => 2 });
+                    }
+                    let claimed = match claim {
+                        Ok(claimed) => { claim_failure_logged = false; claimed }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => None,
+                        Err(_) => {
+                            if !claim_failure_logged {
+                                log_live_discovery_failure(dir, account, "live_discovery.claim.read_failed");
+                                claim_failure_logged = true;
+                            }
+                            None
+                        }
+                    };
+                    if let Some(ticket) = claimed {
+                        let blocked = admission.is_none()
+                            || live.revision != revision
+                            || live.manual.is_some()
+                            || identity_busy(dir, &character)
+                            || status.busy
+                            || control.paused
+                            || control.return_pending
+                            || control.scheduled(now).is_some()
+                            || has_test
+                            || has_vote;
+                        if blocked {
+                            #[cfg(test)]
+                            if let Some((_, ready, resume)) = {
+                                let mut gate = LIVE_SAVE_GATE.lock().unwrap();
+                                if gate.as_ref().is_some_and(|(path, _, _)| path == dir) { gate.take() } else { None }
+                            } { let _ = ready.send(1); let _ = resume.recv_timeout(Duration::from_secs(3)); }
+                            pending_discovery = Some((ticket, None));
+                            return Ok((None, None, None));
+                        }
+                        seat_job_guard = try_seat_job(dir).map_err(|error| error.to_string())?;
+                        if seat_job_guard.is_none() {
+                            #[cfg(test)]
+                            if let Some((_, ready, resume)) = {
+                                let mut gate = LIVE_SAVE_GATE.lock().unwrap();
+                                if gate.as_ref().is_some_and(|(path, _, _)| path == dir) { gate.take() } else { None }
+                            } { let _ = ready.send(2); let _ = resume.recv_timeout(Duration::from_secs(3)); }
+                            pending_discovery = Some((ticket, None));
+                            return Ok((None, None, None));
+                        }
+                        live_discovery = Some(ticket);
+                        status.busy = true;
+                        if !status.failed {
+                            status.message = "Buscando lives parceiras…".into();
+                        }
+                        atomic_write(&path, &status).map_err(|error| error.to_string())?;
+                        return Ok((None, None, None));
+                    }
+                    if admission.is_none() || live.revision != revision {
+                        return Ok((None, None, None));
+                    }
+                    if identity_busy(dir, &character) {
+                        return Ok((None, None, None));
+                    }
+                    let mut queue_notice = if control.paused || control.return_pending {
+                        control.note_return_wait(now)
+                    } else {
+                        None
+                    };
+                    if control.return_check_due(now, live.manual, has_test) {
+                        if has_vote {
+                            seat_job_guard = try_seat_job(dir).map_err(|e| e.to_string())?;
+                            if seat_job_guard.is_none() {
+                                return Ok((None, None, queue_notice));
+                            }
+                            if claim_vote(dir, account, &session).map_err(|e| e.to_string())? {
+                                status.busy = true;
+                                atomic_write(&path, &status).map_err(|e| e.to_string())?;
+                                return Ok((None, Some(Job::Vote), queue_notice));
+                            }
+                        }
+                        if return_probe_after.is_some_and(|after| Instant::now() < after) {
+                            return Ok((None, None, queue_notice));
+                        }
+                        queue_notice = control.note_return_wait(now).or(queue_notice);
+                        status.busy = true;
+                        atomic_write(&path, &status).map_err(|e| e.to_string())?;
+                        return Ok((None, Some(Job::VerifyReturn), queue_notice));
+                    }
+                    let scheduled = control.scheduled(now);
+                    if scheduled.is_some() || live.manual.is_some() || has_test || has_vote {
+                        seat_job_guard = try_seat_job(dir).map_err(|e| e.to_string())?;
+                        if seat_job_guard.is_none() {
+                            let blocked = scheduled
+                                .and_then(Job::auto_routine)
+                                .and_then(|routine| control.note_queue_transition(Some(routine)));
+                            return Ok((None, None, blocked.or(queue_notice)));
+                        }
+                    }
+                    if scheduled.is_none() && live.manual.is_none() && !has_test && !has_vote {
+                        return Ok((None, None, queue_notice));
+                    }
+                    let test = claim_test(dir, account, &character, &session)
+                        .map_err(|e| e.to_string())?
+                        .filter(|test| !control.paused && test.allowed(*control));
+                    let mut job = test.map(|_| Job::TestPurchase).or(live.manual.take());
+                    if job.is_none()
+                        && has_vote
+                        && claim_vote(dir, account, &session).map_err(|e| e.to_string())?
+                    {
+                        job = Some(Job::Vote);
+                    }
+                    let job = job.or(scheduled);
+                    if let Some(job) = job {
+                        if job.requires_hunt_return() {
+                            control.return_pending = true;
+                            control.return_activity = None;
+                        }
+                        if let Some(routine) = job.auto_routine() {
+                            // An interrupted round must keep its identity and routine blocked.
+                            control.paused = true;
+                            control.review = Some(routine.into());
+                            queue_notice = control.admit(job, now).or(queue_notice);
+                        }
+                        status.busy = true;
+                        atomic_write(&path, &status).map_err(|e| e.to_string())?;
+                    }
+                    Ok((test, job, queue_notice))
+                })?
+            };
+            intervals = Some((control.prefs.hours, control.sales_hours()));
+            control.publish(&mut status);
+            if let Some(waiting) = queue_notice {
+                log_queue_wait(
+                    dir,
+                    account,
+                    waiting,
+                    control.return_pending,
+                    control.review,
+                );
+            }
+            if control.return_pending && job.is_none() {
+                status.message = if control.review.is_some() {
+                    "Aguardando retorno à Hunt e conferência do resultado.".into()
+                } else {
+                    "Aguardando confirmação do retorno à Hunt.".into()
+                };
+            } else if changed && status.paused {
+                status.message = control.review_instruction().into();
+                activity(dir, account, "aviso", "Automação", &status.message);
+            }
+            job.map(|job| (character, control, test, job))
+        } else {
+            None
+        };
+        if let Some(ticket) = live_discovery.take() {
+            let character = bridge.character.clone();
+            let result = match run_live_discovery(dir, account, &character, &ticket, bridge) {
+                Ok(result) => Some(result),
+                Err(error) => {
+                    if let Some(code) = live_discovery_log_code(&error) {
+                        log_live_discovery_failure(dir, account, code);
+                    }
+                    None
+                }
+            };
+            pending_discovery = Some((ticket, result));
+            status.busy = false;
+            if status.connected && !status.failed { status.message = "Pronto para consultar".into(); }
+            atomic_write(&path, &status).map_err(|error| error.to_string())?;
+        }
+        if let Some((ticket, result)) = pending_discovery.as_ref() {
+            let document = result.as_ref().map(|result| LiveDiscoveryDocument {
+                href: result.document_href.clone(), token: result.document_token.clone(),
+            });
+            let saved = try_save_live_discovery_result(
+                dir, ticket,
+                result.as_ref().map_or(LiveDiscoveryStatus::Failed, |r| r.status),
+                result.as_ref().is_some_and(|r| r.restored), document.as_ref(),
+                result.as_ref().map_or_else(Vec::new, |r| r.twitch.clone()),
+                result.as_ref().map_or_else(Vec::new, |r| r.kick.clone()),
+                result.as_ref().map_or_else(BTreeMap::new, |r| r.viewers.clone()),
+                result.as_ref().map_or_else(LiveCatalogTimes::default, |r| r.platform_captured_at.clone()),
+            );
+            #[cfg(test)]
+            if let Some((_, sender)) = LIVE_PUBLISH_TEST_EVENTS.lock().unwrap().as_ref().filter(|(path, _)| path == dir) {
+                let _ = sender.send(match &saved { Ok(()) => 2, Err(error) if error.kind() == io::ErrorKind::WouldBlock => 1, Err(_) => 0 });
+            }
+            match saved {
+                Ok(()) => { let _ = clear_live_discovery_cancel(dir, ticket); pending_discovery = None; publication_failure_logged = false; }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => {
+                    if !publication_failure_logged {
+                        log_live_discovery_failure(dir, account, "live_discovery.result.persist_failed");
+                        publication_failure_logged = true;
+                    }
+                }
+            }
+        }
+        let ran_job = work.is_some();
+        if let Some((character, control, test, job)) = work {
+            let verifying_return = job == Job::VerifyReturn;
             status.busy = true;
-            status.failed = false;
-            status.quotes.clear();
+            if !verifying_return {
+                status.failed = false;
+                status.failure_notice = None;
+                status.quotes.clear();
+            }
             status.message = match job {
-                Job::Inspect => "Consultando estoque…",
-                Job::Sale | Job::SaleAndRefill => "Processando vendas…",
+                Job::Inspect | Job::Review(_) => "Consultando estoque…",
+                Job::Sale => "Processando vendas…",
+                Job::VerifyReturn => "Conferindo retorno à Hunt…",
                 Job::Refill => "Verificando reposição…",
                 Job::TestPurchase => "Testando a compra de uma unidade…",
                 Job::SalePreview => "Conferindo proteção e favoritos…",
+                Job::Vote => "Abrindo a tela de votação…",
             }
             .into();
             atomic_write(&path, &status).map_err(|e| e.to_string())?;
-            let mut resume = Value::Null;
+            #[cfg(feature = "dev-logs")]
+            let log_run = chrome_activity::AutomationRun::new(status.character.as_deref());
+            #[cfg(feature = "dev-logs")]
+            {
+                if !verifying_return {
+                    bridge.failure = None;
+                    bridge.last_stage = None;
+                }
+                bridge.failure_evidence = job.auto_routine().map(|_| FailureEvidence {
+                    dir: dir.to_path_buf(),
+                    account,
+                    run: log_run.clone(),
+                    operation_visible: false,
+                    attempted: false,
+                });
+            }
+            #[cfg(feature = "dev-logs")]
+            if !verifying_return {
+                log_run.emit(
+                    dir,
+                    account,
+                    "info",
+                    "automacao.inicio",
+                    &format!("{} · {}", job.name(), status.message),
+                );
+            }
+            let mut visit = MarketVisit::default();
+            let unconfirmed = Cell::new(false);
+            let history_error = Cell::new(false);
+            let confirmed_transaction = Cell::new(false);
+            let mut current_routine = None;
             let can_buy = || {
-                let current = load_control(dir, account);
+                let Ok(controls) = read_controls(dir) else {
+                    return false;
+                };
+                let current = control_for(dir, account, controls.get(&character));
                 match test {
                     Some(test) => test.allowed(current),
                     None => current.enabled && current.prefs == control.prefs,
                 }
             };
             let sales_unchanged = || {
-                let current = load_control(dir, account);
+                let Ok(controls) = read_controls(dir) else {
+                    return false;
+                };
+                let current = control_for(dir, account, controls.get(&character));
                 current.sales == control.sales && (job == Job::SalePreview || current.runs_sales())
             };
             let mut prefs = control.prefs;
@@ -1263,118 +5039,565 @@ fn serve_bridge(
                 test.item.set_target(&mut prefs, test.stock + 1);
             }
             let mut spent = None;
-            let answer = run_job(job, |stage| match stage {
-                CycleStage::Sales => run_sales(control.sales, job == Job::SalePreview, |request| {
-                    if request["action"] == "sale" {
-                        if !sales_unchanged() {
-                            return Err("A configuração de vendas mudou durante o ciclo.".into());
-                        }
-                        let phase = request["phase"].as_str().unwrap_or_default();
-                        let optional_click = matches!(
-                            phase,
-                            "pokemon_preview" | "pokemon_prepare" | "loot_prepare"
-                        );
-                        let required_click = matches!(
-                            phase,
-                            "pc_locate"
-                                | "preview_pc_locate"
-                                | "protect"
-                                | "sell_tab"
-                                | "pokemon_tab"
-                                | "loot_tab"
-                                | "pokemon_checked"
-                                | "pokemon_confirm"
-                                | "pokemon_special"
-                                | "loot_confirm"
-                        );
-                        let closing_mart = phase == "preview_close_mart";
-                        let result = bridge.send(request)?;
-                        if required_click
-                            || (optional_click && result["count"].as_u64() != Some(0))
-                            || (closing_mart && result["opened"] == true)
-                        {
-                            if !sales_unchanged() {
-                                return Err(
-                                    "A configuração de vendas mudou durante o ciclo.".into()
-                                );
-                            }
-                            let pointer = result
-                                .get("pointer")
-                                .cloned()
-                                .ok_or("O painel não localizou o controle pedido.")?;
-                            click_inside_hub(dir, account, pointer)?;
-                        }
-                        Ok(result)
-                    } else {
-                        shop_action(bridge, dir, account, &mut resume, &|| false, request)
+            let mut pending_toasts = Vec::new();
+            let mut return_verified = false;
+            #[cfg(feature = "dev-logs")]
+            let mut bought_items = false;
+            let mut answer = if job == Job::VerifyReturn {
+                match verify_return_activity(
+                    control.return_activity.unwrap_or(ActivityKind::Hunt),
+                    Value::Null,
+                    |request| bridge.send(request),
+                ) {
+                    Ok(()) => {
+                        return_verified = true;
+                        Ok("Retorno à Hunt verificado.".to_owned())
                     }
-                }),
-                CycleStage::Purchase => run_cycle(
-                    prefs,
-                    job != Job::Inspect,
-                    |request| {
-                        let quoted = if let Some(test) = test
-                            && request["action"] == "buy"
-                        {
-                            let total = request["total"]
-                                .as_u64()
-                                .filter(|&price| price > 0 && price <= test.max_total);
-                            if request["name"] != test.item.name()
-                                || request["quantity"] != 1
-                                || request["before"] != test.stock
-                                || total.is_none()
+                    Err(_) => Ok("Aguardando confirmação do retorno à Hunt.".to_owned()),
+                }
+            } else if job == Job::Vote {
+                (|| {
+                    let menu = bridge.send(json!({"action":"vote", "desktop":"menu"}))?;
+                    if menu["ready"] != true {
+                        if !menu["pointer"].is_null() {
+                            click_inside_hub(dir, account, menu["pointer"].clone(), || {
+                                bridge.require_identity()
+                            })?;
+                        }
+                        let entry = bridge.send(json!({"action":"vote", "desktop":"open"}))?;
+                        if entry["ready"] != true {
+                            click_inside_hub(dir, account, entry["pointer"].clone(), || {
+                                bridge.require_identity()
+                            })?;
+                        }
+                    }
+                    bridge.send(json!({"action":"vote", "desktop":"verify"}))?;
+                    Ok("Tela do TopIdle aberta para confirmação no jogo.".to_owned())
+                })()
+            } else {
+                let mut perform = |stage| match stage {
+                    CycleStage::Sales => {
+                        let mut prepared_roster = Vec::new();
+                        let mut prepared_ids = HashSet::new();
+                        let mut prepared_count = None;
+                        let mut prepared_amount = None;
+                        let mut ask = |bridge: &mut Bridge<'_, _>, request: Value| {
+                            if request["action"] == "sale" {
+                                let phase = request["phase"].as_str().unwrap_or_default();
+                                if phase == "pokemon_prepare"
+                                    && (prepared_count.is_some() || !prepared_roster.is_empty())
+                                {
+                                    return Err("O PC repetiu a preparação do mesmo lote.".into());
+                                }
+                                let cleanup = matches!(phase, "pc_cleanup" | "pc_closed");
+                                if !cleanup && !sales_unchanged() {
+                                    return Err(
+                                        "A configuração de vendas mudou durante o ciclo.".into()
+                                    );
+                                }
+                                let optional_click =
+                                    matches!(phase, "pokemon_prepare" | "loot_prepare");
+                                let required_click = matches!(
+                                    phase,
+                                    "close_mart"
+                                        | "pc_locate"
+                                        | "sell_tab"
+                                        | "loot_tab"
+                                        | "pokemon_confirm"
+                                        | "pokemon_special"
+                                        | "loot_confirm"
+                                );
+                                let mut result = bridge.send(request.clone())?;
+                                if matches!(
+                                    phase,
+                                    "protect"
+                                        | "pc_collection"
+                                        | "pokemon_preview"
+                                        | "pokemon_prepare"
+                                ) {
+                                    for _ in 0..6_000 {
+                                        let progress = match phase {
+                                            "protect"
+                                                if result["favorites"].is_array()
+                                                    && !result["message"].is_string() =>
+                                            {
+                                                Some("protect")
+                                            }
+                                            "pc_collection" if result["pokemon"].is_array() => {
+                                                Some("pokemon_details")
+                                            }
+                                            "pokemon_prepare"
+                                                if result["pokemon_roster"].is_array() =>
+                                            {
+                                                Some("pokemon_roster")
+                                            }
+                                            _ => None,
+                                        };
+                                        let pointer = result.get("pc_click").cloned();
+                                        if progress.is_none() && pointer.is_none() {
+                                            break;
+                                        }
+                                        if !result
+                                            .as_object()
+                                            .is_some_and(|fields| fields.len() == 1)
+                                        {
+                                            return Err(
+                                                "A etapa do PC retornou controles ambíguos.".into(),
+                                            );
+                                        }
+                                        if let Some(progress) = progress {
+                                            if progress == "pokemon_roster" {
+                                                collect_pokemon_roster_chunk(
+                                                    &result,
+                                                    &mut prepared_ids,
+                                                    &mut prepared_roster,
+                                                )?;
+                                            } else if save_sale(dir, account, progress, &result)
+                                                .is_err()
+                                            {
+                                                history_error.set(true);
+                                            }
+                                        } else if let Some(pointer) = pointer {
+                                            click_inside_hub(dir, account, pointer, || {
+                                                bridge.require_identity()?;
+                                                if !sales_unchanged() {
+                                                    return Err("A configuração de vendas mudou durante o ciclo.".into());
+                                                }
+                                                Ok(())
+                                            })?;
+                                        }
+                                        result = bridge
+                                            .send(json!({"action":"sale", "phase":"pc_step"}))?;
+                                    }
+                                    if result.get("pc_click").is_some()
+                                        || (phase == "protect"
+                                            && result["favorites"].is_array()
+                                            && !result["message"].is_string())
+                                        || (phase == "pc_collection"
+                                            && result.get("pokemon").is_some())
+                                        || (phase == "pokemon_prepare"
+                                            && result.get("pokemon_roster").is_some())
+                                    {
+                                        return Err(
+                                            "O PC não concluiu o roteiro de proteção.".into()
+                                        );
+                                    }
+                                }
+                                if phase == "pokemon_prepare" {
+                                    let count = result["count"]
+                                        .as_u64()
+                                        .ok_or("A seleção de Pokémon não foi confirmada.")?;
+                                    if usize::try_from(count).ok() != Some(prepared_roster.len()) {
+                                        return Err(
+                                            "O roster completo não corresponde à seleção do PC."
+                                                .into(),
+                                        );
+                                    }
+                                    prepared_count = Some(count);
+                                    prepared_amount =
+                                        result["amount"].as_u64().filter(|amount| *amount > 0);
+                                }
+                                if phase == "pokemon_result"
+                                    && result["special"] != true
+                                    && result["quantity"].is_u64()
+                                {
+                                    if result["partial"] == true {
+                                        result
+                                            .as_object_mut()
+                                            .map(|fields| fields.remove("pokemon"));
+                                    } else {
+                                        attach_prepared_pokemon(
+                                            &mut result,
+                                            &mut prepared_roster,
+                                            prepared_count,
+                                            prepared_amount,
+                                        );
+                                    }
+                                    prepared_roster.clear();
+                                    prepared_ids.clear();
+                                    prepared_count = None;
+                                    prepared_amount = None;
+                                }
+                                if matches!(phase, "pokemon_result" | "loot_result")
+                                    && result["quantity"]
+                                        .as_u64()
+                                        .is_some_and(|quantity| quantity > 0)
+                                {
+                                    confirmed_transaction.set(true);
+                                }
+                                if save_sale(dir, account, phase, &result).is_err() {
+                                    history_error.set(true);
+                                }
+                                if required_click
+                                    || (optional_click && result["count"].as_u64() != Some(0))
+                                    || (phase == "pc_cleanup" && result.get("pointer").is_some())
+                                {
+                                    if !cleanup && !sales_unchanged() {
+                                        return Err(
+                                            "A configuração de vendas mudou durante o ciclo."
+                                                .into(),
+                                        );
+                                    }
+                                    let pointer = result
+                                        .get("pointer")
+                                        .cloned()
+                                        .ok_or("O painel não localizou o controle pedido.")?;
+                                    click_inside_hub(dir, account, pointer, || {
+                                        bridge.require_identity()?;
+                                        if !cleanup && !sales_unchanged() {
+                                            return Err(
+                                                "A configuração de vendas mudou durante o ciclo."
+                                                    .into(),
+                                            );
+                                        }
+                                        if matches!(
+                                            phase,
+                                            "pokemon_confirm" | "pokemon_special" | "loot_confirm"
+                                        ) {
+                                            unconfirmed.set(true);
+                                        }
+                                        Ok(())
+                                    })?;
+                                }
+                                Ok(result)
+                            } else {
+                                if request["action"] == "open" && !sales_unchanged() {
+                                    return Err(
+                                        "A configuração de vendas mudou durante o ciclo.".into()
+                                    );
+                                }
+                                shop_action(
+                                    bridge,
+                                    dir,
+                                    account,
+                                    &mut visit,
+                                    &|| false,
+                                    &unconfirmed,
+                                    request,
+                                )
+                            }
+                        };
+                        run_sales(
+                            control.sales,
+                            job == Job::SalePreview,
+                            &unconfirmed,
+                            |request| {
+                                #[cfg(feature = "dev-logs")]
+                                let collecting = request["phase"] == "pc_collection";
+                                let result = ask(bridge, request);
+                                #[cfg(feature = "dev-logs")]
+                                if collecting && result.is_err() {
+                                    // This optional collection read can fail after a confirmed sale.
+                                    bridge.failure = None;
+                                }
+                                result
+                            },
+                        )
+                    }
+                    CycleStage::Purchase => run_cycle(
+                        prefs,
+                        !matches!(job, Job::Inspect | Job::Review(_)),
+                        |request| {
+                            let quoted = if let Some(test) = test
+                                && request["action"] == "buy"
                             {
-                                return Err(
+                                let total = request["total"]
+                                    .as_u64()
+                                    .filter(|&price| price > 0 && price <= test.max_total);
+                                if request["name"] != test.item.name()
+                                    || request["quantity"] != 1
+                                    || request["before"] != test.stock
+                                    || total.is_none()
+                                {
+                                    return Err(
                                     "O estoque ou preço mudou. A compra de teste foi interrompida."
                                         .into(),
                                 );
+                                }
+                                total
+                            } else {
+                                None
+                            };
+                            let quoting = matches!(job, Job::Inspect | Job::Review(_)) && request["action"] == "open";
+                            let result = shop_action(
+                                bridge,
+                                dir,
+                                account,
+                                &mut visit,
+                                &can_buy,
+                                &unconfirmed,
+                                request,
+                            )?;
+                            if quoting && let Some(stock) = result.get("stock") {
+                                status.quotes = serde_json::from_value(stock.clone())
+                                    .map_err(|_| "A cotação do estoque não pôde ser validada.")?;
+                                if chrome_dashboard::record_market(
+                                    dir,
+                                    account,
+                                    result["balance"].as_u64(),
+                                    &status.quotes,
+                                )
+                                .is_err()
+                                {
+                                    history_error.set(true);
+                                }
                             }
-                            total
-                        } else {
-                            None
-                        };
-                        let quoting = job == Job::Inspect && request["action"] == "open";
-                        let result =
-                            shop_action(bridge, dir, account, &mut resume, &can_buy, request)?;
-                        if quoting && let Some(stock) = result.get("stock") {
-                            status.quotes = serde_json::from_value(stock.clone())
-                                .map_err(|_| "A cotação do estoque não pôde ser validada.")?;
+                            if quoting && (control.review == Some(Review::Purchase)
+                                || matches!(job, Job::Review(_)))
+                            {
+                                // Probe checks for an open confirmation without clicking it.
+                                let ready = bridge
+                                    .send(json!({"action":"leave","desktop":"probe",
+                                    "resume":visit.resume,"return_to":visit.return_to}))?;
+                                if ready["ready"] != true {
+                                    return Err("O Poké Mart ainda não está disponível.".into());
+                                }
+                            }
+                            if quoted.is_some() {
+                                spent = quoted;
+                            }
+                            Ok(result)
+                        },
+                        &can_buy,
+                        |entry| {
+                            unconfirmed.set(false);
+                            confirmed_transaction.set(true);
+                            if chrome_dashboard::record(dir, account, entry).is_err() {
+                                history_error.set(true);
+                            }
+                            #[cfg(feature = "dev-logs")]
+                            {
+                                bought_items = true;
+                            }
+                        },
+                    ),
+                };
+                run_job(job, |stage| {
+                    let routine = match stage {
+                        CycleStage::Sales => Routine::Sale,
+                        CycleStage::Purchase => Routine::Purchase,
+                    };
+                    current_routine = Some(match job { Job::Review(review) => review, _ => routine });
+                    confirmed_transaction.set(false);
+                    let result = perform(stage).map(|outcome| {
+                        if !history_error.get() {
+                            pending_toasts.extend(outcome.toast);
                         }
-                        if quoted.is_some() {
-                            spent = quoted;
-                        }
-                        Ok(result)
-                    },
-                    &can_buy,
-                ),
-            });
-            status.failed = answer.is_err();
-            schedule.finished(Instant::now(), job, status.failed);
+                        outcome.message
+                    });
+                    if history_error.get() {
+                        let reason = "Falha ao gravar no Resumo. Confira o resultado no jogo.";
+                        activity(dir, account, "erro", "Resumo", reason);
+                        return Err(format!(
+                            "{} · {reason}",
+                            result.unwrap_or_else(|error| error)
+                        ));
+                    }
+                    result
+                })
+            };
+            if job == Job::TestPurchase && spent.is_none() && answer.is_ok() {
+                answer = Err(format!(
+                    "Compra de teste não realizada · {}",
+                    answer.unwrap_or_default()
+                ));
+            }
+            #[cfg(feature = "dev-logs")]
+            if job.auto_routine().is_some()
+                && let Err(error) = &answer
+            {
+                let stage = bridge.last_stage.unwrap_or("Operação automática");
+                bridge.capture_failure_evidence(stage, Some(error), false);
+            }
+            if job.requires_hunt_return() {
+                let expected = visit
+                    .activity()
+                    .or(control.return_activity)
+                    .unwrap_or(ActivityKind::Hunt);
+                return_verified = visit.returned
+                    || verify_return_activity(expected, visit.return_to.clone(), |request| {
+                        bridge.send(request)
+                    })
+                    .is_ok();
+                return_probe_after = if return_verified {
+                    None
+                } else {
+                    Some(Instant::now() + RETURN_CHECK_DELAY)
+                };
+            } else if job == Job::VerifyReturn {
+                return_probe_after = if return_verified {
+                    None
+                } else {
+                    Some(Instant::now() + RETURN_CHECK_DELAY)
+                };
+            }
+            let review_identity = if matches!(job, Job::Review(_)) {
+                Some(bridge.identity.lock().map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+            if review_identity.as_ref().is_some_and(|live| live.require_revision(revision).is_err()) {
+                answer = Err("A conta mudou durante a conferência.".into());
+            }
+            if !verifying_return {
+                status.failed = answer.is_err();
+            }
+            let defer_auto = job.auto_routine().is_some()
+                && !unconfirmed.get()
+                && !confirmed_transaction.get()
+                && answer
+                    .as_ref()
+                    .is_err_and(|error| temporary_market_block(error));
+            let (current, queue_notice) = edit_control(dir, account, &character, |current| {
+                let waiting = current.finish_return(
+                    job,
+                    &visit,
+                    control.return_activity,
+                    return_verified,
+                    epoch_seconds(),
+                );
+                let failed = current_routine.filter(|_| status.failed);
+                current.finished(
+                    control,
+                    epoch_seconds(),
+                    job,
+                    failed,
+                    unconfirmed.get(),
+                    defer_auto,
+                );
+                let queue_notice = if job.auto_routine().is_some() {
+                    current.note_queue_transition(current.queued_during(
+                        control,
+                        job,
+                        epoch_seconds(),
+                    ))
+                } else {
+                    waiting
+                };
+                Ok(queue_notice)
+            })?;
+            drop(review_identity);
             status.busy = false;
-            status.paused = schedule.paused;
-            status.next = schedule.next_time();
-            if status.failed {
+            intervals = Some((current.prefs.hours, current.sales_hours()));
+            current.publish(&mut status);
+            if let Some(waiting) = queue_notice {
+                log_queue_wait(
+                    dir,
+                    account,
+                    waiting,
+                    current.return_pending,
+                    current.review,
+                );
+            }
+            if status.failed && !verifying_return {
                 status.quotes.clear();
             }
-            status.message = answer.unwrap_or_else(|error| error);
-            if let Some(total) = spent {
-                status.message.push_str(&format!(" · ₽{total}"));
+            if !verifying_return {
+                publish_results(&mut status, pending_toasts);
+            }
+            let result_message = answer.unwrap_or_else(|error| error);
+            if verifying_return {
+                status.message = if current.return_pending {
+                    "Aguardando confirmação do retorno à Hunt.".into()
+                } else if current.paused {
+                    current.review_instruction().into()
+                } else {
+                    result_message.clone()
+                };
+            } else if let Some(routine) = current_routine.filter(|_| status.failed) {
+                let notice = FailureNotice::for_routine(routine, current.review);
+                status.failure_notice = Some(notice);
+                status.message = notice.title().into();
+                if matches!(job, Job::Refill | Job::Sale | Job::TestPurchase)
+                    && let Some(state) = dir.parent()
+                {
+                    let checkout_failed = result_message.contains(CHECKOUT_DIAGNOSTIC);
+                    chrome_telemetry::report_automation_failure(
+                        state,
+                        notice.diagnostic(checkout_failed),
+                    );
+                }
+            } else {
+                status.message = result_message.clone();
+                if let Some(total) = spent {
+                    status.message.push_str(&format!(" · ₽{total}"));
+                }
+            }
+            #[cfg(feature = "dev-logs")]
+            if !verifying_return {
+                let (level, message) = if status.failed {
+                    let reason = automation_failure(&result_message).unwrap_or(
+                        "Não foi possível concluir a operação. Confira o estado no jogo.",
+                    );
+                    let message = match (bridge.failure, bridge.last_stage) {
+                        (Some((stage, category)), _) => format!("{stage} · {category}"),
+                        (None, Some(stage)) => {
+                            format!("Última etapa consultada: {stage} · {reason}")
+                        }
+                        (None, None) => reason.to_owned(),
+                    };
+                    ("erro", message)
+                } else if status.message.contains("Saldo insuficiente")
+                    || status.message.starts_with(LIMITED_AT_CHECKOUT)
+                {
+                    let message = if bought_items {
+                        "Reposição parcial concluída com o saldo disponível."
+                    } else {
+                        "O saldo não cobriu uma unidade dos itens pendentes. Nenhuma compra realizada."
+                    };
+                    ("aviso", message.to_owned())
+                } else {
+                    ("sucesso", "Operação concluída.".to_owned())
+                };
+                log_run.emit(
+                    dir,
+                    account,
+                    level,
+                    "automacao.resultado",
+                    &format!("{} · {message}", job.name()),
+                );
+                log_run.emit(
+                    dir,
+                    account,
+                    if status.paused { "aviso" } else { "info" },
+                    "automacao.agendamento",
+                    &status.log_next(),
+                );
             }
             atomic_write(&path, &status).map_err(|e| e.to_string())?;
         }
+        if status != before {
+            atomic_write(&path, &status).map_err(|e| e.to_string())?;
+        }
+        if !ran_job
+            && (status.purchase_next, status.sale_next) != (before.purchase_next, before.sale_next)
+        {
+            let message = match (status.next, intervals) {
+                (Some(_), Some((purchase, sale))) => format!(
+                    "Próxima rodada agendada · compras a cada {purchase} h · vendas a cada {sale} h."
+                ),
+                _ => "Sem rodada agendada.".to_owned(),
+            };
+            activity(dir, account, "info", "Agendamento", &message);
+        }
+        drop(seat_job_guard);
         drop(admission);
         if let Err(RecvTimeoutError::Disconnected) =
             bridge.replies.recv_timeout(Duration::from_millis(400))
         {
             status.connected = false;
             status.next = None;
+            status.purchase_next = None;
+            status.sale_next = None;
             status.character = None;
+            status.session = None;
             status.email = None;
             status.avatar = None;
             status.level = None;
             if !status.paused {
                 status.message = "Extensão desconectada".into();
             }
+            activity(dir, account, "aviso", "Extensão", "Extensão desconectada.");
             return atomic_write(&path, &status).map_err(|e| e.to_string());
         }
     }
@@ -1397,33 +5620,110 @@ pub fn native_main(origin: &str) -> Result<(), String> {
         .write(true)
         .create(true)
         .truncate(false)
-        .open(dir.join(format!("conta-{account}.lock")))
+        .open(native_host_lock(&dir, account))
         .map_err(|e| e.to_string())?;
     lock.try_lock()
         .map_err(|_| "A extensão desta conta já está conectada.")?;
+    atomic_write(&status_file(&dir, account), &Status::default())
+        .map_err(|e| e.to_string())?;
+    // An older worker ignores this frame, since it has no action or request ID.
+    let diagnostic_channel = json!({
+        "type": ACTIVITY_TYPE, "enabled": cfg!(feature = "dev-logs")
+    });
+    if write_frame(&mut io::stdout(), &diagnostic_channel).is_err() {
+        chrome_activity::emit(
+            &dir,
+            Some(account),
+            "aviso",
+            "gaveta.diagnostico",
+            "Não foi possível informar o canal do diagnóstico à extensão.",
+        );
+    }
     let (send, replies) = mpsc::channel();
-    let identity = Arc::new(Mutex::new(None));
+    let identity = Arc::new(Mutex::new(LiveIdentity::default()));
     let reader_identity = Arc::clone(&identity);
     let reader_dir = dir.clone();
     thread::spawn(move || {
+        #[cfg(feature = "dev-logs")]
+        let mut session = chrome_activity::CharacterSession::new(&reader_dir, account);
+        #[cfg(all(feature = "dev-logs", feature = "toolbar"))]
+        let photo_job = {
+            let identity = Arc::clone(&reader_identity);
+            let photo_dir = reader_dir.clone();
+            crate::chrome_window_capture::photo_worker(&reader_dir, account, move |revision, document| {
+                capture_game_surface(&photo_dir, account, || {
+                    let live = identity.lock().map_err(|_| "identity_unavailable")?;
+                    live.require_revision(revision).map_err(|_| "account_changed")?;
+                    if live.profile.as_ref().and_then(|profile| profile.token.as_deref()) != Some(document) {
+                        return Err("document_changed");
+                    }
+                    Ok(())
+                })
+            })
+        };
+
         let mut input = io::stdin().lock();
         while let Ok(frame) = read_frame(&mut input) {
+            #[cfg(feature = "dev-logs")]
+            if frame["type"] == crate::chrome_window_capture::MESSAGE {
+                #[cfg(feature = "toolbar")]
+                let response = {
+                    let revision = reader_identity.lock().ok().map(|live| live.revision).unwrap_or_default();
+                    crate::chrome_window_capture::reply(&reader_dir, account, &frame, |ticket| {
+                        photo_job.try_send((ticket, revision)).is_ok()
+                    })
+                };
+                #[cfg(not(feature = "toolbar"))]
+                let response = crate::chrome_window_capture::reply(&reader_dir, account, &frame, |_| false);
+                if let Some(response) = response && write_frame(&mut io::stdout(), &response).is_err() {
+                    break;
+                }
+                continue;
+            }
+            if frame["type"] == ACTIVITY_TYPE {
+                #[cfg(feature = "dev-logs")]
+                chrome_activity::drawer_diagnostic(&reader_dir, account, &frame);
+                continue;
+            }
             if frame["type"] == CONTROL_TYPE {
                 let Some(id) = frame["id"].as_str().filter(|id| {
                     id.len() == 36 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
                 }) else {
                     continue;
                 };
-                let answer = if frame.as_object().is_some_and(|fields| fields.len() == 3) {
+                let answer = if frame.as_object().is_some_and(|fields| {
+                    fields.len() == 5
+                        && fields.contains_key("session")
+                        && fields.contains_key("character")
+                }) {
                     serde_json::from_value(frame["request"].clone())
                         .map_err(|_| "Pedido da gaveta inválido.".to_owned())
-                        .and_then(|request| drawer_request(&reader_dir, account, request))
+                        .and_then(|request| {
+                            let mut live = reader_identity.lock().map_err(|e| e.to_string())?;
+                            let character = live
+                                .character()
+                                .filter(|name| frame["character"].as_str() == Some(name))
+                                .map(str::to_owned);
+                            drawer_request(
+                                &reader_dir,
+                                account,
+                                request,
+                                character.as_deref(),
+                                frame["session"].as_str(),
+                                &live.session(),
+                                &mut live.manual,
+                            )
+                        })
                 } else {
                     Err("Pedido da gaveta inválido.".into())
                 };
                 let response = match answer {
                     Ok(value) => json!({"type": CONTROL_TYPE, "id": id, "ok": value}),
-                    Err(error) => json!({"type": CONTROL_TYPE, "id": id, "error": error}),
+                    Err(error) => {
+                        #[cfg(feature = "dev-logs")]
+                        chrome_activity::drawer_bridge_error(&reader_dir, account, &error);
+                        json!({"type": CONTROL_TYPE, "id": id, "error": error})
+                    }
                 };
                 if write_frame(&mut io::stdout(), &response).is_err() {
                     break;
@@ -1434,7 +5734,35 @@ pub fn native_main(origin: &str) -> Result<(), String> {
                 if let Some(update) = AccountIdentity::from_frame(frame)
                     && let Ok(mut current) = reader_identity.lock()
                 {
-                    *current = Some(update);
+                    #[cfg(feature = "dev-logs")]
+                    let character = update.character.clone();
+                    current.update(update);
+                    drop(current);
+                    #[cfg(feature = "dev-logs")]
+                    session.observe(&reader_dir, account, character.as_deref(), false);
+                }
+                continue;
+            }
+            if frame["type"] == SUMMARY_TYPE {
+                match serde_json::from_value::<Telemetry>(frame["summary"].clone()) {
+                    Ok(data) if data.valid() => {
+                        if chrome_dashboard::telemetry(&reader_dir, account, data).is_err() {
+                            activity(
+                                &reader_dir,
+                                account,
+                                "erro",
+                                "Resumo",
+                                "Falha ao guardar a leitura do jogo.",
+                            );
+                        }
+                    }
+                    _ => activity(
+                        &reader_dir,
+                        account,
+                        "aviso",
+                        "Resumo",
+                        "Leitura do jogo fora do formato esperado.",
+                    ),
                 }
                 continue;
             }
@@ -1445,22 +5773,708 @@ pub fn native_main(origin: &str) -> Result<(), String> {
                 break;
             }
         }
+        if let Ok(mut live) = reader_identity.lock() {
+            live.profile = None;
+            live.manual = None;
+            live.revision += 1;
+        }
+        #[cfg(feature = "dev-logs")]
+        session.observe(&reader_dir, account, None, true);
     });
-    serve_bridge(
+    let result = serve_bridge(
         &dir,
         account,
         &mut Bridge {
+            identity: &identity,
+            character: String::new(),
+            revision: 0,
             output: io::stdout(),
             replies,
             sequence: 0,
+            #[cfg(feature = "dev-logs")]
+            failure: None,
+            #[cfg(feature = "dev-logs")]
+            last_stage: None,
+            #[cfg(feature = "dev-logs")]
+            failure_evidence: None,
         },
-        &identity,
-    )
+    );
+    if result.is_err() {
+        chrome_activity::shown_error(
+            &dir,
+            Some(account),
+            "extensao.bridge",
+            "Falha na comunicação com a extensão.",
+        );
+    }
+    result
 }
 
 #[cfg(test)]
 mod tests {
+    fn request_live_discovery(dir: &std::path::Path, account: u8) -> Result<super::LiveDiscoveryTicket, super::LiveDiscoveryRequestError> {
+        super::request_live_discovery(dir, account, &super::load_status(dir, account))
+    }
+
+    #[test]
+    fn live_catalog_timestamp_contract_fails_closed_for_legacy_and_invalid_results() {
+        use super::*;
+        let both = LiveCatalogTimes { twitch: Some(8_000), kick: Some(9_000) };
+        assert!(valid_live_catalog_times(Some(&both), &[], 10_000, 10_000));
+        assert!(!valid_live_catalog_times(None, &[], 10_000, 10_000), "legacy extension has no evidence timestamps");
+        assert!(!valid_live_catalog_times(Some(&both), &[LiveDiscoveryPlatform::Kick], 10_000, 10_000));
+        assert!(!valid_live_catalog_times(Some(&LiveCatalogTimes { twitch: Some(10_001), kick: None }), &[LiveDiscoveryPlatform::Kick], 10_000, 10_000));
+        assert!(!valid_live_catalog_times(Some(&LiveCatalogTimes { twitch: Some(0), kick: None }), &[LiveDiscoveryPlatform::Kick], 10_000, 10_000));
+        assert!(valid_live_catalog_times(Some(&LiveCatalogTimes { twitch: Some(8_000), kick: None }), &[LiveDiscoveryPlatform::Kick], 10_000, 10_000));
+    }
     use super::*;
+
+    #[cfg(feature = "dev-logs")]
+    #[test]
+    fn market_bridge_logs_fixed_open_phases_and_keeps_first_failure_during_return() {
+        let dir = env::temp_dir().join(format!("pokehub-open-phase-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let identity = Mutex::new(LiveIdentity {
+            profile: Some(AccountIdentity {
+                character: Some("Fixture".into()),
+                email: None,
+                avatar: None,
+                level: None,
+                lives: LiveHudSignal::default(),
+                href: None,
+                token: None,
+            }),
+            ..Default::default()
+        });
+        for (phase, stage) in [
+            ("locate", "Localizar Poké Mart"),
+            (
+                "locate_after_panel_close",
+                "Localizar Poké Mart após fechar painel",
+            ),
+            ("wait", "Aguardar abertura do Poké Mart"),
+        ] {
+            let run = chrome_activity::AutomationRun::new(None);
+            let run_id = run.id().to_owned();
+            let (send, replies) = std::sync::mpsc::channel();
+            send.send(Reply {
+                id: 1,
+                ok: None,
+                error: Some("conteúdo privado simulado".into()),
+            })
+            .unwrap();
+            send.send(Reply {
+                id: 2,
+                ok: Some(json!({"restored": true})),
+                error: None,
+            })
+            .unwrap();
+            let mut bridge = Bridge {
+                identity: &identity,
+                revision: 0,
+                character: "Fixture".into(),
+                output: Vec::new(),
+                replies,
+                sequence: 0,
+                failure: None,
+                last_stage: None,
+                failure_evidence: Some(FailureEvidence {
+                    dir: dir.clone(),
+                    account: 1,
+                    run,
+                    operation_visible: false,
+                    attempted: false,
+                }),
+            };
+            assert!(
+                bridge
+                    .send(json!({"action":"open", "desktop":phase, "items":[]}))
+                    .is_err()
+            );
+            assert_eq!(
+                bridge.failure,
+                Some((stage, "Falha da ponte sem motivo reconhecido"))
+            );
+            assert!(
+                bridge
+                    .send(json!({"action":"leave", "desktop":"verify"}))
+                    .is_ok()
+            );
+            assert_eq!(bridge.last_stage, Some(stage));
+            assert_eq!(
+                bridge.failure,
+                Some((stage, "Falha da ponte sem motivo reconhecido"))
+            );
+            let mut frames = bridge.output.as_slice();
+            assert_eq!(
+                read_frame(&mut frames).unwrap()["request"]["desktop"],
+                phase
+            );
+            assert_eq!(
+                read_frame(&mut frames).unwrap()["request"]["action"],
+                "leave"
+            );
+            assert!(frames.is_empty());
+            let events = chrome_activity::recent(&dir).unwrap();
+            let event = events
+                .iter()
+                .find(|event| event.run_id.as_deref() == Some(&run_id))
+                .unwrap();
+            assert_eq!(event.event, "automacao.evidencia");
+            assert!(event.message.contains(stage));
+            assert!(!event.message.contains("conteúdo privado simulado"));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "dev-logs")]
+    #[test]
+    fn failure_capture_policy_accepts_mocked_buy_and_sale_failures() {
+        let error = "O painel não respondeu. Confira o resultado no jogo antes de repetir.";
+        assert!(failure_capture_allowed(
+            &json!({"action":"buy", "desktop":"confirm"}),
+            error
+        ));
+        assert!(failure_capture_allowed(
+            &json!({"action":"sale", "phase":"loot_result"}),
+            error
+        ));
+        assert!(!failure_capture_allowed(
+            &json!({"action":"sale", "phase":"pc_collection"}),
+            error
+        ));
+        assert!(!failure_capture_allowed(
+            &json!({"action":"buy", "desktop":"confirm"}),
+            "Saldo insuficiente para completar a compra"
+        ));
+        assert!(!failure_capture_allowed(
+            &json!({"action":"sale", "phase":"loot_result"}),
+            MARKET_UNAVAILABLE
+        ));
+        assert!(failure_capture_allowed(
+            &json!({"action":"sale", "phase":"loot_result"}),
+            NOTICE_COVERED
+        ));
+        assert!(!game_panel_block("A página do jogo mudou durante o pedido."));
+        assert!(!game_panel_block("O Resumo ou o Log está cobrindo os controles do jogo."));
+    }
+
+    #[cfg(feature = "dev-logs")]
+    #[test]
+    fn evidence_attempt_deduplicates_but_expected_states_do_not_consume_it() {
+        let mut evidence = FailureEvidence {
+            dir: PathBuf::new(),
+            account: 1,
+            run: chrome_activity::AutomationRun::new(Some("Fixture")),
+            operation_visible: true,
+            attempted: false,
+        };
+        assert!(!evidence.take_attempt(Some("Saldo insuficiente para completar a compra")));
+        assert!(!evidence.attempted);
+        assert!(!evidence.take_attempt(Some(MARKET_UNAVAILABLE)));
+        assert!(!evidence.attempted);
+        assert!(evidence.take_attempt(Some("falha simulada")));
+        assert!(!evidence.take_attempt(Some("falha simulada")));
+    }
+
+    #[cfg(feature = "dev-logs")]
+    fn capture_fixture_window(
+        id: u32,
+        pid: u32,
+        x: i32,
+        visible: bool,
+        surface: Option<&str>,
+        app_id: &str,
+    ) -> Value {
+        json!({
+            "id":id,
+            "focused":false,
+            "pid":pid,
+            "app_id":app_id,
+            "visible":visible,
+            "foreign_toplevel_identifier":surface,
+            "rect":{"x":x,"y":0,"width":320,"height":480},
+            "nodes":[],
+            "floating_nodes":[]
+        })
+    }
+
+    #[cfg(feature = "dev-logs")]
+    fn capture_fixture_tree(windows: Vec<Value>) -> Node {
+        serde_json::from_value(json!({
+            "id":0,
+            "focused":false,
+            "pid":null,
+            "app_id":null,
+            "visible":true,
+            "foreign_toplevel_identifier":null,
+            "rect":{"x":0,"y":0,"width":640,"height":480},
+            "nodes":[],
+            "floating_nodes":windows
+        }))
+        .unwrap()
+    }
+
+    #[cfg(feature = "dev-logs")]
+    #[test]
+    fn capture_target_uses_the_account_pid_and_rejects_hidden_or_overlapped_windows() {
+        let tree = capture_fixture_tree(vec![
+            capture_fixture_window(
+                11,
+                101,
+                0,
+                true,
+                Some("11111111111111111111111111111111"),
+                APP_ID,
+            ),
+            capture_fixture_window(
+                12,
+                202,
+                320,
+                true,
+                Some("22222222222222222222222222222222"),
+                APP_ID,
+            ),
+        ]);
+        assert_eq!(capture_target(&tree, 202).unwrap().id, 12);
+        assert!(capture_target(&tree, 999).is_err());
+
+        let hidden = capture_fixture_tree(vec![capture_fixture_window(
+            13,
+            303,
+            0,
+            false,
+            Some("33333333333333333333333333333333"),
+            APP_ID,
+        )]);
+        assert!(capture_target(&hidden, 303).is_err());
+
+        let overlap = capture_fixture_tree(vec![
+            capture_fixture_window(
+                14,
+                404,
+                0,
+                true,
+                Some("44444444444444444444444444444444"),
+                APP_ID,
+            ),
+            capture_fixture_window(
+                15,
+                505,
+                160,
+                true,
+                Some("55555555555555555555555555555555"),
+                APP_ID,
+            ),
+        ]);
+        assert!(capture_target(&overlap, 404).is_err());
+    }
+
+    #[cfg(feature = "dev-logs")]
+    #[test]
+    fn pointer_refuses_an_unconfirmed_or_overlapped_game_quadrant() {
+        let surface = Some("11111111111111111111111111111111");
+        let target = capture_fixture_window(11, 101, 0, true, surface, APP_ID);
+        let adjacent = capture_fixture_window(12, 202, 320, true, surface, APP_ID);
+        let allowed = capture_fixture_tree(vec![target.clone(), adjacent]);
+        assert_eq!(pointer_target(&allowed, 101).unwrap().id, 11);
+        let overlap = capture_fixture_window(12, 202, 160, true, surface, APP_ID);
+        let bad = capture_fixture_tree(vec![target.clone(), overlap.clone()]);
+        assert!(pointer_target(&bad, 101).is_err());
+        assert!(capture_target(&bad, 101).is_err());
+        let mut unknown_overlap = overlap;
+        unknown_overlap["visible"] = Value::Null;
+        let bad = capture_fixture_tree(vec![target.clone(), unknown_overlap]);
+        assert!(pointer_target(&bad, 101).is_err());
+        assert!(capture_target(&bad, 101).is_err());
+
+        let mut disputed = target.clone();
+        disputed["visible"] = Value::Null;
+        assert!(pointer_target(&capture_fixture_tree(vec![disputed]), 101).is_err());
+        let mut invalid = target.clone();
+        invalid["rect"]["height"] = json!(0);
+        assert!(pointer_target(&capture_fixture_tree(vec![invalid]), 101).is_err());
+
+        let unrelated = capture_fixture_window(13, 303, 400, false, surface, "other-app");
+        assert!(pointer_target(&capture_fixture_tree(vec![target.clone(), unrelated]), 101).is_err());
+        let duplicate = capture_fixture_window(14, 101, 320, false, surface, APP_ID);
+        assert!(pointer_target(&capture_fixture_tree(vec![target, duplicate]), 101).is_err());
+    }
+
+    #[cfg(feature = "dev-logs")]
+    #[test]
+    fn capture_target_rejects_unsupported_surface_ids_and_non_game_windows() {
+        let unsupported = capture_fixture_tree(vec![capture_fixture_window(
+            21,
+            606,
+            0,
+            true,
+            Some("id;touch-/tmp/should-not-exist"),
+            APP_ID,
+        )]);
+        assert!(capture_target(&unsupported, 606).is_err());
+        let foreign = capture_fixture_tree(vec![capture_fixture_window(
+            22,
+            707,
+            0,
+            true,
+            Some("66666666666666666666666666666666"),
+            "other-app",
+        )]);
+        assert!(capture_target(&foreign, 707).is_err());
+    }
+
+    #[cfg(feature = "dev-logs")]
+    #[test]
+    fn png_dimensions_and_private_retention_are_bounded() {
+        let mut png = vec![0; 24];
+        png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        png[12..16].copy_from_slice(b"IHDR");
+        png[16..20].copy_from_slice(&320_u32.to_be_bytes());
+        png[20..24].copy_from_slice(&480_u32.to_be_bytes());
+        assert_eq!(png_dimensions(&png), Some((320, 480)));
+        assert_eq!(png_dimensions(b"not a PNG"), None);
+        assert!(matches_capture_size(
+            &png,
+            crate::Rect {
+                width: 314,
+                height: 476,
+                ..Default::default()
+            },
+        ));
+        assert!(!matches_capture_size(
+            &png,
+            crate::Rect {
+                width: 640,
+                height: 480,
+                ..Default::default()
+            },
+        ));
+
+        let temp = env::temp_dir().join(format!(
+            "pokehub-feat024-retention-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&temp).unwrap();
+        for index in 0..15 {
+            fs::write(temp.join(format!("{index}.png")), b"fixture").unwrap();
+        }
+        trim_failure_pngs(&temp, MAX_FAILURE_PNGS).unwrap();
+        assert_eq!(fs::read_dir(&temp).unwrap().count(), MAX_FAILURE_PNGS);
+        fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[cfg(feature = "dev-logs")]
+    #[test]
+    #[ignore = "requires an isolated synthetic Wayland compositor"]
+    fn isolated_wayland_fixture_saves_private_png_and_fails_closed_for_wrong_pid() {
+        use std::os::unix::fs::symlink;
+
+        let root = PathBuf::from(env::var_os("POKEHUB_FEAT024_CAPTURE_FIXTURE").unwrap());
+        let read_path = |name: &str| PathBuf::from(env::var_os(name).unwrap());
+        let value = |name: &str| env::var(name).unwrap();
+        let dir = root.join("automacao");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let profile = root.join("chrome-app/conta-1");
+        fs::create_dir_all(&profile).unwrap();
+        fs::set_permissions(root.join("chrome-app"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&profile, fs::Permissions::from_mode(0o700)).unwrap();
+        let singleton = profile.join("SingletonLock");
+        let _ = fs::remove_file(&singleton);
+        symlink(
+            format!("fixture-{}", value("POKEHUB_FEAT024_CAPTURE_PID")),
+            &singleton,
+        )
+        .unwrap();
+        let runtime = Runtime {
+            sway: read_path("POKEHUB_FEAT024_CAPTURE_SWAY"),
+            swaymsg: read_path("POKEHUB_FEAT024_CAPTURE_SWAYMSG"),
+            libs: env::var_os("POKEHUB_FEAT024_CAPTURE_LIBS").map(PathBuf::from),
+        };
+        let socket = read_path("POKEHUB_FEAT024_CAPTURE_SOCKET");
+        let sway_pid = value("POKEHUB_FEAT024_CAPTURE_SWAY_PID").parse().unwrap();
+        register_desktop(&dir, &runtime, &socket, sway_pid).unwrap();
+        let desktop_meta = fs::metadata(dir.join("desktop.json")).unwrap();
+        assert_eq!(desktop_meta.uid(), fs::metadata(&dir).unwrap().uid());
+        assert_eq!(desktop_meta.permissions().mode() & 0o022, 0);
+        let identity = Mutex::new(LiveIdentity {
+            profile: Some(AccountIdentity {
+                character: Some("Fixture".into()),
+                email: None,
+                avatar: None,
+                level: None,
+                lives: LiveHudSignal::default(),
+                href: None,
+                token: None,
+            }),
+            ..Default::default()
+        });
+        let path = capture_failure_png(&dir, 1, "f024-1", &identity, 0).unwrap();
+        let image = dir.join("atividade").join(path);
+        assert_eq!(
+            fs::metadata(&image).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(image.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let png = fs::read(&image).unwrap();
+        assert_eq!(png_dimensions(&png), Some((320, 480)));
+        if let Some(evidence_dir) = env::var_os("POKEHUB_COORD_EVIDENCE_DIR") {
+            fs::copy(
+                &image,
+                PathBuf::from(evidence_dir).join("janela-conta-2.png"),
+            )
+            .unwrap();
+        }
+
+        let capture_dir = dir.join("atividade/falhas");
+        for (request, stage) in [
+            (
+                json!({"action":"buy","desktop":"confirm"}),
+                "Confirmar compra",
+            ),
+            (
+                json!({"action":"sale","phase":"loot_result"}),
+                "Conferir recibo da venda",
+            ),
+        ] {
+            let run = chrome_activity::AutomationRun::new(Some("Fixture"));
+            let run_id = run.id().to_owned();
+            let before = fs::read_dir(&capture_dir).unwrap().count();
+            let (send, replies) = std::sync::mpsc::channel();
+            let mut bridge = Bridge {
+                identity: &identity,
+                revision: 0,
+                character: "Fixture".into(),
+                output: Vec::new(),
+                replies,
+                sequence: 0,
+                failure: None,
+                last_stage: None,
+                failure_evidence: Some(FailureEvidence {
+                    dir: dir.clone(),
+                    account: 1,
+                    run,
+                    operation_visible: false,
+                    attempted: false,
+                }),
+            };
+            for (id, ok, error) in [
+                (
+                    1,
+                    Some(
+                        json!({"pointer":{"x":20,"y":20},"resume":"hunt","return_to":{"name":"hunt"}}),
+                    ),
+                    None,
+                ),
+                (2, None, Some("Falha sintética antes do retorno".to_owned())),
+                (3, None, Some("Falha ao sair da loja".to_owned())),
+                (4, Some(json!({"returned":true})), None),
+            ] {
+                send.send(Reply { id, ok, error }).unwrap();
+            }
+            bridge
+                .send(json!({"action":"open","desktop":"locate"}))
+                .unwrap();
+            assert_eq!(
+                bridge.send(request).unwrap_err(),
+                "Falha sintética antes do retorno"
+            );
+            assert!(capture_dir.join(format!("{run_id}.png")).is_file());
+            assert!(
+                bridge
+                    .send(json!({"action":"leave","desktop":"locate"}))
+                    .is_err()
+            );
+            assert_eq!(
+                bridge
+                    .send(json!({"action":"leave","desktop":"verify"}))
+                    .unwrap()["returned"],
+                true
+            );
+            assert_eq!(fs::read_dir(&capture_dir).unwrap().count(), before + 1);
+            let events = chrome_activity::recent(&dir).unwrap();
+            let reports: Vec<_> = events
+                .iter()
+                .filter(|event| {
+                    event.event == "automacao.evidencia" && event.run_id.as_deref() == Some(&run_id)
+                })
+                .collect();
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].account, Some(1));
+            assert!(reports[0].message.contains(stage));
+            assert!(reports[0].message.contains(&format!("{run_id}.png")));
+            assert!(!reports[0].message.contains("Falha sintética"));
+        }
+
+        for (error, expected_png) in [
+            (SCREEN_PANEL, true),
+            (NOTICE_COVERED, true),
+            ("A página do jogo mudou durante o pedido.", false),
+        ] {
+            let run = chrome_activity::AutomationRun::new(Some("Fixture"));
+            let run_id = run.id().to_owned();
+            let (send, replies) = std::sync::mpsc::channel();
+            send.send(Reply {
+                id: 1,
+                ok: None,
+                error: Some(error.to_owned()),
+            })
+            .unwrap();
+            let mut bridge = Bridge {
+                identity: &identity,
+                revision: 0,
+                character: "Fixture".into(),
+                output: Vec::new(),
+                replies,
+                sequence: 0,
+                failure: None,
+                last_stage: None,
+                failure_evidence: Some(FailureEvidence {
+                    dir: dir.clone(),
+                    account: 1,
+                    run,
+                    operation_visible: false,
+                    attempted: false,
+                }),
+            };
+            assert_eq!(
+                bridge
+                    .send(json!({"action":"open","desktop":"locate"}))
+                    .unwrap_err(),
+                error
+            );
+            let image = capture_dir.join(format!("{run_id}.png"));
+            assert_eq!(image.is_file(), expected_png, "{error}");
+            let events = chrome_activity::recent(&dir).unwrap();
+            assert_eq!(
+                events.iter().filter(|event| {
+                    event.event == "automacao.evidencia"
+                        && event.run_id.as_deref() == Some(&run_id)
+                        && event.message.contains("Localizar Poké Mart")
+                        && event.message.contains(&format!("{run_id}.png")) == expected_png
+                }).count(),
+                1
+            );
+        }
+
+        let overlay = chrome_dashboard::overlay_access(&dir).unwrap();
+        overlay.try_lock_shared().unwrap();
+        assert!(capture_failure_png(&dir, 1, "f024-3", &identity, 0).is_err());
+        assert!(!image.with_file_name("f024-3.png").exists());
+        overlay.unlock().unwrap();
+
+        fs::remove_file(&singleton).unwrap();
+        symlink(format!("fixture-{sway_pid}"), &singleton).unwrap();
+        assert!(capture_failure_png(&dir, 1, "f024-2", &identity, 0).is_err());
+        assert!(!image.with_file_name("f024-2.png").exists());
+    }
+
+    #[cfg(feature = "dev-logs")]
+    #[test]
+    fn sale_pc_filter_failures_use_fixed_stage_and_log_categories() {
+        let cases = [
+            (
+                "PH-SALE-PC-FILTER-COUNT",
+                "Contagem dos filtros do PC inválida",
+            ),
+            (
+                "PH-SALE-PC-FILTER-PANEL-OPEN",
+                "Painel de filtros do PC não abriu",
+            ),
+            (
+                "PH-SALE-PC-FILTER-PANEL-CLOSE",
+                "Painel de filtros do PC não fechou",
+            ),
+            (
+                "PH-SALE-PC-FILTER-CLEAR",
+                "Limpeza dos filtros do PC não foi confirmada",
+            ),
+            (
+                "PH-SALE-PC-FILTER-CONTROL",
+                "Controle de filtro do PC indisponível",
+            ),
+            (
+                "PH-SALE-PC-FILTER-OPTION",
+                "Opção de filtro do PC indisponível",
+            ),
+            ("PH-SALE-PC-FILTER-TIER", "Filtro de tier não confirmado"),
+            ("PH-SALE-PC-FILTER-IV", "Filtro de IV não confirmado"),
+            ("PH-SALE-PC-FILTER-SHINY", "Filtro de brilho não confirmado"),
+            (
+                "PH-SALE-PC-FILTER-FAVORITE",
+                "Filtro de favorito não confirmado",
+            ),
+            (
+                "PH-SALE-PC-PAGINATION",
+                "Paginação do PC não foi confirmada",
+            ),
+            ("PH-SALE-PC-ROSTER", "Leitura da caixa do PC inconsistente"),
+            (
+                "PH-SALE-PC-ROSTER-SIZE",
+                "Lote local de Pokémon excedeu o limite",
+            ),
+        ];
+        for (code, reason) in cases {
+            let message = format!("O PC não confirmou os filtros de proteção. [{code}]");
+            assert_eq!(automation_failure(&message), Some(reason));
+            assert!(!reason.contains(code));
+        }
+        let unknown = automation_failure(
+            "O PC não confirmou os filtros de proteção. [PH-SALE-PC-FILTER-IV] Pikachu",
+        )
+        .unwrap();
+        assert_eq!(unknown, "O PC não confirmou os filtros de proteção.");
+        assert!(!unknown.contains("Pikachu"));
+        assert_eq!(
+            automation_stage(&json!({"action":"sale", "phase":"pc_step"})),
+            Some("Aplicar filtros do PC")
+        );
+        assert_eq!(
+            automation_stage(&json!({"action":"sale", "phase":"pc_collection"})),
+            Some("Conferir totais do PC")
+        );
+        let notice = FailureNotice::for_routine(Routine::Sale, None);
+        assert_eq!(notice.title(), "Venda não concluída");
+        assert!(matches!(notice.diagnostic(false), Diagnostic::Sale));
+        let review = FailureNotice::for_routine(Routine::Sale, Some(Review::Sale));
+        assert_eq!(review.title(), "Venda sem confirmação");
+        assert!(matches!(review.diagnostic(false), Diagnostic::SaleReceipt));
+    }
+
+    #[test]
+    fn purchase_and_sale_failures_serialize_only_the_expected_notice_category() {
+        assert_eq!(FailureNotice::Purchase.title(), "Compra não concluída");
+        assert_eq!(FailureNotice::PurchaseReview.title(), "Compra sem confirmação");
+        assert_eq!(FailureNotice::Sale.title(), "Venda não concluída");
+        assert_eq!(FailureNotice::SaleReview.title(), "Venda sem confirmação");
+        let mut status = Status::default();
+        assert!(json!(status).get("failure_notice").is_none());
+        status.failure_notice = Some(FailureNotice::for_routine(Routine::Purchase, None));
+        assert_eq!(json!(status)["failure_notice"], "purchase");
+        status.failure_notice = Some(FailureNotice::for_routine(
+            Routine::Purchase,
+            Some(Review::Purchase),
+        ));
+        assert_eq!(json!(status)["failure_notice"], "purchase_review");
+        status.failure_notice = Some(FailureNotice::for_routine(
+            Routine::Sale,
+            Some(Review::Sale),
+        ));
+        assert_eq!(json!(status)["failure_notice"], "sale_review");
+    }
 
     #[test]
     fn migrates_only_the_expected_local_native_host() -> Result<(), String> {
@@ -1482,10 +6496,297 @@ mod tests {
     }
 
     #[test]
+    fn waits_for_panel_closure_before_clicking_the_market() {
+        for closed in [true, false] {
+            let steps = std::cell::RefCell::new(Vec::new());
+            let mut resume = Value::Null;
+            let result = open_shop(
+                json!({"action": "open", "items": []}),
+                &mut resume,
+                |resume, return_to| {
+                    if !resume.is_null() {
+                        assert_eq!(resume, "fish");
+                        assert_eq!(return_to["name"], "fish");
+                        steps.borrow_mut().push("saved:fish".into());
+                    }
+                    Ok(())
+                },
+                |_| {},
+                |request| match request["desktop"].as_str().unwrap() {
+                    "locate" => Ok(json!({"close_panel": "close"})),
+                    "locate_after_panel_close" => {
+                        assert_eq!(*steps.borrow(), ["close"]);
+                        if closed {
+                            Ok(json!({"pointer": "market", "resume":"fish", "return_to":{
+                                "name":"fish", "title":"Ponto de pesca"
+                            }}))
+                        } else {
+                            Err("Painel ainda aberto.".into())
+                        }
+                    }
+                    "wait" => Ok(json!({"return_to":{
+                        "name":"fish", "title":"Ponto de pesca"
+                    }})),
+                    phase => panic!("Fase inesperada: {phase}"),
+                },
+                |pointer| {
+                    steps
+                        .borrow_mut()
+                        .push(pointer.as_str().unwrap().to_owned());
+                    Ok(())
+                },
+            );
+            if closed {
+                assert_eq!(*steps.borrow(), ["close", "saved:fish", "market"]);
+                assert_eq!(result.unwrap()["opened"], true);
+            } else {
+                assert_eq!(*steps.borrow(), ["close"]);
+                assert_eq!(result.unwrap_err(), "Painel ainda aberto.");
+            }
+        }
+    }
+
+    #[test]
+    fn reads_buy_tab_even_when_the_shop_started_on_sell() {
+        let items = json!(["Ultra Ball", "Poção", "Reviver"]);
+        let mut steps = Vec::new();
+        let mut clicks = Vec::new();
+        let mut resume = json!("hunt");
+        let result = open_shop(
+            json!({"action": "open", "items": items}),
+            &mut resume,
+            |_, _| Ok(()),
+            |_| {},
+            |request| {
+                assert_eq!(request["items"], items);
+                let phase = request["desktop"].as_str().unwrap();
+                steps.push(phase.to_owned());
+                match phase {
+                    "locate" => Ok(json!({"opened": false})),
+                    "wait" => Ok(json!({"return_to": null})),
+                    "buy_tab" => Ok(json!({"pointer": {"x": 12}})),
+                    "stock" => Ok(json!({"balance": 2100, "stock": {
+                        "Ultra Ball": {"stock": 1, "price": 50, "available": true},
+                        "Poção": {"stock": 2, "price": 35, "available": true},
+                        "Reviver": {"stock": 3, "price": 900, "available": true}
+                    }})),
+                    _ => panic!("Fase inesperada: {phase}"),
+                }
+            },
+            |pointer| {
+                clicks.push(pointer);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(steps, ["locate", "wait", "buy_tab", "stock"]);
+        assert_eq!(clicks, [json!({"x": 12})]);
+        assert_eq!(resume, Value::Null);
+        assert_eq!(result["opened"], false);
+        assert_eq!(result["stock"]["Reviver"]["stock"], 3);
+    }
+
+    #[test]
+    fn checks_ownership_before_restoring_after_a_stock_error() {
+        for (owned, restore_fails) in [(false, false), (true, false), (true, true)] {
+            let mut steps = Vec::new();
+            let mut clicks = Vec::new();
+            let mut resume = Value::Null;
+            let mut visit = MarketVisit::default();
+            let result = open_shop(
+                json!({"action": "open", "items": ["Reviver"]}),
+                &mut resume,
+                |resume, return_to| {
+                    visit.resume = resume.clone();
+                    visit.return_to = return_to.clone();
+                    Ok(())
+                },
+                |returned| {
+                    visit.closed = true;
+                    visit.returned = returned;
+                },
+                |request| {
+                    let phase = request["desktop"].as_str().unwrap();
+                    steps.push(phase.to_owned());
+                    match (request["action"].as_str().unwrap(), phase) {
+                        ("open", "locate") if owned => {
+                            Ok(json!({"pointer": 1, "resume": "fish", "return_to": {
+                                "name":"fish","title":"rota de teste"
+                            }}))
+                        }
+                        ("open", "locate") => Ok(json!({"opened": false})),
+                        ("open", "wait") => Ok(json!({"return_to": owned.then(|| json!({
+                            "name":"hunt","title":"rota de teste"
+                        }))})),
+                        ("open", "buy_tab") => Ok(json!({"selected": true})),
+                        ("open", "stock") => Err("Reviver (ausente)".into()),
+                        ("leave", "locate") => Ok(json!({"pointer": 2})),
+                        ("leave", "after_close") => {
+                            assert_eq!(request["resume"], "fish");
+                            Ok(json!({"pointer": 3}))
+                        }
+                        ("leave", "verify") if restore_fails => {
+                            Err("Retorno não confirmado".into())
+                        }
+                        ("leave", "verify") => {
+                            assert_eq!(request["return_to"]["title"], "rota de teste");
+                            Ok(json!({
+                                "restored": true,
+                                "activity": "fish",
+                                "market_open": false,
+                                "return_visible": false
+                            }))
+                        }
+                        _ => panic!("Ação inesperada: {request}"),
+                    }
+                },
+                |pointer| {
+                    clicks.push(pointer);
+                    Ok(())
+                },
+            );
+            let error = result.unwrap_err();
+            assert!(error.starts_with("Reviver (ausente)"));
+            assert_eq!(error.contains("Retorno não confirmado"), restore_fails);
+            assert_eq!(&steps[..4], ["locate", "wait", "buy_tab", "stock"]);
+            if owned {
+                assert_eq!(visit.activity(), Some(ActivityKind::Fish));
+                assert_eq!(&steps[4..], ["locate", "after_close", "verify"]);
+                assert_eq!(clicks, [json!(1), json!(2), json!(3)]);
+                assert_eq!(visit.closed, !restore_fails);
+                assert_eq!(visit.returned, !restore_fails);
+            } else {
+                assert_eq!(steps.len(), 4);
+                assert!(clicks.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn drawer_review_tracks_connected_account_even_after_notice_is_cleared() {
+        let dir = env::temp_dir().join(format!("pokehub-drawer-review-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let status = Status { connected: true, character: Some("fixture".into()),
+            session: Some("session".into()), ..Status::default() };
+        atomic_write(&status_file(&dir, 1), &status).unwrap();
+        let control = Control { paused: true, review: Some(Review::Purchase), ..Control::default() };
+        atomic_write(&dir.join("identidades.json"), &BTreeMap::from([("fixture", control)])).unwrap();
+        let mut manual = None;
+        let state = drawer_request(&dir, 1, DrawerRequest::State {}, Some("fixture"), None, "session", &mut manual).unwrap();
+        assert_eq!(state["review"], "purchase");
+        let disconnected = drawer_request(&dir, 1, DrawerRequest::State {}, Some("other"), None, "session", &mut manual).unwrap();
+        assert!(disconnected["review"].is_null());
+        let stale = drawer_request(&dir, 1, DrawerRequest::State {}, Some("fixture"), None, "other-session", &mut manual).unwrap();
+        assert!(stale["review"].is_null());
+        let mut checked = control;
+        checked.finished(control, 1, Job::Inspect, Some(Routine::Purchase), false, false);
+        assert_eq!(checked.review, Some(Review::Purchase));
+        assert!(checked.paused);
+        checked.finished(control, 2, Job::Inspect, None, false, false);
+        assert_eq!(checked.review, None);
+        assert!(!checked.paused);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn explicit_review_preserves_guards_and_persists_only_after_safe_check() {
+        let dir = env::temp_dir().join(format!("pokehub-explicit-review-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let mut status = Status { connected: true, character: Some("fixture".into()),
+            session: Some("session".into()), ..Status::default() };
+        for routine in [Routine::Purchase, Routine::Sale] {
+            let review = Review::from(routine);
+            let control = Control { paused:true, review:Some(review),
+                sales:Sales { loot:true, ..Sales::default() }, sales_enabled:Some(false),
+                prefs:Preferences { ball_target:7, ..Preferences::default() }, ..Control::default() };
+            atomic_write(&status_file(&dir, 1), &status).unwrap();
+            atomic_write(&dir.join("identidades.json"), &BTreeMap::from([("fixture", control)])).unwrap();
+            let mut manual = None;
+            let request = || DrawerRequest::Review { routine };
+            assert!(drawer_request(&dir, 1, request(), Some("other"), Some("session"), "session", &mut manual).is_err());
+            assert!(drawer_request(&dir, 1, request(), Some("fixture"), Some("stale"), "session", &mut manual).is_err());
+            let wrong = if routine == Routine::Purchase { Routine::Sale } else { Routine::Purchase };
+            assert!(drawer_request(&dir, 1, DrawerRequest::Review { routine:wrong }, Some("fixture"), Some("session"), "session", &mut manual).is_err());
+            assert!(drawer_request(&dir, 1, DrawerRequest::Auto { routine, enabled:true }, Some("fixture"), Some("session"), "session", &mut manual).is_err());
+            status.busy = true;
+            atomic_write(&status_file(&dir, 1), &status).unwrap();
+            assert!(drawer_request(&dir, 1, request(), Some("fixture"), Some("session"), "session", &mut manual).is_err());
+            status.busy = false;
+            atomic_write(&status_file(&dir, 1), &status).unwrap();
+            edit_control(&dir, 1, "fixture", |c| { c.return_pending=true; Ok(()) }).unwrap();
+            assert!(drawer_request(&dir, 1, request(), Some("fixture"), Some("session"), "session", &mut manual).is_err());
+            edit_control(&dir, 1, "fixture", |c| { c.return_pending=false; c.enabled=true; Ok(()) }).unwrap();
+            assert!(drawer_request(&dir, 1, request(), Some("fixture"), Some("session"), "session", &mut manual).is_err());
+            drawer_request(&dir, 1, DrawerRequest::Auto { routine:Routine::Purchase, enabled:false }, Some("fixture"), Some("session"), "session", &mut manual).unwrap();
+            let off = read_controls(&dir).unwrap()["fixture"];
+            assert!(!off.enabled && off.paused && off.review == Some(review));
+            assert_eq!(off.prefs.ball_target, 7);
+            manual = Some(Job::Inspect);
+            assert!(drawer_request(&dir, 1, request(), Some("fixture"), Some("session"), "session", &mut manual).is_err());
+            manual = None;
+            drawer_request(&dir, 1, request(), Some("fixture"), Some("session"), "session", &mut manual).unwrap();
+            assert_eq!(manual, Some(Job::Review(routine)));
+            assert!(drawer_request(&dir, 1, DrawerRequest::Inspect {}, Some("fixture"), Some("session"), "session", &mut manual).is_err());
+            assert!(drawer_request(&dir, 1, DrawerRequest::SalePreview {}, Some("fixture"), Some("session"), "session", &mut manual).is_err());
+            assert_eq!(manual, Some(Job::Review(routine)));
+            assert_eq!(read_controls(&dir).unwrap()["fixture"].review, Some(review));
+            let started = off;
+            edit_control(&dir, 1, "fixture", |c| {
+                c.finished(started, 10, Job::Review(routine), Some(routine), false, false);
+                assert!(c.paused && c.review == Some(review));
+                c.review = Some(Review::from(wrong));
+                c.finished(started, 11, Job::Review(routine), None, false, false);
+                assert!(c.paused && c.review == Some(Review::from(wrong)));
+                c.review = Some(review);
+                c.return_pending = true;
+                c.finished(started, 11, Job::Review(routine), None, false, false);
+                assert!(c.paused && c.review == Some(review));
+                c.enabled = true;
+                c.return_pending = false;
+                c.finished(started, 11, Job::Review(routine), None, false, false);
+                assert!(c.paused && c.review == Some(review));
+                c.enabled = false;
+                c.return_pending = true;
+                c.finish_return(Job::Review(routine), &MarketVisit { closed:true, ..MarketVisit::default() }, None, false, 12);
+                c.finished(started, 12, Job::Review(routine), None, false, false);
+                Ok(())
+            }).unwrap();
+            let saved = read_controls(&dir).unwrap()["fixture"];
+            assert!(!saved.paused && saved.review.is_none() && !saved.enabled && !saved.sales_enabled());
+            assert_eq!(saved.scheduled(12), None);
+            assert!(saved.sales.loot && saved.prefs.ball_target == 7);
+            manual = None;
+            let enabled = drawer_request(&dir, 1, DrawerRequest::Auto { routine, enabled:true }, Some("fixture"), Some("session"), "session", &mut manual).unwrap();
+            assert_eq!(enabled[if routine == Routine::Purchase { "enabled" } else { "sales_enabled" }], true);
+            assert_eq!(read_controls(&dir).unwrap()["fixture"].scheduled(epoch_seconds()), Some(if routine == Routine::Purchase { Job::Refill } else { Job::Sale }));
+        }
+        let mut unknown = Control { enabled:true, paused:true, review:Some(Review::LegacyUnknown), ..Control::default() };
+        atomic_write(&dir.join("identidades.json"), &BTreeMap::from([("fixture", unknown)])).unwrap();
+        let mut manual = None;
+        assert!(drawer_request(&dir, 1, DrawerRequest::Review { routine:Routine::Purchase }, Some("fixture"), Some("session"), "session", &mut manual).is_err());
+        assert_eq!(read_controls(&dir).unwrap()["fixture"].review, Some(Review::LegacyUnknown));
+        let previous = unknown;
+        unknown.set_auto(Routine::Purchase, false, 1).unwrap();
+        unknown.update_schedule(previous, 1);
+        assert!(!unknown.paused && unknown.review.is_none());
+        let mut no_review = Control { enabled:true, paused:true, ..Control::default() };
+        let previous = no_review;
+        no_review.set_auto(Routine::Purchase, false, 1).unwrap();
+        no_review.update_schedule(previous, 1);
+        assert!(!no_review.paused);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn drawer_updates_only_the_selected_field_with_a_valid_value() {
         let mut control = Control::default();
         assert!(DrawerField::Hours.set(&mut control, json!(0)).is_err());
-        assert!(DrawerField::Enabled.set(&mut control, json!(1)).is_err());
+        assert!(
+            serde_json::from_value::<DrawerRequest>(json!({
+                "action": "auto", "routine": "purchase", "enabled": 1
+            }))
+            .is_err()
+        );
         assert!(
             DrawerField::PotionKind
                 .set(&mut control, json!(POTIONS.len()))
@@ -1504,6 +6805,1288 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn dashboard_vote_is_consumed_only_by_its_session() {
+        let dir = env::temp_dir().join(format!("pokeafk-vote-session-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        assert!(open_topidle(&dir, 1).is_err());
+        let status = Status {
+            connected: true,
+            session: Some("100:1".into()),
+            ..Status::default()
+        };
+        atomic_write(&status_file(&dir, 1), &status).unwrap();
+        open_topidle(&dir, 1).unwrap();
+        assert!(!claim_vote(&dir, 1, "100:2").unwrap());
+        assert!(!claim_vote(&dir, 1, "100:1").unwrap());
+        open_topidle(&dir, 1).unwrap();
+        assert!(claim_vote(&dir, 1, "100:1").unwrap());
+        assert!(!claim_vote(&dir, 1, "100:1").unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn live_discovery_diagnostics_are_fixed_and_quiet_for_busy() {
+        assert_eq!(
+            live_discovery_bridge_code(
+                "O painel não respondeu. Confira o resultado no jogo antes de repetir."
+            ),
+            "live_discovery.bridge.timeout"
+        );
+        assert_eq!(
+            live_discovery_bridge_code("token=private&channel=secret"),
+            "live_discovery.bridge.game_request_failed"
+        );
+        assert_eq!(
+            live_discovery_bridge_code("Abra o PokéAFK em uma aba antes de usar a loja."),
+            "live_discovery.route.tab_missing"
+        );
+        assert_eq!(
+            live_discovery_bridge_code("live_discovery.bridge.content_send_failed"),
+            "live_discovery.bridge.content_send_failed"
+        );
+        assert_eq!(
+            live_discovery_bridge_code("live_discovery.content.invalid_envelope"),
+            "live_discovery.content.invalid_envelope"
+        );
+        assert_eq!(live_discovery_log_code("live_discovery.game.busy"), None);
+        assert_eq!(
+            live_discovery_log_code("live_discovery.content.invalid_envelope"),
+            Some("live_discovery.content.invalid_envelope")
+        );
+        assert_eq!(
+            live_discovery_log_code("live_discovery.result.invalid_schema"),
+            Some("live_discovery.result.invalid_schema")
+        );
+        assert_eq!(
+            live_discovery_log_code("https://private.example/live?token=secret"),
+            Some("live_discovery.scan.failed")
+        );
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn old_document_result_must_not_block_new_discovery() {
+        let dir = env::temp_dir().join(format!("live-late-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let current = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()),
+            document_href:Some("https://pokeafk.io/".into()), document_token:Some("document-2".into()), ..Status::default() };
+        atomic_write(&status_file(&dir, 1), &current).unwrap();
+        let old = LiveDiscoveryResult { id:"old-1".into(), account:1, session:"100:1".into(), expires:epoch_seconds()+30,
+            document_href:"https://pokeafk.io/".into(), document_token:"document-1".into(), status:LiveDiscoveryStatus::Complete,
+            restored:true, twitch:vec![], kick:vec![], viewers:BTreeMap::new(), platform_captured_at:LiveCatalogTimes::default() };
+        atomic_write(&live_discovery_result_file(&dir, 1), &old).unwrap();
+        let requested = request_live_discovery(&dir, 1);
+        assert!(requested.is_ok(), "old document must not block current request: {:?}", requested.as_ref().err());
+        assert_eq!(requested.unwrap().document_token.as_deref(), Some("document-2"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn concurrent_same_scope_result_is_preserved_and_expired_result_clears() {
+        let dir = env::temp_dir().join(format!("live-contend-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let current = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()),
+            document_href:Some("https://pokeafk.io/".into()), document_token:Some("document-2".into()), ..Status::default() };
+        atomic_write(&status_file(&dir, 1), &current).unwrap();
+        let mut result = LiveDiscoveryResult { id:"current-1".into(), account:1, session:"100:1".into(), expires:epoch_seconds()+30,
+            document_href:"https://pokeafk.io/".into(), document_token:"document-2".into(), status:LiveDiscoveryStatus::Complete,
+            restored:true, twitch:vec![], kick:vec![], viewers:BTreeMap::new(), platform_captured_at:LiveCatalogTimes::default() };
+        let path = live_discovery_result_file(&dir, 1); atomic_write(&path, &result).unwrap();
+        let before = fs::read(&path).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| { barrier.wait(); request_live_discovery(&dir, 1) });
+            let b = scope.spawn(|| { barrier.wait(); request_live_discovery(&dir, 1) });
+            assert!(a.join().unwrap().is_err()); assert!(b.join().unwrap().is_err());
+        });
+        assert_eq!(fs::read(&path).unwrap(), before, "active same-scope result must not be deleted or changed");
+        let unknown_owner = LiveDiscoveryTicket { id:"other-1".into(), account:1, session:"100:1".into(),
+            document_href:current.document_href.clone(), document_token:current.document_token.clone(), expires:result.expires };
+        atomic_write(&live_discovery_owner_file(&dir, 1), &unknown_owner).unwrap();
+        assert!(request_live_discovery(&dir, 1).is_err(), "unrelated owner alone does not prove a same-scope result stale");
+        assert_eq!(fs::read(&path).unwrap(), before);
+        result.expires = epoch_seconds().saturating_sub(1); atomic_write(&path, &result).unwrap();
+        let ticket = request_live_discovery(&dir, 1).expect("expired result must not block");
+        assert_eq!(ticket.document_token.as_deref(), Some("document-2"));
+        assert!(!path.exists());
+        eprintln!("SAME_SCOPE concurrent_requests=blocked result=preserved expired=retry_allowed");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn old_poll_must_not_remove_new_same_scope_result() {
+        let dir = env::temp_dir().join(format!("live-race-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()),
+            document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), ..Status::default() };
+        atomic_write(&status_file(&dir, 1), &status).unwrap();
+        let old = LiveDiscoveryTicket { id:"old-1".into(), account:1, session:"100:1".into(),
+            document_href:status.document_href.clone(), document_token:status.document_token.clone(), expires:epoch_seconds()+30 };
+        let doc = LiveDiscoveryDocument { href:status.document_href.clone().unwrap(), token:status.document_token.clone().unwrap() };
+        let save = |ticket: &LiveDiscoveryTicket| save_live_discovery_result(&dir, ticket, LiveDiscoveryStatus::Complete, true,
+            Some(&doc), vec![], vec![], BTreeMap::new(), LiveCatalogTimes::default());
+        atomic_write(&live_discovery_owner_file(&dir, 1), &old).unwrap();
+        save(&old).unwrap();
+        let path = live_discovery_result_file(&dir, 1);
+        let entered = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let resume = std::sync::Arc::new(std::sync::Barrier::new(2));
+        *LIVE_POLL_TEST_BARRIER.lock().unwrap() = Some((path.clone(), entered.clone(), resume.clone()));
+        let next = std::thread::scope(|scope| {
+            let poll = scope.spawn(|| poll_live_discovery(&dir, &old));
+            entered.wait();
+            let probe = fs::File::options().write(true).create(true).truncate(false).mode(0o600)
+                .open(dir.join("conta-1-buscar-lives.lock")).unwrap();
+            let locked = match probe.try_lock() {
+                Ok(()) => { drop(probe); false },
+                Err(TryLockError::WouldBlock) => true,
+                Err(TryLockError::Error(error)) => panic!("mailbox probe: {error}"),
+            };
+            assert!(matches!(cancel_live_discovery(&dir, &old), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+            assert!(matches!(request_live_discovery(&dir, 1), Err(LiveDiscoveryRequestError::Busy)));
+            resume.wait(); poll.join().unwrap().unwrap();
+            cancel_live_discovery(&dir, &old).unwrap();
+            let next = request_live_discovery(&dir, 1).unwrap();
+            assert_eq!(claim_live_discovery(&dir, 1, "100:1").unwrap(), Some(next.clone()));
+            save(&next).unwrap();
+            eprintln!("RACE mailbox_held_during_poll={locked} deferred=true"); next
+        });
+        *LIVE_POLL_TEST_BARRIER.lock().unwrap() = None;
+        let saved = poll_live_discovery(&dir, &next).unwrap().expect("new result must survive old poll");
+        assert_eq!(saved.id, next.id);
+        assert!(poll_live_discovery(&dir, &next).unwrap().is_none(), "new result is delivered exactly once");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn old_cancel_must_not_replace_current_cancel() {
+        let dir = env::temp_dir().join(format!("live-cancel-race-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()),
+            document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), ..Status::default() };
+        atomic_write(&status_file(&dir, 1), &status).unwrap();
+        let old = request_live_discovery(&dir, 1).unwrap();
+        assert!(claim_live_discovery(&dir, 1, "100:1").unwrap().is_some());
+        cancel_live_discovery(&dir, &old).unwrap();
+        let current = request_live_discovery(&dir, 1).unwrap();
+        assert!(claim_live_discovery(&dir, 1, "100:1").unwrap().is_some());
+        cancel_live_discovery(&dir, &current).unwrap();
+        cancel_live_discovery(&dir, &old).unwrap();
+        assert!(live_discovery_cancelled(&dir, &current), "old cancel must not overwrite current cancellation");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn old_save_must_not_overwrite_new_owner_result() {
+        let dir = env::temp_dir().join(format!("live-save-race-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()),
+            document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), ..Status::default() };
+        atomic_write(&status_file(&dir, 1), &status).unwrap();
+        let old = request_live_discovery(&dir, 1).unwrap();
+        assert!(claim_live_discovery(&dir, 1, "100:1").unwrap().is_some());
+        cancel_live_discovery(&dir, &old).unwrap();
+        let current = request_live_discovery(&dir, 1).unwrap();
+        assert!(claim_live_discovery(&dir, 1, "100:1").unwrap().is_some());
+        let doc = LiveDiscoveryDocument { href:status.document_href.clone().unwrap(), token:status.document_token.clone().unwrap() };
+        for ticket in [&current, &old] {
+            save_live_discovery_result(&dir, ticket, LiveDiscoveryStatus::Complete, true, Some(&doc), vec![], vec![], BTreeMap::new(), LiveCatalogTimes::default()).unwrap();
+        }
+        let result: LiveDiscoveryResult = serde_json::from_slice(&fs::read(live_discovery_result_file(&dir, 1)).unwrap()).unwrap();
+        assert_eq!(result.id, current.id, "late old save must not overwrite current owner");
+        assert!(poll_live_discovery(&dir, &current).unwrap().is_some());
+        assert!(poll_live_discovery(&dir, &current).unwrap().is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn failed_new_request_restores_previous_owner_and_cancel() {
+        let dir = env::temp_dir().join(format!("live-rollback-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()),
+            document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), ..Status::default() };
+        atomic_write(&status_file(&dir, 1), &status).unwrap();
+        let old = request_live_discovery(&dir, 1).unwrap(); cancel_live_discovery(&dir, &old).unwrap();
+        let before_owner = fs::read(live_discovery_owner_file(&dir, 1)).unwrap();
+        let before_cancel = fs::read(live_discovery_cancel_file(&dir, 1)).unwrap();
+        let temporary = live_discovery_request_file(&dir, 1).with_extension(format!("{}.new", std::process::id()));
+        fs::create_dir(&temporary).unwrap();
+        assert!(request_live_discovery(&dir, 1).is_err());
+        assert!(!live_discovery_request_file(&dir, 1).exists());
+        assert_eq!(fs::read(live_discovery_owner_file(&dir, 1)).unwrap(), before_owner);
+        assert_eq!(fs::read(live_discovery_cancel_file(&dir, 1)).unwrap(), before_cancel);
+        eprintln!("ROLLBACK request_write=failed previous_owner=restored cancellation=preserved");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn rejected_request_preserves_cancellation_marker() {
+        let dir = env::temp_dir().join(format!("live-marker-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()),
+            document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), ..Status::default() };
+        atomic_write(&status_file(&dir, 1), &status).unwrap();
+        let ticket = request_live_discovery(&dir, 1).unwrap(); cancel_live_discovery(&dir, &ticket).unwrap();
+        let result = LiveDiscoveryResult { id:ticket.id.clone(), account:1, session:ticket.session.clone(), expires:ticket.expires,
+            document_href:status.document_href.clone().unwrap(), document_token:status.document_token.clone().unwrap(),
+            status:LiveDiscoveryStatus::Complete, restored:true, twitch:vec![], kick:vec![], viewers:BTreeMap::new(),
+            platform_captured_at:LiveCatalogTimes::default() };
+        atomic_write(&live_discovery_result_file(&dir, 1), &result).unwrap();
+        let before = fs::read(live_discovery_cancel_file(&dir, 1)).unwrap();
+        assert!(request_live_discovery(&dir, 1).is_err());
+        assert_eq!(fs::read(live_discovery_cancel_file(&dir, 1)).unwrap(), before);
+        assert!(live_discovery_cancelled(&dir, &ticket));
+        eprintln!("REJECT same_scope_result=preserved cancellation=preserved");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn concurrent_old_cancel_cannot_erase_new_cancel() {
+        let dir = env::temp_dir().join(format!("live-cancel-barrier-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()),
+            document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), ..Status::default() };
+        atomic_write(&status_file(&dir, 1), &status).unwrap();
+        let old = request_live_discovery(&dir, 1).unwrap();
+        assert!(claim_live_discovery(&dir, 1, "100:1").unwrap().is_some());
+        let entered = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let resume = std::sync::Arc::new(std::sync::Barrier::new(2));
+        *LIVE_CANCEL_TEST_BARRIER.lock().unwrap() = Some((dir.clone(), old.id.clone(), entered.clone(), resume.clone()));
+        let current = std::thread::scope(|scope| {
+            let prior = scope.spawn(|| cancel_live_discovery(&dir, &old)); entered.wait();
+            let probe = fs::File::options().write(true).create(true).truncate(false).mode(0o600)
+                .open(dir.join("conta-1-buscar-lives.lock")).unwrap();
+            let locked = match probe.try_lock() {
+                Ok(()) => { drop(probe); false }, Err(TryLockError::WouldBlock) => true,
+                Err(TryLockError::Error(error)) => panic!("mailbox probe: {error}"),
+            };
+            assert!(matches!(request_live_discovery(&dir, 1), Err(LiveDiscoveryRequestError::Busy)));
+            resume.wait(); prior.join().unwrap().unwrap();
+            let ticket = request_live_discovery(&dir, 1).unwrap();
+            assert!(claim_live_discovery(&dir, 1, "100:1").unwrap().is_some());
+            cancel_live_discovery(&dir, &ticket).unwrap();
+            eprintln!("CANCEL_RACE mailbox_held_during_cancel={locked} deferred=true"); ticket
+        });
+        *LIVE_CANCEL_TEST_BARRIER.lock().unwrap() = None;
+        assert!(live_discovery_cancelled(&dir, &current), "current cancellation must survive old cancel");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn fresh_failed_result_requires_proven_old_owner() {
+        let dir = env::temp_dir().join(format!("live-failed-owner-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()),
+            document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-2".into()), ..Status::default() };
+        atomic_write(&status_file(&dir, 1), &status).unwrap();
+        let old = LiveDiscoveryTicket { id:"old-failed".into(), account:1, session:"100:1".into(),
+            document_href:status.document_href.clone(), document_token:Some("doc-1".into()), expires:epoch_seconds()+30 };
+        let result = LiveDiscoveryResult { id:old.id.clone(), account:1, session:old.session.clone(), expires:old.expires,
+            document_href:String::new(), document_token:String::new(), status:LiveDiscoveryStatus::Failed, restored:false,
+            twitch:vec![], kick:vec![], viewers:BTreeMap::new(), platform_captured_at:LiveCatalogTimes::default() };
+        let path = live_discovery_result_file(&dir, 1); atomic_write(&path, &result).unwrap();
+        assert!(request_live_discovery(&dir, 1).is_err(), "unbound failure must remain pending");
+        assert!(path.exists());
+        atomic_write(&live_discovery_owner_file(&dir, 1), &old).unwrap();
+        let next = request_live_discovery(&dir, 1).expect("bound old document must allow a new request");
+        assert_eq!(next.document_token.as_deref(), Some("doc-2"));
+        assert!(!path.exists(), "proven superseded result must be retired");
+        assert!(live_discovery_completed(&dir, &old).unwrap(), "retirement records the original terminal");
+        eprintln!("FAILED_RESULT unbound=preserved bound_old=retry_allowed");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn ambiguous_old_result_never_displaces_active_owner() {
+        for case in ["empty_token", "owner_document", "owner_expiry", "failed_owner_empty_token"] {
+            let dir = env::temp_dir().join(format!("live-ambiguous-{}-{}-{}", case, std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
+            fs::create_dir(&dir).unwrap();
+            let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()), document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-2".into()), ..Status::default() };
+            atomic_write(&status_file(&dir, 1), &status).unwrap();
+            let result = LiveDiscoveryResult { id:"same-a".into(), account:1, session:"100:1".into(), expires:epoch_seconds()+30,
+                document_href:"https://pokeafk.io/".into(), document_token:if case == "empty_token" { "" } else { "doc-1" }.into(), status:if case == "failed_owner_empty_token" { LiveDiscoveryStatus::Failed } else { LiveDiscoveryStatus::Complete },
+                restored:case != "failed_owner_empty_token", twitch:vec![], kick:vec![], viewers:BTreeMap::new(), platform_captured_at:LiveCatalogTimes::default() };
+            let owner = LiveDiscoveryTicket { id:result.id.clone(), account:1, session:result.session.clone(), expires:result.expires + u64::from(case == "owner_expiry"),
+                document_href:Some(result.document_href.clone()), document_token:Some(if case == "owner_document" { "doc-2" } else if case == "failed_owner_empty_token" { "" } else { "doc-1" }.into()) };
+            if case != "empty_token" { atomic_write(&live_discovery_owner_file(&dir, 1), &owner).unwrap(); }
+            let path = live_discovery_result_file(&dir, 1); atomic_write(&path, &result).unwrap(); let original = fs::read(&path).unwrap();
+            assert!(request_live_discovery(&dir, 1).is_err(), "{case}: ambiguity must block admission");
+            assert_eq!(fs::read(&path).unwrap(), original, "{case}: preserve result");
+            assert!(!live_discovery_completed_file(&dir, 1).exists(), "{case}: do not terminate an incompatible owner");
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn legacy_unowned_result_is_not_overwritten_by_another_ticket() {
+        let dir = env::temp_dir().join(format!("live-legacy-result-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()),
+            document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), ..Status::default() };
+        atomic_write(&status_file(&dir, 1), &status).unwrap();
+        let a = LiveDiscoveryTicket { id:"old-a".into(), account:1, session:"100:1".into(), document_href:status.document_href.clone(), document_token:status.document_token.clone(), expires:epoch_seconds()+30 };
+        let b = LiveDiscoveryTicket { id:"current-b".into(), ..a.clone() };
+        let doc = LiveDiscoveryDocument { href:status.document_href.unwrap(), token:status.document_token.unwrap() };
+        let save = |ticket: &LiveDiscoveryTicket| save_live_discovery_result(&dir, ticket, LiveDiscoveryStatus::Complete, true, Some(&doc), vec![], vec![], BTreeMap::new(), LiveCatalogTimes::default());
+        let result = LiveDiscoveryResult { id:b.id.clone(), account:b.account, session:b.session.clone(), expires:b.expires,
+            document_href:doc.href.clone(), document_token:doc.token.clone(), status:LiveDiscoveryStatus::Complete, restored:true,
+            twitch:vec![], kick:vec![], viewers:BTreeMap::new(), platform_captured_at:LiveCatalogTimes::default() };
+        atomic_write(&live_discovery_result_file(&dir, 1), &result).unwrap();
+        assert!(save(&a).is_err(), "unowned result cannot be displaced by another ticket");
+        let found: LiveDiscoveryResult = serde_json::from_slice(&fs::read(live_discovery_result_file(&dir, 1)).unwrap()).unwrap();
+        assert_eq!(found.id, b.id); fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn legacy_unowned_cancel_preserves_other_marker() {
+        let dir = env::temp_dir().join(format!("live-legacy-cancel-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let a = LiveDiscoveryTicket { id:"old-a".into(), account:1, session:"100:1".into(),
+            document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), expires:epoch_seconds()+30 };
+        let path = live_discovery_cancel_file(&dir, 1); atomic_write(&path, &"current-b").unwrap();
+        assert!(cancel_live_discovery(&dir, &a).is_err(), "unowned cancellation cannot replace a different marker");
+        let found: String = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(found, "current-b"); fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn unreadable_result_is_preserved_and_request_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = env::temp_dir().join(format!("live-unreadable-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()),
+            document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), ..Status::default() };
+        atomic_write(&status_file(&dir, 1), &status).unwrap();
+        let result = LiveDiscoveryResult { id:"current".into(), account:1, session:"100:1".into(), expires:epoch_seconds()+30,
+            document_href:status.document_href.unwrap(), document_token:status.document_token.unwrap(), status:LiveDiscoveryStatus::Complete,
+            restored:true, twitch:vec![], kick:vec![], viewers:BTreeMap::new(), platform_captured_at:LiveCatalogTimes::default() };
+        let path = live_discovery_result_file(&dir, 1); atomic_write(&path, &result).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0)).unwrap();
+        assert!(request_live_discovery(&dir, 1).is_err(), "unreadable result must block admission");
+        assert!(path.exists(), "unreadable result must not be deleted");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap(); fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn supported_next_request_is_claimed_after_previous_result_is_consumed() {
+        let dir = env::temp_dir().join(format!("live-legacy-next-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()),
+            document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), ..Status::default() };
+        atomic_write(&status_file(&dir, 1), &status).unwrap();
+        let old = LiveDiscoveryTicket { id:"legacy-a".into(), account:1, session:"100:1".into(),
+            document_href:status.document_href.clone(), document_token:status.document_token.clone(), expires:epoch_seconds()+30 };
+        let doc = LiveDiscoveryDocument { href:status.document_href.unwrap(), token:status.document_token.unwrap() };
+        atomic_write(&live_discovery_request_file(&dir, 1), &old).unwrap();
+        assert!(claim_live_discovery(&dir, 1, "100:1").unwrap().is_some());
+        save_live_discovery_result(&dir, &old, LiveDiscoveryStatus::Complete, true, Some(&doc), vec![], vec![], BTreeMap::new(), LiveCatalogTimes::default()).unwrap();
+        fs::remove_file(live_discovery_result_file(&dir, 1)).unwrap();
+        let next = request_live_discovery(&dir, 1).expect("supported producer must replace completed owner");
+        assert_eq!(live_discovery_owner(&dir, 1).unwrap(), Some(next.clone()));
+        let claimed = claim_live_discovery(&dir, 1, "100:1").unwrap();
+        assert_eq!(claimed, Some(next), "next supported request must not be blocked by completed owner");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn cancelled_generation_cannot_publish_after_cleanup() {
+        let dir = env::temp_dir().join(format!("live-cancel-cleanup-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()),
+            document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), ..Status::default() };
+        atomic_write(&status_file(&dir, 1), &status).unwrap();
+        let ticket = request_live_discovery(&dir, 1).unwrap();
+        assert!(claim_live_discovery(&dir, 1, "100:1").unwrap().is_some());
+        cancel_live_discovery(&dir, &ticket).unwrap();
+        let doc = LiveDiscoveryDocument { href:status.document_href.unwrap(), token:status.document_token.unwrap() };
+        let save = || save_live_discovery_result(&dir, &ticket, LiveDiscoveryStatus::Complete, true, Some(&doc), vec![], vec![], BTreeMap::new(), LiveCatalogTimes::default());
+        save().unwrap(); clear_live_discovery_cancel(&dir, &ticket).unwrap(); save().unwrap();
+        assert!(!live_discovery_result_file(&dir, 1).exists(), "cancelled ticket must not publish after cleanup");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn legacy_fresh_result_blocks_unowned_claim() {
+        let dir = env::temp_dir().join(format!("live-legacy-pending-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos())); fs::create_dir(&dir).unwrap();
+        let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()), document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), ..Status::default() };
+        atomic_write(&status_file(&dir, 1), &status).unwrap();
+        let ticket = LiveDiscoveryTicket { id:"legacy-b".into(), account:1, session:"100:1".into(), document_href:status.document_href.clone(), document_token:status.document_token.clone(), expires:epoch_seconds()+30 };
+        let result = LiveDiscoveryResult { id:"legacy-a".into(), account:1, session:ticket.session.clone(), expires:ticket.expires, document_href:status.document_href.unwrap(), document_token:status.document_token.unwrap(), status:LiveDiscoveryStatus::Complete, restored:true, twitch:vec![], kick:vec![], viewers:BTreeMap::new(), platform_captured_at:LiveCatalogTimes::default() };
+        atomic_write(&live_discovery_request_file(&dir, 1), &ticket).unwrap(); atomic_write(&live_discovery_result_file(&dir, 1), &result).unwrap();
+        assert!(claim_live_discovery(&dir, 1, "100:1").unwrap().is_none(), "fresh result must not be displaced");
+        assert!(live_discovery_request_file(&dir, 1).exists());
+        let found: LiveDiscoveryResult = serde_json::from_slice(&fs::read(live_discovery_result_file(&dir, 1)).unwrap()).unwrap(); assert_eq!(found.id, "legacy-a");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn expired_crashed_owner_allows_valid_legacy_successor() {
+        let dir = env::temp_dir().join(format!("live-crash-owner-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos())); fs::create_dir(&dir).unwrap();
+        let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()), document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), ..Status::default() };
+        atomic_write(&status_file(&dir, 1), &status).unwrap();
+        let next = LiveDiscoveryTicket { id:"legacy-b".into(), account:1, session:"100:1".into(), document_href:status.document_href.clone(), document_token:status.document_token.clone(), expires:epoch_seconds()+30 };
+        let old = LiveDiscoveryTicket { id:"crashed-a".into(), expires:epoch_seconds().saturating_sub(1), ..next.clone() };
+        atomic_write(&live_discovery_owner_file(&dir, 1), &old).unwrap(); atomic_write(&live_discovery_request_file(&dir, 1), &next).unwrap();
+        assert_eq!(claim_live_discovery(&dir, 1, "100:1").unwrap(), Some(next.clone()), "expired owner cannot block a valid successor");
+        assert_eq!(live_discovery_owner(&dir, 1).unwrap(), Some(next));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn published_legacy_result_cannot_reappear_before_successor_claim() {
+        let dir = env::temp_dir().join(format!("live-legacy-done-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos())); fs::create_dir(&dir).unwrap();
+        let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()), document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), ..Status::default() };
+        atomic_write(&status_file(&dir, 1), &status).unwrap();
+        let old = LiveDiscoveryTicket { id:"legacy-a".into(), account:1, session:"100:1".into(), document_href:status.document_href.clone(), document_token:status.document_token.clone(), expires:epoch_seconds()+30 };
+        atomic_write(&live_discovery_request_file(&dir, 1), &old).unwrap(); assert!(claim_live_discovery(&dir, 1, "100:1").unwrap().is_some());
+        save_live_discovery_result(&dir, &old, LiveDiscoveryStatus::Failed, false, None, vec![], vec![], BTreeMap::new(), LiveCatalogTimes::default()).unwrap();
+        assert!(poll_live_discovery(&dir, &old).unwrap().is_some());
+        let _ = save_live_discovery_result(&dir, &old, LiveDiscoveryStatus::Failed, false, None, vec![], vec![], BTreeMap::new(), LiveCatalogTimes::default());
+        assert!(!live_discovery_result_file(&dir, 1).exists(), "completed A must not reappear before B request");
+        let next = request_live_discovery(&dir, 1).unwrap();
+        let _ = save_live_discovery_result(&dir, &old, LiveDiscoveryStatus::Failed, false, None, vec![], vec![], BTreeMap::new(), LiveCatalogTimes::default());
+        assert!(!live_discovery_result_file(&dir, 1).exists(), "completed A must not reappear before B claim");
+        assert_eq!(claim_live_discovery(&dir, 1, "100:1").unwrap(), Some(next.clone()));
+        save_live_discovery_result(&dir, &next, LiveDiscoveryStatus::Failed, false, None, vec![], vec![], BTreeMap::new(), LiveCatalogTimes::default()).unwrap();
+        assert!(poll_live_discovery(&dir, &next).unwrap().is_some()); assert!(poll_live_discovery(&dir, &next).unwrap().is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn malformed_catalog_result_is_preserved() {
+        let dir = env::temp_dir().join(format!("live-malformed-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()), document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), ..Status::default() };
+        atomic_write(&status_file(&dir, 1), &status).unwrap();
+        let ticket = LiveDiscoveryTicket { id:"scan-a".into(), account:1, session:"100:1".into(), document_href:status.document_href, document_token:status.document_token, expires:epoch_seconds()+30 };
+        atomic_write(&live_discovery_owner_file(&dir, 1), &ticket).unwrap();
+        let path = live_discovery_result_file(&dir, 1); fs::write(&path, b"malformed").unwrap();
+        assert!(poll_live_discovery(&dir, &ticket).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"malformed");
+        assert!(request_live_discovery(&dir, 1).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"malformed");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn poll_preserves_unowned_failed_result() {
+        let dir = env::temp_dir().join(format!("catalog-unowned-failed-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos())); fs::create_dir(&dir).unwrap();
+        let status = Status { connected:true, session:Some("100:1".into()), document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), ..Status::default() }; atomic_write(&status_file(&dir, 1), &status).unwrap();
+        let ticket = LiveDiscoveryTicket { id:"scan-a".into(), account:1, session:"100:1".into(), document_href:status.document_href, document_token:status.document_token, expires:epoch_seconds()+30 };
+        let result = LiveDiscoveryResult { id:ticket.id.clone(), account:1, session:ticket.session.clone(), expires:ticket.expires, document_href:String::new(), document_token:String::new(), status:LiveDiscoveryStatus::Failed, restored:false, twitch:vec![], kick:vec![], viewers:BTreeMap::new(), platform_captured_at:LiveCatalogTimes::default() };
+        let path=live_discovery_result_file(&dir,1); atomic_write(&path,&result).unwrap(); let before=fs::read(&path).unwrap();
+        assert!(poll_live_discovery(&dir,&ticket).unwrap().is_none()); assert_eq!(fs::read(&path).unwrap(),before);
+        assert!(!live_discovery_completed_file(&dir,1).exists()); fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn poll_preserves_result_with_conflicting_generation() {
+        let dir = env::temp_dir().join(format!("live-poll-conflict-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let ticket = LiveDiscoveryTicket { id:"same-a".into(), account:1, session:"100:1".into(), document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), expires:epoch_seconds()+30 };
+        let result = LiveDiscoveryResult { id:ticket.id.clone(), account:1, session:ticket.session.clone(), expires:ticket.expires+1, document_href:ticket.document_href.clone().unwrap(), document_token:ticket.document_token.clone().unwrap(), status:LiveDiscoveryStatus::Complete, restored:true, twitch:vec![], kick:vec![], viewers:BTreeMap::new(), platform_captured_at:LiveCatalogTimes::default() };
+        atomic_write(&live_discovery_owner_file(&dir, 1), &ticket).unwrap();
+        let path = live_discovery_result_file(&dir, 1); atomic_write(&path, &result).unwrap(); let before = fs::read(&path).unwrap();
+        assert!(poll_live_discovery(&dir, &ticket).unwrap().is_none());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(!live_discovery_completed_file(&dir, 1).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn bridge_catalog_contention_keeps_control_available() {
+        let dir = env::temp_dir().join(format!("catalog-control-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let identity = Mutex::new(LiveIdentity { revision:1, profile:Some(AccountIdentity {
+            character:Some("fixture".into()), email:None, avatar:None, level:None, lives:LiveHudSignal::default(),
+            href:Some("https://pokeafk.io/".into()), token:Some("doc-1".into()) }), manual:None });
+        let ticket = LiveDiscoveryTicket { id:"scan-a".into(), account:1, session:format!("{}:1",std::process::id()),
+            document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), expires:epoch_seconds()+30 };
+        atomic_write(&live_discovery_request_file(&dir, 1), &ticket).unwrap();
+        let update = fs::File::options().read(true).write(true).create(true).truncate(false).open(dir.join("update-work.lock")).unwrap(); update.lock().unwrap();
+        let mailbox = lock_live_discovery(&dir, 1).unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        *LIVE_CLAIM_STARTED.lock().unwrap() = Some((dir.clone(), started_tx));
+        let (events_tx, events_rx) = std::sync::mpsc::channel();
+        *LIVE_CLAIM_TEST_EVENTS.lock().unwrap() = Some((dir.clone(), events_tx));
+        let (reply_tx, replies) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let dir_ref = &dir; let identity_ref = &identity;
+            let bridge = scope.spawn(move || {
+                let mut bridge = Bridge { identity:identity_ref, revision:1, character:"fixture".into(), output:Vec::new(), replies, sequence:0,
+                    #[cfg(feature="dev-logs")] failure:None, #[cfg(feature="dev-logs")] last_stage:None, #[cfg(feature="dev-logs")] failure_evidence:None };
+                let _ = done_tx.send(serve_bridge(dir_ref, 1, &mut bridge));
+            });
+            started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            let (control_tx, control_rx) = std::sync::mpsc::channel();
+            let control_dir = &dir;
+            let waiter = scope.spawn(move || { let guard = lock_control(control_dir).unwrap(); let _ = control_tx.send(()); drop(guard); });
+            let available = control_rx.recv_timeout(Duration::from_millis(400)).is_ok();
+            drop(mailbox);
+            waiter.join().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut recovered = false;
+            while Instant::now() < deadline {
+                if matches!(events_rx.recv_timeout(Duration::from_millis(500)), Ok(2)) { recovered = true; break; }
+            }
+            drop(reply_tx);
+            let finished = done_rx.recv_timeout(Duration::from_secs(5)); bridge.join().unwrap();
+            assert!(available, "catalog mailbox contention must not hold the shared control lock");
+            assert!(recovered, "the bridge must claim the ticket after the mailbox is released");
+            assert!(matches!(finished, Ok(Ok(()))), "bridge must remain usable after contention");
+        });
+        *LIVE_CLAIM_STARTED.lock().unwrap() = None;
+        *LIVE_CLAIM_TEST_EVENTS.lock().unwrap() = None;
+        drop(update); fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "toolbar")]
+    fn exercise_bridge_publication_contention(seat_busy: bool) {
+        let dir = env::temp_dir().join(format!("catalog-publication-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos())); fs::create_dir(&dir).unwrap();
+        let identity = Mutex::new(LiveIdentity { revision:1, profile:Some(AccountIdentity { character:Some("fixture".into()), email:None, avatar:None, level:None, lives:LiveHudSignal::default(), href:Some("https://pokeafk.io/".into()), token:Some("doc-1".into()) }), manual:None });
+        let ticket = LiveDiscoveryTicket { id:"scan-a".into(), account:1, session:format!("{}:1",std::process::id()), document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), expires:epoch_seconds()+30 };
+        atomic_write(&live_discovery_request_file(&dir,1), &ticket).unwrap();
+        let update=fs::File::options().read(true).write(true).create(true).truncate(false).open(dir.join(if seat_busy { "seat-job.lock" } else { "update-work.lock" })).unwrap(); update.lock().unwrap();
+        let (ready_tx,ready_rx)=std::sync::mpsc::channel(); let (resume_tx,resume_rx)=std::sync::mpsc::channel();
+        *LIVE_SAVE_GATE.lock().unwrap()=Some((dir.clone(),ready_tx,resume_rx));
+        let (reply_tx,replies)=std::sync::mpsc::channel(); let (done_tx,done_rx)=std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let dir_ref=&dir; let identity_ref=&identity;
+            let bridge=scope.spawn(move || { let mut bridge=Bridge { identity:identity_ref,revision:1,character:"fixture".into(),output:Vec::new(),replies,sequence:0,
+                #[cfg(feature="dev-logs")] failure:None, #[cfg(feature="dev-logs")] last_stage:None, #[cfg(feature="dev-logs")] failure_evidence:None }; let _=done_tx.send(serve_bridge(dir_ref,1,&mut bridge)); });
+            assert_eq!(ready_rx.recv_timeout(Duration::from_secs(3)).unwrap(), if seat_busy { 2 } else { 1 });
+            let mailbox=lock_live_discovery(&dir,1).unwrap(); resume_tx.send(()).unwrap();
+            let (control_tx,control_rx)=std::sync::mpsc::channel(); let control_dir=&dir;
+            let waiter=scope.spawn(move || { let guard=lock_control(control_dir).unwrap(); let _=control_tx.send(()); drop(guard); });
+            let available=control_rx.recv_timeout(Duration::from_millis(400)).is_ok(); drop(mailbox); waiter.join().unwrap();
+            let deadline=Instant::now()+Duration::from_secs(3); while !live_discovery_result_file(&dir,1).exists() && Instant::now()<deadline { std::thread::yield_now(); }
+            let published=live_discovery_result_file(&dir,1).exists(); drop(reply_tx); let finished=done_rx.recv_timeout(Duration::from_secs(5)); bridge.join().unwrap();
+            assert!(available,"publication contention must not hold the shared control lock");
+            assert!(published,"claimed ticket must be eventually published after contention"); assert!(matches!(finished,Ok(Ok(()))));
+        });
+        drop(update); fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn bridge_publication_contention_keeps_control_available() { exercise_bridge_publication_contention(false); }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn bridge_seat_busy_publication_keeps_control_available() { exercise_bridge_publication_contention(true); }
+
+    #[cfg(feature = "toolbar")]
+    fn exercise_bridge_publication_retry(io_error: bool) {
+        let dir=env::temp_dir().join(format!("catalog-publish-retry-{}-{}",std::process::id(),UNIX_EPOCH.elapsed().unwrap().as_nanos())); fs::create_dir(&dir).unwrap();
+        let identity=Mutex::new(LiveIdentity {revision:1,profile:Some(AccountIdentity {character:Some("fixture".into()),email:None,avatar:None,level:None,lives:LiveHudSignal::default(),href:Some("https://pokeafk.io/".into()),token:Some("doc-1".into())}),manual:None});
+        let ticket=LiveDiscoveryTicket {id:"scan-a".into(),account:1,session:format!("{}:1",std::process::id()),document_href:Some("https://pokeafk.io/".into()),document_token:Some("doc-1".into()),expires:epoch_seconds()+30};
+        atomic_write(&live_discovery_request_file(&dir,1),&ticket).unwrap();
+        let update=fs::File::options().read(true).write(true).create(true).truncate(false).open(dir.join("update-work.lock")).unwrap(); update.lock().unwrap();
+        let (ready_tx,ready_rx)=std::sync::mpsc::channel(); let (resume_tx,resume_rx)=std::sync::mpsc::channel(); *LIVE_SAVE_GATE.lock().unwrap()=Some((dir.clone(),ready_tx,resume_rx));
+        let (event_tx,event_rx)=std::sync::mpsc::channel(); *LIVE_PUBLISH_TEST_EVENTS.lock().unwrap()=Some((dir.clone(),event_tx));
+        let (reply_tx,replies)=std::sync::mpsc::channel(); let (done_tx,done_rx)=std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let dir_ref=&dir; let identity_ref=&identity;
+            let bridge=scope.spawn(move || {let mut bridge=Bridge {identity:identity_ref,revision:1,character:"fixture".into(),output:Vec::new(),replies,sequence:0,
+                #[cfg(feature="dev-logs")] failure:None, #[cfg(feature="dev-logs")] last_stage:None, #[cfg(feature="dev-logs")] failure_evidence:None}; let _=done_tx.send(serve_bridge(dir_ref,1,&mut bridge));});
+            assert_eq!(ready_rx.recv_timeout(Duration::from_secs(3)).unwrap(), 1);
+            let broken = live_discovery_result_file(&dir,1).with_extension(format!("{}.new",std::process::id()));
+            if io_error { fs::create_dir(&broken).unwrap(); } else { fs::write(live_discovery_owner_file(&dir,1),b"invalid").unwrap(); }
+            resume_tx.send(()).unwrap();
+            assert_eq!(event_rx.recv_timeout(Duration::from_secs(3)).unwrap(),0); assert!(done_rx.try_recv().is_err());
+            let guard=try_lock_control(&dir).unwrap(); drop(guard);
+            if io_error { fs::remove_dir(&broken).unwrap(); } else { atomic_write(&live_discovery_owner_file(&dir,1),&ticket).unwrap(); }
+            assert_eq!(event_rx.recv_timeout(Duration::from_secs(3)).unwrap(),2);
+            assert!(live_discovery_result_file(&dir,1).exists()); drop(reply_tx);
+            assert!(matches!(done_rx.recv_timeout(Duration::from_secs(3)),Ok(Ok(())))); bridge.join().unwrap();
+        });
+        *LIVE_PUBLISH_TEST_EVENTS.lock().unwrap()=None; drop(update); fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn bridge_retries_failed_catalog_publication_without_disconnect() { exercise_bridge_publication_retry(false); }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn bridge_retries_catalog_publication_io_without_disconnect() { exercise_bridge_publication_retry(true); }
+
+    #[cfg(feature = "toolbar")]
+    fn exercise_catalog_claim_failure(io_error: bool) {
+        let dir = env::temp_dir().join(format!("catalog-bridge-error-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let identity = Mutex::new(LiveIdentity { revision:1, profile:Some(AccountIdentity {
+            character:Some("fixture".into()), email:None, avatar:None, level:None, lives:LiveHudSignal::default(),
+            href:Some("https://pokeafk.io/".into()), token:Some("doc-1".into()) }), manual:None });
+        let ticket = LiveDiscoveryTicket { id:"scan-a".into(), account:1, session:format!("{}:1",std::process::id()),
+            document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), expires:epoch_seconds()+30 };
+        atomic_write(&live_discovery_request_file(&dir, 1), &ticket).unwrap();
+        if io_error { fs::create_dir(live_discovery_owner_file(&dir, 1)).unwrap(); }
+        else { fs::write(live_discovery_owner_file(&dir, 1), b"invalid").unwrap(); }
+        let update = fs::File::options().read(true).write(true).create(true).truncate(false).open(dir.join("update-work.lock")).unwrap(); update.lock().unwrap();
+        let (events_tx, events_rx) = std::sync::mpsc::channel();
+        *LIVE_CLAIM_TEST_EVENTS.lock().unwrap() = Some((dir.clone(), events_tx));
+        let (reply_tx, replies) = std::sync::mpsc::channel();
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let dir_ref = &dir; let identity_ref = &identity;
+            let handle = scope.spawn(move || {
+                let mut bridge = Bridge { identity:identity_ref, revision:1, character:"fixture".into(), output:Vec::new(), replies, sequence:0,
+                    #[cfg(feature="dev-logs")] failure:None, #[cfg(feature="dev-logs")] last_stage:None, #[cfg(feature="dev-logs")] failure_evidence:None };
+                let _ = finished_tx.send(serve_bridge(dir_ref, 1, &mut bridge));
+            });
+            let first = events_rx.recv_timeout(Duration::from_secs(3));
+            let second = events_rx.recv_timeout(Duration::from_secs(2));
+            let still_running = finished_rx.try_recv().is_err();
+            let mut manual = None;
+            let drawer = drawer_request(&dir, 1, DrawerRequest::State {}, Some("fixture"), None, &ticket.session, &mut manual);
+            if matches!(second, Ok(0)) {
+                if io_error { fs::remove_dir(live_discovery_owner_file(&dir, 1)).unwrap(); }
+                atomic_write(&live_discovery_owner_file(&dir, 1), &ticket).unwrap();
+            }
+            let recovered = events_rx.recv_timeout(Duration::from_secs(3));
+            drop(reply_tx); let finish = finished_rx.recv_timeout(Duration::from_secs(3)); handle.join().unwrap();
+            assert_eq!(first.ok(), Some(0));
+            assert_eq!(second.ok(), Some(0), "claim error must be retried within the same bridge loop");
+            assert!(still_running, "claim error must not close the native bridge");
+            assert_eq!(drawer.unwrap()["connected"], true, "read-only drawer state remains available");
+            assert_eq!(recovered.ok(), Some(2), "claim must recover after owner repair");
+            assert!(matches!(finish, Ok(Ok(()))));
+        });
+        *LIVE_CLAIM_TEST_EVENTS.lock().unwrap() = None;
+        drop(update); fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn bridge_recovers_from_catalog_claim_error_without_disconnect() { exercise_catalog_claim_failure(false); }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn bridge_recovers_from_catalog_claim_io_error_without_disconnect() { exercise_catalog_claim_failure(true); }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn cancel_does_not_consume_ambiguous_result() {
+        for case in ["expires", "document", "malformed"] {
+            let dir = env::temp_dir().join(format!("catalog-cancel-scope-{case}-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
+            fs::create_dir(&dir).unwrap();
+            let ticket = LiveDiscoveryTicket { id:"scan-a".into(), account:1, session:"100:1".into(), document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), expires:epoch_seconds()+30 };
+            atomic_write(&live_discovery_owner_file(&dir, 1), &ticket).unwrap();
+            let result = LiveDiscoveryResult { id:ticket.id.clone(), account:1, session:ticket.session.clone(), expires:ticket.expires + u64::from(case == "expires"),
+                document_href:ticket.document_href.clone().unwrap(), document_token:if case == "document" { "doc-2" } else { "doc-1" }.into(), status:LiveDiscoveryStatus::Complete, restored:true, twitch:vec![], kick:vec![], viewers:BTreeMap::new(), platform_captured_at:LiveCatalogTimes::default() };
+            let path = live_discovery_result_file(&dir, 1);
+            if case == "malformed" { fs::write(&path, b"ambiguous").unwrap(); } else { atomic_write(&path, &result).unwrap(); }
+            let before = fs::read(&path).unwrap();
+            assert!(cancel_live_discovery(&dir, &ticket).is_err(), "{case} must not be cancelled as this generation");
+            assert_eq!(fs::read(&path).unwrap(), before);
+            assert!(!live_discovery_cancel_file(&dir, 1).exists());
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn gtk_catalog_operations_never_wait_for_held_locks() {
+        for operation in ["request_control", "request_mailbox", "poll", "cancel"] {
+            let dir = env::temp_dir().join(format!("catalog-contention-{operation}-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
+            fs::create_dir(&dir).unwrap();
+            let ticket = LiveDiscoveryTicket { id:"scan-a".into(), account:1, session:"100:1".into(), document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), expires:epoch_seconds()+30 };
+            let guard = if operation == "request_control" { lock_control(&dir).unwrap() } else { lock_live_discovery(&dir, 1).unwrap() };
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                let path = &dir;
+                scope.spawn(move || {
+                    let denied = match operation {
+                        "request_control" | "request_mailbox" => matches!(request_live_discovery(path, 1), Err(LiveDiscoveryRequestError::Busy)),
+                        "poll" => poll_live_discovery(path, &ticket).is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock),
+                        "cancel" => cancel_live_discovery(path, &ticket).is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock),
+                        _ => unreachable!(),
+                    };
+                    tx.send(denied).unwrap();
+                });
+                let outcome = rx.recv_timeout(Duration::from_millis(250));
+                drop(guard);
+                if outcome.is_err() { let _ = rx.recv_timeout(Duration::from_secs(2)); }
+                assert!(matches!(outcome, Ok(true)), "{operation} waited or failed to identify contention");
+            });
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn mailbox_lock_interoperates_with_fixture_flock() {
+        let dir = env::temp_dir().join(format!("live-lock-fixture-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("conta-1-buscar-lives.lock");
+        let locked = lock_live_discovery(&dir, 1).unwrap();
+        let attempt = || std::process::Command::new("flock").arg("-n").arg(&path).arg("true").status().unwrap().success();
+        assert!(!attempt(), "fixture must not enter while Rust holds the lock");
+        drop(locked);
+        assert!(attempt(), "fixture may enter after Rust releases the lock");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn published_result_survives_crash_gap_and_is_consumed_once() {
+        let dir = env::temp_dir().join(format!("live-publish-crash-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos())); fs::create_dir(&dir).unwrap();
+        let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()), document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), ..Status::default() };
+        atomic_write(&status_file(&dir, 1), &status).unwrap();
+        let a = request_live_discovery(&dir, 1).unwrap(); assert_eq!(claim_live_discovery(&dir, 1, "100:1").unwrap(), Some(a.clone()));
+        let doc = LiveDiscoveryDocument { href:status.document_href.clone().unwrap(), token:status.document_token.clone().unwrap() };
+        let save = |ticket: &LiveDiscoveryTicket, urls: Vec<String>| save_live_discovery_result(&dir, ticket, LiveDiscoveryStatus::Complete, true, Some(&doc), urls, vec![], BTreeMap::new(), LiveCatalogTimes::default());
+        save(&a, vec!["https://www.twitch.tv/alpha".into()]).unwrap();
+        let path = live_discovery_result_file(&dir, 1); let before = fs::read(&path).unwrap();
+        let terminal = live_discovery_completed_file(&dir, 1); if terminal.exists() { fs::remove_file(&terminal).unwrap(); }
+        save(&a, vec!["https://www.twitch.tv/changed".into()]).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before, "published A must be immutable across missing terminal");
+        atomic_write(&terminal, &a.id).unwrap();
+        save(&a, vec!["https://www.twitch.tv/changed".into()]).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before, "terminal plus result must survive a crash before remove");
+        assert_eq!(poll_live_discovery(&dir, &a).unwrap().unwrap().twitch, ["https://www.twitch.tv/alpha"]);
+        assert!(live_discovery_completed(&dir, &a).unwrap(), "poll records terminal before removal");
+        let _ = save(&a, vec![]); assert!(!path.exists(), "consumed A must not reappear");
+        let b = request_live_discovery(&dir, 1).unwrap(); assert_eq!(claim_live_discovery(&dir, 1, "100:1").unwrap(), Some(b.clone()));
+        save(&b, vec![]).unwrap(); assert!(poll_live_discovery(&dir, &b).unwrap().is_some()); assert!(poll_live_discovery(&dir, &b).unwrap().is_none());
+        eprintln!("CRASH_GAP original=immutable terminal=before_remove old_replay=denied new=once"); fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn poll_preserves_result_when_terminal_write_fails() {
+        let dir = env::temp_dir().join(format!("live-terminal-fail-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos())); fs::create_dir(&dir).unwrap();
+        let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()), document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), ..Status::default() };
+        atomic_write(&status_file(&dir, 1), &status).unwrap();
+        let a = request_live_discovery(&dir, 1).unwrap(); assert!(claim_live_discovery(&dir, 1, "100:1").unwrap().is_some());
+        let doc = LiveDiscoveryDocument { href:status.document_href.unwrap(), token:status.document_token.unwrap() };
+        save_live_discovery_result(&dir, &a, LiveDiscoveryStatus::Complete, true, Some(&doc), vec![], vec![], BTreeMap::new(), LiveCatalogTimes::default()).unwrap();
+        let path = live_discovery_result_file(&dir, 1); let before = fs::read(&path).unwrap();
+        let terminal = live_discovery_completed_file(&dir, 1); if terminal.exists() { fs::remove_file(&terminal).unwrap(); }
+        let temporary = terminal.with_extension(format!("{}.new", std::process::id())); fs::create_dir(&temporary).unwrap();
+        assert!(poll_live_discovery(&dir, &a).is_err(), "terminal failure must be reported");
+        assert_eq!(fs::read(&path).unwrap(), before, "failed terminal write must preserve result");
+        fs::remove_dir(&temporary).unwrap(); assert!(poll_live_discovery(&dir, &a).unwrap().is_some());
+        eprintln!("TERMINAL_FAIL result=preserved retry=delivered"); fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn live_discovery_request_is_account_session_scoped_and_consumed_once() {
+        let dir = env::temp_dir().join(format!(
+            "pokeafk-live-mailbox-{}-{}",
+            std::process::id(),
+            UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        atomic_write(
+            &status_file(&dir, 1),
+            &Status {
+                connected: true,
+                character: Some("Atlas".into()),
+                session: Some("100:1".into()),
+                document_href: Some("https://pokeafk.io/".into()),
+                document_token: Some("document-1".into()),
+                ..Status::default()
+            },
+        )
+        .unwrap();
+        atomic_write(
+            &status_file(&dir, 2),
+            &Status {
+                connected: true,
+                character: Some("Boreal".into()),
+                session: Some("200:1".into()),
+                document_href: Some("https://pokeafk.io/".into()),
+                document_token: Some("document-2".into()),
+                ..Status::default()
+            },
+        )
+        .unwrap();
+
+        let ticket = request_live_discovery(&dir, 1).unwrap();
+        assert!(live_discovery_id(&ticket.id));
+        assert!(ticket.id.len() <= 64);
+        assert!(live_discovery_request_file(&dir, 1).exists());
+        assert!(claim_live_discovery(&dir, 1, "100:2").unwrap().is_none());
+        assert!(live_discovery_request_file(&dir, 1).exists());
+        assert_eq!(claim_live_discovery(&dir, 1, "100:1").unwrap(), Some(ticket));
+
+        let ticket = request_live_discovery(&dir, 1).unwrap();
+        let other_account = request_live_discovery(&dir, 2).unwrap();
+        assert_ne!(ticket.id, other_account.id);
+        assert_eq!(other_account.account, 2);
+        assert_eq!(
+            claim_live_discovery(&dir, 2, "200:1").unwrap().unwrap(),
+            other_account
+        );
+        let claimed = claim_live_discovery(&dir, 1, "100:1").unwrap().unwrap();
+        assert!(live_ticket_matches(&ticket, &claimed));
+        assert!(claim_live_discovery(&dir, 1, "100:1").unwrap().is_none());
+        assert!(request_live_discovery(&dir, 0).is_err());
+
+        let pending = request_live_discovery(&dir, 1).unwrap();
+        cancel_live_discovery(&dir, &pending).unwrap();
+        assert!(!live_discovery_request_file(&dir, 1).exists());
+        assert!(live_discovery_cancelled(&dir, &pending));
+
+        let active = request_live_discovery(&dir, 1).unwrap();
+        let claimed = claim_live_discovery(&dir, 1, "100:1").unwrap().unwrap();
+        assert!(!live_discovery_request_file(&dir, 1).exists());
+        cancel_live_discovery(&dir, &active).unwrap();
+        let cancel_path = live_discovery_cancel_file(&dir, 1);
+        assert_eq!(
+            serde_json::from_slice::<String>(&fs::read(&cancel_path).unwrap()).unwrap(),
+            active.id
+        );
+        assert!(live_discovery_cancelled(&dir, &claimed));
+        let unrelated = LiveDiscoveryTicket {
+            id: "another-scan".into(),
+            ..claimed.clone()
+        };
+        assert!(!live_discovery_cancelled(&dir, &unrelated));
+        save_live_discovery_result(
+            &dir,
+            &claimed,
+            LiveDiscoveryStatus::Failed,
+            false,
+            None,
+            Vec::new(),
+            Vec::new(),
+            BTreeMap::new(),
+            LiveCatalogTimes::default(),
+        )
+        .unwrap();
+        assert!(!live_discovery_result_file(&dir, 1).exists());
+        clear_live_discovery_cancel(&dir, &active).unwrap();
+
+        let next = request_live_discovery(&dir, 1).unwrap();
+        assert!(!live_discovery_cancelled(&dir, &next));
+        cancel_live_discovery(&dir, &next).unwrap();
+
+        let expired = LiveDiscoveryTicket {
+            id: "expired-1".into(),
+            expires: epoch_seconds().saturating_sub(1),
+            ..ticket
+        };
+        atomic_write(&live_discovery_owner_file(&dir, 1), &expired).unwrap();
+        atomic_write(&live_discovery_request_file(&dir, 1), &expired).unwrap();
+        assert!(claim_live_discovery(&dir, 1, "100:1").unwrap().is_none());
+        assert!(!live_discovery_request_file(&dir, 1).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn live_discovery_results_bind_to_ticket_clean_up_and_distinguish_unknown_from_empty() {
+        let dir = env::temp_dir().join(format!(
+            "pokeafk-live-results-{}-{}",
+            std::process::id(),
+            UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        atomic_write(
+            &status_file(&dir, 1),
+            &Status {
+                connected: true,
+                session: Some("100:1".into()),
+                document_href: Some("https://pokeafk.io/".into()),
+                document_token: Some("document-1".into()),
+                ..Status::default()
+            },
+        )
+        .unwrap();
+        let mut ticket = LiveDiscoveryTicket {
+            id: "scan-1".into(),
+            account: 1,
+            session: "100:1".into(),
+            document_href: Some("https://pokeafk.io/".into()),
+            document_token: Some("document-1".into()),
+            expires: epoch_seconds() + 30,
+        };
+        let document = LiveDiscoveryDocument {
+            href: "https://pokeafk.io/".into(),
+            token: "document-1".into(),
+        };
+        atomic_write(&live_discovery_owner_file(&dir, 1), &ticket).unwrap();
+        save_live_discovery_result(
+            &dir,
+            &ticket,
+            LiveDiscoveryStatus::Complete,
+            true,
+            Some(&document),
+            vec![
+                "https://www.twitch.tv/alpha".into(),
+                "https://www.twitch.tv/beta".into(),
+            ],
+            vec![
+                "https://kick.com/kick_one".into(),
+                "https://kick.com/kick_two".into(),
+            ],
+            BTreeMap::new(),
+            LiveCatalogTimes::default(),
+        )
+        .unwrap();
+        let wrong_session = LiveDiscoveryTicket {
+            session: "100:2".into(),
+            ..ticket.clone()
+        };
+        assert!(poll_live_discovery(&dir, &wrong_session).unwrap().is_none());
+        assert!(live_discovery_result_file(&dir, 1).exists());
+        let result = poll_live_discovery(&dir, &ticket).unwrap().unwrap();
+        assert_eq!(result.status, LiveDiscoveryStatus::Complete);
+        assert!(result.restored);
+        assert_eq!(result.twitch.len(), 2);
+        assert_eq!(result.kick.len(), 2);
+        assert!(!live_discovery_result_file(&dir, 1).exists());
+
+        let mut extended = result.clone();
+        extended.expires = ticket.expires + 60;
+        atomic_write(&live_discovery_result_file(&dir, 1), &extended).unwrap();
+        assert!(poll_live_discovery(&dir, &ticket).unwrap().is_none());
+        assert!(live_discovery_result_file(&dir, 1).exists());
+        fs::remove_file(live_discovery_result_file(&dir, 1)).unwrap(); // Remove the injected conflicting fixture.
+
+        ticket.id = "scan-2".into();
+        atomic_write(&live_discovery_owner_file(&dir, 1), &ticket).unwrap();
+        save_live_discovery_result(
+            &dir,
+            &ticket,
+            LiveDiscoveryStatus::Complete,
+            true,
+            Some(&document),
+            Vec::new(),
+            Vec::new(),
+            BTreeMap::new(),
+            LiveCatalogTimes::default(),
+        )
+        .unwrap();
+        let result = poll_live_discovery(&dir, &ticket).unwrap().unwrap();
+        assert_eq!(result.status, LiveDiscoveryStatus::Complete);
+        assert!(result.twitch.is_empty() && result.kick.is_empty());
+
+        ticket.id = "scan-3".into();
+        atomic_write(&live_discovery_owner_file(&dir, 1), &ticket).unwrap();
+        save_live_discovery_result(
+            &dir,
+            &ticket,
+            LiveDiscoveryStatus::Unknown,
+            true,
+            Some(&document),
+            Vec::new(),
+            Vec::new(),
+            BTreeMap::new(),
+            LiveCatalogTimes::default(),
+        )
+        .unwrap();
+        let result = poll_live_discovery(&dir, &ticket).unwrap().unwrap();
+        assert_eq!(result.status, LiveDiscoveryStatus::Unknown);
+        assert!(result.twitch.is_empty() && result.kick.is_empty());
+
+        ticket.id = "scan-4".into();
+        atomic_write(&live_discovery_owner_file(&dir, 1), &ticket).unwrap();
+        save_live_discovery_result(
+            &dir,
+            &ticket,
+            LiveDiscoveryStatus::Unknown,
+            true,
+            Some(&document),
+            vec!["https://www.twitch.tv/alpha".into()],
+            Vec::new(),
+            BTreeMap::new(),
+            LiveCatalogTimes::default(),
+        )
+        .unwrap();
+        let result = poll_live_discovery(&dir, &ticket).unwrap().unwrap();
+        assert_eq!(result.status, LiveDiscoveryStatus::Unknown);
+        assert_eq!(result.twitch, vec!["https://www.twitch.tv/alpha"]);
+        assert!(result.kick.is_empty());
+
+        ticket.id = "scan-5".into();
+        atomic_write(&live_discovery_owner_file(&dir, 1), &ticket).unwrap();
+        save_live_discovery_result(
+            &dir,
+            &ticket,
+            LiveDiscoveryStatus::Unknown,
+            true,
+            Some(&document),
+            Vec::new(),
+            Vec::new(),
+            BTreeMap::new(),
+            LiveCatalogTimes::default(),
+        )
+        .unwrap();
+        cancel_live_discovery(&dir, &ticket).unwrap();
+        assert!(!live_discovery_result_file(&dir, 1).exists());
+
+        ticket.id = "scan-5".into();
+        ticket.expires = epoch_seconds().saturating_sub(1);
+        atomic_write(&live_discovery_owner_file(&dir, 1), &ticket).unwrap();
+        atomic_write(
+            &live_discovery_result_file(&dir, 1),
+            &LiveDiscoveryResult {
+                id: ticket.id.clone(),
+                account: 1,
+                session: ticket.session.clone(),
+                expires: ticket.expires,
+                document_href: document.href.clone(),
+                document_token: document.token.clone(),
+                status: LiveDiscoveryStatus::Complete,
+                restored: true,
+                twitch: Vec::new(),
+                kick: Vec::new(),
+                viewers: BTreeMap::new(),
+                platform_captured_at: LiveCatalogTimes::default(),
+            },
+        )
+        .unwrap();
+        assert!(poll_live_discovery(&dir, &ticket).unwrap().is_none());
+        assert!(!live_discovery_result_file(&dir, 1).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn live_discovery_failed_result_uses_current_document_binding() {
+        let dir = env::temp_dir().join(format!(
+            "pokeafk-live-failed-{}-{}",
+            std::process::id(),
+            UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let document = LiveDiscoveryDocument {
+            href: "https://pokeafk.io/".into(),
+            token: "document-1".into(),
+        };
+        atomic_write(
+            &status_file(&dir, 1),
+            &Status {
+                connected: true,
+                session: Some("100:1".into()),
+                document_href: Some(document.href.clone()),
+                document_token: Some(document.token.clone()),
+                ..Status::default()
+            },
+        )
+        .unwrap();
+        let mut ticket = LiveDiscoveryTicket {
+            id: "scan-failed-1".into(),
+            account: 1,
+            session: "100:1".into(),
+            document_href: Some(document.href.clone()),
+            document_token: Some(document.token.clone()),
+            expires: epoch_seconds() + 30,
+        };
+
+        atomic_write(&live_discovery_owner_file(&dir, 1), &ticket).unwrap();
+        save_live_discovery_result(
+            &dir,
+            &ticket,
+            LiveDiscoveryStatus::Failed,
+            false,
+            None,
+            Vec::new(),
+            Vec::new(),
+            BTreeMap::new(),
+            LiveCatalogTimes::default(),
+        )
+        .unwrap();
+        let result = poll_live_discovery(&dir, &ticket).unwrap().unwrap();
+        assert_eq!(result.status, LiveDiscoveryStatus::Failed);
+        assert!(!result.restored);
+        assert!(result.document_href.is_empty() && result.document_token.is_empty());
+
+        ticket.id = "scan-failed-stale-document".into();
+        atomic_write(
+            &status_file(&dir, 1),
+            &Status {
+                connected: true,
+                session: Some(ticket.session.clone()),
+                document_href: Some("https://pokeafk.io/other".into()),
+                document_token: Some("document-2".into()),
+                ..Status::default()
+            },
+        )
+        .unwrap();
+        atomic_write(&live_discovery_owner_file(&dir, 1), &ticket).unwrap();
+        save_live_discovery_result(
+            &dir,
+            &ticket,
+            LiveDiscoveryStatus::Failed,
+            false,
+            None,
+            Vec::new(),
+            Vec::new(),
+            BTreeMap::new(),
+            LiveCatalogTimes::default(),
+        )
+        .unwrap();
+        assert!(poll_live_discovery(&dir, &ticket).unwrap().is_none());
+
+        ticket.id = "scan-failed-stale-session".into();
+        atomic_write(
+            &status_file(&dir, 1),
+            &Status {
+                connected: false,
+                session: Some("100:2".into()),
+                ..Status::default()
+            },
+        )
+        .unwrap();
+        atomic_write(
+            &live_discovery_result_file(&dir, 1),
+            &LiveDiscoveryResult {
+                id: ticket.id.clone(),
+                account: ticket.account,
+                session: ticket.session.clone(),
+                expires: ticket.expires,
+                document_href: String::new(),
+                document_token: String::new(),
+                status: LiveDiscoveryStatus::Failed,
+                restored: false,
+                twitch: Vec::new(),
+                kick: Vec::new(),
+                viewers: BTreeMap::new(),
+                platform_captured_at: LiveCatalogTimes::default(),
+            },
+        )
+        .unwrap();
+        assert!(poll_live_discovery(&dir, &ticket).unwrap().is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn live_channel_urls_are_canonical_bounded_and_deduplicated() {
+        let twitch = (1..=8)
+            .map(|index| format!("https://www.twitch.tv/partner{index}"))
+            .collect::<Vec<_>>();
+        let kick = (1..=6)
+            .map(|index| format!("https://kick.com/partner-{index}"))
+            .collect::<Vec<_>>();
+        assert!(valid_live_channel_urls("twitch", &twitch));
+        assert!(valid_live_channel_urls("kick", &kick));
+        assert!(!valid_live_channel_urls(
+            "twitch",
+            &[twitch[0].clone(), twitch[0].clone()]
+        ));
+        assert!(!valid_live_channel_urls(
+            "kick",
+            &["https://kick.com/KickOne".into()]
+        ));
+        assert!(!valid_live_channel_urls(
+            "twitch",
+            &["https://www.twitch.tv/alpha?x=1".into()]
+        ));
+    }
+
+    #[cfg(feature = "toolbar")]
+    #[test]
+    fn live_catalog_admission_requires_a_current_idle_game_and_preserves_market_queue() {
+        let dir = env::temp_dir().join(format!(
+            "pokeafk-live-catalog-admission-{}-{}",
+            std::process::id(),
+            UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let status = Status {
+            connected: true,
+            character: Some("Atlas".into()),
+            session: Some("100:1".into()),
+            document_href: Some("https://pokeafk.io/".into()),
+            document_token: Some("document-1".into()),
+            ..Status::default()
+        };
+        atomic_write(&status_file(&dir, 1), &status).unwrap();
+        assert!(live_catalog_discovery_ready(&dir, 1, &status));
+
+        let disconnected = Status {
+            connected: false,
+            ..status.clone()
+        };
+        atomic_write(&status_file(&dir, 1), &disconnected).unwrap();
+        assert!(request_live_discovery(&dir, 1).is_err());
+        assert!(!live_discovery_request_file(&dir, 1).exists());
+
+        let busy = Status {
+            busy: true,
+            ..status.clone()
+        };
+        atomic_write(&status_file(&dir, 1), &busy).unwrap();
+        assert!(request_live_discovery(&dir, 1).is_err());
+
+        let missing_document = Status {
+            document_href: None,
+            document_token: None,
+            ..status.clone()
+        };
+        atomic_write(&status_file(&dir, 1), &missing_document).unwrap();
+        assert!(request_live_discovery(&dir, 1).is_err());
+
+        let failed = Status {
+            failed: true,
+            failure_notice: Some(FailureNotice::Purchase),
+            message: "Falha na compra.".into(),
+            ..status.clone()
+        };
+        atomic_write(&status_file(&dir, 1), &failed).unwrap();
+        let ticket = request_live_discovery(&dir, 1).unwrap();
+        assert!(live_discovery_request_file(&dir, 1).exists());
+        assert_eq!(ticket.document_token, failed.document_token);
+        cancel_live_discovery(&dir, &ticket).unwrap();
+
+        for (paused, return_pending, review) in [
+            (true, false, None),
+            (false, true, None),
+            (false, false, Some(Review::Purchase)),
+        ] {
+            edit_control(&dir, 1, "Atlas", |control| {
+                control.paused = paused;
+                control.return_pending = return_pending;
+                control.review = review;
+                Ok(())
+            })
+            .unwrap();
+            assert!(request_live_discovery(&dir, 1).is_err());
+            assert!(!live_discovery_request_file(&dir, 1).exists());
+        }
+
+        edit_control(&dir, 1, "Atlas", |control| {
+            control.review = None;
+            control.enabled = true;
+            control.purchase_due = Some(epoch_seconds());
+            Ok(())
+        })
+        .unwrap();
+        assert!(request_live_discovery(&dir, 1).is_err());
+        assert!(!live_discovery_request_file(&dir, 1).exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1629,23 +8212,565 @@ mod tests {
     }
 
     #[test]
-    fn checks_only_after_the_interval_and_pauses_on_failure() {
-        let now = Instant::now();
+    fn confirmed_auto_is_immediate_and_failure_turns_it_off() {
+        let now = 100;
         let mut control = Control::default();
-        let mut schedule = Schedule::new(control, false);
-        assert_eq!(schedule.poll(now, control), None);
-        control.enabled = true;
-        assert_eq!(schedule.poll(now, control), None);
-        let due = now + control.prefs.interval();
-        assert_eq!(schedule.poll(due - Duration::from_secs(1), control), None);
-        assert_eq!(schedule.poll(due, control), Some(Job::Refill));
-        schedule.finished(due, Job::Refill, true);
-        assert_eq!(schedule.poll(due + control.prefs.interval(), control), None);
-        control.inspect += 1;
-        assert_eq!(
-            schedule.poll(due + control.prefs.interval(), control),
-            Some(Job::Inspect)
+        assert_eq!(control.scheduled(now), None);
+        control.set_auto(Routine::Purchase, true, now).unwrap();
+        control.set_auto(Routine::Purchase, true, now + 1).unwrap();
+        assert_eq!(control.purchase_due, Some(now));
+        assert_eq!(control.scheduled(now), Some(Job::Refill));
+        control.finished(control, now + 5, Job::Refill, None, false, false);
+        let due = now + 5 + 7200;
+        assert_eq!(control.purchase_due, Some(due));
+        assert_eq!(control.scheduled(due - 1), None);
+        assert_eq!(control.scheduled(due), Some(Job::Refill));
+        control.finished(
+            control,
+            due,
+            Job::Refill,
+            Some(Routine::Purchase),
+            true,
+            false,
         );
+        assert_eq!(control.scheduled(due + 7200), None);
+        assert!(control.paused);
+        assert_eq!(control.review, Some(Review::Purchase));
+        assert!(!control.enabled);
+        assert_eq!(control.purchase_due, None);
+    }
+
+    #[test]
+    fn temporary_pre_transaction_failure_keeps_the_auto_and_its_retry() {
+        let now = 100;
+        let both = Control {
+            enabled: true,
+            sales: Sales {
+                loot: true,
+                ..Sales::default()
+            },
+            sales_enabled: Some(true),
+            purchase_due: Some(now),
+            sale_due: Some(now + 30),
+            ..Control::default()
+        };
+        let mut control = both;
+        control.finished(both, now, Job::Refill, Some(Routine::Purchase), false, true);
+        assert!(control.enabled && control.runs_sales() && !control.paused);
+        assert_eq!(control.scheduled(now), None);
+        assert_eq!(control.purchase_due, Some(now + AUTO_RETRY_DELAY));
+        assert_eq!(control.sale_due, both.sale_due);
+
+        assert!(temporary_market_block(SCREEN_PANEL));
+        assert!(temporary_market_block(SCREEN_COVERED));
+        assert!(!temporary_market_block(&format!(
+            "{SCREEN_PANEL} · Falha ao voltar ao jogo: retorno não confirmado"
+        )));
+        assert!(!temporary_market_block(&format!(
+            "{SCREEN_COVERED} · Falha ao voltar ao jogo: retorno não confirmado"
+        )));
+        let started = control;
+        let failed_at = now + 30;
+        control.finished(
+            started,
+            failed_at,
+            Job::Sale,
+            Some(Routine::Sale),
+            false,
+            temporary_market_block(SCREEN_PANEL),
+        );
+        assert_eq!(
+            control.scheduled(failed_at + AUTO_RETRY_DELAY - 1),
+            Some(Job::Refill)
+        );
+        assert_eq!(control.sale_due, Some(failed_at + AUTO_RETRY_DELAY));
+        control.finished(
+            started,
+            failed_at,
+            Job::Sale,
+            Some(Routine::Sale),
+            true,
+            true,
+        );
+        assert!(!control.runs_sales() && control.paused);
+        assert_eq!(control.review, Some(Review::Sale));
+        assert_eq!(control.scheduled(failed_at + AUTO_RETRY_DELAY), None);
+
+        let mut disabled = both;
+        disabled.set_auto(Routine::Purchase, false, now).unwrap();
+        disabled.finished(both, now, Job::Refill, Some(Routine::Purchase), false, true);
+        assert!(!disabled.enabled && disabled.purchase_due.is_none());
+    }
+
+    #[test]
+    fn persistent_panel_defers_purchase_and_sale_without_clicking_or_repeating() {
+        let now = 100;
+        for (items, job, routine, review) in [
+            (json!([]), Job::Sale, Routine::Sale, Review::Sale),
+            (
+                json!(["Reviver"]),
+                Job::Refill,
+                Routine::Purchase,
+                Review::Purchase,
+            ),
+        ] {
+            let mut requests = 0;
+            let mut clicks = 0;
+            let mut resume = Value::Null;
+            let error = open_shop(
+                json!({"action":"open", "items":items}),
+                &mut resume,
+                |_, _| panic!("origin must not be changed before the market is reachable"),
+                |_| panic!("the market was never opened"),
+                |request| {
+                    requests += 1;
+                    assert_eq!(request["action"], "open");
+                    assert_eq!(request["items"], items);
+                    assert_eq!(request["desktop"], "locate");
+                    Err(SCREEN_PANEL.to_owned())
+                },
+                |_| {
+                    clicks += 1;
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert_eq!((requests, clicks), (1, 0));
+            assert!(resume.is_null());
+            let mut control = Control {
+                enabled: routine == Routine::Purchase,
+                purchase_due: (routine == Routine::Purchase).then_some(now),
+                sales: Sales {
+                    pokemon: routine == Routine::Sale,
+                    ..Sales::default()
+                },
+                sales_enabled: Some(routine == Routine::Sale),
+                sale_due: (routine == Routine::Sale).then_some(now),
+                ..Control::default()
+            };
+            let before = control;
+            control.finished(
+                before,
+                now,
+                job,
+                Some(routine),
+                false,
+                temporary_market_block(&error),
+            );
+            let due = if routine == Routine::Sale {
+                control.sale_due
+            } else {
+                control.purchase_due
+            };
+            assert_eq!(due, Some(now + AUTO_RETRY_DELAY));
+            assert_eq!(control.scheduled(now), None);
+            assert!(!control.paused && control.review.is_none());
+            control.finished(before, now, job, Some(routine), true, true);
+            assert!(control.paused);
+            assert_eq!(control.review, Some(review));
+            assert_eq!(control.scheduled(now + AUTO_RETRY_DELAY), None);
+        }
+    }
+
+    #[test]
+    fn a_safe_auto_failure_releases_the_other_auto_but_review_stays_blocked() {
+        let now = 100;
+        let both = Control {
+            enabled: true,
+            sales: Sales {
+                loot: true,
+                ..Sales::default()
+            },
+            sales_enabled: Some(true),
+            sale_due: Some(now),
+            purchase_due: Some(now),
+            ..Control::default()
+        };
+        let mut safe_failure = both;
+        safe_failure.return_pending = true;
+        safe_failure.confirm_return();
+        safe_failure.finished(both, now + 30, Job::Sale, Some(Routine::Sale), false, true);
+        assert!(safe_failure.enabled && safe_failure.runs_sales() && !safe_failure.paused);
+        assert_eq!(safe_failure.scheduled(now + 30), Some(Job::Refill));
+        assert_eq!(safe_failure.sale_due, Some(now + 30 + AUTO_RETRY_DELAY));
+
+        let mut uncertain = both;
+        uncertain.return_pending = true;
+        uncertain.queue_waiting = Some(Routine::Purchase);
+        uncertain.finished(both, now + 30, Job::Sale, Some(Routine::Sale), true, false);
+        assert_eq!(uncertain.review, Some(Review::Sale));
+        assert!(uncertain.paused && uncertain.return_pending);
+        assert_eq!(uncertain.scheduled(now + 30), None);
+        uncertain.confirm_return();
+        assert_eq!(uncertain.review, Some(Review::Sale));
+        assert!(uncertain.paused);
+        assert_eq!(uncertain.scheduled(now + 30), None);
+        assert!(Job::SalePreview.requires_hunt_return());
+        uncertain.finished(uncertain, now + 31, Job::SalePreview, None, false, false);
+        assert!(!uncertain.paused);
+        assert_eq!(uncertain.review, None);
+        assert_eq!(uncertain.purchase_due, Some(now));
+        assert_eq!(uncertain.scheduled(now + 31), Some(Job::Refill));
+    }
+
+    #[test]
+    fn reopening_preserves_owned_controls_without_assigning_legacy_or_expired_work() {
+        let dir = env::temp_dir().join(format!("pokeafk-feat08-owned-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let old = control_file(&dir, 1);
+        let legacy = br#"{"enabled":true,"drawer_left":true,"prefs":{"hours":5},"sales":{"pokemon":true,"loot":false,"shiny":false,"minimum_iv":[90,92,null,null,null]}}"#;
+        fs::write(&old, legacy).unwrap();
+        edit_control(&dir, 1, "Nébula de Teste", |control| {
+            assert!(control.drawer_left);
+            assert!(!control.enabled && !control.sales_enabled());
+            assert_eq!(control.sales, Sales::default());
+            control.sales.minimum_iv[0] = Some(92);
+            control.sales.loot = true;
+            control.sales_hours = Some(3);
+            control.set_auto(Routine::Sale, true, 100)?;
+            control.set_auto(Routine::Purchase, true, 100)?;
+            let sale = control.scheduled(100).unwrap();
+            assert_eq!(sale, Job::Sale);
+            control.finished(*control, 110, sale, None, false, false);
+            let purchase = control.scheduled(110).unwrap();
+            assert_eq!(purchase, Job::Refill);
+            control.finished(*control, 110, purchase, None, false, false);
+            Ok(())
+        })
+        .unwrap();
+        prepare(&dir).unwrap();
+        assert_eq!(fs::read(&old).unwrap(), legacy);
+        let (other, ()) = edit_control(&dir, 1, "Outra conta", |_| Ok(())).unwrap();
+        assert_eq!(other.sales, Sales::default());
+        assert!(!other.enabled);
+        let (same, ()) = edit_control(&dir, 2, "Nébula de Teste", |control| {
+            control.resume(7500);
+            Ok(())
+        })
+        .unwrap();
+        assert!(same.enabled && same.sales_enabled());
+        assert_eq!(same.sales.minimum_iv[0], Some(92));
+        assert_eq!(same.purchase_due, Some(14_700));
+        assert_eq!(same.sale_due, Some(10_910));
+        assert_eq!(same.scheduled(7500), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn scheduled_auto_admits_the_oldest_due_routine_and_sale_wins_ties() {
+        let make_control = |purchase_due, sale_due| Control {
+            enabled: true,
+            sales: Sales {
+                loot: true,
+                ..Sales::default()
+            },
+            sales_enabled: Some(true),
+            purchase_due: Some(purchase_due),
+            sale_due: Some(sale_due),
+            ..Control::default()
+        };
+
+        assert_eq!(make_control(100, 130).scheduled(140), Some(Job::Refill));
+        assert_eq!(make_control(130, 100).scheduled(140), Some(Job::Sale));
+        assert_eq!(make_control(100, 100).scheduled(140), Some(Job::Sale));
+    }
+
+    #[test]
+    fn auto_handoff_keeps_the_other_due_until_return_and_claims_it_once() {
+        for (purchase_due, sale_due, first, waiting, waiting_routine) in [
+            (100, 130, Job::Refill, Job::Sale, Routine::Sale),
+            (130, 100, Job::Sale, Job::Refill, Routine::Purchase),
+        ] {
+            let started = Control {
+                enabled: true,
+                sales: Sales {
+                    loot: true,
+                    ..Sales::default()
+                },
+                sales_enabled: Some(true),
+                purchase_due: Some(purchase_due),
+                sale_due: Some(sale_due),
+                ..Control::default()
+            };
+            assert_eq!(started.scheduled(100), Some(first));
+
+            let mut control = started;
+            control.return_pending = true;
+            control.return_activity = Some(ActivityKind::Fish);
+            let failed_routine = match first {
+                Job::Sale => Routine::Sale,
+                Job::Refill => Routine::Purchase,
+                _ => unreachable!(),
+            };
+            control.finished(started, 160, first, Some(failed_routine), false, false);
+            assert!(!control.paused && control.review.is_none());
+            assert_eq!(control.scheduled(160), None);
+            let waiting_due = if waiting == Job::Sale {
+                control.sale_due
+            } else {
+                control.purchase_due
+            };
+            assert_eq!(waiting_due, Some(130));
+            assert_eq!(
+                control.note_queue_transition(control.queued_during(started, first, 160)),
+                Some(waiting_routine)
+            );
+
+            let mut control: Control =
+                serde_json::from_value(serde_json::to_value(control).unwrap()).unwrap();
+            control.reconnect(200);
+            assert_eq!(control.return_activity, Some(ActivityKind::Fish));
+            assert_eq!(
+                if waiting == Job::Sale {
+                    control.sale_due
+                } else {
+                    control.purchase_due
+                },
+                Some(130)
+            );
+            assert_eq!(control.scheduled(200), None);
+
+            control.confirm_return();
+            assert_eq!(control.scheduled(200), Some(waiting));
+            assert_eq!(control.admit(waiting, 200), None);
+            control.finished(control, 200, waiting, None, false, false);
+            assert_eq!(control.scheduled(200), None);
+            assert_eq!(control.queue_waiting, None);
+        }
+    }
+
+    #[test]
+    fn return_checks_wait_for_work_and_leave_other_jobs_available() {
+        let idle = Control {
+            return_pending: true,
+            ..Control::default()
+        };
+        assert!(!idle.return_check_due(100, None, false));
+        assert!(!idle.return_check_due(100, Some(Job::Vote), false));
+        assert!(idle.return_check_due(100, Some(Job::Inspect), false));
+        assert!(idle.return_check_due(100, None, true));
+
+        let auto_due = Control {
+            return_pending: true,
+            enabled: true,
+            purchase_due: Some(100),
+            ..Control::default()
+        };
+        assert!(auto_due.return_check_due(100, None, false));
+        assert!(!auto_due.return_check_due(99, None, false));
+    }
+
+    #[test]
+    fn successful_idle_manual_check_only_holds_a_due_auto() {
+        for job in [Job::Inspect, Job::SalePreview] {
+            let visit = MarketVisit {
+                closed: true,
+                ..MarketVisit::default()
+            };
+            let mut idle = Control {
+                return_pending: true,
+                ..Control::default()
+            };
+            assert_eq!(idle.finish_return(job, &visit, None, false, 100), None);
+            assert!(!idle.return_pending);
+
+            let mut waiting = Control {
+                enabled: true,
+                purchase_due: Some(100),
+                return_pending: true,
+                ..Control::default()
+            };
+            assert_eq!(
+                waiting.finish_return(job, &visit, None, false, 100),
+                Some(Routine::Purchase)
+            );
+            assert!(waiting.return_pending);
+            assert_eq!(waiting.return_activity, Some(ActivityKind::Hunt));
+            assert_eq!(waiting.scheduled(100), None);
+        }
+    }
+
+    #[test]
+    fn disabling_a_waiting_auto_removes_its_due_and_wait_marker() {
+        let mut control = Control {
+            enabled: true,
+            purchase_due: Some(100),
+            queue_waiting: Some(Routine::Purchase),
+            return_pending: true,
+            ..Control::default()
+        };
+        control.set_auto(Routine::Purchase, false, 120).unwrap();
+        assert_eq!(control.purchase_due, None);
+        assert_eq!(control.queue_waiting, None);
+        assert!(!control.return_check_due(120, None, false));
+    }
+
+    #[test]
+    fn return_probe_requires_exact_activity_and_a_closed_market() {
+        let good = json!({
+            "restored": true,
+            "activity": "fish",
+            "market_open": false,
+            "return_visible": false
+        });
+        let mut requests = Vec::new();
+        assert!(
+            verify_return_activity(ActivityKind::Fish, Value::Null, |request| {
+                requests.push(request);
+                Ok(good.clone())
+            })
+            .is_ok()
+        );
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["desktop"], "verify");
+        assert_eq!(requests[0]["resume"], "fish");
+        assert_eq!(requests[0]["return_to"], Value::Null);
+
+        for response in [
+            json!({"restored": true, "activity": "hunt", "market_open": false, "return_visible": false}),
+            json!({"restored": true, "activity": "fish", "market_open": true, "return_visible": false}),
+            json!({"restored": true, "activity": "fish", "market_open": false, "return_visible": true}),
+            json!({"restored": true, "activity": "fish", "market_open": false, "return_visible": false, "extra": 1}),
+        ] {
+            assert!(
+                verify_return_activity(ActivityKind::Fish, Value::Null, |_| {
+                    Ok(response.clone())
+                })
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn closing_the_market_without_an_active_origin_is_not_return_proof() {
+        let mut phases = Vec::new();
+        let returned = leave_shop(
+            json!({"action":"leave", "desktop":"locate", "resume":null, "return_to":null}),
+            |request| {
+                let phase = request["desktop"].as_str().unwrap().to_owned();
+                phases.push(phase.clone());
+                match phase.as_str() {
+                    "locate" => Ok(json!({"advance":"after_close"})),
+                    "after_close" => Ok(json!({"restored":true})),
+                    _ => unreachable!(),
+                }
+            },
+            |_| panic!("Idle return proof must not click a game control"),
+        )
+        .unwrap();
+        assert!(!returned);
+        assert_eq!(phases, ["locate", "after_close"]);
+    }
+
+    #[test]
+    fn same_character_busy_guard_does_not_block_another_identity() {
+        let dir = env::temp_dir().join(format!(
+            "pokeafk-queue-identity-{}-{}",
+            std::process::id(),
+            UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let status = Status {
+            busy: true,
+            character: Some("Treinador A".into()),
+            ..Status::default()
+        };
+        atomic_write(&status_file(&dir, 1), &status).unwrap();
+        assert!(identity_busy(&dir, "Treinador A"));
+        assert!(!identity_busy(&dir, "Treinador B"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn seat_job_lock_is_process_wide_nonblocking_and_released() {
+        const CHILD_DIR: &str = "POKEHUB_SEAT_LOCK_TEST_DIR";
+        if let Some(path) = env::var_os(CHILD_DIR) {
+            let acquired = try_seat_job(Path::new(&path)).unwrap();
+            assert_eq!(
+                acquired.is_some(),
+                env::var_os("POKEHUB_SEAT_LOCK_TEST_EXPECTS_AVAILABLE").is_some()
+            );
+            return;
+        }
+
+        let dir = env::temp_dir().join(format!(
+            "pokeafk-seat-lock-{}-{}",
+            std::process::id(),
+            UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let due = Control {
+            enabled: true,
+            sales: Sales {
+                loot: true,
+                ..Sales::default()
+            },
+            sales_enabled: Some(true),
+            purchase_due: Some(130),
+            sale_due: Some(100),
+            ..Control::default()
+        };
+        let guard = try_seat_job(&dir).unwrap().unwrap();
+        let child = std::process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "chrome_restock::tests::seat_job_lock_is_process_wide_nonblocking_and_released",
+            ])
+            .env(CHILD_DIR, &dir)
+            .status()
+            .unwrap();
+        assert!(child.success());
+        assert_eq!(due.scheduled(200), Some(Job::Sale));
+        assert_eq!(due.sale_due, Some(100));
+        assert_eq!(due.purchase_due, Some(130));
+        drop(guard);
+
+        let child = std::process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "chrome_restock::tests::seat_job_lock_is_process_wide_nonblocking_and_released",
+            ])
+            .env(CHILD_DIR, &dir)
+            .env("POKEHUB_SEAT_LOCK_TEST_EXPECTS_AVAILABLE", "1")
+            .status()
+            .unwrap();
+        assert!(child.success());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "dev-logs")]
+    #[test]
+    fn queue_wait_emits_one_sanitized_info_event_per_transition() {
+        let dir = env::temp_dir().join(format!(
+            "pokeafk-queue-log-{}-{}",
+            std::process::id(),
+            UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let mut control = Control::default();
+        let notice = control.note_queue_transition(Some(Routine::Sale));
+        assert_eq!(notice, Some(Routine::Sale));
+        if let Some(waiting) = notice {
+            log_queue_wait(&dir, 1, waiting, true, None);
+        }
+        assert_eq!(control.note_queue_transition(Some(Routine::Sale)), None);
+
+        let lines: Vec<Value> = fs::read_to_string(dir.join("atividade/eventos.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["level"], "info");
+        assert_eq!(lines[0]["event"], "automacao.fila");
+        assert!(
+            lines[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Vendas na fila")
+        );
+        assert!(lines[0].get("character").is_none());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1663,28 +8788,28 @@ mod tests {
         assert!(DrawerField::SalesHours.set(&mut control, json!(0)).is_err());
         assert_eq!(control.sales_hours(), 3);
 
-        let now = Instant::now();
-        let hour = Duration::from_secs(3600);
-        let mut schedule = Schedule::new(control, false);
-        assert_eq!(schedule.poll(now, control), None);
+        let now = 100;
+        let hour = 3600;
+        control.resume(now);
+        assert_eq!(control.scheduled(now), None);
         for elapsed in 1..=2 {
             let due = now + hour * elapsed;
-            assert_eq!(schedule.poll(due, control), Some(Job::Refill));
-            schedule.finished(due, Job::Refill, false);
-            assert_eq!(schedule.sale_due, Some(now + hour * 3));
+            assert_eq!(control.scheduled(due), Some(Job::Refill));
+            control.finished(control, due, Job::Refill, None, false, false);
+            assert_eq!(control.sale_due, Some(now + hour * 3));
         }
-        assert_eq!(
-            schedule.poll(now + hour * 3, control),
-            Some(Job::SaleAndRefill)
-        );
-        schedule.finished(now + hour * 3, Job::SaleAndRefill, false);
-        assert_eq!(schedule.purchase_due, Some(now + hour * 4));
-        assert_eq!(schedule.sale_due, Some(now + hour * 6));
+        assert_eq!(control.scheduled(now + hour * 3), Some(Job::Sale));
+        control.finished(control, now + hour * 3, Job::Sale, None, false, false);
+        assert_eq!(control.scheduled(now + hour * 3), Some(Job::Refill));
+        control.finished(control, now + hour * 3, Job::Refill, None, false, false);
+        assert_eq!(control.purchase_due, Some(now + hour * 4));
+        assert_eq!(control.sale_due, Some(now + hour * 6));
 
+        let previous = control;
         DrawerField::SalesHours.set(&mut control, json!(4)).unwrap();
-        assert_eq!(schedule.poll(now + hour * 3, control), None);
-        assert_eq!(schedule.purchase_due, Some(now + hour * 4));
-        assert_eq!(schedule.sale_due, Some(now + hour * 7));
+        control.update_schedule(previous, now + hour * 3);
+        assert_eq!(control.purchase_due, Some(now + hour * 4));
+        assert_eq!(control.sale_due, Some(now + hour * 7));
     }
 
     #[test]
@@ -1698,6 +8823,7 @@ mod tests {
             sales: Sales {
                 loot: true,
                 pokemon: true,
+                minimum_iv: [Some(90), Some(92), None, None, None],
                 ..Sales::default()
             },
             ..Control::default()
@@ -1710,41 +8836,74 @@ mod tests {
                 .unwrap();
             actions.push(action.to_owned());
             match action {
-                "pc_locate" | "pc_closed" | "sell_tab" | "pokemon_tab" | "pokemon_checked"
-                | "pokemon_confirm" | "loot_tab" | "loot_confirm" => Ok(json!({})),
-                "protect" => Ok(json!({"message":"Protegido"})),
+                "close_mart" | "pc_locate" | "pc_closed" | "pc_cleanup" | "pc_collection"
+                | "sell_tab" | "pokemon_confirm" | "loot_tab" | "loot_confirm" => Ok(json!({})),
+                "protect" => {
+                    assert_eq!(
+                        request["settings"]["minimum_iv"],
+                        json!([90, 92, null, null, null])
+                    );
+                    assert_eq!(request["settings"]["shiny"], json!(true));
+                    Ok(json!({"message":"Protegido"}))
+                }
                 "pokemon_prepare" | "loot_prepare" => Ok(json!({"count":1})),
-                "pokemon_result" => Ok(json!({"message":"Pokémon vendido"})),
-                "loot_result" => Ok(json!({"message":"Loot vendido"})),
-                "open" if request["items"] == json!([]) => Ok(json!({"opened":false})),
-                "open" => Ok(json!({"opened":false, "stock":{
+                "pokemon_result" => Ok(json!({"message":"Pokémon vendido", "quantity":1})),
+                "loot_result" => Ok(json!({"message":"Loot vendido", "quantity":1})),
+                "open" | "reopen" if request["items"] == json!([]) => Ok(json!({"opened":false})),
+                "open" => Ok(json!({"opened":false, "balance":100, "stock":{
                     "Poké Ball": {"stock": 1, "price": 5, "available": true}
                 }})),
-                "buy" => Ok(json!({"stock":2})),
+                "buy" => Ok(json!({"stock":2, "quantity":1})),
                 _ => panic!("Ação inesperada no ciclo: {request}"),
             }
         };
-        let result = run_job(Job::SaleAndRefill, |stage| match stage {
-            CycleStage::Sales => run_sales(control.sales, false, &mut ask),
-            CycleStage::Purchase => run_cycle(control.prefs, true, &mut ask, || true),
+        let mut toasts = Vec::new();
+        let result = run_job(Job::Sale, |stage| {
+            assert!(matches!(stage, CycleStage::Sales));
+            let result = run_sales(control.sales, false, &Cell::new(false), &mut ask)?;
+            toasts.extend(result.toast);
+            Ok(result.message)
         });
         assert_eq!(
             result.as_deref(),
-            Ok("Protegido · Pokémon vendido · Loot vendido · Poké Ball: +1 → 2")
+            Ok("Protegido · Pokémon vendido · Loot vendido")
+        );
+        assert_eq!(
+            toasts
+                .iter()
+                .map(|toast| toast.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Venda concluída"]
+        );
+        let bought = run_job(Job::Refill, |stage| {
+            assert!(matches!(stage, CycleStage::Purchase));
+            let outcome = run_cycle(control.prefs, true, &mut ask, || true, |_| {})?;
+            toasts.extend(outcome.toast);
+            Ok(outcome.message)
+        });
+        assert_eq!(bought.as_deref(), Ok("Poké Ball: +1 → 2 (meta 2, ₽5)"));
+        assert_eq!(
+            toasts
+                .iter()
+                .map(|toast| toast.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Venda concluída", "Compra concluída"]
         );
         assert_eq!(
             actions,
             [
+                "open",
+                "close_mart",
                 "pc_locate",
                 "protect",
-                "pc_closed",
-                "open",
-                "sell_tab",
-                "pokemon_tab",
                 "pokemon_prepare",
-                "pokemon_checked",
                 "pokemon_confirm",
                 "pokemon_result",
+                "pc_collection",
+                "pc_cleanup",
+                "pc_closed",
+                "reopen",
+                "sell_tab",
                 "loot_tab",
                 "loot_prepare",
                 "loot_confirm",
@@ -1754,7 +8913,7 @@ mod tests {
             ]
         );
 
-        let result = run_job(Job::SaleAndRefill, |stage| match stage {
+        let result = run_job(Job::Sale, |stage| match stage {
             CycleStage::Sales => Err("Venda não confirmada".into()),
             CycleStage::Purchase => panic!("A reposição não pode começar após uma falha na venda."),
         });
@@ -1770,36 +8929,13 @@ mod tests {
         .unwrap();
         assert!(control.runs_sales());
 
-        DrawerField::SalesEnabled
-            .set(&mut control, json!(false))
-            .unwrap();
+        control.set_auto(Routine::Sale, false, 100).unwrap();
         assert!(control.enabled && control.sales.loot);
-        assert_eq!(
-            run_job(Job::Refill, |stage| {
-                assert!(matches!(stage, CycleStage::Purchase));
-                Ok("Compra".into())
-            })
-            .as_deref(),
-            Ok("Compra")
-        );
-
-        DrawerField::Enabled
-            .set(&mut control, json!(false))
-            .unwrap();
-        let now = Instant::now();
-        let mut schedule = Schedule::new(control, false);
-        assert_eq!(schedule.poll(now, control), None);
-        assert!(schedule.next_due().is_none());
-
-        DrawerField::SalesEnabled
-            .set(&mut control, json!(true))
-            .unwrap();
+        control.set_auto(Routine::Purchase, false, 100).unwrap();
+        assert_eq!(control.next(), None);
+        control.set_auto(Routine::Sale, true, 100).unwrap();
         assert!(!control.enabled);
-        assert_eq!(schedule.poll(now, control), None);
-        assert_eq!(
-            schedule.poll(now + control.prefs.interval(), control),
-            Some(Job::Sale)
-        );
+        assert_eq!(control.scheduled(100), Some(Job::Sale));
         assert_eq!(
             run_job(Job::Sale, |stage| {
                 assert!(matches!(stage, CycleStage::Sales));
@@ -1812,7 +8948,7 @@ mod tests {
 
     #[test]
     fn manual_checks_and_previews_run_only_the_requested_stage() {
-        for job in [Job::Inspect, Job::TestPurchase, Job::SalePreview] {
+        for job in [Job::Inspect, Job::TestPurchase, Job::SalePreview, Job::Review(Routine::Purchase), Job::Review(Routine::Sale)] {
             let result = run_job(job, |stage| {
                 assert_eq!(matches!(stage, CycleStage::Sales), job == Job::SalePreview);
                 Ok("Uma etapa".into())
@@ -1832,18 +8968,19 @@ mod tests {
         sales.minimum_iv[1] = Some(87);
         for mart_was_open in [false, true] {
             let mut requests = Vec::new();
-            let result = run_sales(sales, true, |request| {
+            let result = run_sales(sales, true, &Cell::new(false), |request| {
                 requests.push(request.clone());
                 match request["phase"].as_str() {
-                    Some("preview_close_mart") => Ok(json!({"opened":mart_was_open})),
-                    Some("pc_locate" | "preview_pc_locate" | "pc_closed" | "sell_tab" | "pokemon_tab") => {
-                        Ok(json!({}))
-                    }
+                    Some(
+                        "close_mart" | "pc_locate" | "pc_closed" | "pc_cleanup" | "pc_collection",
+                    ) => Ok(json!({})),
                     Some("protect") => Ok(json!({"message":"Abra T1 94% protegido"})),
                     Some("pokemon_preview") => Ok(json!({"count":12})),
-                    Some("pokemon_checked" | "pokemon_preview_done") => Ok(json!({})),
                     None if request["action"] == "open" => {
                         assert_eq!(request["items"], json!([]));
+                        Ok(json!({"opened":!mart_was_open,"return_to":null}))
+                    }
+                    None if request["action"] == "reopen" => {
                         Ok(json!({"opened":true,"return_to":null}))
                     }
                     None if request["action"] == "leave" && !mart_was_open => Ok(json!({})),
@@ -1851,58 +8988,64 @@ mod tests {
                 }
             })
             .unwrap();
-            assert_eq!(requests.len(), if mart_was_open { 10 } else { 11 });
-            assert_eq!(requests[0]["phase"], "preview_close_mart");
+            assert_eq!(requests.len(), 8);
+            assert_eq!(requests[0]["action"], "open");
+            assert_eq!(requests[1]["phase"], "close_mart");
+            assert_eq!(requests[2]["phase"], "pc_locate");
             assert_eq!(
-                requests[1]["phase"],
-                if mart_was_open { "preview_pc_locate" } else { "pc_locate" },
-            );
-            assert_eq!(
-                requests[2]["settings"]["minimum_iv"],
+                requests[3]["settings"]["minimum_iv"],
                 json!([90, 87, null, null, null])
             );
-            assert_eq!(requests[4]["action"], "open");
-            assert_eq!(result, "Abra T1 94% protegido · 12 Pokémon elegíveis");
+            assert_eq!(requests[4]["phase"], "pokemon_preview");
+            assert_eq!(
+                requests[7]["action"],
+                if mart_was_open { "reopen" } else { "leave" }
+            );
+            assert_eq!(
+                result.message,
+                "Abra T1 94% protegido · 12 Pokémon elegíveis"
+            );
+            assert!(result.toast.is_none());
         }
     }
 
     #[test]
     fn loot_can_run_on_the_timer_with_restock_and_pokemon_sales_off() {
-        let now = Instant::now();
+        let now = 100;
         let mut control = Control::default();
-        let mut schedule = Schedule::new(control, false);
         control.sales.loot = true;
-        assert_eq!(schedule.poll(now, control), None);
-        assert_eq!(
-            schedule.poll(now + control.prefs.interval(), control),
-            Some(Job::Sale)
-        );
-        let result = run_sales(control.sales, false, |request| {
-            match request["phase"].as_str() {
-                Some("sell_tab" | "loot_tab") => Ok(json!({})),
-                Some("loot_prepare") => Ok(json!({"count":4})),
-                Some("loot_confirm") => Ok(json!({})),
-                Some("loot_result") => Ok(json!({"message":"4 itens de loot vendidos"})),
-                None if request["action"] == "open" => Ok(json!({"opened":false})),
-                _ => panic!("A venda de loot gerou uma ação inesperada: {request}"),
-            }
-        });
-        assert_eq!(result.as_deref(), Ok("4 itens de loot vendidos"));
+        control.set_auto(Routine::Sale, false, now).unwrap();
+        control.set_auto(Routine::Sale, true, now).unwrap();
+        assert_eq!(control.scheduled(now), Some(Job::Sale));
+        let result =
+            run_sales(
+                control.sales,
+                false,
+                &Cell::new(false),
+                |request| match request["phase"].as_str() {
+                    Some("sell_tab" | "loot_tab") => Ok(json!({})),
+                    Some("loot_prepare") => Ok(json!({"count":4})),
+                    Some("loot_confirm") => Ok(json!({})),
+                    Some("loot_result") => {
+                        Ok(json!({"message":"4 itens de loot vendidos", "quantity":4}))
+                    }
+                    None if request["action"] == "open" => Ok(json!({"opened":false})),
+                    _ => panic!("A venda de loot gerou uma ação inesperada: {request}"),
+                },
+            );
+        let result = result.unwrap();
+        assert_eq!(result.message, "4 itens de loot vendidos");
+        assert_eq!(result.toast.unwrap().variant, ToastVariant::Success);
     }
 
     #[test]
     fn scheduled_refill_replenishes_both_items_once_at_the_due_time() {
-        let now = Instant::now();
+        let now = 100;
         let mut control = Control::default();
-        let mut schedule = Schedule::new(control, false);
-        control.enabled = true;
         control.prefs.ball_target = 2;
         control.prefs.potion_target = 613;
-
-        assert_eq!(schedule.poll(now, control), None);
-        let due = now + control.prefs.interval();
-        assert_eq!(schedule.poll(due - Duration::from_secs(1), control), None);
-        assert_eq!(schedule.poll(due, control), Some(Job::Refill));
+        control.set_auto(Routine::Purchase, true, now).unwrap();
+        assert_eq!(control.scheduled(now), Some(Job::Refill));
 
         let mut purchases = Vec::new();
         let result = run_cycle(
@@ -1911,7 +9054,7 @@ mod tests {
             |request| match request["action"].as_str().unwrap() {
                 "open" => {
                     assert_eq!(request["items"], json!(["Poké Ball", "Poção"]));
-                    Ok(json!({"opened": false, "stock": {
+                    Ok(json!({"opened": false, "balance": 40, "stock": {
                         "Poké Ball": {"stock": 1, "price": 5, "available": true},
                         "Poção": {"stock": 612, "price": 30, "available": true}
                     }}))
@@ -1930,12 +9073,17 @@ mod tests {
                 action => panic!("Ação inesperada: {action}"),
             },
             || true,
+            |_| {},
         )
         .unwrap();
         assert_eq!(purchases, [json!("Poké Ball"), json!("Poção")]);
-        assert_eq!(result, "Poké Ball: +1 → 2 · Poção: +1 → 613");
-        schedule.finished(due, Job::Refill, false);
-        assert_eq!(schedule.poll(due + Duration::from_secs(1), control), None);
+        assert_eq!(
+            result.message,
+            "Poké Ball: +1 → 2 (meta 2, ₽5) · Poção: +1 → 613 (meta 613, ₽30)"
+        );
+        assert!(result.toast.is_none());
+        control.finished(control, now, Job::Refill, None, false, false);
+        assert_eq!(control.scheduled(now + 1), None);
     }
 
     #[test]
@@ -1947,7 +9095,7 @@ mod tests {
                 .is_err()
         );
         DrawerField::ReviveTarget
-            .set(&mut control, json!(201))
+            .set(&mut control, json!(202))
             .unwrap();
         let result = run_cycle(
             control.prefs,
@@ -1955,7 +9103,7 @@ mod tests {
             |request| match request["action"].as_str().unwrap() {
                 "open" => {
                     assert_eq!(request["items"], json!(["Reviver"]));
-                    Ok(json!({"opened": false, "stock": {
+                    Ok(json!({"opened": false, "balance": 2500, "stock": {
                         "Reviver": {"stock": 200, "price": 2500, "available": true}
                     }}))
                 }
@@ -1965,13 +9113,19 @@ mod tests {
                         json!({"action": "buy", "name": "Reviver",
                         "before": 200, "quantity": 1, "total": 2500})
                     );
-                    Ok(json!({"stock": 201}))
+                    Ok(json!({"stock": 201, "quantity": 1}))
                 }
                 action => panic!("Ação inesperada: {action}"),
             },
             || true,
+            |_| {},
         );
-        assert_eq!(result.as_deref(), Ok("Reviver: +1 → 201"));
+        let result = result.unwrap();
+        assert_eq!(
+            result.message,
+            "Saldo insuficiente para completar a compra · Reviver: +1 → 201 (meta 202, ₽2500)"
+        );
+        assert_eq!(result.toast.unwrap().variant, ToastVariant::Partial);
     }
 
     #[test]
@@ -1982,7 +9136,7 @@ mod tests {
             ..Preferences::default()
         };
         let stocks = || {
-            json!({"opened": true, "return_to": null, "stock": {
+            json!({"opened": true, "return_to": null, "balance": 48_000, "stock": {
                 "Poké Ball": {"stock": 3200, "price": 60, "available": true},
                 "Poção": {"stock": 620, "price": 100, "available": true}
             }})
@@ -2006,10 +9160,12 @@ mod tests {
                     _ => unreachable!(),
                 },
                 || true,
+                |_| {},
             )
             .unwrap();
             assert_eq!(purchases, u32::from(refill));
-            assert!(result.contains("Poção: 620"));
+            assert!(result.message.contains("Poção: 620"));
+            assert!(result.toast.is_none());
         }
         prefs.ball_target = 3200;
         run_cycle(
@@ -2020,7 +9176,472 @@ mod tests {
                 Ok(stocks())
             },
             || true,
+            |_| {},
         )
         .unwrap();
+    }
+
+    #[test]
+    fn insufficient_balance_shares_the_budget_and_leaves_the_shop() {
+        let prefs = Preferences {
+            ball_target: 8,
+            potion_target: 4,
+            revive_target: 2,
+            ..Preferences::default()
+        };
+        for (balance, expected) in [(139, vec![4, 2, 1]), (0, vec![])] {
+            let mut quantities = Vec::new();
+            let mut recorded = Vec::new();
+            let mut spent = 0;
+            let mut left = false;
+            let result = run_cycle(
+                prefs,
+                true,
+                |request| match request["action"].as_str().unwrap() {
+                    "open" => Ok(json!({"opened": true, "balance": balance, "stock": {
+                        "Poké Ball": {"stock": 0, "price": 10, "available": true},
+                        "Poção": {"stock": 0, "price": 20, "available": true},
+                        "Reviver": {"stock": 0, "price": 40, "available": true}
+                    }})),
+                    "buy" => {
+                        let quantity = request["quantity"].as_u64().unwrap();
+                        quantities.push(quantity);
+                        spent += request["total"].as_u64().unwrap();
+                        Ok(json!({"stock": quantity, "quantity": quantity}))
+                    }
+                    "leave" => {
+                        left = true;
+                        Ok(json!({}))
+                    }
+                    _ => unreachable!(),
+                },
+                || true,
+                |entry| recorded.push(entry),
+            )
+            .unwrap();
+            assert_eq!(quantities, expected);
+            assert_eq!(
+                recorded
+                    .iter()
+                    .map(|entry| u64::from(entry.quantity))
+                    .collect::<Vec<_>>(),
+                expected,
+            );
+            assert_eq!(
+                recorded
+                    .iter()
+                    .filter_map(|entry| entry.amount)
+                    .sum::<u64>(),
+                spent,
+            );
+            assert_eq!(balance - spent, if balance == 139 { 19 } else { 0 });
+            assert!(left);
+            assert!(
+                result
+                    .message
+                    .starts_with("Saldo insuficiente para completar a compra")
+            );
+            if expected.is_empty() {
+                assert!(result.toast.is_none());
+            } else {
+                let toast = result.toast.unwrap();
+                assert_eq!(toast.variant, ToastVariant::Partial);
+                assert_eq!(
+                    toast.detail.as_deref(),
+                    Some("Saldo insuficiente para completar a compra")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn equal_budgets_ignore_satisfied_items_and_keep_unspent_shares() {
+        let prefs = Preferences {
+            ball_target: 2,
+            potion_target: 1,
+            revive_target: 4,
+            ..Preferences::default()
+        };
+        let mut purchases = Vec::new();
+        let mut recorded = Vec::new();
+        let mut left = false;
+        let result = run_cycle(
+            prefs,
+            true,
+            |request| match request["action"].as_str().unwrap() {
+                "open" => Ok(json!({"opened": true, "balance": 100, "stock": {
+                    "Poké Ball": {"stock": 2, "price": 60, "available": true},
+                    "Poção": {"stock": 0, "price": 10, "available": true},
+                    "Reviver": {"stock": 0, "price": 30, "available": true}
+                }})),
+                "buy" => {
+                    let name = request["name"].as_str().unwrap();
+                    let quantity = request["quantity"].as_u64().unwrap();
+                    let total = request["total"].as_u64().unwrap();
+                    purchases.push((name.to_owned(), quantity, total));
+                    Ok(json!({"stock": quantity, "quantity": quantity}))
+                }
+                "leave" => {
+                    left = true;
+                    Ok(json!({}))
+                }
+                action => panic!("Ação inesperada: {action}"),
+            },
+            || true,
+            |entry| recorded.push(entry),
+        )
+        .unwrap();
+
+        assert_eq!(
+            purchases,
+            [("Poção".into(), 1, 10), ("Reviver".into(), 1, 30)]
+        );
+        assert_eq!(
+            recorded
+                .iter()
+                .map(|entry| entry.amount)
+                .collect::<Vec<_>>(),
+            [Some(10), Some(30)]
+        );
+        assert_eq!(
+            100 - purchases.iter().map(|(_, _, total)| total).sum::<u64>(),
+            60
+        );
+        assert!(
+            result
+                .message
+                .starts_with("Saldo insuficiente para completar a compra")
+        );
+        let toast = result.toast.unwrap();
+        assert_eq!(toast.variant, ToastVariant::Partial);
+        assert_eq!(
+            toast.detail.as_deref(),
+            Some("Saldo insuficiente para completar a compra")
+        );
+        assert!(left);
+    }
+
+    #[test]
+    fn insufficient_balance_buys_equal_currency_shares_at_unequal_prices() {
+        let prefs = Preferences {
+            ball_target: 8,
+            potion_target: 4,
+            ..Preferences::default()
+        };
+        let mut purchases = Vec::new();
+        let mut recorded = Vec::new();
+        let mut left = false;
+        let result = run_cycle(
+            prefs,
+            true,
+            |request| match request["action"].as_str().unwrap() {
+                "open" => {
+                    assert_eq!(request["items"], json!(["Poké Ball", "Poção"]));
+                    Ok(
+                        json!({"opened": true, "return_to": {"title": "Hunt original"},
+                            "balance": 121, "stock": {
+                            "Poké Ball": {"stock": 0, "price": 10, "available": true},
+                            "Poção": {"stock": 0, "price": 30, "available": true}
+                        }}),
+                    )
+                }
+                "buy" => {
+                    let name = request["name"].as_str().unwrap();
+                    let quantity = request["quantity"].as_u64().unwrap();
+                    let total = request["total"].as_u64().unwrap();
+                    assert_eq!(total, 60);
+                    purchases.push((name.to_owned(), quantity, total));
+                    Ok(json!({"stock": quantity, "quantity": quantity}))
+                }
+                "leave" => {
+                    assert_eq!(request["return_to"], json!({"title": "Hunt original"}));
+                    left = true;
+                    Ok(json!({}))
+                }
+                action => panic!("Ação inesperada: {action}"),
+            },
+            || true,
+            |entry| recorded.push(entry),
+        )
+        .unwrap();
+
+        assert_eq!(
+            purchases,
+            [("Poké Ball".into(), 6, 60), ("Poção".into(), 2, 60)]
+        );
+        assert_eq!(
+            recorded
+                .iter()
+                .map(|entry| entry.amount)
+                .collect::<Vec<_>>(),
+            [Some(60), Some(60)]
+        );
+        assert_eq!(
+            121 - purchases.iter().map(|(_, _, total)| total).sum::<u64>(),
+            1
+        );
+        assert!(
+            result
+                .message
+                .starts_with("Saldo insuficiente para completar a compra")
+        );
+        assert_eq!(result.toast.unwrap().variant, ToastVariant::Partial);
+        assert!(left);
+    }
+
+    #[test]
+    fn lower_checkout_balance_records_only_the_confirmed_quantity() {
+        let prefs = Preferences {
+            ball_target: 8,
+            potion_target: 4,
+            ..Preferences::default()
+        };
+        let mut recorded = Vec::new();
+        let mut left = false;
+        let result = run_cycle(
+            prefs,
+            true,
+            |request| match request["action"].as_str().unwrap() {
+                "open" => Ok(json!({"opened": true, "balance": 160, "stock": {
+                    "Poké Ball": {"stock": 0, "price": 10, "available": true},
+                    "Poção": {"stock": 0, "price": 20, "available": true}
+                }})),
+                "buy" if request["name"] == "Poké Ball" => Ok(json!({"stock": 3, "quantity": 3})),
+                "buy" if request["name"] == "Poção" => Ok(json!({"stock": 0, "quantity": 0})),
+                "leave" => {
+                    left = true;
+                    Ok(json!({}))
+                }
+                _ => panic!("Pedido inesperado: {request}"),
+            },
+            || true,
+            |entry| recorded.push(entry),
+        )
+        .unwrap();
+        assert!(result.message.starts_with(LIMITED_AT_CHECKOUT));
+        assert!(result.message.contains("Poção: 0 (meta 4, sem saldo)"));
+        let toast = result.toast.unwrap();
+        assert_eq!(toast.variant, ToastVariant::Partial);
+        assert_eq!(
+            toast.detail.as_deref(),
+            Some("Quantidade confirmada abaixo da meta")
+        );
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].quantity, 3);
+        assert_eq!(recorded[0].amount, Some(30));
+        assert_eq!(recorded[0].receipt.as_ref().unwrap().stock_after, Some(3));
+        assert!(left);
+    }
+
+    #[test]
+    fn persists_additional_sold_counts_by_tier_and_account() {
+        let dir = std::env::temp_dir().join(format!("pokehub-tier-sales-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        save_sale(
+            &dir,
+            1,
+            "pc_collection",
+            &json!({"in_pc":[2, 3], "sold_without_details":[0, 1, 2, 3, 4]}),
+        )
+        .unwrap();
+        save_sale(
+            &dir,
+            2,
+            "pc_collection",
+            &json!({"in_pc":[0, 0], "sold_without_details":[1, 0]}),
+        )
+        .unwrap();
+        save_sale(
+            &dir,
+            2,
+            "pc_collection",
+            &json!({"sold_without_details":[0, 1, 2]}),
+        )
+        .unwrap();
+        for (account, expected) in [(1, vec![(2, 1), (3, 2), (4, 3), (5, 4)]), (2, vec![(1, 1)])] {
+            let mut rows = chrome_dashboard::read(&dir, account).unwrap().orders;
+            rows.reverse();
+            let counts = rows
+                .iter()
+                .map(|row| {
+                    assert_eq!(row.kind, "venda_tier");
+                    assert!(row.receipt.is_none() && row.amount.is_none() && row.iv.is_none());
+                    (row.pokemon.as_ref().unwrap().tier, row.quantity)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(counts, expected);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn assembles_a_large_roster_with_its_receipt_in_one_sale_recording() {
+        let mut seen = HashSet::new();
+        let mut roster = Vec::new();
+        let name = "A".repeat(96);
+        let nature = "Calma".repeat(12);
+        for start in (0..2_280).step_by(MAX_POKEMON_ROSTER_ROWS) {
+            let rows: Vec<_> = (start..(start + MAX_POKEMON_ROSTER_ROWS).min(2_280))
+                .map(|index| {
+                    json!({
+                        "id": format!("pokemon-{index}"),
+                        "name": name,
+                        "iv": 50,
+                        "tier": index % 5 + 1,
+                        "shiny": false,
+                        "nature": nature,
+                        "level": 5,
+                        "price": if index % 2 == 0 { 40 } else { 60 }
+                    })
+                })
+                .collect();
+            let chunk = json!({"pokemon_roster": rows});
+            assert!(serde_json::to_vec(&chunk).unwrap().len() < MAX_FRAME / 2);
+            collect_pokemon_roster_chunk(&chunk, &mut seen, &mut roster).unwrap();
+        }
+        assert_eq!(seen.len(), 2_280);
+
+        let mut result = json!({
+            "quantity": 2_280,
+            "amount": 114_000,
+            "lines": [{"name":"Mesmo Pokémon", "quantity":2_280, "level":5, "price":50}],
+            "pokemon": [{"id":"pokemon-0", "name":name, "iv":50, "tier":1,
+                "shiny":false, "level":5, "price":50}],
+            "pokemon_price_hints": [
+                {"id":"wrong-id", "name":name, "iv":50, "tier":2, "level":5, "price":11},
+                {"id":"pokemon-2", "name":"Wrong", "iv":50, "tier":3, "level":5, "price":12},
+                {"id":"pokemon-3", "name":name, "iv":50, "tier":5, "level":5, "price":13},
+                {"id":"pokemon-4", "name":name, "iv":51, "tier":5, "level":5, "price":14},
+                {"id":"pokemon-9", "name":name, "iv":50, "tier":5, "level":6, "price":15},
+                {"id":"pokemon-6", "name":name, "iv":50, "tier":2, "level":5, "price":42}
+            ]
+        });
+        let receipt_lines = result["lines"].clone();
+        let mut mismatched = result.clone();
+        let mut mismatched_roster = roster.clone();
+        mismatched_roster[46]["price"] = json!(1);
+        assert!(attach_prepared_pokemon(
+            &mut mismatched,
+            &mut mismatched_roster,
+            Some(2_280),
+            Some(114_000),
+        ));
+        assert!(mismatched["pokemon"][46].get("price").is_none());
+        assert_eq!(mismatched["pokemon"][46]["nature"], nature);
+        assert_eq!(mismatched["pokemon"][6]["price"], 42);
+        assert!(attach_prepared_pokemon(
+            &mut result,
+            &mut roster,
+            Some(2_280),
+            Some(114_000),
+        ));
+        assert_eq!(result["pokemon"].as_array().unwrap().len(), 2_280);
+        assert!(serde_json::to_vec(&result).unwrap().len() > MAX_FRAME);
+        assert!(result["pokemon"][0].get("id").is_none());
+        assert_eq!(result["pokemon"][0]["price"], 40);
+        assert_eq!(result["pokemon"][6]["price"], 40);
+        assert_eq!(result["pokemon"][49]["price"], 60);
+        assert_eq!(result["lines"], receipt_lines);
+
+        let dir = env::temp_dir().join(format!("pokehub-full-roster-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        save_sale(&dir, 1, "pokemon_result", &result).unwrap();
+        let history = chrome_dashboard::read(&dir, 1).unwrap().orders;
+        assert_eq!(history.len(), 2_281);
+        assert_eq!(
+            history.iter().filter(|row| row.receipt.is_some()).count(),
+            1
+        );
+        let receipt = history.iter().find(|row| row.receipt.is_some()).unwrap();
+        assert_eq!((receipt.quantity, receipt.amount), (2_280, Some(114_000)));
+        assert_eq!(receipt.receipt.as_ref().unwrap().lines[0].quantity, 2_280);
+        assert_eq!(
+            receipt.receipt.as_ref().unwrap().lines[0].name,
+            "Mesmo Pokémon"
+        );
+        assert_eq!(
+            history.iter().filter(|row| row.pokemon.is_some()).count(),
+            2_280
+        );
+        let details = history.iter().filter_map(|row| row.pokemon.as_ref());
+        assert!(
+            details
+                .clone()
+                .all(|row| row.nature.as_deref() == Some(&nature))
+        );
+        assert_eq!(details.map(|row| row.price.unwrap()).sum::<u64>(), 114_000);
+        assert_eq!(
+            history
+                .iter()
+                .filter(|row| row.sold_tier().is_some())
+                .map(|row| row.quantity)
+                .sum::<u32>(),
+            2_280
+        );
+        assert!(chrome_dashboard::read(&dir, 2).unwrap().orders.is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_duplicate_or_oversized_prepared_roster_chunks() {
+        let row = json!({"id":"same", "name":"Pikachu", "iv":50, "tier":5, "shiny":false});
+        let mut seen = HashSet::new();
+        let mut roster = Vec::new();
+        let duplicate = json!({"pokemon_roster":[row.clone(), row]});
+        assert!(collect_pokemon_roster_chunk(&duplicate, &mut seen, &mut roster).is_err());
+        let oversized_row = json!({"id":"x", "name":"Pikachu", "iv":50,
+            "tier":5, "shiny":false});
+        let oversized_rows = vec![oversized_row; MAX_POKEMON_ROSTER_ROWS + 1];
+        let oversized = json!({"pokemon_roster":oversized_rows});
+        assert!(collect_pokemon_roster_chunk(&oversized, &mut seen, &mut roster).is_err());
+        let shiny = json!({"pokemon_roster":[{"id":"shiny", "name":"Pikachu", "iv":50,
+            "tier":5, "shiny":true}]});
+        assert!(collect_pokemon_roster_chunk(&shiny, &mut seen, &mut roster).is_err());
+    }
+
+    #[test]
+    fn saves_a_partial_receipt_and_keeps_the_sale_under_review() {
+        let dir = std::env::temp_dir().join(format!("pokehub-partial-sale-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let unconfirmed = Cell::new(false);
+        let sales = Sales {
+            pokemon: true,
+            loot: true,
+            ..Sales::default()
+        };
+        let mut recovery = Vec::new();
+        let error = run_sales(sales, false, &unconfirmed, |request| {
+            let phase = request["phase"].as_str().unwrap_or_default();
+            let result = match phase {
+                "" if request["action"] == "open" => json!({"opened":true}),
+                "" if request["action"] == "leave" => {
+                    recovery.push("leave".to_owned());
+                    json!({})
+                }
+                "close_mart" | "pc_locate" => json!({}),
+                "pc_cleanup" | "pc_closed" => {
+                    recovery.push(phase.to_owned());
+                    json!({})
+                }
+                "protect" => json!({"message":"Sem favoritos novos", "in_pc":[1, 0]}),
+                "pokemon_prepare" => json!({"count":2}),
+                "pokemon_confirm" => {
+                    unconfirmed.set(true);
+                    json!({})
+                }
+                "pokemon_result" => json!({"message":"1 Pokémon vendido", "quantity":1, "amount":40, "partial":true}),
+                _ => panic!("O Hub prosseguiu após venda parcial: {request}"),
+            };
+            save_sale(&dir, 1, phase, &result).unwrap();
+            Ok(result)
+        }).unwrap_err();
+        assert!(error.contains("Venda parcial de Pokémon"));
+        assert_eq!(recovery, ["pc_cleanup", "pc_closed", "leave"]);
+        assert!(unconfirmed.get());
+        let history = chrome_dashboard::read(&dir, 1).unwrap().orders;
+        assert_eq!(history.len(), 1);
+        assert_eq!((history[0].quantity, history[0].amount), (1, Some(40)));
+        assert!(history[0].receipt.as_ref().unwrap().partial);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

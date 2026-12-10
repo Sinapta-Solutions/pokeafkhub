@@ -75,6 +75,7 @@ impl Fixture {
 
     fn run(&self, releases: Value, interrupted: bool) -> io::Result<()> {
         fs::write(self.root.join("api"), serde_json::to_vec(&releases)?)?;
+        let previous_offer = fs::read_to_string(self.automation.join(OFFER)).ok();
         let transport = |url: &str, asset: bool| {
             let file = if asset {
                 url.rsplit_once('/').unwrap().1
@@ -91,7 +92,10 @@ impl Fixture {
                     state["received_bytes"],
                     self.root.join(ASSET).metadata().unwrap().len()
                 );
-                assert!(!self.automation.join(OFFER).exists());
+                assert_eq!(
+                    fs::read_to_string(self.automation.join(OFFER)).ok(),
+                    previous_offer
+                );
             }
             if file == ASSET && interrupted {
                 let mut command = Command::new("/bin/sh");
@@ -117,7 +121,9 @@ impl Drop for Fixture {
 
 fn make_package(dir: &Path, tag: &str, channel: &str, platform: &str) -> io::Result<()> {
     fs::create_dir_all(dir.join("extension"))?;
-    fs::write(dir.join("extension/worker.js"), "// fixture")?;
+    for name in ["content.js", "worker.js"] {
+        fs::write(dir.join("extension").join(name), "// pokeafk-drawer-protocol: 2\n")?;
+    }
     fs::write(
         dir.join("extension/manifest.json"),
         br#"{"manifest_version":3,"background":{"service_worker":"worker.js"},"content_scripts":[]}"#,
@@ -156,7 +162,7 @@ fn prepares_notes_and_keeps_the_active_package_until_apply() -> io::Result<()> {
             Some(installation.id.clone())
         );
         let id = installation.candidate().expect("pacote pronto");
-        let notes: Notes = serde_json::from_slice(&fs::read(
+        let notes: ReleaseNotes = serde_json::from_slice(&fs::read(
             fixture.automation.join(format!("update-notes-{id}.json")),
         )?)?;
         assert_eq!(notes.version, tag);
@@ -180,6 +186,140 @@ fn prepares_notes_and_keeps_the_active_package_until_apply() -> io::Result<()> {
             "histórico descartável"
         );
     }
+    Ok(())
+}
+
+
+#[test]
+fn sway_runtime_is_verified_with_the_release_and_rolled_back_with_it() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let release_tag = tag(20);
+    let mut release = fixture.release(&release_tag, CHANNEL, &platform(), true)?;
+    let packaged = fixture.root.join("fixture");
+    let versioned_runtime = packaged.join("sway-runtime");
+    fs::create_dir(&versioned_runtime)?;
+    fs::create_dir(versioned_runtime.join("lib-hub-dpi"))?;
+    for file in [
+        "sway",
+        "swaymsg",
+        "lib-hub-dpi/libwlroots-0.20.so",
+        "LICENSE.sway",
+        "LICENSE.wlroots",
+    ] {
+        fs::write(versioned_runtime.join(file), format!("test runtime: {file}"))?;
+    }
+    let initial = &fixture.installation;
+    let profiles = fixture.root.join("chrome-app");
+    super::super::install_extension(&initial.root, &initial.id)?;
+    assert!(initial.verified_runtime(&profiles)?.is_none());
+    use std::os::unix::fs::PermissionsExt;
+    for name in ["sway", "swaymsg"] {
+        fs::set_permissions(versioned_runtime.join(name), fs::Permissions::from_mode(0o700))?;
+    }
+
+    let marker = packaged.join(METADATA);
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&marker)?)?;
+    manifest["format"] = json!(2);
+    fs::write(&marker, serde_json::to_vec(&manifest)?)?;
+    fs::write(packaged.join(CHECKSUMS), super::super::checksums(&packaged)?)?;
+
+    let encoder = flate2::write::GzEncoder::new(
+        File::create(fixture.root.join(ASSET))?,
+        flate2::Compression::fast(),
+    );
+    let mut tar = tar::Builder::new(encoder);
+    for name in [EXECUTABLE, METADATA, CHECKSUMS] {
+        tar.append_path_with_name(packaged.join(name), name)?;
+    }
+    for name in ["extension", "sway-runtime"] {
+        tar.append_dir_all(name, packaged.join(name))?;
+    }
+    tar.into_inner()?.finish()?;
+    release["assets"][0]["digest"] = json!(format!("sha256:{}", hash_file(&fixture.root, ASSET)?));
+    release["assets"][0]["size"] = json!(fixture.root.join(ASSET).metadata()?.len());
+
+    fixture.run(json!([release]), false)?;
+    assert_eq!(link_id(&initial.root, "active").as_deref(), Some(initial.id.as_str()));
+    let id = initial.candidate().expect("package with compositor ready");
+    initial.verify(&id)?;
+    let sidecar = initial.root.join("packages").join(&id).join("sway-runtime");
+    assert!(!allowed_path(Path::new("sway-runtime/unlisted"), false));
+    assert!(!allowed_path(Path::new("sway-runtime/lib-hub-dpi/other.so"), false));
+    assert_ne!(sidecar.join("sway").metadata()?.permissions().mode() & 0o100, 0);
+    let lib = sidecar.join("lib-hub-dpi/libwlroots-0.20.so");
+    fs::write(&lib, "modification")?;
+    assert!(initial.activate(&id).is_err());
+    assert_eq!(link_id(&initial.root, "active").as_deref(), Some(initial.id.as_str()));
+    let original_lib = versioned_runtime.join("lib-hub-dpi/libwlroots-0.20.so");
+    fs::remove_file(&lib)?;
+    std::os::unix::fs::symlink(&original_lib, &lib)?;
+    assert!(initial.verify(&id).is_err(), "a symlink is not a packaged library");
+    fs::remove_file(&lib)?;
+    fs::copy(&original_lib, &lib)?;
+    fs::create_dir(sidecar.join("unlisted"))?;
+    assert!(initial.verify(&id).is_err());
+    fs::remove_dir(sidecar.join("unlisted"))?;
+    initial.activate(&id)?;
+    let active = Installation { root: initial.root.clone(), id };
+    assert_eq!(active.verified_runtime(&profiles)?, Some(sidecar));
+    assert_eq!(initial.recover()?.as_deref(), Some(initial.id.as_str()));
+    assert!(initial.verified_runtime(&profiles)?.is_none());
+    assert!(!initial.root.join("active/sway-runtime").exists());
+    assert!(initial.candidate().is_none());
+    Ok(())
+}
+
+#[cfg(feature = "dev-logs")]
+#[test]
+fn logs_each_remote_update_attempt_with_safe_stage_codes() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let tag = tag(20);
+    let release = fixture.release(&tag, CHANNEL, &platform(), true)?;
+    assert!(fixture.run(json!([release.clone()]), true).is_err());
+    fixture.run(json!([release]), false)?;
+
+    let events: Vec<_> = crate::chrome_activity::recent(&fixture.automation)?
+        .into_iter()
+        .filter(|activity| activity.event.starts_with("atualizador_remoto_"))
+        .collect();
+    let codes: Vec<_> = events
+        .iter()
+        .map(|activity| activity.event.as_str())
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            "atualizador_remoto_busca",
+            "atualizador_remoto_release_encontrada",
+            "atualizador_remoto_download_iniciado",
+            "atualizador_remoto_falha_download",
+            "atualizador_remoto_busca",
+            "atualizador_remoto_release_encontrada",
+            "atualizador_remoto_download_iniciado",
+            "atualizador_remoto_download_concluido",
+            "atualizador_remoto_verificacao_iniciada",
+            "atualizador_remoto_verificacao_concluida",
+            "atualizador_remoto_pronto",
+        ]
+    );
+    let fixture_path = fixture.root.to_string_lossy();
+    assert!(events[3].message.contains(&tag));
+    assert!(events[3].message.contains("Motivo: Other"));
+    assert_eq!(events[3].level, "erro");
+    assert!(events.iter().all(|activity| {
+        !activity.message.contains("https://")
+            && !activity.message.contains(ASSET)
+            && !activity.message.contains("parte do pacote")
+            && !activity.message.contains("exit status")
+            && !activity.message.contains(fixture_path.as_ref())
+    }));
+    assert!(events[0].message.contains("Hub "));
+    assert!(events.iter().all(|activity| {
+        (activity.event == "atualizador_remoto_busca" || activity.message.contains(&tag))
+            && (activity.event == "atualizador_remoto_busca"
+                || !activity.event.contains("_falha_")
+                || activity.message.contains("Hub "))
+    }));
     Ok(())
 }
 
@@ -243,5 +383,183 @@ fn filters_other_channels_and_sorts_version_numbers() -> io::Result<()> {
     assert!(!allowed_path(Path::new("extra"), false));
     assert!(!allowed_path(Path::new("extension/../bundle.json"), false));
     assert!(allowed_path(Path::new("extension/plugin/script.js"), false));
+    Ok(())
+}
+
+#[cfg(feature = "dev-logs")]
+#[test]
+fn downloads_higher_dev_version_from_later_page() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let current_page = fixture.release(&tag(10), "dev", &platform(), true)?;
+    let newer = fixture.release(&tag(20), "dev", &platform(), true)?;
+    let mut earlier_page = vec![current_page];
+    earlier_page.extend((0..49).map(|patch| {
+        json!({"tag_name":format!("v1.0.{patch}"),"draft":false,"prerelease":false,"assets":[]})
+    }));
+    fs::write(
+        fixture.root.join("page1"),
+        serde_json::to_vec(&earlier_page)?,
+    )?;
+    fs::write(fixture.root.join("page2"), serde_json::to_vec(&[newer])?)?;
+    let transport = |url: &str, asset: bool| {
+        let name = if asset {
+            url.rsplit_once('/').unwrap().1
+        } else if url.ends_with("&page=1") {
+            "page1"
+        } else {
+            "page2"
+        };
+        let mut command = Command::new("/usr/bin/cat");
+        command.arg(fixture.root.join(name));
+        command
+    };
+    let (_, selected) = candidate(&transport, true, ASSET)?.expect("release dev disponível");
+    assert_eq!(selected.tag_name, tag(20));
+    prepare(&fixture.installation, &fixture.automation, &transport)?;
+    let ready = fixture
+        .installation
+        .candidate()
+        .expect("pacote validado e disponível");
+    assert_eq!(
+        package_version(&fixture.installation.root, &ready, true),
+        version(&tag(20), true)
+    );
+    assert_eq!(
+        link_id(&fixture.installation.root, "active"),
+        Some(fixture.installation.id.clone())
+    );
+    assert!(!fixture.automation.join(REQUEST).exists());
+    Ok(())
+}
+
+#[test]
+fn optional_notes_failures_do_not_block_a_verified_release() -> io::Result<()> {
+    let mut blocked = Vec::new();
+    for case in [
+        "ausente",
+        "indisponível",
+        "adulterada",
+        "inválida",
+        "resíduo antigo",
+    ] {
+        let fixture = Fixture::new()?;
+        if case == "resíduo antigo" {
+            fixture.release(&tag(10), CHANNEL, &platform(), true)?;
+            let package = fixture.root.join("fixture");
+            let id = bundle_id(&package)?;
+            store_package(&fixture.installation.root, &package, &id)?;
+            fs::create_dir(fixture.automation.join(format!("update-notes-{id}.json")))?;
+        }
+
+        let mut release = fixture.release(&tag(20), CHANNEL, &platform(), true)?;
+        let notes_path = fixture.root.join(NOTES);
+        match case {
+            "ausente" => {
+                release["assets"].as_array_mut().unwrap().pop();
+            }
+            "indisponível" => fs::remove_file(notes_path)?,
+            "adulterada" => {
+                release["assets"][1]["digest"] = json!(format!("sha256:{}", "0".repeat(64)));
+            }
+            "inválida" => {
+                fs::write(&notes_path, b"JSON invalido")?;
+                release["assets"][1]["size"] = json!(notes_path.metadata()?.len());
+                release["assets"][1]["digest"] =
+                    json!(format!("sha256:{}", hash_file(&fixture.root, NOTES)?));
+            }
+            _ => {}
+        }
+        let installation = &fixture.installation;
+        let result = fixture.run(json!([release]), false);
+        assert_eq!(
+            link_id(&installation.root, "active"),
+            Some(installation.id.clone())
+        );
+        assert!(!fixture.automation.join(REQUEST).exists());
+        if let Err(error) = result {
+            blocked.push(format!("{case}: {error}"));
+            continue;
+        }
+        let id = installation
+            .candidate()
+            .expect("pacote verificado disponível");
+        installation.verify(&id)?;
+        assert_eq!(
+            fixture
+                .automation
+                .join(format!("update-notes-{id}.json"))
+                .is_file(),
+            case == "resíduo antigo",
+            "{case}"
+        );
+    }
+    assert!(
+        blocked.is_empty(),
+        "ofertas bloqueadas por notas: {blocked:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn cached_package_remains_strict_when_a_notes_sidecar_cannot_be_written() -> io::Result<()> {
+    for tampered in [true, false] {
+        let fixture = Fixture::new()?;
+        let release = fixture.release(&tag(20), CHANNEL, &platform(), true)?;
+        let installation = &fixture.installation;
+        let package = fixture.root.join("fixture");
+        let id = bundle_id(&package)?;
+        store_package(&installation.root, &package, &id)?;
+        let cached = installation.root.join("packages").join(&id);
+        use std::os::unix::fs::MetadataExt;
+        let inode = cached.metadata()?.ino();
+        if tampered {
+            fs::write(cached.join(EXECUTABLE), "executável alterado")?;
+        }
+        publish(&fixture.automation, OFFER, &id)?;
+        let name = format!("update-notes-{id}.json");
+        fs::create_dir(fixture.automation.join(&name))?;
+        let result = fixture.run(json!([release]), false);
+        assert_eq!(
+            link_id(&installation.root, "active"),
+            Some(installation.id.clone())
+        );
+        assert!(!fixture.automation.join(REQUEST).exists());
+
+        if tampered {
+            assert!(result.is_err());
+            assert!(installation.candidate().is_none());
+        } else {
+            result?;
+            assert_eq!(installation.candidate(), Some(id.clone()));
+            installation.verify(&id)?;
+            assert_eq!(cached.metadata()?.ino(), inode);
+            assert!(
+                !fixture
+                    .automation
+                    .join(format!(".{name}-{}", std::process::id()))
+                    .exists()
+            );
+            #[cfg(feature = "dev-logs")]
+            {
+                let events = crate::chrome_activity::recent(&fixture.automation)?;
+                assert!(
+                    events
+                        .iter()
+                        .any(|entry| entry.event == "atualizador_remoto_pronto")
+                );
+                let diagnostic = events
+                    .iter()
+                    .find(|entry| entry.event == "atualizador_remoto_notas_indisponiveis")
+                    .expect("diagnóstico das notas");
+                assert!(!diagnostic.message.contains("https://"));
+                assert!(!diagnostic.message.contains(fixture.root.to_str().unwrap()));
+                assert!(
+                    events
+                        .iter()
+                        .all(|entry| !entry.event.starts_with("atualizador_remoto_falha_"))
+                );
+            }
+        }
+    }
     Ok(())
 }

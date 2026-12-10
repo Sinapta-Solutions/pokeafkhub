@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# != 2 || -z ${PKG_CONFIG_PATH:-} || -z ${SWAY_DPI_LIB:-} ]]; then
+    printf 'Uso: PKG_CONFIG_PATH=... SWAY_DPI_LIB=... %s fonte-sway diretório-novo\n' "$0" >&2
+    exit 2
+fi
+upstream=$(realpath "$1")
+output=$2
+commit=88869399f421d9180dd8b6ed0b5a1f4a3585d252
+[[ $(git -C "$upstream" rev-parse HEAD) == "$commit" ]]
+[[ $(pkg-config --modversion wlroots-0.20) == 0.20.2 ]]
+mkdir "$output"
+output=$(realpath "$output")
+mkdir "$output/source"
+git -C "$upstream" archive "$commit" | tar -xf - -C "$output/source"
+patch --batch --fuzz=0 -d "$output/source" -p1 < "$(dirname "$0")/neutral-status-v1.patch"
+meson setup "$output/build" "$output/source" --buildtype=release --wrap-mode=nodownload -Dwerror=false
+ninja -C "$output/build" -j2
+LD_LIBRARY_PATH="$SWAY_DPI_LIB" ldd -r "$output/build/sway/sway" > "$output/ldd.log"
+if grep -E 'not found|undefined symbol' "$output/ldd.log"; then exit 1; fi
+sha256sum "$output/build/sway/sway" "$SWAY_DPI_LIB/libwlroots-0.20.so"

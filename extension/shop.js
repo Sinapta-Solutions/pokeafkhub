@@ -1,7 +1,30 @@
 const normalize = text => (text || "").replace(/\s+/g, " ").trim();
-const digits = "[0-9]+(?:\\.[0-9]{3})*";
-const number = text => Number(text.replaceAll(".", ""));
 const int = value => Number.isSafeInteger(value) && value >= 0;
+const uiText = text => normalize(text?.normalize("NFKC"));
+const uiDigits = "[0-9]+(?:[., ][0-9]+)*";
+const uiInteger = text => {
+    const value = uiText(text);
+    if (!/^(?:[0-9]+|[0-9]{1,3}([., ])[0-9]{3}(?:\1[0-9]{3})*)$/.test(value)) return null;
+    const parsed = Number(value.replace(/[., ]/g, ""));
+    return int(parsed) ? parsed : null;
+};
+const onlyUiInteger = text => {
+    const value = uiText(text);
+    const matches = [...value.matchAll(new RegExp(uiDigits, "g"))];
+    if (matches.length !== 1 || /[-−+]$/.test(value.slice(0, matches[0].index).trimEnd())) return null;
+    return uiInteger(matches[0][0]);
+};
+const moneyToken = "(?:₽\\s*(" + uiDigits + ")|(" + uiDigits + ")\\s*₽)";
+const uiAmount = text => {
+    const match = uiText(text).match(new RegExp("^" + moneyToken + "$"));
+    return match ? uiInteger(match[1] ?? match[2]) : null;
+};
+const priceAtEnd = text => {
+    const match = uiText(text).match(new RegExp("^(.*?)" + moneyToken + "[?]?$"));
+    if (!match || /[₽+−-]$/.test(match[1].trimEnd()) || match[1].includes("₽")) return null;
+    const amount = uiInteger(match[2] ?? match[3]);
+    return amount === null ? null : { beforePrice: match[1].trimEnd(), amount };
+};
 const shown = element => element.getClientRects().length > 0
     && getComputedStyle(element).visibility === "visible"
     && !element.closest('[aria-hidden="true"]');
@@ -11,8 +34,6 @@ const label = element => {
     if (references) return normalize(references.split(" ").map(id => document.getElementById(id)?.innerText).join(" "));
     return normalize(element.getAttribute("aria-label") || element.innerText || element.title);
 };
-const buttons = (name, root = document) => [...root.querySelectorAll('button,[role="button"],[role="tab"]')]
-    .filter(element => shown(element) && label(element).toUpperCase() === name.toUpperCase());
 const exactly = (matches, message) => {
     if (matches.length !== 1) throw new Error(message);
     return matches[0];
@@ -29,9 +50,24 @@ const until = async (predicate, message, milliseconds = 6000) => {
 const sameOrigin = origin => {
     if (location.origin !== origin) throw new Error("O painel saiu do PokéAFK.");
 };
+const screenCovered = "A tela do jogo está cobrindo o controle esperado.";
+const noticeCovered = "O aviso do jogo ainda está cobrindo a tela.";
+const marketUnavailable = "O Poké Mart ainda não está disponível.";
+const eventNotices = "aside:is(#coliseum-live, #tournament-call, #tournament-wo, #tournament-entries, #moltres-call)";
+const gameNotice = ".win-toast.show, .zk[data-zk], aside.social-toasts, " + eventNotices;
+const noticeClose = [
+    "aside.social-toasts article.st-card button[data-st-close]",
+    "aside:is(#coliseum-live, #tournament-call, #tournament-wo) > button.coliseum-close",
+    "aside#tournament-entries button.coliseum-watch-action.is-on",
+    "aside#moltres-call .mc-head > button.mc-x",
+].join(", ");
+class CoveredControl extends Error {}
+class NoticeCovered extends CoveredControl {}
 const pointFor = (element, origin) => {
+    checkHubCharacter?.();
     sameOrigin(origin);
     if (!shown(element) || !enabled(element)) throw new Error("O controle esperado está indisponível.");
+    const notices = new Set();
     for (const block of ["nearest", "center"]) {
         element.scrollIntoView({ block, inline: "nearest", behavior: "instant" });
         const bounds = element.getBoundingClientRect();
@@ -46,73 +82,349 @@ const pointFor = (element, origin) => {
                 const x = left + (right - left) * dx;
                 const y = top + (bottom - top) * dy;
                 const hit = document.elementFromPoint(x, y);
-                if (!element.contains(hit)) continue;
+                if (!element.contains(hit)) {
+                    const notice = hit?.closest('aside.social-toasts article.st-card, ' + eventNotices)
+                        || hit?.closest(gameNotice);
+                    if (notice) notices.add(notice);
+                    continue;
+                }
                 const control = hit.closest('button,input,select,textarea,a[href],[role="button"],[role="tab"],[role="checkbox"]');
                 if (control && control !== element && element.contains(control)) continue;
                 return { x, y, width: innerWidth, height: innerHeight };
             }
         }
     }
+    const Obstruction = notices.size ? NoticeCovered : CoveredControl;
     const name = label(element);
-    throw new Error(name
+    const error = new Obstruction(name
         ? "Outro elemento está cobrindo “" + name.slice(0, 48) + "”."
-        : "Outro elemento está cobrindo o controle esperado.");
+        : screenCovered);
+    error.notices = notices;
+    throw error;
 };
+let checkHubCharacter;
 const click = (element, origin) => {
+    checkHubCharacter?.();
     pointFor(element, origin);
     element.click();
 };
-const heading = () => [...document.querySelectorAll('h1,h2,h3,h4,h5,h6,[role="heading"]')]
-    .find(element => shown(element) && /^poké mart$/i.test(label(element)));
-const itemButtons = name => [...document.querySelectorAll('button,[role="button"]')]
-    .filter(element => shown(element) && label(element).startsWith(name + " ")
-        && new RegExp("\\btem\\s+" + digits + "\\b", "i").test(label(element)));
+const textElements = (selector, predicate = () => true, root = document) =>
+    [...root.querySelectorAll(selector)].filter(element => shown(element) && predicate(element));
+// Other windows reuse .mart-mw and .mart-dock.
+const heading = () => {
+    const markets = textElements(".modal.open .sheet.mart-dock .mart-mw", market =>
+        market.querySelector('.mart-tabs [data-mart-top][data-mart="buy"]')
+        && market.querySelector('.mart-pane[data-scroll-key^="mart-"]'));
+    if (markets.length > 1) throw new Error("Há mais de um Poké Mart aberto. Confira o jogo.");
+    return markets[0];
+};
+const martBalance = () => {
+    const market = heading();
+    const wallet = exactly(market ? textElements(".mart-head .mw-money > span", undefined, market) : [],
+        "O saldo do Poké Mart não apareceu.");
+    const amount = uiAmount(wallet.textContent);
+    if (amount === null) throw new Error("O saldo do Poké Mart não foi identificado.");
+    return amount;
+};
+const buyTabs = (market = heading()) => market ? textElements('[data-mart="buy"][data-mart-top]', undefined, market) : [];
+const buyPane = () => {
+    const market = heading();
+    const tabs = buyTabs(market);
+    if (tabs.length !== 1 || tabs[0].getAttribute("aria-selected") !== "true") return null;
+    const panes = textElements('.mart-pane[data-scroll-key="mart-buy"]', undefined, market);
+    return panes.length === 1 ? panes[0] : null;
+};
+const itemKeys = new Map([
+    ["Poké Ball", "poke-ball"], ["Great Ball", "great-ball"], ["Super Ball", "net-ball"],
+    ["Ultra Ball", "ultra-ball"], ["AFK Ball", "afk-ball"], ["Poção", "potion"],
+    ["Superpoção", "super-potion"], ["Hiperpoção", "hyper-potion"], ["Reviver", "revive"],
+]);
+const itemButtons = name => [...(buyPane()?.querySelectorAll('button[data-mart-sel]') || [])]
+    .filter(button => shown(button) && button.dataset.martSel === itemKeys.get(name));
 const itemData = element => {
-    const text = normalize(element.innerText + " " + label(element));
-    const quantity = text.match(new RegExp("\\btem\\s+(" + digits + ")\\b", "i"));
-    const cost = text.match(new RegExp("₽\\s*(" + digits + ")"));
-    if (!quantity || !cost || !int(number(quantity[1])) || !int(number(cost[1]))) {
+    const quantity = exactly(textElements(".mart-item-tags > .mw-sub", undefined, element),
+        "O estoque do item ficou ambíguo.");
+    const stock = onlyUiInteger(quantity.textContent);
+    const price = uiAmount(element.querySelector(".mart-price")?.textContent);
+    if (stock === null || price === null) {
         throw new Error("O preço ou o estoque do item não foi identificado.");
     }
     return {
-        stock: number(quantity[1]),
-        price: number(cost[1]),
-        available: enabled(element) && !/treinador\s+nv\./i.test(text),
+        stock, price, available: enabled(element) && !element.closest(".mart-item.locked"),
     };
 };
-const textElements = (selector, predicate) =>
-    [...document.querySelectorAll(selector)].filter(element => shown(element) && predicate(element));
-const returnToGame = () => {
-    const matches = ["VOLTAR À HUNT", "VOLTAR À PESCA"].flatMap(name => buttons(name));
-    if (matches.length !== 1 || !matches[0].title.startsWith("Voltar para ")) return null;
-    return { name: label(matches[0]), title: matches[0].title };
+const marketControl = '.hud-quick button.mart[data-act="shop"]';
+const huntControl = '.hud-quick button.hunt[data-act="hunt"]';
+const fishControl = '.hud-quick button.fish[data-act="fish"]';
+const activeActivity = () => {
+    const active = textElements(huntControl + ".on, " + fishControl + ".on");
+    if (active.length > 1 || active[0]?.classList.contains("back")) {
+        throw new Error("A atividade do treinador ficou ambígua. Confira o jogo.");
+    }
+    return active[0]?.dataset.act ?? null;
 };
+const activityReturn = kind => textElements(huntControl + ".back", button => {
+    const rod = button.querySelector(".hud-act-rod");
+    return !button.classList.contains("on") && rod !== null && rod.hidden === (kind === "hunt");
+});
+const returnDestination = button => normalize(button.title)
+    .replace(/^(?:Voltar para |(?:Return|Back) to |Volver a |Retour (?:à|au|vers) |Zurück (?:nach|zu[mr]?) |Torna (?:a|al|alla) |返回\s*)/iu, "")
+    .replace(/\s*\((?:pesca|fishing|pêche|angeln|钓鱼)\)$/iu, "");
+const returnToGame = () => {
+    const matches = textElements(huntControl + ".back");
+    if (!matches.length) return null;
+    const button = exactly(matches, "O retorno à atividade ficou ambíguo. Confira o jogo.");
+    const rod = button.querySelector(".hud-act-rod");
+    if (!rod || button.classList.contains("on")) throw new Error("A atividade de retorno não foi identificada.");
+    // The title also includes the original destination. Preserve it across the close.
+    const title = returnDestination(button);
+    if (!title || title.length > 200) throw new Error("O destino de retorno à atividade não foi identificado.");
+    return { name: rod.hidden ? "hunt" : "fish", title };
+};
+const validReturnTarget = value => value === null || (value && typeof value === "object"
+    && Object.keys(value).sort().join(",") === "name,title"
+    && ["hunt", "fish"].includes(value.name)
+    && typeof value.title === "string" && value.title.length > 0 && value.title.length <= 200);
+
+const marketActivityError = "A saída da caça ou pesca no Poké Mart não foi confirmada.";
+const marketIdle = () => textElements(marketControl, enabled).length === 1
+    && !activeActivity();
+const marketOpen = () => heading() && textElements(".mart-mw", () => true).length === 1;
+function requireMarketIdle(atMarket = true) {
+    if (atMarket && !marketOpen()) throw new Error(marketUnavailable);
+    if (!marketIdle()) throw new Error(marketActivityError);
+}
+
+const screenPending = "O jogo está com uma confirmação pendente.";
+const screenChanged = "Uma interação mudou a tela durante a preparação.";
+const screenPanel = "A tela do jogo tem um painel que precisa ser conferido.";
+function requireNoPendingMarket() {
+    if (marketHasPending()) throw new Error(screenPending);
+}
+const protectedGame = '.battle-overlay, .evo, .arp-back, iframe[title="Survival"], .reconnect:not(.ok):not(.out)';
+const screenPanels = () => textElements('.modal.open, .hud-settings-panel.open, dialog[open], [aria-modal="true"], ' + protectedGame);
+let marketClosedForPc = false;
+let returnTransition = null;
+
+async function observeScreen(check, failure, milliseconds = 1800) {
+    const listener = new AbortController();
+    let interrupted = false;
+    const interrupt = event => { interrupted ||= event.isTrusted; };
+    const options = { capture: true, signal: listener.signal };
+    window.addEventListener("pointerdown", interrupt, options);
+    window.addEventListener("keydown", interrupt, options);
+    try {
+        return await until(() => {
+            checkHubCharacter?.();
+            if (interrupted) throw new Error(screenChanged);
+            return check();
+        }, failure, milliseconds);
+    } finally {
+        listener.abort();
+    }
+}
+
+function observeStableScreen(check, failure, pause) {
+    let readySince = null;
+    return observeScreen(() => {
+        const result = check();
+        const now = performance.now();
+        readySince = result ? (readySince ?? now) : null;
+        return readySince !== null && now - readySince >= pause && result;
+    }, failure, 6000);
+}
+
+function closeBlockingNotice(origin, blocked, sent) {
+    const controls = textElements(noticeClose, enabled).filter(button =>
+        [...blocked.notices].some(container => !container.matches("aside.social-toasts")
+            && container.contains(button)));
+    for (const button of controls) {
+        if (sent.has(button) || sent.size >= 6) continue;
+        try {
+            click(button, origin);
+            sent.add(button);
+            break;
+        } catch (failure) {
+            if (!(failure instanceof CoveredControl)) throw failure;
+        }
+    }
+}
+
+async function reachableControl(origin, read, waitForUnknown = false) {
+    try {
+        return read();
+    } catch (error) {
+        const notice = error instanceof NoticeCovered;
+        if (!notice && !(waitForUnknown && error instanceof CoveredControl)) throw error;
+        const panels = screenPanels();
+        const sent = new Set();
+        return observeScreen(() => {
+            const current = screenPanels();
+            if (current.length !== panels.length || current.some((panel, index) => panel !== panels[index])) {
+                throw new Error(screenChanged);
+            }
+            try {
+                return read();
+            } catch (blocked) {
+                if (notice ? !(blocked instanceof NoticeCovered) : !(blocked instanceof CoveredControl)) throw blocked;
+                if (notice) closeBlockingNotice(origin, blocked, sent);
+                return false;
+            }
+        }, notice ? noticeCovered : screenCovered, notice ? 6500 : 1800);
+    }
+}
+
+const pointAfterNotice = (element, origin) => reachableControl(origin, () => pointFor(element, origin));
+
+const screenDidNotClose = "O painel do jogo continuou aberto após clicar em Fechar.";
+
+async function prepareMarketScreen({ origin, desktop }) {
+    if (desktop === "locate_after_panel_close") {
+        await observeScreen(() => {
+            requireNoPendingMarket();
+            return screenPanels().length === 0;
+        }, screenDidNotClose);
+        return;
+    }
+    const dismissed = new Set();
+    const dismissedNotices = new Set();
+    let preceding;
+    await observeScreen(() => {
+        requireNoPendingMarket();
+        const market = heading()?.closest(".modal.open");
+        const panels = screenPanels().filter(panel => panel !== market);
+        if (!panels.length) return true;
+        if (marketClosedForPc || textElements(marketControl, enabled).length !== 1) {
+            throw new Error(screenPanel);
+        }
+        if (preceding?.isConnected && shown(preceding)
+            && panels.some(panel => panel.contains(preceding))) return false;
+        const controls = new Set();
+        for (const panel of panels) {
+            if (panel.matches('[role="alertdialog"], .mk-ask, ' + protectedGame)
+                || textElements(
+                    '[role="alertdialog"], .mk-ask, [data-pc-select][aria-pressed="true"], '
+                    + '.t5-pc.choosing, .t5-pc.swapping, .t5-pick, .pcx-swapband, [data-pc-swap-cancel], ' + protectedGame,
+                    undefined, panel,
+                ).length || textElements('button', enabled, panel).some(button =>
+                    /^(?:confirm|aceit|accept|acept|bestät|conferm|确定|确认|yes$|sim$|sí$|oui$|ja$|sì$)/iu.test(label(button)))) {
+                throw new Error(screenPanel);
+            }
+            const selector = panel.matches(".hud-settings-panel.open")
+                ? 'button.hs-close[data-act="settings"]'
+                : ':scope > button.close, :scope > .band > button.close, '
+                    + ':scope > .sheet > .band > button.close, :scope > .sheet > button.close, '
+                    + ':scope > button[aria-label="Fechar"], :scope > header > button[aria-label="Fechar"]';
+            const close = textElements(selector, enabled, panel);
+            if (close.length > 1) throw new Error(screenPanel);
+            if (close.length === 1 && !dismissed.has(close[0])) controls.add(close[0]);
+        }
+        if (dismissed.size >= 6 || !controls.size) throw new Error(screenPanel);
+        for (const close of controls) {
+            try {
+                click(close, origin);
+                dismissed.add(close);
+                preceding = close;
+                return false;
+            } catch (error) {
+                if (!(error instanceof CoveredControl)) throw error;
+                if (error instanceof NoticeCovered) closeBlockingNotice(origin, error, dismissedNotices);
+            }
+        }
+        return false;
+    }, screenDidNotClose, 6000);
+}
+
+async function marketEntry(origin) {
+    return reachableControl(origin, () => {
+        requireNoPendingMarket();
+        if (screenPanels().length) throw new Error(screenChanged);
+        const target = exactly(textElements(marketControl, enabled), "O controle de ida ao Poké Mart não está disponível.");
+        return { target, pointer: pointFor(target, origin), resume: activeActivity(), return_to: returnToGame() };
+    }, true);
+}
 
 async function openMart(request) {
-    const opened = request.desktop === "wait" || !heading();
+    requireNoPendingMarket();
+    if (request.desktop === "stock") {
+        requireMarketIdle();
+        return readMartStock(request.items);
+    }
+    if (request.desktop === "buy_tab") {
+        requireMarketIdle();
+        await until(() => buyTabs().length === 1, "O Poké Mart não mostrou a aba Comprar.");
+        return reachableControl(request.origin, () => {
+            requireNoPendingMarket();
+            requireMarketIdle();
+            const tab = exactly(buyTabs(), "O Poké Mart não mostrou a aba Comprar.");
+            return tab.getAttribute("aria-selected") === "true"
+                ? { selected: true }
+                : { pointer: pointFor(tab, request.origin) };
+        });
+    }
     if (request.desktop === "wait") {
-        await until(heading, "O Poké Mart não abriu.");
-    } else if (opened) {
-        const market = exactly(buttons("Poke Market"), "Entre no jogo ou abra o Poké Mart para consultar o estoque.");
-        if (request.desktop === "locate") {
-            const resume = buttons("PARAR CAÇA").length === 1 ? "hunt"
-                : buttons("PARAR PESCA").length === 1 ? "fish" : null;
-            return { pointer: pointFor(market, request.origin), resume };
-        }
-        click(market, request.origin);
-        await until(heading, "O Poké Mart não abriu.");
+        await observeScreen(marketOpen, marketUnavailable, 18000);
+        await until(() => marketOpen() && marketIdle(), marketActivityError);
+        return { return_to: returnToGame(), stock: {} };
     }
-    if (request.items.length && !request.items.some(name => itemButtons(name).length > 0)) {
-        const tabs = buttons("COMPRAR");
-        if (tabs.length === 1 && tabs[0].getAttribute("aria-selected") !== "true") click(tabs[0], request.origin);
+    const preparation = await prepareMarketScreen(request);
+    if (preparation) return preparation;
+    const locate = request.desktop === "locate" || request.desktop === "locate_after_panel_close";
+    marketClosedForPc = false;
+    const opened = !heading();
+    let resume = null;
+    if (opened) {
+        const { target, ...entry } = await marketEntry(request.origin);
+        resume = entry.resume;
+        if (locate) return entry;
+        click(target, request.origin);
     }
-    await until(() => request.items.every(name => itemButtons(name).length === 1),
-        "Os itens selecionados não apareceram na aba Comprar do Poké Mart.");
+    if (locate) return { opened: false };
+    await observeScreen(marketOpen, marketUnavailable, 18000);
+    await until(() => marketOpen() && marketIdle(), marketActivityError);
+    if (request.items.length && !buyPane()) {
+        const tab = await reachableControl(request.origin, () => {
+            requireNoPendingMarket();
+            requireMarketIdle();
+            const button = exactly(buyTabs(), "O Poké Mart não mostrou a aba Comprar.");
+            pointFor(button, request.origin);
+            return button;
+        });
+        if (tab.getAttribute("aria-selected") !== "true") click(tab, request.origin);
+    }
+    const returnTarget = resume
+        ? await until(returnToGame, "O jogo não confirmou o retorno disponível após abrir a loja.")
+        : null;
+    if (returnTarget && returnTarget.name !== resume) throw new Error("A atividade interrompida ficou ambígua.");
     return {
         opened,
-        return_to: opened ? returnToGame() : null,
-        stock: Object.fromEntries(request.items.map(name => [name, itemData(itemButtons(name)[0])])),
+        return_to: returnTarget,
+        ...(request.items.length ? await readMartStock(request.items) : { stock: {} }),
     };
+}
+
+async function readMartStock(items) {
+    await until(buyPane, "A aba Comprar do Poké Mart não abriu.");
+    const rows = () => items.map(name => [name, itemButtons(name)]);
+    const matches = await until(() => {
+        const current = rows();
+        return current.every(([, buttons]) => buttons.length === 1) && current;
+    }, "O estoque dos itens selecionados não apareceu.").catch(error => {
+        if (!buyPane()) throw new Error("A aba Comprar do Poké Mart ficou indisponível.");
+        const invalid = rows().filter(([, buttons]) => buttons.length !== 1);
+        if (!invalid.length) throw error;
+        throw new Error("Itens sem identificação na aba Comprar: "
+            + invalid.map(([name, matches]) => name + (matches.length ? " (duplicado)" : " (ausente)")).join(", ") + ".");
+    });
+    requireMarketIdle();
+    const stock = Object.fromEntries(matches.map(([name, [button]]) => {
+        try {
+            return [name, itemData(button)];
+        } catch (error) {
+            throw new Error(name + ": " + error.message);
+        }
+    }));
+    return { balance: martBalance(), stock };
 }
 
 function checkedItem({ name, before, quantity, total }) {
@@ -125,59 +437,121 @@ function checkedItem({ name, before, quantity, total }) {
     return item;
 }
 
-const quantityLabel = name => "Quantidade de " + name;
-const quantitySlider = name => textElements('input[type="range"],[role="slider"]',
-    element => label(element) === quantityLabel(name))[0];
-const hasReceipt = ({ name, quantity }) => {
-    const expected = "Comprou " + quantity.toLocaleString("pt-BR") + "× " + name + ". Obrigado!";
-    return textElements('[role="status"],[role="alert"],div,p,span',
-        element => normalize(element.innerText) === expected).length > 0;
+const purchaseControls = (attribute, name) => {
+    const key = itemKeys.get(name);
+    const pane = buyPane();
+    return key && pane ? textElements(`[${attribute}="${key}"]`, undefined, pane) : [];
 };
-const receiptError = "Compra enviada. O recibo não apareceu. Confira o estoque antes de repetir.";
+const quantitySlider = name => {
+    const matches = purchaseControls("data-mart-bar", name);
+    if (matches.length > 1) throw new Error("O limite de compra do item ficou ambíguo.");
+    return matches[0];
+};
+const visibleItemName = name => normalize(exactly(itemButtons(name), "O item deixou de ser identificável.")
+    .querySelector(".mart-item-x > b")?.textContent);
+const quoteReading = (quote, name) => {
+    const price = priceAtEnd(quote);
+    if (!price || !name) return null;
+    const escapedName = uiText(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const match = price.beforePrice.match(new RegExp(
+        "^(?:Comprar|Buy|Acheter|Kaufen|Acquistare|Comprare|购买)\\s*(" + uiDigits + ")\\s*×\\s*"
+        + escapedName + "(?:\\s+(?:por|for|pour|für|per))?$", "iu"));
+    return match ? { quantity: uiInteger(match[1]), amount: price.amount } : null;
+};
+const receiptForms = [
+    [/^Comprou\s*/iu, /\. Obrigado!$/iu],
+    [/^Bought\s*/iu, /\. (?:Thank you|Thanks)!$/iu],
+    [/^Compraste\s*/iu, /\. ¡Gracias!$/iu],
+    [/^Acheté\s*/iu, /\. Merci\s*!$/iu],
+    [/^Gekauft:\s*/iu, /\. Danke!$/iu],
+    [/^Acquistato\s*/iu, /\. Grazie!$/iu],
+    [/^购买了\s*/u, /[。.]谢谢!$/u],
+];
+const hasReceipt = ({ name, quantity }) => {
+    const names = [uiText(name), uiText(visibleItemName(name))];
+    return textElements('[role="status"],[role="alert"],div,p,span', element => {
+        const text = uiText(element.innerText);
+        return receiptForms.some(([start, end]) => {
+            if (!start.test(text) || !end.test(text)) return false;
+            const [count, item, extra] = text.replace(start, "").replace(end, "").split("×");
+            return extra === undefined && names.includes(normalize(item)) && uiInteger(count) === quantity;
+        });
+    }).length > 0;
+};
+const checkoutError = "A confirmação da compra não apareceu. Confira o estoque antes de repetir.";
+const receiptError = "A compra pode ter sido aceita, mas o recibo não apareceu. Confira o estoque antes de repetir.";
 
 async function preparePurchase(request) {
-    const { name, quantity, total } = request;
-    checkedItem(request);
+    const { name } = request;
+    const price = itemData(checkedItem(request)).price;
     const slider = await until(() => quantitySlider(name), "O limite da compra não apareceu.");
     const max = Number(slider.getAttribute("aria-valuemax") || slider.getAttribute("max") || NaN);
-    if (!int(max) || max < quantity) throw new Error("O limite da loja é " + (int(max) ? max : "desconhecido") + ".");
-    const input = exactly(textElements('input:not([type="range"])', element => label(element) === quantityLabel(name)),
-        "O campo de quantidade não foi identificado.");
+    if (!int(max)) throw new Error("O limite da loja é desconhecido.");
+    const quantity = Math.min(request.quantity, max);
+    const total = price * quantity;
+    const order = { ...request, quantity, total };
+    requireNoPendingMarket();
+    requireMarketIdle();
+    if (!quantity) return { order };
+    const input = exactly(purchaseControls("data-mart-qty", name), "O campo de quantidade não foi identificado.");
+    checkHubCharacter?.();
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, String(quantity));
     input.dispatchEvent(new Event("input", { bubbles: true }));
-    if (normalize(input.value).replaceAll(".", "") !== String(quantity)) throw new Error("A loja ajustou a quantidade.");
-    const purchase = await until(() => {
-        const matches = buttons("COMPRAR ₽" + total.toLocaleString("pt-BR"));
-        return matches.length === 1 && enabled(matches[0]) && matches[0];
-    }, "O botão de compra não confirma o valor esperado.");
-    if (buttons("SIM, COMPRAR").length) throw new Error("Há outra confirmação de compra aberta.");
-    checkedItem(request);
-    return purchase;
+    const cart = () => {
+        const matches = purchaseControls("data-mart-buy", name);
+        const fields = purchaseControls("data-mart-qty", name);
+        const range = quantitySlider(name);
+        return fields.length === 1 && uiInteger(fields[0].value) === quantity
+            && range && Number(range.value) === quantity && Number(range.max) >= quantity
+            && matches.length === 1 && enabled(matches[0])
+            && priceAtEnd(matches[0].textContent)?.amount === total && matches[0];
+    };
+    await observeStableScreen(cart, "O botão de compra não confirma o valor esperado.", 240);
+    return reachableControl(request.origin, () => {
+        requireNoPendingMarket();
+        requireMarketIdle();
+        checkedItem(request);
+        const field = exactly(purchaseControls("data-mart-qty", name), "O campo de quantidade não foi identificado.");
+        if (uiInteger(field.value) !== quantity) throw new Error("A loja ajustou a quantidade.");
+        const button = cart();
+        if (!button) throw new Error("O botão de compra não confirma o valor esperado.");
+        return { order, button, pointer: pointFor(button, request.origin) };
+    });
 }
 
 async function confirmation(request) {
     const { name, quantity, total } = request;
+    const currentConfirmation = () => {
+        const dialogs = textElements(".mart-buy-confirm");
+        if (!dialogs.length) return null;
+        const dialog = exactly(dialogs, "Há mais de uma confirmação de compra aberta.");
+        return exactly(purchaseControls("data-mart-buy-yes", name).filter(button => dialog.contains(button)),
+            "A confirmação da loja pertence a outro item.");
+    };
     const next = await until(() => {
-        if (hasReceipt(request)) return "receipt";
-        const matches = buttons("SIM, COMPRAR");
-        return matches.length === 1 && matches[0];
-    }, receiptError);
+        const button = currentConfirmation();
+        if (button) return button;
+        const current = itemButtons(name);
+        if (current.length === 1 && itemData(current[0]).stock === request.before + quantity
+            && hasReceipt(request)) return "receipt";
+        return false;
+    }, checkoutError, 16000);
     if (next === "receipt") return null;
-    let summary;
-    for (let parent = next.parentElement, i = 0; parent && i < 5; parent = parent.parentElement, i++) {
-        summary = normalize(parent.innerText).match(new RegExp(
-            "Comprar\\s+(" + digits + ")×\\s+(.+?)\\s+por\\s+₽\\s*(" + digits + ")"));
-        if (summary) break;
-    }
-    if (!summary || number(summary[1]) !== quantity || summary[2] !== name || number(summary[3]) !== total) {
-        throw new Error("A confirmação da loja mostra outro item, quantidade ou valor.");
-    }
-    return next;
+    return reachableControl(request.origin, () => {
+        if (currentConfirmation() !== next) throw new Error("A confirmação da loja mudou.");
+        const quote = next.closest(".mart-buy-confirm").querySelector("p");
+        const summary = quoteReading(quote?.textContent, visibleItemName(name));
+        if (summary?.quantity !== quantity || summary.amount !== total) {
+            throw new Error("A confirmação da loja mostra outro item, quantidade ou valor.");
+        }
+        requireMarketIdle();
+        return { button: next, pointer: pointFor(next, request.origin) };
+    });
 }
 
 async function receivedStock(request) {
     const { name, before, quantity } = request;
-    await until(() => hasReceipt(request), receiptError);
+    await until(() => hasReceipt(request), receiptError, 16000);
     await until(() => {
         const current = itemButtons(name);
         return current.length === 1 && itemData(current[0]).stock === before + quantity;
@@ -186,82 +560,174 @@ async function receivedStock(request) {
 }
 
 async function buy(request) {
+    requireMarketIdle();
+    if (!["confirm", "receipt"].includes(request.desktop)) requireNoPendingMarket();
     const { name, origin } = request;
+    const selectItem = () => {
+        requireNoPendingMarket();
+        requireMarketIdle();
+        const button = checkedItem(request);
+        return quantitySlider(name) ? { advance: "cart" } : { button, pointer: pointFor(button, origin) };
+    };
     switch (request.desktop) {
         case "item": {
-            const item = checkedItem(request);
-            return quantitySlider(name) ? { advance: "cart" } : { pointer: pointFor(item, origin) };
+            const item = await reachableControl(origin, selectItem);
+            return item.button ? { pointer: item.pointer } : item;
         }
-        case "cart":
-            return { pointer: pointFor(await preparePurchase(request), origin) };
+        case "cart": {
+            const { order, pointer } = await preparePurchase(request);
+            return { pointer, quantity: order.quantity };
+        }
         case "confirm": {
             const next = await confirmation(request);
-            return next ? { pointer: pointFor(next, origin) } : receivedStock(request);
+            return next ? { pointer: next.pointer } : receivedStock(request);
         }
         case "receipt":
             return receivedStock(request);
     }
-    const item = checkedItem(request);
-    if (!quantitySlider(name)) click(item, origin);
-    click(await preparePurchase(request), origin);
-    const next = await confirmation(request);
-    if (next) click(next, origin);
-    return receivedStock(request);
+    const item = await reachableControl(origin, selectItem);
+    if (item.button) click(item.button, origin);
+    const cart = await preparePurchase(request);
+    if (!cart.order.quantity) return { stock: request.before, quantity: 0 };
+    click(cart.button, origin);
+    const next = await confirmation(cart.order);
+    if (next) click(next.button, origin);
+    return { ...await receivedStock(cart.order), quantity: cart.order.quantity };
+}
+
+const marketHasPending = () => textElements(
+    '.mart-mw .mart-buy-confirm, .mart-mw .mart-batch-confirm, .mart-mw .mart-special, .mart-mw [data-mart-batch="stop"], .mart-mw [data-loot-yes]',
+    () => true
+).length;
+
+async function finishPendingMarket(request) {
+    const buyDialogs = textElements(".mart-mw .mart-buy-confirm");
+    const saleDialogs = textElements(".mart-mw .mart-batch-confirm");
+    if (buyDialogs.length + saleDialogs.length > 1) throw new Error("Há mais de uma confirmação de loja aberta.");
+    if (buyDialogs.length && request.pending
+        && request.pending.origin === request.origin) {
+        const dialog = buyDialogs[0];
+        const yes = exactly([...dialog.querySelectorAll("[data-mart-buy-yes]")].filter(shown),
+            "A cotação da compra não mostrou o item esperado.");
+        const quote = quoteReading(dialog.querySelector("p")?.textContent, visibleItemName(request.pending.name));
+        if (yes.dataset.martBuyYes !== itemKeys.get(request.pending.name) || quote?.quantity !== request.pending.quantity
+            || quote.amount !== request.pending.total) {
+            throw new Error("A confirmação pendente não corresponde a esta compra.");
+        }
+        const cancel = exactly([...dialog.querySelectorAll("[data-mart-buy-no]")].filter(shown),
+            "A cotação da compra não mostrou o botão para cancelar.");
+        click(cancel, request.origin);
+    }
+    await until(() => !marketHasPending(), "A loja ainda está processando a operação.", 16000);
 }
 
 async function leaveMart(request) {
-    const resumeLabel = request.resume === "fish" ? "VOLTAR À PESCA" : "VOLTAR À HUNT";
-    const resumeButtons = () => textElements('button,[role="button"]', button =>
-        label(button).toUpperCase() === resumeLabel || normalize(button.innerText).toUpperCase() === resumeLabel);
+    const resume = request.resume ?? request.return_to?.name;
+    const returning = Object.hasOwn(request, "return_to") || Object.hasOwn(request, "resume");
+    if (resume && request.return_to && request.return_to.name !== resume) {
+        throw new Error("A atividade de retorno é diferente da atividade interrompida.");
+    }
+    const resumeButton = () => {
+        const matches = activityReturn(resume);
+        if (matches.length > 1) throw new Error("Há mais de um controle de retorno à atividade.");
+        const button = matches[0];
+        if (button && request.return_to && returnDestination(button) !== request.return_to.title) {
+            throw new Error("O destino de retorno à atividade mudou.");
+        }
+        return button && enabled(button) && button;
+    };
+    const expectedActivity = resume;
+    const returned = () => !heading() && !returnToGame() && activeActivity() === expectedActivity
+        && (!request.return_to || (returnTransition?.name === resume
+            && returnTransition.title === request.return_to.title));
+    if (request.desktop === "probe") {
+        return { ready: Boolean(heading()) && !marketHasPending() };
+    }
+    if (request.desktop === "locate" && returning) returnTransition = null;
     if (request.desktop === "verify") {
-        await until(() => !heading() && !resumeButtons().length, "O retorno à atividade não foi confirmado.");
-        return {};
+        if (!resume) throw new Error("A atividade que deve ser retomada não foi identificada.");
+        if (request.return_to && (returnTransition?.name !== resume
+            || returnTransition.title !== request.return_to.title)) {
+            throw new Error("O destino não foi validado antes do retorno à atividade.");
+        }
+        await until(returned, "O retorno à atividade não foi confirmado.");
+        returnTransition = null;
+        return { restored: true, activity: resume, market_open: false, return_visible: false };
     }
     const title = heading();
     if (title && request.desktop !== "after_close") {
-        let close;
-        for (let region = title.parentElement, i = 0; region && i < 8; region = region.parentElement, i++) {
-            const matches = buttons("Fechar", region);
-            if (matches.length === 1) {
-                close = matches[0];
-                break;
-            }
-        }
-        if (!close) throw new Error("Feche o Poké Mart pelo próprio jogo.");
-        if (request.desktop === "locate") return { pointer: pointFor(close, request.origin) };
+        if (returning) await finishPendingMarket(request);
+        else requireNoPendingMarket();
+        const close = exactly(textElements("button.close", undefined, title.closest(".sheet.mart-dock")),
+            "Feche o Poké Mart pelo próprio jogo.");
+        if (request.desktop === "locate") return { pointer: await pointAfterNotice(close, request.origin) };
         click(close, request.origin);
         await until(() => !heading(), "A loja permaneceu aberta.");
     }
     if (request.desktop === "locate") return { advance: "after_close" };
     if (request.desktop === "after_close") {
         await until(() => !heading(), "A loja permaneceu aberta.");
-        if (!request.resume) return {};
-        const button = await until(() => {
-            const matches = resumeButtons();
-            return matches.length === 1 && enabled(matches[0]) && matches[0];
-        }, "O botão de retorno à atividade ficou indisponível.", 16000);
-        return { pointer: pointFor(button, request.origin) };
+        if (!resume) return { restored: true };
+        const activity = activeActivity();
+        if (activity) {
+            if (resume && activity === resume && !request.return_to) return { restored: true };
+            throw new Error("Uma atividade já estava ativa antes do retorno.");
+        }
+        const button = await until(resumeButton, "O botão de retorno à atividade ficou indisponível.", 16000);
+        returnTransition = request.return_to ?? { name: resume, title: returnDestination(button) };
+        return { pointer: await pointAfterNotice(button, request.origin) };
     }
-    if (request.return_to) {
-        const buttonsForReturn = () => buttons(request.return_to.name)
-            .filter(button => button.title === request.return_to.title);
-        const back = await until(() => {
-            const matches = buttonsForReturn();
-            return matches.length === 1 && matches[0];
-        }, "O botão de retorno não reapareceu.");
+    if (resume) {
+        const back = await until(resumeButton, "O botão de retorno não reapareceu.");
+        returnTransition = request.return_to ?? { name: resume, title: returnDestination(back) };
         click(back, request.origin);
-        await until(() => !buttonsForReturn().length && !heading(), "O retorno à atividade não foi confirmado.");
+        await until(returned, "O retorno à atividade não foi confirmado.");
+        returnTransition = null;
     }
     return {};
+}
+
+async function openVote(request) {
+    const pane = () => textElements(".vt[data-vt-state]", () => true)[0];
+    if (request.desktop === "verify") {
+        await until(pane, "A tela de votação do TopIdle não abriu.");
+        return {};
+    }
+    if (pane()) return { ready: true };
+    if (heading() || textElements(".modal.open", () => true).length) {
+        throw new Error("Feche a janela aberta no jogo para votar.");
+    }
+    if (request.desktop === "menu") {
+        const menu = await until(() => textElements('.hud-player button[data-act="playerMenu"]', enabled)[0],
+            "O menu do treinador não está disponível.");
+        return { pointer: menu.getAttribute("aria-expanded") === "true" ? null : pointFor(menu, request.origin) };
+    }
+    const pointer = await until(() => {
+        const vote = textElements('#hud-pmenu.open button[data-act="vote"]', enabled)[0];
+        if (!vote) return null;
+        try {
+            return pointFor(vote, request.origin);
+        } catch {
+            // The expanding menu can expose the button before it receives pointer input.
+            return null;
+        }
+    }, "O botão do TopIdle não ficou disponível para clicar.", 2200);
+    return { pointer };
 }
 
 async function run(request) {
     try {
         sameOrigin(request.origin);
-        if (request.action === "sale") return JSON.stringify({ ok: await runSales(request) });
-        const action = { open: openMart, buy, leave: leaveMart }[request.action];
+        if (request.action === "sale") {
+            return JSON.stringify({ ok: await runSales(request) });
+        }
+        if (request.action === "leave" && request.desktop !== "probe") marketClosedForPc = false;
+        const action = { open: openMart, buy, leave: leaveMart, vote: openVote }[request.action];
         return JSON.stringify({ ok: await action(request) });
     } catch (error) {
-        return JSON.stringify({ error: error.message });
+        if (!(error instanceof CoveredControl) || request.action === "vote") {
+            return JSON.stringify({ error: error.message });
+        }
+        return JSON.stringify({ error: error instanceof NoticeCovered ? noticeCovered : screenCovered });
     }
 }

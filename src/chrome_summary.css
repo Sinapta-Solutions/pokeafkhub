@@ -1,0 +1,152 @@
+@define-color resumo_bg #1d1f24;
+@define-color resumo_text #f1f1e9;
+@define-color resumo_muted #c0c9c1;
+@define-color resumo_green #c9ff47;
+@define-color resumo_violet #c3a0ff;
+@define-color resumo_red #ff9d91;
+@define-color resumo_line #58635b;
+
+.hub-summary { background: @resumo_bg; color: @resumo_text; font-family: "IBM Plex Sans", sans-serif; font-size: 14px; }
+.resumo-title { font-family: "Tektur"; font-size: 53px; font-weight: 520; letter-spacing: -1.15px; }
+.resumo-title.resumo-wide { font-size: 64px; letter-spacing: -1.4px; }
+.resumo-title.resumo-narrow { font-size: 32px; letter-spacing: -.7px; }
+.resumo-heading { font-family: "Tektur"; font-size: 23px; font-weight: 650; letter-spacing: .3px; }
+.resumo-heading.resumo-wide { font-size: 26px; }
+.resumo-heading.resumo-narrow { font-size: 17px; }
+.resumo-marker { background: @resumo_violet; min-width: 4px; }
+.resumo-micro { color: @resumo_muted; font-size: 10px; font-weight: 600; }
+.resumo-minor { color: @resumo_muted; font-size: 11px; }
+.resumo-subheading { font-family: "Tektur"; font-size: 13px; font-weight: 650; }
+
+.resumo-effect { padding: 0 4px; }
+.resumo-effect-last { padding-right: 0; }
+.resumo-effect-divider { border-left: 1px solid @resumo_line; }
+.resumo-bonus-name { font-family: "Tektur"; font-size: 12px; font-weight: 600; }
+.resumo-bonus-name.resumo-wide { font-size: 14px; }
+.resumo-bonus-name.resumo-narrow { font-size: 8px; }
+.resumo-mult, .resumo-times { font-family: "Barlow Semi Condensed"; font-weight: 700; }
+.resumo-mult { font-size: 25px; }
+.resumo-times { font-size: 15px; }
+.resumo-mult.resumo-wide { font-size: 32px; }
+.resumo-times.resumo-wide { font-size: 20px; }
+.resumo-mult.resumo-narrow { font-size: 17px; }
+.resumo-times.resumo-narrow { font-size: 11px; }
+
+.resumo-account, .resumo-control, .resumo-arrow, .resumo-species, .resumo-tip {
+    color: @resumo_text; background: transparent; border: 0; border-radius: 0; box-shadow: none;
+}
+.resumo-account { padding: 0; min-height: 0; min-width: 0; }
+.resumo-account:hover { color: @resumo_text; }
+.resumo-account-content { padding: 1px; }
+.resumo-account-head { padding: 6px 0 6px 6px; }
+.resumo-hunt-sprite { min-width: 47px; min-height: 50px; }
+.resumo-hunt-sprite.resumo-wide { min-width: 60px; min-height: 65px; }
+.resumo-hunt-sprite.resumo-narrow { min-width: 31px; min-height: 43px; }
+.resumo-hunt-pokemon { -gtk-icon-size: 47px; }
+.resumo-hunt-pokemon.resumo-wide { -gtk-icon-size: 60px; }
+.resumo-hunt-pokemon.resumo-narrow { -gtk-icon-size: 31px; }
+.resumo-hunt-label { color: #d4dcd1; font-size: 10px; font-weight: 600; }
+.resumo-hunt-label.resumo-wide { font-size: 12px; }
+.resumo-hunt-label.resumo-narrow { font-size: 8px; }
+.resumo-hunt-name { font-size: 16px; font-weight: 700; }
+.resumo-hunt-name.resumo-wide { font-size: 20px; }
+.resumo-hunt-name.resumo-narrow { font-size: 12px; }
+.resumo-account-tag { color: @resumo_muted; font-size: 8px; font-weight: 650; letter-spacing: .6px; }
+.resumo-account.selected .resumo-account-tag { color: #e3fabe; }
+.resumo-account-tag.resumo-wide { font-size: 10px; }
+.resumo-account-tag.resumo-narrow { font-size: 7px; }
+.resumo-account-name { font-size: 15px; font-weight: 600; }
+.resumo-account-name.resumo-wide { font-size: 17px; }
+.resumo-account-name.resumo-narrow { font-size: 11px; }
+
+.resumo-delays { background: @resumo_line; padding-top: 1px; }
+.resumo-account.selected .resumo-timer { background: #323039; }
+.resumo-timer { background: @resumo_bg; padding: 6px 7px 4px 5px; }
+.resumo-account:not(.selected):hover .resumo-timer { background: #28352a; }
+.resumo-timer-value { font-size: 14px; font-weight: 800; }
+.resumo-timer-value.resumo-narrow { font-size: 10px; }
+.resumo-timer-off { color: @resumo_muted; }
+.resumo-tip, .resumo-tip > button { color: @resumo_text; border: 0; box-shadow: none; background: transparent; padding: 0; min-width: 20px; min-height: 18px; }
+.resumo-bonus-tip, .resumo-bonus-tip > button { min-width: 22px; }
+.resumo-tip:hover, .resumo-tip:hover > button { color: @resumo_violet; }
+.resumo-bonus-origins, .resumo-timer-help-copy { color: #f5f7f2; font-size: 12px; }
+.resumo-bonus-topic { font: 650 12px "Tektur"; }
+.resumo-bonus-empty { color: #aeb8ae; padding-left: 12px; }
+.hub-summary popover > contents { color: #f5f7f2; background: #121518; border-radius: 0; border: 0; padding: 9px; }
+.hub-summary popover > arrow { background: #121518; border: 0; box-shadow: none; }
+.resumo-paused { color: @resumo_violet; }
+.resumo-green, .resumo-iv-percent { color: @resumo_green; }
+.resumo-red { color: @resumo_red; }
+
+.resumo-control, .resumo-reset > button { background: @resumo_bg; border: 1px solid @resumo_line; border-radius: 0; box-shadow: none; min-height: 26px; min-width: 40px; padding: 0; font: 700 11px "Tektur"; }
+.resumo-reset > button { color: @resumo_text; }
+.resumo-reset-actions .resumo-control { min-height: 18px; padding: 2px 12px; }
+.resumo-control:hover, .resumo-reset > button:hover { border-color: @resumo_green; }
+.resumo-period { min-width: 50px; font-size: 14px; }
+.resumo-period:checked, .resumo-arrow { color: #142006; border-color: @resumo_green; background: @resumo_green; }
+
+.resumo-metric { border-top: 3px solid #9ab86e; background: #252c24; padding: 5px 9px 4px; }
+.resumo-expense { background: #2e272e; border-top-color: #c78294; }
+.resumo-net { background: #30283b; border-top-color: @resumo_violet; }
+.resumo-money-label { font-family: "IBM Plex Sans"; font-weight: 700; font-size: 12px; }
+.resumo-metric .resumo-money, .resumo-rate, .resumo-ledger-amount { font-family: "Barlow Semi Condensed"; font-weight: 700; }
+.resumo-metric .resumo-money { font-size: 30px; }
+.resumo-rate { font-size: 17px; }
+.resumo-metric.resumo-wide .resumo-money { font-size: 35px; }
+.resumo-rate.resumo-wide { font-size: 19px; }
+.resumo-metric.resumo-narrow .resumo-money { font-size: 18px; }
+.resumo-rate.resumo-narrow { font-size: 13px; }
+.resumo-ledger { padding-left: 8px; padding-right: 8px; }
+.resumo-ledger-title { font: 650 18px "Tektur"; }
+.resumo-ledger-title.resumo-wide { font-size: 20px; }
+.resumo-ledger-title.resumo-narrow { font-size: 15px; }
+.resumo-ledger-time { color: #acb7ae; font-size: 11px; }
+.resumo-ledger-name { font-size: 12px; font-weight: 600; }
+.resumo-ledger-amount { font-size: 13px; }
+.resumo-ledger-row { border-top: 1px solid #424c45; min-height: 25px; }
+.resumo-ledger-row:hover, .resumo-record:hover { background: #364237; }
+
+.resumo-stat { background: #273129; border-left: 2px solid #d9b766; padding: 4px 7px; min-height: 38px; }
+.resumo-stat-shiny { background: #39362b; border-left-color: #f7d786; }
+.resumo-stat-t2 { border-left-color: #9a78c8; }
+.resumo-stat-value { font: 700 25px "Barlow Semi Condensed"; }
+.resumo-stat-value.resumo-wide { font-size: 28px; }
+.resumo-stat-value.resumo-narrow { font-size: 23px; }
+.resumo-stat-shiny .resumo-stat-value { color: #fce8ac; }
+.resumo-stat-label { font-size: 9px; color: @resumo_muted; }
+.resumo-sales { background: #262f28; border: 1px solid #445546; padding: 5px 6px; }
+.resumo-species { background: #29332c; border: 1px solid #556458; padding: 2px 4px; min-width: 0; min-height: 21px; }
+.resumo-species-name { font: 700 11px "IBM Plex Sans"; }
+.resumo-species:checked, .resumo-species:hover { border-left-color: @resumo_violet; background: #374738; }
+.resumo-species:checked { color: @resumo_violet; border-left-width: 2px; }
+.resumo-arrow { padding: 0 5px; min-width: 16px; min-height: 25px; }
+.resumo-arrow:hover { background: #e0ff95; }
+.resumo-protection-text { font: 700 11px "IBM Plex Mono"; }
+.resumo-tier .resumo-protection-text { font-size: 15px; }
+.resumo-tag-shiny .resumo-protection-text { color: #401c23; font: 700 11px "Tektur"; }
+.resumo-tag-t1 .resumo-protection-text { color: #6e3f00; }
+.resumo-tag-t2 .resumo-protection-text { color: #28143f; }
+.resumo-tag-t3 .resumo-protection-text { color: #164a9f; }
+.resumo-tag-t4 .resumo-protection-text { color: #13643a; }
+.resumo-tag-t5 .resumo-protection-text { color: #495569; }
+.resumo-tier, .resumo-tier:hover, .resumo-tier:checked {
+    border: 0; border-radius: 0; box-shadow: none; background: transparent;
+    padding: 0; min-width: 47px; min-height: 24px;
+}
+.resumo-tier:not(:checked) { opacity: .58; }
+.resumo-tier:not(:checked):hover { opacity: .82; }
+.resumo-tier:not(:checked) .resumo-protection-text { color: #232323; }
+.resumo-record-header { color: #14200e; background: @resumo_violet; font-weight: 700; min-height: 24px; padding-right: 8px; }
+.resumo-record { border-bottom: 1px solid #454f47; min-height: 23px; }
+.resumo-record-cell { padding: 1px 4px; font-size: 12px; font-weight: 500; }
+.resumo-record-cell .resumo-record-title { font-weight: 700; }
+.resumo-record-cell.resumo-narrow { font-size: 11px; }
+.resumo-record-scroll { background: #202824; }
+.resumo-record-list,
+.resumo-record-list > row { color: @resumo_text; background: transparent; padding: 0; }
+.hub-summary scrollbar.vertical { background: #242e26; }
+.hub-summary scrollbar.vertical slider { background: #6a7d6d; min-width: 6px; border: 0; border-radius: 0; }
+.hub-summary button:focus-visible { outline: 1px solid @resumo_violet; outline-offset: -2px; }
+.resumo-effect.resumo-narrow { padding-left: 3px; padding-right: 3px; border-left: 0; }
+.resumo-effect-last.resumo-narrow { padding-right: 0; }
+.hub-summary flowboxchild { padding: 0; }

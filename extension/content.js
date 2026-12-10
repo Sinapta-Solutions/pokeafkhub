@@ -1,36 +1,83 @@
 (() => {
     "use strict";
 
+// pokeafk-drawer-protocol: 2
+
     const ORIGIN = "https://pokeafk.io";
-    const WORKER_URL = chrome.runtime.getURL("worker.js");
+    const WORKER_URL = chrome.runtime.getURL(chrome.runtime.getManifest().background.service_worker);
+    const PREVIOUS_WORKER_URL = chrome.runtime.getURL("worker.js");
     const STATE_KEY = "__pokeafkHubContentState";
     const READY_TYPE = "pokeafk.hub.content.ready";
     const PING_TYPE = "pokeafk.hub.content.ping";
     const PONG_TYPE = "pokeafk.hub.content.pong";
     const REQUEST_TYPE = "pokeafk.hub.shop.request";
     const IDENTITY_TYPE = "pokeafk.hub.account.identity";
+    const SUMMARY_TYPE = "pokeafk.hub.account.summary";
     const CONTROL_TYPE = "pokeafk.hub.control";
+    const DEV_ACTIVITY_TYPE = "pokeafk.hub.dev.activity";
 
     if (globalThis[STATE_KEY] === "ready" || window.top !== window || location.origin !== ORIGIN) return;
 
     globalThis[STATE_KEY] = "ready";
-    const documentHref = location.href;
-    const documentToken = crypto.randomUUID();
+    let documentHref = location.href;
+    let documentToken = crypto.randomUUID();
     let handlingRequest = false;
+    let localWorkerFailureActive = false;
     let drawer = null;
     let lastIdentity = null;
+    let workerSupportsLives = false;
     let publishingIdentity = false;
     let portrait = null;
+    let lastSummary = null;
+    let publishedSummaryAt = 0;
+    const liveDiscovery = globalThis.PokeafkLiveDiscovery?.create() ?? null;
+    const LIVE_DISCOVERY_ERROR_CODES = new Set([
+        "live_discovery.request.invalid_envelope", "live_discovery.request.invalid",
+        "live_discovery.scope.document_changed", "live_discovery.scope.account_changed",
+        "live_discovery.game.hidden", "live_discovery.game.busy",
+        "live_discovery.content.unavailable", "live_discovery.result.invalid_schema",
+        "live_discovery.panel.locate.ambiguous", "live_discovery.panel.locate.unrecognized",
+        "live_discovery.panel.read.twitch", "live_discovery.panel.read.kick",
+        "live_discovery.bridge.game_request_failed",
+    ]);
 
     const isRecord = value => value !== null && typeof value === "object" && !Array.isArray(value);
     const hasExactKeys = (value, keys) => isRecord(value)
         && Object.keys(value).sort().join("\u0000") === [...keys].sort().join("\u0000");
+    const validGameHref = value => {
+        if (typeof value !== "string" || value.length > 2048) return false;
+        try {
+            const url = new URL(value);
+            return url.origin === ORIGIN && !url.username && !url.password;
+        } catch {
+            return false;
+        }
+    };
+    const validLiveDiscoveryRequest = request => {
+        const base = ["action", "origin", "step", "scan_id"];
+        if (request.origin !== ORIGIN || typeof request.scan_id !== "string"
+            || !/^[A-Za-z0-9-]{1,64}$/u.test(request.scan_id)) return false;
+        const documents = ["document_href", "document_token"];
+        if (!validGameHref(request.document_href)
+            || typeof request.document_token !== "string"
+            || request.document_token.length === 0 || request.document_token.length > 128) return false;
+        return request.step === "catalog" && hasExactKeys(request, [...base, ...documents]);
+    };
     const validId = id => Number.isSafeInteger(id) && id > 0;
-    const isCurrentDocument = () => window.top === window
-        && location.origin === ORIGIN
-        && location.href === documentHref;
+    const isCurrentDocument = () => {
+        if (window.top !== window || location.origin !== ORIGIN) return false;
+        if (location.href !== documentHref) {
+            // History navigation keeps this script in the same document.
+            documentHref = location.href;
+            documentToken = crypto.randomUUID();
+            lastIdentity = null;
+            lastSummary = null;
+            announcePage();
+        }
+        return true;
+    };
     const isWorker = sender => sender.id === chrome.runtime.id
-        && sender.url === WORKER_URL;
+        && (sender.url === WORKER_URL || sender.url === PREVIOUS_WORKER_URL);
     const isVisible = element => {
         if (!(element instanceof HTMLElement) || !element.isConnected || element.getClientRects().length === 0) return false;
         const style = getComputedStyle(element);
@@ -79,59 +126,151 @@
         });
         return null;
     };
-    const readIdentity = () => {
-        const empty = { character: null, email: null, avatar: null, level: null };
-        if (!isCurrentDocument()) return empty;
-        const card = document.querySelector(".hud-player");
-        const name = card?.querySelector(".hud-trainer-name");
-        if (!isVisible(card) || !isVisible(name)) return empty;
+    const trainerCard = () => {
+        const cards = [...document.querySelectorAll(".hud-player")].filter(isVisible);
+        return cards.length === 1 ? cards[0] : null;
+    };
+    const readCharacter = (card = trainerCard()) => {
+        if (!isCurrentDocument()) return null;
+        const names = [...(card?.querySelectorAll('button.hud-trainer-name[data-act="trainer"]') ?? [])].filter(isVisible);
+        if (names.length !== 1) return null;
 
-        const character = name.textContent?.replace(/\s+/g, " ").trim();
+        const character = normalize(names[0].textContent);
         if (!character || character.length > 80 || /^(guest|convidado|invitado|invité|gast|ospite|游客)$/iu.test(character)) {
-            return empty;
+            return null;
         }
-        const levelLabel = card.querySelector(".hud-trainer-level")?.textContent?.trim() ?? "";
-        const level = Number(/\d+$/u.exec(levelLabel)?.[0]);
+        return character;
+    };
+    const readIdentity = () => {
+        const card = trainerCard();
+        const character = readCharacter(card);
+        if (!character) return { character: null, email: null, avatar: null, level: null };
+        const level = onlyUiInteger(card.querySelector(".hud-trainer-level")?.textContent);
         return {
             character, email: null, avatar: readPortrait(card),
             level: Number.isInteger(level) && level > 0 && level <= 0xffffffff ? level : null,
         };
     };
+    const observeLiveCatalog = character => {
+        if (!liveDiscovery?.observeCatalog) return;
+        try {
+            liveDiscovery.observeCatalog({
+                document,
+                href: documentHref,
+                location,
+                token: documentToken,
+                character,
+                isVisible,
+                isCurrentDocument,
+                readCharacter,
+                hubDrawerOpen: () => drawer?.isOpen?.() === true,
+                now: Date.now,
+            });
+        } catch {
+            // The next catalog request reports a fixed diagnostic if the panel is still unreadable.
+        }
+    };
+    const announcedIdentity = () => {
+        const identity = readIdentity();
+        if (workerSupportsLives) {
+            observeLiveCatalog(identity.character);
+            identity.lives = identity.character && liveDiscovery
+                ? liveDiscovery.readHudSignal({ document, href: documentHref, location, isVisible, isCurrentDocument })
+                : { twitch: "unknown", kick: "unknown" };
+        }
+        return identity;
+    };
     const publishIdentity = () => {
         if (!isCurrentDocument()) return;
-        const identity = readIdentity();
+        const identity = announcedIdentity();
         const serialized = JSON.stringify(identity);
         if (serialized === lastIdentity || publishingIdentity) return;
         publishingIdentity = true;
+        const token = documentToken;
         let retry = false;
         chrome.runtime.sendMessage({
             type: IDENTITY_TYPE,
-            token: documentToken,
+            token,
             href: documentHref,
             ...identity,
         }).then(reply => {
-            const current = JSON.stringify(readIdentity());
-            if (isRecord(reply) && reply.ok === true && isCurrentDocument() && current === serialized) {
-                lastIdentity = serialized;
+            const accepted = reply?.ok === true && isCurrentDocument();
+            if (accepted && token === documentToken) {
+                workerSupportsLives = reply.liveHud === true;
+                retry = JSON.stringify(announcedIdentity()) !== serialized;
+                if (!retry) lastIdentity = serialized;
             }
-            retry = isRecord(reply) && reply.ok === true && isCurrentDocument() && current !== serialized;
+            retry ||= token !== documentToken;
         }).catch(() => {}).finally(() => {
             publishingIdentity = false;
             if (retry) publishIdentity();
         });
     };
-    const validReturnTarget = value => value === null || (hasExactKeys(value, ["name", "title"])
-        && ["VOLTAR À HUNT", "VOLTAR À PESCA"].includes(value.name)
-        && typeof value.title === "string"
-        && value.title.startsWith("Voltar para "));
+    const publishSummary = () => {
+        if (!isCurrentDocument()) return;
+        const text = element => normalize(element?.innerText || element?.textContent).slice(0, 300);
+        const effects = [...document.querySelectorAll(".mc-mults > .mc-mult")].filter(isVisible).map(item => ({
+            label: text(item.querySelector("small")),
+            value: text(item.querySelector("b")),
+            source: text(item.querySelector(".mc-mult-sum")),
+        }));
+        const boosts = effects.length ? [...document.querySelectorAll(".mc-boost.is-on")].slice(0, 32).map(item => ({
+            label: text(item.querySelector("h4")),
+            description: text(item.querySelector(".mc-boost-x p")),
+            time: text(item.querySelector(".mc-boost-t b")),
+        })) : [];
+        const analyzer = document.querySelector(".ha-widget:not(.aw-widget) .ha-body");
+        const shiny = isVisible(analyzer) ? analyzer.querySelector(".ha-tiles .ha-shiny") : null;
+        const details = shiny ? [...analyzer.querySelectorAll(
+            ".ha-profit-t, .ha-profit-rate, .ha-metric-pair .ha-metric, .ha-tiles .ha-kills, .ha-tiles .ha-catches",
+        )].slice(0, 6).map(item => {
+            const label = text(item.querySelector(".ha-label"));
+            const value = text(item.querySelector("strong, b"));
+            const rate = item.matches(".ha-metric") ? item.title.split(" · ")
+                .map(part => part.match(/^(.+?)\s*\/h(?:\s|$)/u)?.[1])
+                .find(part => part && uiAmount(part) !== null) : null;
+            const displayed = item.matches(".ha-profit-rate") && value !== "—" ? `${value}/h` : value;
+            return label && value ? [label, displayed, rate && `${rate}/h`].filter(Boolean).join(" · ") : "";
+        }).filter(Boolean) : [];
+        // The live analyzer's tooltip lists seen and caught in order, without the tile's abbreviations.
+        const counts = normalize(shiny?.title).split("·");
+        const hunt = shiny && counts.length === 2 ? {
+            shiny_seen: onlyUiInteger(counts[0]),
+            shiny_caught: onlyUiInteger(counts[1]),
+            details,
+        } : null;
+        const opponent = document.querySelector(".target.opponent:not([data-gw-totem=true])");
+        const name = isVisible(opponent) ? normalize(opponent.querySelector(".name")?.title).slice(0, 80) : "";
+        const level = onlyUiInteger(opponent?.querySelector(".lv")?.textContent);
+        const target = name && Number.isInteger(level) && level > 0 && level <= 0xffffffff
+            ? { name, level, sprite: null } : null;
+        if (effects.length !== 5 && !hunt && !target) return;
+        const latest = { effects: effects.length === 5 ? effects : [], boosts, hunt, hunt_target: target };
+        const serialized = JSON.stringify(latest);
+        if (serialized === lastSummary && Date.now() - publishedSummaryAt < 60_000) return;
+        const token = documentToken;
+        chrome.runtime.sendMessage({
+            type: SUMMARY_TYPE, token, href: documentHref, summary: latest,
+        }).then(reply => {
+            if (reply?.ok && isCurrentDocument() && token === documentToken) {
+                lastSummary = serialized;
+                publishedSummaryAt = Date.now();
+            }
+        }).catch(() => {});
+    };
     const validRequest = request => {
         if (!isRecord(request) || request.origin !== ORIGIN) return false;
+        if (request.action === "live_discovery") return validLiveDiscoveryRequest(request);
+        if (request.action === "vote") {
+            return hasExactKeys(request, ["action", "origin", "desktop"])
+                && ["menu", "open", "verify"].includes(request.desktop);
+        }
         if (request.action === "sale") {
             return typeof validSalesRequest === "function" && validSalesRequest(request);
         }
         if (request.action === "open") {
             const fields = ["action", "origin", "items"];
-            const desktop = ["locate", "wait"].includes(request.desktop);
+            const desktop = ["locate", "locate_after_panel_close", "wait", "buy_tab", "stock"].includes(request.desktop);
             return (hasExactKeys(request, fields) || (desktop && hasExactKeys(request, [...fields, "desktop"])))
                 && Array.isArray(request.items)
                 && request.items.every(item => typeof item === "string" && item.trim() === item && item.length > 0)
@@ -154,11 +293,22 @@
         }
         if (request.action === "leave") {
             const fields = ["action", "origin"];
-            const desktop = ["locate", "after_close", "verify"].includes(request.desktop)
+            const desktop = ["locate", "probe", "after_close", "verify"].includes(request.desktop)
                 && [null, "hunt", "fish"].includes(request.resume);
+            const pending = request.pending === undefined || (isRecord(request.pending)
+                && hasExactKeys(request.pending, ["name", "quantity", "total", "origin"])
+                && typeof request.pending.name === "string"
+                && request.pending.name.trim() === request.pending.name
+                && request.pending.name.length > 0 && request.pending.name.length <= 96
+                && Number.isSafeInteger(request.pending.quantity) && request.pending.quantity > 0
+                && Number.isSafeInteger(request.pending.total) && request.pending.total > 0
+                && request.pending.origin === ORIGIN);
             return (hasExactKeys(request, fields)
                 || hasExactKeys(request, [...fields, "return_to"])
-                || (desktop && hasExactKeys(request, [...fields, "desktop", "resume", "return_to"])))
+                || (desktop && (hasExactKeys(request, [...fields, "desktop", "resume", "return_to"])
+                    || (request.desktop === "locate"
+                        && hasExactKeys(request, [...fields, "desktop", "resume", "return_to", "pending"])))))
+                && pending
                 && (request.return_to === undefined || validReturnTarget(request.return_to));
         }
         return false;
@@ -176,72 +326,203 @@
                 nonce: message.nonce,
                 token: documentToken,
                 href: documentHref,
-                identity: readIdentity(),
+                identity: announcedIdentity(),
             });
             return false;
         }
 
         if (message.type !== REQUEST_TYPE) return false;
         if (!validId(message.id)) return false;
-        if (!hasExactKeys(message, ["type", "id", "documentToken", "request"])) {
-            sendResponse({ id: message.id, error: "Pedido da extensão inválido." });
+        if (!hasExactKeys(message, ["type", "id", "documentToken", "character", "request"])) {
+            sendResponse({
+                id: message.id,
+                error: message.request?.action === "live_discovery"
+                    ? "live_discovery.content.invalid_envelope" : "Pedido da extensão inválido.",
+            });
             return false;
         }
         if (!isCurrentDocument() || message.documentToken !== documentToken) {
-            sendResponse({ id: message.id, error: "A página do jogo mudou. Envie o pedido novamente." });
+            sendResponse({
+                id: message.id,
+                error: message.request.action === "live_discovery"
+                    ? "live_discovery.scope.document_changed"
+                    : "A página do jogo mudou. Envie o pedido novamente.",
+            });
             return false;
         }
         if (!validRequest(message.request)) {
-            sendResponse({ id: message.id, error: "Pedido da loja inválido." });
+            sendResponse({
+                id: message.id,
+                error: message.request.action === "live_discovery"
+                    ? "live_discovery.request.invalid" : "Pedido da loja inválido.",
+            });
             return false;
         }
+        const requestError = (code, publicMessage) => {
+            const error = new Error(publicMessage);
+            if (message.request.action === "live_discovery") error.diagnosticCode = code;
+            return error;
+        };
+        const requireCharacter = () => {
+            if (!isCurrentDocument() || message.documentToken !== documentToken) {
+                throw requestError("live_discovery.scope.document_changed",
+                    "A página do jogo mudou durante o pedido.");
+            }
+            if (message.request.action !== "vote" && document.visibilityState !== "visible") {
+                throw requestError("live_discovery.game.hidden",
+                    "Deixe a aba do PokéAFK ativa para continuar.");
+            }
+            if (!message.character || readCharacter() !== message.character) {
+                publishIdentity();
+                throw requestError("live_discovery.scope.account_changed",
+                    "A conta mudou ou está desconectada.");
+            }
+        };
         if (handlingRequest) {
-            sendResponse({ id: message.id, error: "Já há uma ação da loja em andamento." });
+            sendResponse({
+                id: message.id,
+                error: message.request.action === "live_discovery"
+                    ? "live_discovery.game.busy" : "Já há uma ação da loja em andamento.",
+            });
             return false;
         }
         handlingRequest = true;
         Promise.resolve().then(() => {
-            if (!isCurrentDocument()) throw new Error("A página do jogo mudou.");
+            requireCharacter();
+            checkHubCharacter = requireCharacter;
+            if (message.request.action === "live_discovery") {
+                if (!liveDiscovery) {
+                    throw requestError("live_discovery.content.unavailable",
+                        "A busca de lives não está disponível.");
+                }
+                const href = documentHref;
+                const token = documentToken;
+                return JSON.stringify({ok: liveDiscovery.scanCatalog(message.request, {
+                    document,
+                    href,
+                    location,
+                    window,
+                    token,
+                    character: message.character,
+                    viewport: {width: window.innerWidth, height: window.innerHeight},
+                    isVisible,
+                    isCurrentDocument,
+                    readCharacter,
+                    hubDrawerOpen: () => drawer?.isOpen?.() === true,
+                    now: () => Date.now(),
+                })});
+            }
             if (typeof run !== "function") throw new Error("O adaptador da loja não está disponível.");
             drawer?.suspend();
             return run(message.request);
         }).then(result => {
-            const response = JSON.parse(result);
+            requireCharacter();
+            let response;
+            try {
+                response = JSON.parse(result);
+            } catch {
+                throw requestError("live_discovery.result.invalid_schema",
+                    "A página do jogo retornou uma resposta inválida.");
+            }
             if (hasExactKeys(response, ["ok"])) {
                 sendResponse({ id: message.id, ok: response.ok });
             } else if (hasExactKeys(response, ["error"]) && typeof response.error === "string") {
                 sendResponse({ id: message.id, error: response.error });
             } else {
-                sendResponse({ id: message.id, error: "O adaptador retornou uma resposta inválida." });
+                throw requestError("live_discovery.result.invalid_schema",
+                    "O adaptador retornou uma resposta inválida.");
             }
         }).catch(error => {
+            const diagnostic = message.request.action === "live_discovery"
+                ? (LIVE_DISCOVERY_ERROR_CODES.has(error?.diagnosticCode)
+                    ? error.diagnosticCode
+                    : liveDiscovery?.diagnosticCode(error) ?? "live_discovery.bridge.game_request_failed")
+                : null;
             sendResponse({
                 id: message.id,
-                error: error instanceof Error ? error.message : "Não foi possível concluir o pedido da loja.",
+                error: diagnostic ?? (error instanceof Error
+                    ? error.message
+                    : "Não foi possível concluir o pedido da loja."),
             });
         }).finally(() => {
+            checkHubCharacter = undefined;
             handlingRequest = false;
         });
         return true;
     });
 
     setInterval(publishIdentity, 1500);
+    setInterval(publishSummary, 5000);
     document.addEventListener("visibilitychange", publishIdentity);
-    chrome.runtime.sendMessage({ type: READY_TYPE, token: documentToken, href: documentHref }).then(reply => {
-        if (!isRecord(reply) || reply.ok !== true) return;
-        publishIdentity();
-    }).catch(() => {});
+    document.addEventListener("click", event => {
+        if (event.isTrusted && event.target instanceof Element
+            && event.target.closest('button[data-act="liveBonus"][data-lb-hud]')) {
+            queueMicrotask(() => observeLiveCatalog(readCharacter()));
+        }
+    }, true);
+    function announcePage() {
+        const token = documentToken;
+        chrome.runtime.sendMessage({ type: READY_TYPE, token, href: documentHref }).then(reply => {
+            if (reply?.ok === true && token === documentToken) {
+                workerSupportsLives = reply.liveHud === true;
+                publishIdentity();
+            }
+        }).catch(() => {});
+    }
+    announcePage();
     if (typeof globalThis.mountHubDrawer === "function") {
-        drawer = globalThis.mountHubDrawer(async request => {
+        const reportDrawerLocalError = (code = "drawer_local_error") => {
+            if (!isCurrentDocument()) return;
+            try {
+                void chrome.runtime.sendMessage({
+                    type: DEV_ACTIVITY_TYPE,
+                    token: documentToken,
+                    href: documentHref,
+                    code,
+                }).catch(() => {});
+            } catch {
+                // Diagnostics never change the drawer's existing error flow.
+            }
+        };
+        drawer = globalThis.mountHubDrawer(async (request, expected) => {
             if (!isCurrentDocument()) throw new Error("A página do PokéAFK mudou.");
-            const response = await chrome.runtime.sendMessage({
-                type: CONTROL_TYPE, token: documentToken, href: documentHref, request,
-            });
+            const character = readCharacter();
+            const token = documentToken;
+            if (expected && (!character || character !== expected.character)) {
+                reportDrawerLocalError("drawer_identity_changed");
+                publishIdentity();
+                throw new Error("A conta mudou ou está desconectada.");
+            }
+            let response;
+            try {
+                response = await chrome.runtime.sendMessage({
+                    type: CONTROL_TYPE, token, href: documentHref, request,
+                    character, session: expected?.session ?? null,
+                });
+            } catch (error) {
+                if (isCurrentDocument() && token === documentToken) {
+                    if (request.action === "state") {
+                        if (!localWorkerFailureActive) reportDrawerLocalError();
+                        localWorkerFailureActive = true;
+                    } else if (request.action !== "asset") {
+                        reportDrawerLocalError();
+                    }
+                }
+                throw error;
+            }
             if (!hasExactKeys(response, ["ok"])) {
                 throw new Error(response?.error || "O Hub não respondeu.");
             }
+            if (!isCurrentDocument() || token !== documentToken) {
+                throw new Error("A página do PokéAFK mudou.");
+            }
+            if (request.action === "state") localWorkerFailureActive = false;
+            if (expected && readCharacter() !== character) {
+                reportDrawerLocalError("drawer_identity_changed");
+                throw new Error("A conta mudou ou está desconectada.");
+            }
             return response.ok;
-        });
+        }, reportDrawerLocalError, () => readCharacter() !== null);
     }
     publishIdentity();
 })();

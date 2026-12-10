@@ -1,17 +1,32 @@
-use crate::chrome_restock::{Status, load_status, valid_avatar};
-use crate::chrome_update;
+#[cfg(feature = "dev-logs")]
+use crate::chrome_log::ActivityPanel;
+use crate::{chrome_lives, chrome_pages};
+use crate::chrome_restock::{
+    LiveDiscoveryResult, LiveDiscoveryStatus, LiveDiscoveryTicket, Status,
+    live_catalog_discovery_ready, load_control, load_lives_status, load_status,
+    valid_avatar,
+};
+use crate::chrome_update::{self, DOWNLOAD, DownloadProgress, MAX_NOTES, ReleaseNotes};
 use gtk::{cairo, prelude::*};
 use gtk4 as gtk;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 use std::{
     cell::{Cell, RefCell},
-    fs::File,
-    io::Read,
-    path::{Path, PathBuf},
+    ffi::OsString,
+    fs::{self, File, OpenOptions},
+    io::{self, Read},
+    os::unix::fs::FileTypeExt,
+    path::{Component, Path, PathBuf},
+    process::{Command, Stdio},
     rc::Rc,
-    time::Duration,
+    sync::mpsc::{self, Receiver, TryRecvError},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+pub(crate) const OUTER_WAYLAND_DISPLAY_ENV: &str = "POKEAFK_HUB_OUTER_WAYLAND_DISPLAY";
+pub(crate) const OUTER_XDG_RUNTIME_DIR_ENV: &str = "POKEAFK_HUB_OUTER_XDG_RUNTIME_DIR";
 
 const TOOLBAR_SPACING: i32 = 48;
 const TOOLBAR_CSS: &str = "
@@ -21,23 +36,39 @@ const TOOLBAR_CSS: &str = "
     @define-color visor_stroke #090a0c;
     @define-color visor_accent #c9ff47;
 
-    .hub-update-window { background-color: transparent; }
-    .hub-update {
-        background-color: @visor_menu;
-        color: #eff0f2;
-        border: 1px solid @visor_edge;
-        border-left: 3px solid @visor_accent;
-        padding: 12px 14px;
+    .hub-update-banner > contents {
+        padding: 0;
+        border: 0;
+        border-radius: 0;
+        box-shadow: none;
+        background: transparent;
     }
+    .hub-update {
+        background-color: #2a3726;
+        color: #eff0f2;
+        border-bottom: 1px solid #698747;
+        padding: 4px 10px;
+        font-size: 13px;
+        font-weight: 700;
+    }
+    .hub-update-icon { color: @visor_accent; }
     .hub-update button {
         background: @visor_accent;
         color: #18200a;
+        border: 1px solid @visor_accent;
         border-radius: 0;
+        box-shadow: none;
+        min-height: 26px;
+        font-size: 12px;
         font-weight: 700;
-        padding: 6px 12px;
+        padding: 0 9px;
     }
     .hub-update button:hover { background: #e0ff9c; }
-    .hub-update button:disabled { background: @visor_raised; color: #c3c8cf; }
+    .hub-update button:disabled {
+        background: @visor_raised;
+        border-color: @visor_edge;
+        color: #c3c8cf;
+    }
     .hub-update button:focus-visible {
         outline: 1px solid #eff0f2;
         outline-offset: 2px;
@@ -46,7 +77,7 @@ const TOOLBAR_CSS: &str = "
         border: 0;
         border-radius: 0;
         min-height: 8px;
-        min-width: 0;
+        min-width: 2px;
     }
     .hub-update-progress trough {
         background: repeating-linear-gradient(to right, @visor_edge 0px, @visor_edge 10px,
@@ -57,7 +88,8 @@ const TOOLBAR_CSS: &str = "
             @visor_menu 10px, @visor_menu 13px);
     }
     .hub-update-progress text { color: #d8dbe0; }
-    .hub-update-notes {
+    .hub-update-notes > contents {
+        border-radius: 0;
         background-color: @visor_menu;
         color: #eff0f2;
         border: 1px solid @visor_edge;
@@ -83,44 +115,62 @@ const TOOLBAR_CSS: &str = "
         font-size: 22px;
         font-weight: 400;
     }
-    .hub-compact-brand .hub-nav .nav-tab { padding: 0 10px; }
-    .hub-nav .nav-tab + .nav-tab { border-left: 1px solid #2e3137; }
-    .hub-nav .current-page { background-color: #1d1f24; color: @visor_accent; }
-    .hub-extensions {
-        background: @visor_raised;
-        color: #eff0f2;
-        border: 1px solid @visor_stroke;
-        padding: 0 8px;
-        min-height: 34px;
+    .hub-nav button.nav-tab {
+        background: transparent;
+        border: 0;
+        border-radius: 0;
         box-shadow: none;
     }
-    .hub-extensions:hover { background: #363a42; }
-    .hub-status { color: @visor_accent; }
-    .hub-status.paused { color: #ff43c5; }
-    .hub-status.disconnected { color: #b9bec8; }
-    .hub-status-readout {
-        background: @visor_menu;
-        border: 1px solid @visor_stroke;
-        padding: 6px 8px;
+    .hub-nav button.nav-tab:hover { background: #363a42; }
+    .hub-nav button.nav-tab:focus-visible { outline: 1px solid @visor_accent; }
+    .hub-nav .nav-tab + .nav-tab { border-left: 1px solid #2e3137; }
+    .hub-nav .current-page { background-color: #1d1f24; color: @visor_accent; }
+    .hub-nav button.current-page { background-color: #1d1f24; }
+    .hub-toolbar button.hub-dev-tool {
+        background: #24262b;
+        color: #dbe1df;
+        border: 1px solid #60666c;
+        border-radius: 0;
+        min-width: 32px;
+        min-height: 32px;
+        padding: 0;
+        box-shadow: none;
     }
-    .hub-status-marker {
-        background: currentColor;
-        min-width: 6px;
-        min-height: 6px;
+    .hub-toolbar button.hub-dev-tool:focus-visible { outline: 1px solid @visor_accent; }
+    .hub-toolbar button.hub-dev-tool:hover,
+    .hub-toolbar button.hub-dev-tool:checked {
+        background: #2d3428;
+        border-color: #839568;
+        color: @visor_accent;
     }
-    .hub-status-state { font-size: 11px; }
-    .hub-status-detail { color: #eff0f2; font-size: 13px; }
-    .hub-status-next {
-        background-image: linear-gradient(225deg, transparent 0px, transparent 5px, #eff0f2 5px);
-        color: @visor_stroke;
-        min-width: 70px;
-    }
-    .hub-status-next-caption { font-size: 10px; }
-    .hub-status-next-time {
-        font-family: 'Quantico', monospace;
-        font-size: 21px;
+
+    .hub-log-button {
+        background: #202228;
+        color: #eff0f2;
+        border: 1px solid @visor_edge;
+        border-radius: 2px;
+        box-shadow: none;
+        padding: 0 12px;
+        min-height: 34px;
+        font-size: 13px;
         font-weight: 700;
     }
+    .hub-log-button:hover, .hub-log-button:checked { color: @visor_accent; border-color: @visor_accent; }
+    .hub-log-button image { -gtk-icon-size: 16px; }
+    .hub-page, .hub-log-panel { background: #1d1f24; color: #eff0f2; font-family: 'Tektur', sans-serif; }
+    .hub-log-panel { background: @visor_menu; border-left: 1px solid @visor_edge; }
+    .hub-page-frame { padding: 24px 28px; }
+    .hub-page-title { color: #eff0f2; font-size: 30px; font-weight: 700; }
+    .hub-page-note { color: #c4c9d1; font-size: 14px; }
+    .hub-schedule-icon { color: #e6efda; }
+    .hub-schedule-icon.sale { color: #e9daee; }
+    .hub-schedule-label { font-size: 10px; font-weight: 650; color: #c6cbd0; }
+    .hub-schedule-time { font-family: 'Quantico', monospace; font-size: 16px; font-weight: 700; }
+    .hub-schedule-time.waiting { font-family: 'Tektur', sans-serif; font-size: 13px; }
+    .hub-chrome-stacked .hub-nav { border-top: 1px solid #393c42; }
+    .hub-chrome-stacked .hub-nav .nav-tab { font-size: 16px; padding: 0 12px; }
+    .hub-chrome-narrow .hub-nav .nav-tab { font-size: 12px; padding: 0 3px; min-width: 0; }
+    .hub-chrome-narrow button.hub-dev-tool { min-width: 28px; min-height: 28px; }
 
     .visor-select > button {
         background: @visor_raised;
@@ -206,6 +256,557 @@ const TOOLBAR_CSS: &str = "
     .visor-select popover row:selected:focus-visible { outline-color: #36451c; }
 ";
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HostDisplay {
+    wayland_display: OsString,
+    runtime_dir: OsString,
+}
+
+impl HostDisplay {
+    fn from_env() -> Option<Self> {
+        Self::from_values(
+            std::env::var_os(OUTER_WAYLAND_DISPLAY_ENV),
+            std::env::var_os(OUTER_XDG_RUNTIME_DIR_ENV),
+        )
+    }
+
+    fn from_values(
+        wayland_display: Option<OsString>,
+        runtime_dir: Option<OsString>,
+    ) -> Option<Self> {
+        let wayland_display = wayland_display.filter(|value| !value.is_empty())?;
+        let runtime_dir = runtime_dir.filter(|value| !value.is_empty())?;
+        if !Path::new(&runtime_dir).is_absolute() {
+            return None;
+        }
+        let display = Path::new(&wayland_display);
+        if !display.is_absolute() {
+            let mut parts = display.components();
+            if !matches!(parts.next(), Some(Component::Normal(_))) || parts.next().is_some() {
+                return None;
+            }
+        }
+        Some(Self {
+            wayland_display,
+            runtime_dir,
+        })
+    }
+
+    fn socket_path(&self) -> PathBuf {
+        let display = Path::new(&self.wayland_display);
+        if display.is_absolute() {
+            display.to_path_buf()
+        } else {
+            Path::new(&self.runtime_dir).join(display)
+        }
+    }
+
+    fn is_available(&self) -> bool {
+        let path = self.socket_path();
+        fs::metadata(&path).is_ok_and(|metadata| metadata.file_type().is_socket())
+            && std::os::unix::net::UnixStream::connect(path).is_ok()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LiveListScope {
+    account: u8,
+    character: String,
+    session: String,
+    href: String,
+    token: String,
+}
+
+impl LiveListScope {
+    fn current(account: u8, status: &Status) -> Option<Self> {
+        Some(Self {
+            account,
+            character: status.character.clone().filter(|_| status.connected)?,
+            session: status.session.clone().filter(|_| status.connected)?,
+            href: status.document_href.clone()?,
+            token: status.document_token.clone()?,
+        })
+    }
+}
+
+struct LiveCatalogWork {
+    ticket: LiveDiscoveryTicket,
+    started: Instant,
+}
+
+// One request follows the lifetime of one game document.
+#[derive(Default)]
+struct LiveCatalogAccount {
+    scope: Option<LiveListScope>,
+    work: Option<LiveCatalogWork>,
+    pending_cancel: Option<LiveDiscoveryTicket>,
+    next_cancel_retry: Option<Instant>,
+    deferred_poll: Option<Instant>,
+    cached: Option<(Instant, LiveDiscoveryResult)>,
+    fresh_until: [Option<Instant>; 2],
+    last_observed: [Option<u64>; 2],
+    last_known: [Option<(u64, Vec<String>)>; 2],
+    display_viewers: std::collections::BTreeMap<String, u32>,
+    next_scan: Option<Instant>,
+    failures: u8,
+}
+
+struct LiveCatalogPresentation {
+    result: LiveDiscoveryResult,
+    viewers: std::collections::BTreeMap<String, u32>,
+    stale: [Option<Vec<String>>; 2],
+}
+
+impl LiveCatalogPresentation {
+    fn publish(&self, lives: &Rc<chrome_lives::LivesPage>) {
+        lives.update_catalog_with_history(&self.result.twitch, &self.result.kick, &self.viewers,
+            self.result.status == LiveDiscoveryStatus::Complete,
+            self.stale[0].as_deref(), self.stale[1].as_deref());
+    }
+}
+
+fn live_catalog_can_request(catalogs: &[LiveCatalogAccount]) -> bool {
+    !catalogs.iter().any(|catalog| catalog.work.is_some() && catalog.deferred_poll.is_none())
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_BEFORE_FOCUSED_TICK: RefCell<Option<Box<dyn FnOnce(&mut LiveCatalogAccount)>>> = RefCell::new(None);
+    static TEST_AFTER_FOCUSED_TICK: RefCell<Option<Box<dyn FnOnce(&mut LiveCatalogAccount)>>> = RefCell::new(None);
+}
+
+enum LiveCatalogEvent {
+    Waiting,
+    Requested,
+    Failed(&'static str),
+    Updated,
+}
+
+impl LiveCatalogAccount {
+    fn cancel(&mut self, dir: &Path) {
+        if let Some(work) = self.work.take() {
+            self.pending_cancel = Some(work.ticket);
+        }
+        self.deferred_poll = None;
+        self.finish_cancel(dir);
+    }
+
+    fn finish_cancel(&mut self, dir: &Path) -> bool {
+        if self.pending_cancel.is_none() { return true; }
+        if self.next_cancel_retry.is_some_and(|at| Instant::now() < at) { return false; }
+        if crate::chrome_restock::cancel_live_discovery(dir, self.pending_cancel.as_ref().unwrap()).is_ok() {
+            self.pending_cancel = None;
+            self.next_cancel_retry = None;
+            true
+        } else {
+            self.next_cancel_retry = Some(Instant::now() + Duration::from_secs(2));
+            false
+        }
+    }
+
+    fn sync_scope(&mut self, dir: &Path, scope: Option<LiveListScope>) -> bool {
+        if self.scope == scope {
+            return false;
+        }
+        self.cancel(dir);
+        let pending_cancel = self.pending_cancel.take();
+        *self = Self { scope, pending_cancel, ..Self::default() };
+        true
+    }
+
+    fn retry(&mut self) {
+        self.failures = self.failures.saturating_add(1);
+        self.next_scan = Some(Instant::now() + live_catalog_retry_delay(self.failures));
+    }
+
+    fn cached_at(&self, now: Instant) -> Option<&LiveDiscoveryResult> {
+        self.cached.as_ref()
+            .filter(|_| self.fresh_until.iter().flatten().all(|until| *until > now))
+            .map(|(_, result)| result)
+    }
+
+    fn cached(&self) -> Option<&LiveDiscoveryResult> {
+        self.cached_at(Instant::now())
+    }
+
+    fn presentation_at(&self, now: Instant) -> Option<LiveCatalogPresentation> {
+        Some(LiveCatalogPresentation {
+            result: self.cached_at(now)?.clone(),
+            viewers: self.display_viewers.clone(),
+            stale: std::array::from_fn(|index| self.stale_platform_at(index, now).map(|(_, urls)| urls.to_vec())),
+        })
+    }
+
+    #[cfg(test)]
+    fn presentation(&self) -> Option<LiveCatalogPresentation> {
+        self.presentation_at(Instant::now())
+    }
+
+    // Presentation only; never a source of current catalog or restore authority.
+    fn stale_platform_at(&self, platform: usize, now: Instant) -> Option<(u64, &[String])> {
+        if self.fresh_until.get(platform)?.is_some_and(|until| until > now) {
+            return None;
+        }
+        self.last_known.get(platform)?.as_ref().map(|(at, urls)| (*at, urls.as_slice()))
+    }
+
+    #[cfg(test)]
+    fn stale_platform(&self, platform: usize) -> Option<(u64, &[String])> {
+        self.stale_platform_at(platform, Instant::now())
+    }
+
+    fn prepare_reentry(&mut self) {
+        if self.work.is_none() && self.failures == 0
+            && self.cached().is_none_or(|result| result.status != LiveDiscoveryStatus::Complete)
+        {
+            self.next_scan = None;
+        }
+    }
+
+    fn expire(&mut self) -> bool {
+        self.expire_at(Instant::now())
+    }
+
+    fn expire_at(&mut self, now: Instant) -> bool {
+        let Some((_, result)) = self.cached.as_mut() else { return false };
+        let mut changed = false;
+        for (index, (urls, at)) in [(&mut result.twitch, &mut result.platform_captured_at.twitch),
+            (&mut result.kick, &mut result.platform_captured_at.kick)].into_iter().enumerate() {
+            if self.fresh_until[index].is_some_and(|until| until <= now) {
+                for url in urls.iter() { result.viewers.remove(url); }
+                urls.clear();
+                *at = None;
+                self.fresh_until[index] = None;
+                changed = true;
+            }
+        }
+        if changed { result.status = LiveDiscoveryStatus::Unknown; }
+        changed
+    }
+
+    fn merge(&mut self, incoming: LiveDiscoveryResult) -> bool {
+        let now_wall = UNIX_EPOCH.elapsed().unwrap_or_default().as_millis().min(u64::MAX as u128) as u64;
+        let now = Instant::now();
+        let mut aggregate = self.cached.as_ref().map(|(_, result)| result.clone()).unwrap_or_else(|| {
+            let mut empty = incoming.clone();
+            empty.twitch.clear(); empty.kick.clear(); empty.viewers.clear();
+            empty.platform_captured_at = Default::default();
+            empty.status = LiveDiscoveryStatus::Unknown;
+            empty
+        });
+        let mut changed = false;
+        for (index, (at, new_urls, old_urls, old_at)) in [
+            (incoming.platform_captured_at.twitch, &incoming.twitch, &mut aggregate.twitch, &mut aggregate.platform_captured_at.twitch),
+            (incoming.platform_captured_at.kick, &incoming.kick, &mut aggregate.kick, &mut aggregate.platform_captured_at.kick),
+        ].into_iter().enumerate() {
+            let Some(at) = at else { continue };
+            if at > now_wall || now_wall - at >= LIVE_CATALOG_CACHE_AGE.as_millis() as u64
+                || self.last_observed[index].is_some_and(|previous| at <= previous) { continue }
+            for url in old_urls.iter() { aggregate.viewers.remove(url); }
+            *old_urls = new_urls.clone();
+            if let Some((_, previous)) = &self.last_known[index] {
+                for url in previous { self.display_viewers.remove(url); }
+            }
+            self.last_known[index] = Some((at, new_urls.clone()));
+            for url in new_urls {
+                if let Some(count) = incoming.viewers.get(url) { self.display_viewers.insert(url.clone(), *count); }
+                if let Some(count) = incoming.viewers.get(url) { aggregate.viewers.insert(url.clone(), *count); }
+            }
+            *old_at = Some(at);
+            self.last_observed[index] = Some(at);
+            self.fresh_until[index] = Some(now + LIVE_CATALOG_CACHE_AGE - Duration::from_millis(now_wall - at));
+            changed = true;
+        }
+        if changed {
+            aggregate.id = incoming.id;
+            aggregate.expires = incoming.expires;
+            aggregate.status = if aggregate.platform_captured_at.twitch.is_some() && aggregate.platform_captured_at.kick.is_some() {
+                LiveDiscoveryStatus::Complete
+            } else { LiveDiscoveryStatus::Unknown };
+            self.cached = Some((now, aggregate));
+        }
+        changed
+    }
+
+    fn should_publish_catalog(&self, show_cached: bool, event: Option<&LiveCatalogEvent>, now: Instant) -> bool {
+        show_cached || matches!(event, Some(LiveCatalogEvent::Updated))
+            || (self.cached.is_some() && self.fresh_until.iter().flatten().any(|until| *until <= now))
+    }
+
+    fn prepare_presentation(&mut self, dir: &Path) -> (bool, Option<LiveCatalogPresentation>) {
+        if self.cached.is_none() { return (false, None); }
+        let Some(scope) = self.scope.as_ref() else { return (false, None) };
+        let observed = load_lives_status(dir, scope.account);
+        if LiveListScope::current(scope.account, &observed).as_ref() != Some(scope) {
+            self.sync_scope(dir, None);
+            return (true, None);
+        }
+        let now = Instant::now();
+        self.expire_at(now);
+        (false, self.presentation_at(now))
+    }
+
+    #[cfg(test)]
+    fn focused_tick_presentation(
+        &mut self, dir: &Path, current: &Status, can_request: bool, show_cached: bool,
+    ) -> (Option<LiveCatalogEvent>, Option<LiveCatalogPresentation>) {
+        TEST_BEFORE_FOCUSED_TICK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() { hook(self); }
+        });
+        let event = self.tick_for_selection(dir, current, can_request, true);
+        let presentation = if show_cached || matches!(event, Some(LiveCatalogEvent::Updated)) {
+            self.prepare_presentation(dir).1
+        } else { None };
+        (event, presentation)
+    }
+
+    fn tick_for_selection(
+        &mut self,
+        dir: &Path,
+        current: &Status,
+        can_request: bool,
+        focused: bool,
+    ) -> Option<LiveCatalogEvent> {
+        let eligible = focused || self.scope.as_ref().is_some_and(|scope| {
+            crate::chrome_restock::live_playback_preference(dir, scope.account, &scope.character)
+        });
+        self.tick(dir, current, can_request && eligible)
+    }
+
+    fn tick(
+        &mut self,
+        dir: &Path,
+        current: &Status,
+        can_request: bool,
+    ) -> Option<LiveCatalogEvent> {
+        if !self.finish_cancel(dir) { return Some(LiveCatalogEvent::Waiting); }
+        if self.expire() { return Some(LiveCatalogEvent::Updated); }
+        let scope = self.scope.as_ref()?;
+        let account = scope.account;
+
+        if self.deferred_poll.is_some_and(|at| Instant::now() < at) {
+            return Some(LiveCatalogEvent::Waiting);
+        }
+        if let Some(work) = self.work.take() {
+            let result = crate::chrome_restock::poll_live_discovery(dir, &work.ticket);
+            let observed = load_status(dir, account);
+            if LiveListScope::current(account, &observed).as_ref() != Some(scope) {
+                self.work = Some(work);
+                self.sync_scope(dir, None);
+                return Some(LiveCatalogEvent::Waiting);
+            }
+            return match result {
+                Ok(Some(result)) => {
+                    self.deferred_poll = None;
+                    if result.status == LiveDiscoveryStatus::Failed {
+                        self.retry();
+                        return Some(LiveCatalogEvent::Failed("Não foi possível ler os canais."));
+                    }
+                    if result.status == LiveDiscoveryStatus::Unknown {
+                        self.retry();
+                    } else {
+                        self.failures = 0;
+                        self.next_scan = Some(Instant::now() + LIVE_CATALOG_REFRESH_INTERVAL);
+                    }
+                    self.merge(result).then_some(LiveCatalogEvent::Updated)
+                }
+                Ok(None) if work.started.elapsed() < Duration::from_secs(40) => {
+                    self.deferred_poll = None;
+                    self.work = Some(work);
+                    None
+                }
+                Ok(None) => {
+                    self.deferred_poll = None;
+                    self.work = Some(work);
+                    self.cancel(dir);
+                    self.retry();
+                    Some(LiveCatalogEvent::Failed("Não foi possível atualizar os canais."))
+                }
+                Err(_) => {
+                    self.deferred_poll = Some(Instant::now() + Duration::from_secs(2));
+                    self.work = Some(work);
+                    Some(LiveCatalogEvent::Waiting)
+                }
+            };
+        }
+
+        if !can_request || self.next_scan.is_some_and(|at| Instant::now() < at) {
+            return None;
+        }
+        if !live_catalog_discovery_ready(dir, account, current) {
+            self.next_scan = Some(Instant::now() + live_catalog_retry_delay(self.failures.max(1)));
+            return Some(LiveCatalogEvent::Waiting);
+        }
+        if LiveListScope::current(account, current).as_ref() != Some(scope) {
+            return Some(LiveCatalogEvent::Waiting);
+        }
+        match crate::chrome_restock::request_live_discovery(dir, account, current) {
+            Ok(ticket) => {
+                self.work = Some(LiveCatalogWork { ticket, started: Instant::now() });
+                Some(LiveCatalogEvent::Requested)
+            }
+            Err(crate::chrome_restock::LiveDiscoveryRequestError::Busy | crate::chrome_restock::LiveDiscoveryRequestError::ScopeChanged) => Some(LiveCatalogEvent::Waiting),
+            Err(crate::chrome_restock::LiveDiscoveryRequestError::Failed) => {
+                self.retry();
+                Some(LiveCatalogEvent::Failed("Não foi possível iniciar a atualização dos canais."))
+            }
+        }
+    }
+}
+
+fn tick_catalog_queue(
+    dir: &Path, catalogs: &mut [LiveCatalogAccount; 4], statuses: &[Status; 4],
+    focused: usize, next_background_slot: &mut usize,
+) -> ([bool; 4], Option<LiveCatalogEvent>) {
+    let mut changed = [false; 4];
+    let mut event = None;
+    let mut can_request = live_catalog_can_request(catalogs);
+    let slots = catalogs.len();
+    let start = *next_background_slot;
+    let background = (0..slots).map(move |offset| (start + offset) % slots);
+    for index in std::iter::once(focused).chain(background.filter(|index| *index != focused)) {
+        let had_scope = catalogs[index].scope.is_some();
+        let update = catalogs[index].tick_for_selection(dir, &statuses[index], can_request, index == focused);
+        if matches!(update, Some(LiveCatalogEvent::Requested)) {
+            can_request = false;
+            if index != focused { *next_background_slot = (index + 1) % slots; }
+        }
+        #[cfg(test)]
+        if index == focused {
+            TEST_AFTER_FOCUSED_TICK.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().take() { hook(&mut catalogs[index]); }
+            });
+        }
+        changed[index] = had_scope && catalogs[index].scope.is_none();
+        if index == focused { event = update; }
+    }
+    (changed, event)
+}
+
+fn live_catalog_retry_delay(failures: u8) -> Duration {
+    Duration::from_secs([5, 15, 30, 60][usize::from(failures.saturating_sub(1).min(3))])
+}
+
+const LIVE_CATALOG_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+const LIVE_CATALOG_CACHE_AGE: Duration = Duration::from_secs(120);
+
+fn lives_profile_path(dir: &Path, account: u8) -> PathBuf {
+    dir.with_file_name("chrome-lives")
+        .join(format!("conta-{account}"))
+}
+
+fn lives_command(profile: &Path, url: &str, host: &HostDisplay) -> Command {
+    let mut profile_arg = OsString::from("--user-data-dir=");
+    profile_arg.push(profile);
+    let mut command = Command::new(crate::CHROME);
+    command
+        .arg(profile_arg)
+        .args([
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--new-window",
+            "--ozone-platform=wayland",
+        ])
+        .arg(url)
+        .env("WAYLAND_DISPLAY", &host.wayland_display)
+        .env("XDG_RUNTIME_DIR", &host.runtime_dir)
+        .env_remove("SWAYSOCK")
+        .env_remove("WAYLAND_SOCKET")
+        .env_remove("DISPLAY")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LivesOpenError {
+    NoHostDisplay,
+    Profile(io::ErrorKind),
+    Browser(io::ErrorKind),
+    BrowserExit(Option<i32>),
+}
+
+impl LivesOpenError {
+    fn diagnostic(&self) -> (&'static str, String) {
+        match self {
+            Self::NoHostDisplay => (
+                "barra.lives.display",
+                "Display externo Wayland indisponível.".into(),
+            ),
+            Self::Profile(kind) => (
+                "barra.lives.profile",
+                format!("Falha ao preparar perfil isolado: {kind:?}."),
+            ),
+            Self::Browser(kind) => (
+                "barra.lives.browser",
+                format!("Falha ao iniciar navegador: {kind:?}."),
+            ),
+            Self::BrowserExit(code) => (
+                "barra.lives.browser",
+                format!("Navegador encerrou durante a abertura: código {code:?}."),
+            ),
+        }
+    }
+}
+
+fn open_live_channels(
+    dir: &Path,
+    account: u8,
+    host: Option<&HostDisplay>,
+    url: &str,
+) -> Result<Receiver<Result<(), LivesOpenError>>, LivesOpenError> {
+    let host = host.ok_or(LivesOpenError::NoHostDisplay)?;
+    if !host.is_available() {
+        return Err(LivesOpenError::NoHostDisplay);
+    }
+    let root = dir.with_file_name("chrome-lives");
+    crate::private_dir(&root).map_err(|error| LivesOpenError::Profile(error.kind()))?;
+    let profile = lives_profile_path(dir, account);
+    crate::private_dir(&profile).map_err(|error| LivesOpenError::Profile(error.kind()))?;
+    let mut child = lives_command(&profile, url, host)
+        .spawn()
+        .map_err(|error| LivesOpenError::Browser(error.kind()))?;
+    let (send, receive) = mpsc::channel();
+    thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let result = if status.success() {
+                        Ok(())
+                    } else {
+                        Err(LivesOpenError::BrowserExit(status.code()))
+                    };
+                    let _ = send.send(result);
+                    return;
+                }
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+                Ok(None) => {
+                    let _ = send.send(Ok(()));
+                    let _ = child.wait();
+                    return;
+                }
+                Err(error) => {
+                    let _ = send.send(Err(LivesOpenError::Browser(error.kind())));
+                    let _ = child.wait();
+                    return;
+                }
+            }
+        }
+    });
+    Ok(receive)
+}
+
+fn show_live_error(dir: &Path, account: u8, toast: &chrome_pages::ErrorToast, error: LivesOpenError) {
+    let (code, diagnostic) = error.diagnostic();
+    crate::chrome_activity::emit(dir, Some(account), "erro", code, &diagnostic);
+    toast.show(
+        "Não foi possível abrir o canal.",
+        "Confira o navegador e tente novamente.",
+    );
+}
+
 fn toolbar_space([width, height]: [i32; 2]) -> i32 {
     if width <= 0 || height <= 0 {
         return 0;
@@ -215,6 +816,7 @@ fn toolbar_space([width, height]: [i32; 2]) -> i32 {
 }
 
 pub fn run(dir: &Path, mapped: Option<PathBuf>) -> Result<(), String> {
+    gtk::glib::set_application_name("PokéHUB");
     let app = gtk::Application::new(
         Some("io.pokeafk.hub.toolbar"),
         gtk::gio::ApplicationFlags::NON_UNIQUE,
@@ -232,144 +834,245 @@ pub fn run(dir: &Path, mapped: Option<PathBuf>) -> Result<(), String> {
     }
 }
 
-struct StatusDetail {
-    viewport: gtk::ScrolledWindow,
-    label: gtk::Label,
-    repeat: gtk::Label,
-    animation: Cell<Option<gtk::TickCallbackId>>,
+fn toolbar_glyph(size: i32, draw: impl Fn(&cairo::Context) + 'static) -> gtk::DrawingArea {
+    let icon = gtk::DrawingArea::builder()
+        .content_width(size)
+        .content_height(size)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
+    icon.set_draw_func(move |icon, cr, width, height| {
+        let color = icon.color();
+        cr.set_source_rgb(
+            color.red().into(),
+            color.green().into(),
+            color.blue().into(),
+        );
+        cr.translate(
+            f64::from(width - size) / 2.0,
+            f64::from(height - size) / 2.0,
+        );
+        cr.set_line_width(1.25);
+        cr.set_line_cap(cairo::LineCap::Round);
+        cr.set_line_join(cairo::LineJoin::Round);
+        draw(cr);
+        let _ = cr.stroke();
+    });
+    icon
 }
 
-impl StatusDetail {
-    const GAP: i32 = 24;
+fn toolbar_polygon(cr: &cairo::Context, points: &[(f64, f64)]) {
+    if let Some((&(x, y), rest)) = points.split_first() {
+        cr.move_to(x, y);
+        for &(x, y) in rest {
+            cr.line_to(x, y);
+        }
+        cr.close_path();
+    }
+}
 
-    fn new() -> Self {
-        let label = gtk::Label::builder().single_line_mode(true).build();
-        let repeat = gtk::Label::builder()
-            .single_line_mode(true)
-            .accessible_role(gtk::AccessibleRole::Presentation)
-            .visible(false)
-            .build();
-        let line = gtk::Box::new(gtk::Orientation::Horizontal, Self::GAP);
-        line.add_css_class("hub-status-detail");
-        line.append(&label);
-        line.append(&repeat);
+struct ScheduleReadout {
+    row: gtk::Box,
+    time: gtk::Label,
+    schedule: Cell<(bool, Option<u64>)>,
+}
 
-        let viewport = gtk::ScrolledWindow::new();
-        viewport.set_policy(gtk::PolicyType::External, gtk::PolicyType::Never);
-        viewport.set_min_content_width(216);
-        viewport.set_kinetic_scrolling(false);
-        viewport.set_child(Some(&line));
+impl ScheduleReadout {
+    fn new(is_sale: bool) -> Self {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 7);
+        row.set_valign(gtk::Align::Center);
+        row.set_visible(false);
+        let icon = toolbar_glyph(33, move |cr| {
+            let (face, edge, rail) = if is_sale {
+                ([59, 42, 55], [173, 145, 189], [200, 163, 255])
+            } else {
+                ([48, 56, 43], [145, 163, 125], [186, 204, 151])
+            };
+            let color = |[r, g, b]: [u8; 3]| {
+                cr.set_source_rgb(
+                    f64::from(r) / 255.0,
+                    f64::from(g) / 255.0,
+                    f64::from(b) / 255.0,
+                );
+            };
+
+            let _ = cr.save();
+            color(face);
+            toolbar_polygon(
+                cr,
+                &[
+                    (0.0, 0.0),
+                    (29.0, 0.0),
+                    (33.0, 4.0),
+                    (33.0, 29.0),
+                    (29.0, 33.0),
+                    (0.0, 33.0),
+                ],
+            );
+            let _ = cr.fill();
+            color(rail);
+            for (y, height) in [(0.0, 12.0), (14.0, 5.0), (21.0, 12.0)] {
+                cr.rectangle(0.0, y, 4.0, height);
+            }
+            let _ = cr.fill();
+            color(edge);
+            cr.set_line_width(1.0);
+            cr.set_line_cap(cairo::LineCap::Butt);
+            cr.set_line_join(cairo::LineJoin::Miter);
+            cr.move_to(7.0, 0.5);
+            for (x, y) in [
+                (29.0, 0.5),
+                (32.5, 4.0),
+                (32.5, 29.0),
+                (29.0, 32.5),
+                (7.0, 32.5),
+            ] {
+                cr.line_to(x, y);
+            }
+            let _ = cr.stroke();
+            let _ = cr.restore();
+
+            cr.translate(5.5, 5.5);
+            cr.scale(1.1, 1.1);
+            if is_sale {
+                toolbar_polygon(
+                    cr,
+                    &[
+                        (2.0, 15.0),
+                        (6.0, 15.0),
+                        (6.0, 11.0),
+                        (9.0, 11.0),
+                        (9.0, 7.0),
+                        (15.0, 7.0),
+                        (15.0, 4.0),
+                        (19.0, 9.0),
+                        (15.0, 14.0),
+                        (15.0, 11.0),
+                        (12.0, 11.0),
+                        (12.0, 15.0),
+                        (9.0, 15.0),
+                        (9.0, 18.0),
+                        (2.0, 18.0),
+                    ],
+                );
+                cr.rectangle(2.0, 3.0, 4.0, 5.0);
+            } else {
+                toolbar_polygon(
+                    cr,
+                    &[
+                        (2.0, 3.0),
+                        (9.0, 3.0),
+                        (9.0, 6.0),
+                        (12.0, 6.0),
+                        (12.0, 10.0),
+                        (15.0, 10.0),
+                        (15.0, 8.0),
+                        (19.0, 13.0),
+                        (15.0, 18.0),
+                        (15.0, 15.0),
+                        (9.0, 15.0),
+                        (9.0, 11.0),
+                        (6.0, 11.0),
+                        (6.0, 6.0),
+                        (2.0, 6.0),
+                    ],
+                );
+                cr.rectangle(2.0, 13.0, 4.0, 5.0);
+            }
+            let _ = cr.fill();
+        });
+        icon.add_css_class("hub-schedule-icon");
+        if is_sale {
+            icon.add_css_class("sale");
+        }
+        row.append(&icon);
+        let readout = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        readout.set_valign(gtk::Align::Center);
+        let title = gtk::Label::new(Some(if is_sale { "Venda" } else { "Compra" }));
+        title.add_css_class("hub-schedule-label");
+        title.set_xalign(0.0);
+        readout.append(&title);
+        let time = gtk::Label::new(None);
+        time.add_css_class("hub-schedule-time");
+        time.set_xalign(0.0);
+        readout.append(&time);
+        row.append(&readout);
         Self {
-            viewport,
-            label,
-            repeat,
-            animation: Cell::new(None),
+            row,
+            time,
+            schedule: Cell::new((false, None)),
         }
     }
 
-    fn set_text(&self, message: &str) {
-        if self.label.text() == message {
+    fn update(&self, enabled: bool, paused: bool, due: Option<u64>) {
+        self.schedule.set((paused, due));
+        self.row.set_visible(enabled);
+    }
+
+    fn tick(&self, now: u64) {
+        if !self.row.is_visible() {
             return;
         }
-        if let Some(animation) = self.animation.take() {
-            animation.remove();
+        let (paused, due) = self.schedule.get();
+        self.time.set_text(&schedule_time(paused, due, now));
+        if paused || due.is_none_or(|due| due <= now) {
+            self.time.add_css_class("waiting");
+        } else {
+            self.time.remove_css_class("waiting");
         }
-        self.viewport.hadjustment().set_value(0.0);
-        self.repeat.set_visible(false);
-        self.label.set_text(message);
-        self.repeat.set_text(message);
-        let label = self.label.clone();
-        let repeat = self.repeat.clone();
-        let start = Cell::new(None);
-        let animation = self.viewport.add_tick_callback(move |viewport, clock| {
-            let width = viewport.width();
-            if width == 0 {
-                return gtk::glib::ControlFlow::Continue;
-            }
-            let (_, text_width, _, _) = label.measure(gtk::Orientation::Horizontal, -1);
-            if text_width <= width || !viewport.settings().is_gtk_enable_animations() {
-                viewport.hadjustment().set_value(0.0);
-                repeat.set_visible(false);
-                return gtk::glib::ControlFlow::Break;
-            }
-            let now = clock.frame_time();
-            let first_frame = start.get().unwrap_or_else(|| {
-                start.set(Some(now));
-                repeat.set_visible(true);
-                now
-            });
-            let elapsed = (now - first_frame - 900_000).max(0) as f64 / 1_000_000.0;
-            let offset = (elapsed * 42.0) % f64::from(text_width + Self::GAP);
-            viewport.hadjustment().set_value(offset);
-            gtk::glib::ControlFlow::Continue
-        });
-        self.animation.set(Some(animation));
+    }
+}
+
+fn schedule_time(paused: bool, due: Option<u64>, now: u64) -> String {
+    if paused {
+        return "Pausada".into();
+    }
+    match due.map(|due| due.saturating_sub(now)) {
+        None => "Sem horário".into(),
+        Some(0) => "Agora".into(),
+        Some(seconds) => format!(
+            "{:02}:{:02}:{:02}",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        ),
     }
 }
 
 struct Toolbar {
     dir: PathBuf,
-    account: Cell<u8>,
-    extensions: gtk::Button,
-    status: gtk::Box,
-    status_state: gtk::Label,
-    status_detail: StatusDetail,
-    status_next: gtk::CenterBox,
-    status_time: gtk::Label,
-    error: gtk::Label,
+    account: Rc<Cell<u8>>,
+    agenda: gtk::Box,
+    purchase: ScheduleReadout,
+    sale: ScheduleReadout,
+    error: chrome_pages::ErrorToast,
 }
 
 impl Toolbar {
-    fn refresh_status(&self) {
-        let status = load_status(&self.dir, self.account.get());
-        self.extensions.set_visible(!status.connected);
-        let state = if status.paused {
-            "Pausado"
-        } else if status.busy {
-            "Verificando estoque"
-        } else if status.connected {
-            "Conectado"
+    fn refresh_schedules(&self, status: &Status) {
+        let (purchase, sale) = if status.connected {
+            match load_control(&self.dir, self.account.get(), status) {
+                Ok(control) => (control.enabled, control.runs_sales()),
+                Err(_) => (status.purchase_next.is_some(), status.sale_next.is_some()),
+            }
         } else {
-            "Desconectado"
+            (false, false)
         };
-        let style = if status.paused {
-            "paused"
-        } else if status.connected {
-            "connected"
-        } else {
-            "disconnected"
-        };
-        let message = match status.message.trim() {
-            "Pronto para consultar" => "Aguardando ação",
-            "Confira o estoque antes de reativar." => "Use Checar antes de reativar",
-            "Extensão desconectada" => "Verifique a extensão do Chrome",
-            "Consultando estoque…" => "Verificando itens para compra…",
-            "Verificando reposição…" => "Revisando metas de compra…",
-            "Testando a compra de uma unidade…" => "Compra de teste: 1 unidade",
-            "Conferindo proteção e favoritos…" => "Verificando proteção de Pokémon…",
-            detail => detail,
-        };
-        self.status.set_css_classes(&["hub-status", style]);
-        self.status_state.set_text(state);
-        self.status_detail.set_text(message);
-        let next = status
-            .next
-            .and_then(|time| i64::try_from(time).ok())
-            .and_then(|time| gtk::glib::DateTime::from_unix_local(time).ok())
-            .and_then(|time| time.format("%H:%M").ok());
-        self.status_next.set_visible(next.is_some());
+        self.purchase
+            .update(purchase, status.paused, status.purchase_next);
+        self.sale.update(sale, status.paused, status.sale_next);
+        self.agenda.set_visible(purchase || sale);
+        self.tick_schedules();
+    }
 
-        let mut summary = state.to_owned();
-        if !message.is_empty() {
-            summary.push_str(" · ");
-            summary.push_str(message);
-        }
-        if let Some(time) = next {
-            self.status_time.set_text(time.as_str());
-            summary.push_str(" · Próx. ");
-            summary.push_str(time.as_str());
-        }
-        self.status.set_tooltip_text(Some(&summary));
+    fn tick_schedules(&self) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.purchase.tick(now);
+        self.sale.tick(now);
     }
 }
 
@@ -515,10 +1218,11 @@ struct AccountPicker {
     button: gtk::MenuButton,
     current: AccountLabels,
     options: Vec<AccountLabels>,
+    open: Rc<Cell<bool>>,
 }
 
 impl AccountPicker {
-    fn new(toolbar: &Rc<Toolbar>) -> Rc<Self> {
+    fn new(toolbar: &Rc<Toolbar>, select_account: Rc<dyn Fn(u8)>) -> Rc<Self> {
         let current = AccountLabels::new(true);
         let button = gtk::MenuButton::new();
         button.set_cursor_from_name(Some("pointer"));
@@ -595,9 +1299,18 @@ impl AccountPicker {
             let revealer = revealer.clone();
             move |_| revealer.set_reveal_child(true)
         });
+        let picker_open = Rc::new(Cell::new(false));
+        popover.connect_map({
+            let picker_open = picker_open.clone();
+            move |_| picker_open.set(true)
+        });
         popover.connect_closed({
             let revealer = revealer.clone();
-            move |_| revealer.set_reveal_child(false)
+            let picker_open = picker_open.clone();
+            move |_| {
+                picker_open.set(false);
+                revealer.set_reveal_child(false);
+            }
         });
         let popup = popover.downgrade();
         revealer.connect_child_revealed_notify(move |revealer| {
@@ -625,6 +1338,7 @@ impl AccountPicker {
             button,
             current,
             options,
+            open: picker_open,
         });
         picker.refresh(toolbar);
         let picker_ref = Rc::downgrade(&picker);
@@ -635,13 +1349,16 @@ impl AccountPicker {
                 && revealer.reveals_child()
                 && let Some(picker) = picker_ref.upgrade()
             {
-                toolbar.account.set(row.index() as u8 + 1);
-                toolbar.refresh_status();
+                select_account(row.index() as u8 + 1);
                 picker.refresh(&toolbar);
                 revealer.set_reveal_child(false);
             }
         });
         picker
+    }
+
+    fn is_open(&self) -> bool {
+        self.open.get()
     }
 
     fn refresh(&self, toolbar: &Toolbar) {
@@ -651,6 +1368,7 @@ impl AccountPicker {
             option.update(account, &status);
             if account == toolbar.account.get() {
                 self.current.update(account, &status);
+                toolbar.refresh_schedules(&status);
             }
         }
     }
@@ -675,7 +1393,7 @@ fn brand_image(svg: &'static [u8]) -> gtk::Widget {
     let pixbuf = match brand_pixbuf(&bytes, (-1, -1)) {
         Ok(pixbuf) => pixbuf,
         Err(error) => {
-            eprintln!("Marca do PokéAFK Hub: {error}");
+            eprintln!("Marca do PokéHUB: {error}");
             return gtk::Label::new(Some("PokéHUB")).upcast();
         }
     };
@@ -713,7 +1431,7 @@ fn brand_image(svg: &'static [u8]) -> gtk::Widget {
         if *size != pixels {
             match brand_pixbuf(&bytes, pixels) {
                 Ok(rendered) => *pixbuf = rendered,
-                Err(error) => eprintln!("Escala da marca do PokéAFK Hub: {error}"),
+                Err(error) => eprintln!("Escala da marca do PokéHUB: {error}"),
             }
             *size = pixels;
         }
@@ -723,7 +1441,7 @@ fn brand_image(svg: &'static [u8]) -> gtk::Widget {
         );
         context.set_source_pixbuf(pixbuf, 0.0, 0.0);
         if let Err(error) = context.paint() {
-            eprintln!("Desenho da marca do PokéAFK Hub: {error}");
+            eprintln!("Desenho da marca do PokéHUB: {error}");
         }
     });
     image.connect_realize(|image| {
@@ -744,16 +1462,54 @@ fn brand_image(svg: &'static [u8]) -> gtk::Widget {
     image.upcast()
 }
 
-fn fit_toolbar(bar: &gtk::CenterBox, brand: &gtk::Stack, monitor: &gtk::gdk::Monitor) {
+fn fit_toolbar(
+    layout: &gtk::Box,
+    bar: &gtk::CenterBox,
+    row: &gtk::Box,
+    brand: &gtk::Stack,
+    agenda: &gtk::Box,
+    feedback: &gtk::Box,
+    monitor: &gtk::gdk::Monitor,
+) {
     let viewport = monitor.geometry();
-    let extra = toolbar_space([viewport.width(), viewport.height()]);
-    bar.set_height_request(44 + extra);
-    bar.remove_css_class("hub-compact-brand");
+    let stacked = viewport.width() <= 1180;
+    let narrow = viewport.width() <= 690;
+    for (class, active) in [
+        ("hub-chrome-stacked", stacked),
+        ("hub-chrome-narrow", narrow),
+    ] {
+        if active {
+            layout.add_css_class(class);
+        } else {
+            layout.remove_css_class(class);
+        }
+    }
+    if stacked && bar.center_widget().is_some() {
+        bar.set_center_widget(None::<&gtk::Widget>);
+        layout.insert_child_after(row, Some(bar));
+    } else if !stacked && row.parent().as_ref() == Some(layout.upcast_ref()) {
+        layout.remove(row);
+        bar.set_center_widget(Some(row));
+    }
+    if narrow && agenda.parent().as_ref() == Some(feedback.upcast_ref()) {
+        feedback.remove(agenda);
+        layout.append(agenda);
+    } else if !narrow && agenda.parent().as_ref() == Some(layout.upcast_ref()) {
+        layout.remove(agenda);
+        feedback.insert_child_after(agenda, Some(brand));
+    }
+    row.set_height_request(if stacked { 35 } else { -1 });
+    feedback.set_margin_end(if stacked { 0 } else { 14 });
+    bar.set_height_request(if narrow {
+        49
+    } else if stacked {
+        60
+    } else {
+        44 + toolbar_space([viewport.width(), viewport.height()])
+    });
     brand.set_visible_child_name("assinatura");
-    let (minimum_width, _, _, _) = bar.measure(gtk::Orientation::Horizontal, -1);
-    if minimum_width > viewport.width() {
+    if bar.measure(gtk::Orientation::Horizontal, -1).0 + 16 > viewport.width() {
         brand.set_visible_child_name("orbita");
-        bar.add_css_class("hub-compact-brand");
     }
 }
 
@@ -817,99 +1573,353 @@ fn show_grid_background(app: &gtk::Application) {
     window.present();
 }
 
-fn watch_update_input(dir: &Path, window: &gtk::ApplicationWindow) -> std::io::Result<()> {
-    let pointer = File::options()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join("ponteiro.lock"))?;
-    let access = Rc::new(chrome_update::notice_access(dir)?);
-    let held = Rc::new(Cell::new(false));
-    let pending = Rc::new(Cell::new(false));
-    window.connect_realize({
-        let access = access.clone();
-        let held = held.clone();
-        let pending = pending.clone();
-        move |window| {
-            let Some(surface) = window.surface() else {
-                return;
-            };
-            surface.set_input_region(Some(&cairo::Region::create()));
-            let access = access.clone();
-            let held = held.clone();
-            let pending = pending.clone();
-            let clock = surface.frame_clock();
-            let surface = surface.downgrade();
-            clock.connect_after_paint(move |_| {
-                if pending.replace(false)
-                    && let Some(surface) = surface.upgrade()
-                {
-                    surface.display().sync();
-                    match access.unlock() {
-                        Ok(()) => held.set(false),
-                        Err(error) => eprintln!("Entrada do aviso: {error}"),
-                    }
-                }
-            });
-        }
-    });
-    let window = window.downgrade();
-    gtk::glib::timeout_add_local(Duration::from_millis(30), move || {
-        let Some(window) = window.upgrade() else {
-            return gtk::glib::ControlFlow::Break;
-        };
-        let result = (|| -> std::io::Result<()> {
-            if !window.is_mapped() {
-                if held.get() {
-                    if let Some(surface) = window.surface() {
-                        surface.set_input_region(Some(&cairo::Region::create()));
-                    }
-                    gtk::prelude::WidgetExt::display(&window).sync();
-                    access.unlock()?;
-                    held.set(false);
-                    pending.set(false);
-                }
-                return Ok(());
-            }
-            let Some(surface) = window.surface() else {
-                return Ok(());
-            };
-            let pointer_busy = match pointer.try_lock_shared() {
-                Ok(()) => {
-                    pointer.unlock()?;
-                    false
-                }
-                Err(std::fs::TryLockError::WouldBlock) => true,
-                Err(std::fs::TryLockError::Error(error)) => return Err(error),
-            };
-            if pointer_busy && held.get() && !pending.replace(true) {
-                surface.set_input_region(Some(&cairo::Region::create()));
-                surface.queue_render();
-            } else if !pointer_busy && !held.get() {
-                match access.try_lock_shared() {
-                    Ok(()) => {
-                        held.set(true);
-                        surface.set_input_region(None);
-                        surface.queue_render();
-                    }
-                    Err(std::fs::TryLockError::WouldBlock) => {}
-                    Err(std::fs::TryLockError::Error(error)) => return Err(error),
-                }
-            }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            eprintln!("Entrada do aviso: {error}");
-        }
-        gtk::glib::ControlFlow::Continue
-    });
-    Ok(())
+fn page_surface(
+    app: &gtk::Application,
+    name: &str,
+    left: bool,
+    layer: Layer,
+) -> gtk::ApplicationWindow {
+    let window = gtk::ApplicationWindow::new(app);
+    window.set_decorated(false);
+    window.init_layer_shell();
+    window.set_namespace(Some(name));
+    window.set_layer(layer);
+    window.set_anchor(Edge::Top, true);
+    window.set_anchor(Edge::Bottom, true);
+    window.set_anchor(Edge::Left, left);
+    window.set_anchor(Edge::Right, true);
+    window.set_keyboard_mode(KeyboardMode::OnDemand);
+    window.set_exclusive_zone(0);
+    window
 }
 
-#[derive(Deserialize)]
-struct DownloadProgress {
-    received_bytes: u64,
-    total_bytes: Option<u64>,
+#[cfg(feature = "lives-media")]
+fn lives_login_surface(app: &gtk::Application, page: &gtk::ApplicationWindow) -> gtk::ApplicationWindow {
+    let window = gtk::ApplicationWindow::new(app);
+    window.set_decorated(false);
+    window.set_default_size(1, -1);
+    window.init_layer_shell();
+    window.set_namespace(Some("pokeafk-hub-lives-login"));
+    window.set_layer(Layer::Overlay);
+    for edge in [Edge::Top, Edge::Bottom, Edge::Right] {
+        window.set_anchor(edge, true);
+    }
+    window.set_keyboard_mode(KeyboardMode::OnDemand);
+    window.set_exclusive_zone(0);
+    let login = window.downgrade();
+    page.connect_realize(move |page| {
+        let Some(surface) = page.surface() else { return };
+        let login = login.clone();
+        let watched = Rc::new(RefCell::new(Vec::<gtk::gdk::Monitor>::new()));
+        surface.connect_enter_monitor(move |surface, monitor| {
+            let login = login.clone();
+            let surface = surface.downgrade();
+            let resize = move |monitor: &gtk::gdk::Monitor| {
+                if let (Some(login), Some(surface)) = (login.upgrade(), surface.upgrade()) {
+                    if surface.display().monitor_at_surface(&surface).as_ref() != Some(monitor) { return; }
+                    let width = (monitor.geometry().width() - 32).clamp(1, 540);
+                    if login.default_size().0 != width { login.set_default_size(width, -1); }
+                }
+            };
+            if !watched.borrow().contains(monitor) {
+                watched.borrow_mut().push(monitor.clone());
+                monitor.connect_geometry_notify(resize.clone());
+            }
+            resize(monitor);
+        });
+    });
+    window
+}
+
+struct PageInput {
+    windows: Vec<gtk::ApplicationWindow>,
+    pointer: File,
+    overlay: File,
+    #[cfg(feature = "dev-logs")]
+    pages: gtk::Stack,
+    #[cfg(feature = "dev-logs")]
+    last_overlay: Cell<Option<u8>>,
+    held: Cell<bool>,
+    pending_frames: Cell<Option<(u8, Instant)>>,
+    suspended: Cell<u8>,
+}
+
+#[cfg(feature = "dev-logs")]
+struct DevLog {
+    window: gtk::ApplicationWindow,
+    button: gtk::ToggleButton,
+    panel: Rc<ActivityPanel>,
+    revision: Rc<Cell<Option<(u64, SystemTime)>>>,
+}
+
+#[cfg(feature = "dev-logs")]
+impl DevLog {
+    fn new(app: &gtk::Application, dir: &Path) -> Self {
+        let window = page_surface(app, "pokeafk-hub-log", false, Layer::Overlay);
+        window.add_css_class("hub-log-panel");
+        let close = gtk::Button::from_icon_name("window-close-symbolic");
+        close.add_css_class("hub-log-button");
+        close.set_tooltip_text(Some("Fechar log"));
+        let panel = ActivityPanel::new(&close, dir);
+        window.set_child(Some(&panel.root));
+
+        let button = gtk::ToggleButton::new();
+        button.add_css_class("hub-dev-tool");
+        button.set_cursor_from_name(Some("pointer"));
+        button.set_tooltip_text(Some("Abrir log de atividade"));
+        button.update_property(&[gtk::accessible::Property::Label("Abrir log de atividade")]);
+        button.set_valign(gtk::Align::Center);
+        button.set_child(Some(&toolbar_glyph(16, |cr| {
+            cr.rectangle(2.0, 3.0, 12.0, 10.0);
+            cr.move_to(5.0, 6.0);
+            cr.line_to(7.0, 8.0);
+            cr.line_to(5.0, 10.0);
+            cr.move_to(9.0, 10.0);
+            cr.line_to(11.0, 10.0);
+        })));
+
+        let log = Self {
+            window,
+            button,
+            panel,
+            revision: Rc::new(Cell::new(None)),
+        };
+        let activity_dir = dir.to_path_buf();
+        let refresh_panel = log.panel.clone();
+        let revision = log.revision.clone();
+        let show_window = log.window.clone();
+        log.button.connect_toggled(move |button| {
+            if button.is_active() {
+                let latest = crate::chrome_activity::log_revision(&activity_dir);
+                refresh_panel.refresh(&activity_dir);
+                refresh_panel.refresh_capture(&activity_dir);
+                revision.set(latest);
+            }
+            show_window.set_visible(button.is_active());
+        });
+        let dismiss_log = log.button.clone();
+        close.connect_clicked(move |_| dismiss_log.set_active(false));
+        log
+    }
+
+    fn connect_escape(
+        &self,
+        window: &gtk::ApplicationWindow,
+        page_window: &gtk::ApplicationWindow,
+    ) {
+        for surface in [window, page_window, &self.window] {
+            let keys = gtk::EventControllerKey::new();
+            let dismiss_log = self.button.clone();
+            keys.connect_key_pressed(move |_, key, _, _| {
+                if key == gtk::gdk::Key::Escape && dismiss_log.is_active() {
+                    dismiss_log.set_active(false);
+                    gtk::glib::Propagation::Stop
+                } else {
+                    gtk::glib::Propagation::Proceed
+                }
+            });
+            surface.add_controller(keys);
+        }
+    }
+
+    fn refresh_if_changed(&self, dir: &Path) {
+        if !self.button.is_active() {
+            return;
+        }
+        self.panel.refresh_capture(dir);
+        let latest = crate::chrome_activity::log_revision(dir);
+        if latest != self.revision.get() {
+            self.panel.refresh(dir);
+            self.revision.set(latest);
+        }
+    }
+}
+
+impl PageInput {
+    fn watch(
+        dir: &Path,
+        windows: Vec<gtk::ApplicationWindow>,
+        #[cfg(feature = "dev-logs")] pages: &gtk::Stack,
+    ) -> std::io::Result<()> {
+        let pointer = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(dir.join("ponteiro.lock"))?;
+        let gate = Rc::new(Self {
+            windows,
+            pointer,
+            overlay: crate::chrome_dashboard::overlay_access(dir)?,
+            #[cfg(feature = "dev-logs")]
+            pages: pages.clone(),
+            #[cfg(feature = "dev-logs")]
+            last_overlay: Cell::new(None),
+            held: Cell::new(false),
+            pending_frames: Cell::new(None),
+            suspended: Cell::new(0),
+        });
+        for (index, window) in gate.windows.iter().enumerate() {
+            let input = Rc::downgrade(&gate);
+            window.connect_map(move |window| {
+                if let Some(gate) = input.upgrade()
+                    && let Some(surface) = window.surface()
+                {
+                    let empty = cairo::Region::create();
+                    let region =
+                        (!gate.held.get() || gate.pending_frames.get().is_some()).then_some(&empty);
+                    surface.set_input_region(region);
+                    surface.queue_render();
+                }
+            });
+            let gate = Rc::downgrade(&gate);
+            window.connect_realize(move |window| {
+                let Some(gate) = gate.upgrade() else { return };
+                let Some(surface) = window.surface() else {
+                    return;
+                };
+                if !gate.held.get() || gate.pending_frames.get().is_some() {
+                    surface.set_input_region(Some(&cairo::Region::create()));
+                }
+                let gate = Rc::downgrade(&gate);
+                surface.frame_clock().connect_after_paint(move |_| {
+                    if let Some(gate) = gate.upgrade() {
+                        gate.pending_frames.set(
+                            gate.pending_frames
+                                .get()
+                                .map(|(pending, started)| (pending & !(1 << index), started)),
+                        );
+                    }
+                });
+            });
+        }
+        gtk::glib::timeout_add_local(Duration::from_millis(30), move || {
+            if !gate.windows[0]
+                .application()
+                .is_some_and(|app| !app.windows().is_empty())
+            {
+                return gtk::glib::ControlFlow::Break;
+            }
+            gate.update();
+            gtk::glib::ControlFlow::Continue
+        });
+        Ok(())
+    }
+
+    #[cfg(feature = "dev-logs")]
+    fn record_overlay(&self, mapped: u8) {
+        let page = self.pages.visible_child_name().filter(|_| mapped & 1 != 0);
+        let code = crate::chrome_dashboard::overlay_surface_code(page.as_deref(), mapped & 2 != 0);
+        if self.last_overlay.get() != Some(code) {
+            if let Err(error) = crate::chrome_dashboard::update_overlay_surface(&self.overlay, code)
+            {
+                // A diagnostic write must not stop the pointer handoff.
+                eprintln!("Registro das telas do Hub: {error}");
+            }
+            self.last_overlay.set(Some(code));
+        }
+    }
+
+    fn update(&self) {
+        let mapped = self
+            .windows
+            .iter()
+            .enumerate()
+            .fold(0, |mask, (index, window)| {
+                if window.is_mapped() {
+                    mask | (1 << index)
+                } else {
+                    mask
+                }
+            });
+        #[cfg(feature = "dev-logs")]
+        if self.held.get() {
+            self.record_overlay(mapped);
+        }
+        let pending = self.pending_frames.get();
+        if self.held.get() && (pending.is_some() || mapped == 0) {
+            let (mut remaining, started) = pending.unwrap_or((0, Instant::now()));
+            remaining &= mapped;
+            if remaining != 0 && started.elapsed() >= Duration::from_millis(300) {
+                // A hidden output can stop Wayland frame callbacks while the page is mapped.
+                for (index, window) in self.windows.iter().enumerate() {
+                    if remaining & (1 << index) != 0 {
+                        window.unmap();
+                    }
+                }
+                self.suspended.set(self.suspended.get() | remaining);
+                remaining = 0;
+            }
+            self.pending_frames.set(Some((remaining, started)));
+            if remaining == 0 {
+                gtk::prelude::WidgetExt::display(&self.windows[0]).sync();
+                match self.overlay.unlock() {
+                    Ok(()) => {
+                        self.held.set(false);
+                        self.pending_frames.set(None);
+                    }
+                    Err(error) => eprintln!("Entrada das páginas do Hub: {error}"),
+                }
+            }
+            return;
+        }
+        if mapped == 0 && self.suspended.get() == 0 {
+            return;
+        }
+
+        let pointer_busy = match self.pointer.try_lock_shared() {
+            Ok(()) => {
+                if let Err(error) = self.pointer.unlock() {
+                    eprintln!("Ponteiro do Hub: {error}");
+                    return;
+                }
+                false
+            }
+            Err(std::fs::TryLockError::WouldBlock) => true,
+            Err(std::fs::TryLockError::Error(error)) => {
+                eprintln!("Ponteiro do Hub: {error}");
+                return;
+            }
+        };
+        if pointer_busy && self.held.get() {
+            // Keep the painted page. Only yield pointer input during a validated game click.
+            self.pending_frames.set(Some((mapped, Instant::now())));
+            let empty = cairo::Region::create();
+            for window in &self.windows {
+                if window.is_mapped()
+                    && let Some(surface) = window.surface()
+                {
+                    surface.set_input_region(Some(&empty));
+                    surface.queue_render();
+                }
+            }
+            // The shared lock is released after all mapped surface commits have been painted.
+        } else if !pointer_busy && !self.held.get() {
+            match self.overlay.try_lock_shared() {
+                Ok(()) => {
+                    self.held.set(true);
+                    #[cfg(feature = "dev-logs")]
+                    {
+                        self.last_overlay.set(None);
+                        self.record_overlay(mapped);
+                    }
+                    let suspended = self.suspended.replace(0);
+                    for (index, window) in self.windows.iter().enumerate() {
+                        if suspended & (1 << index) != 0 && window.is_visible() {
+                            window.map();
+                        }
+                        if let Some(surface) = window.surface() {
+                            surface.set_input_region(None);
+                            surface.queue_render();
+                        }
+                    }
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(error)) => {
+                    eprintln!("Entrada das páginas do Hub: {error}")
+                }
+            }
+        }
+    }
 }
 
 impl DownloadProgress {
@@ -918,19 +1928,6 @@ impl DownloadProgress {
             (u128::from(self.received_bytes.min(total)) * 100 / u128::from(total)) as u8
         })
     }
-}
-
-#[derive(Deserialize)]
-struct ReleaseNotes {
-    version: String,
-    title: String,
-    items: Vec<ReleaseNote>,
-}
-
-#[derive(Deserialize)]
-struct ReleaseNote {
-    title: String,
-    summary: String,
 }
 
 fn read_update_json<T: DeserializeOwned>(path: &Path, limit: usize) -> Option<T> {
@@ -956,13 +1953,6 @@ fn release_text(text: &str, limit: usize) -> String {
     text
 }
 
-fn valid_offer_id(id: &str) -> bool {
-    id.len() == 64
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 fn read_update_offer(dir: &Path) -> Option<String> {
     let mut id = String::new();
     File::open(dir.join(chrome_update::OFFER))
@@ -970,15 +1960,15 @@ fn read_update_offer(dir: &Path) -> Option<String> {
         .take(65)
         .read_to_string(&mut id)
         .ok()?;
-    valid_offer_id(&id).then_some(id)
+    chrome_update::valid_id(&id).then_some(id)
 }
 
 fn read_release_notes(dir: &Path, id: &str) -> Option<ReleaseNotes> {
-    if !valid_offer_id(id) {
+    if !chrome_update::valid_id(id) {
         return None;
     }
     let mut notes: ReleaseNotes =
-        read_update_json(&dir.join(format!("update-notes-{id}.json")), 16 * 1024)?;
+        read_update_json(&dir.join(chrome_update::notes_filename(id)), MAX_NOTES)?;
     notes.version = release_text(&notes.version, 24);
     notes.title = release_text(&notes.title, 58);
     notes.items.truncate(4);
@@ -1020,59 +2010,119 @@ fn set_release_notes(panel: &gtk::Box, notes: Option<ReleaseNotes>) {
     }
 }
 
-fn update_notice(app: &gtk::Application, dir: &Path, error: &gtk::Label) -> gtk::ApplicationWindow {
-    let window = gtk::ApplicationWindow::new(app);
-    window.set_decorated(false);
-    window.init_layer_shell();
-    window.set_namespace(Some("pokeafk-hub-update"));
-    window.add_css_class("hub-update-window");
-    window.set_layer(Layer::Overlay);
-    window.set_anchor(Edge::Bottom, true);
-    window.set_anchor(Edge::Right, true);
-    window.set_margin(Edge::Right, 16);
-    window.set_margin(Edge::Bottom, 16);
-    window.set_keyboard_mode(KeyboardMode::OnDemand);
-    let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    card.set_valign(gtk::Align::End);
-    let notes = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    notes.add_css_class("hub-update-notes");
-    notes.set_width_request(300);
-    notes.set_visible(false);
-    notes.set_halign(gtk::Align::End);
-    card.append(&notes);
+fn update_notice(anchor: &gtk::ScrolledWindow, dir: &Path, error: &chrome_pages::ErrorToast) {
+    let banner = gtk::Popover::new();
+    banner.add_css_class("hub-update-banner");
+    banner.set_position(gtk::PositionType::Bottom);
+    banner.set_offset(0, 1);
+    banner.set_has_arrow(false);
+    banner.set_autohide(false);
+    banner.set_parent(anchor);
+    let weak_banner = banner.downgrade();
+    anchor.connect_destroy(move |_| {
+        if let Some(banner) = weak_banner.upgrade() {
+            banner.unparent();
+        }
+    });
 
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    let content = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     content.add_css_class("hub-update");
-    content.set_halign(gtk::Align::End);
+    banner.set_child(Some(&content));
+
+    let icon = toolbar_glyph(18, |cr| {
+        cr.scale(0.9, 0.9);
+        toolbar_polygon(
+            cr,
+            &[
+                (2.0, 12.0),
+                (5.0, 12.0),
+                (5.0, 16.0),
+                (15.0, 16.0),
+                (15.0, 12.0),
+                (18.0, 12.0),
+                (18.0, 19.0),
+                (2.0, 19.0),
+            ],
+        );
+        toolbar_polygon(
+            cr,
+            &[
+                (8.5, 1.0),
+                (11.5, 1.0),
+                (11.5, 6.0),
+                (15.5, 6.0),
+                (10.0, 12.0),
+                (4.5, 6.0),
+                (8.5, 6.0),
+            ],
+        );
+        let _ = cr.fill();
+    });
+    icon.add_css_class("hub-update-icon");
     let message = gtk::Label::new(Some("Atualização pronta"));
+    message.set_max_width_chars(26);
     message.set_xalign(0.0);
+    message.set_hexpand(true);
+    message.set_wrap(true);
+    message.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     let button = gtk::Button::with_label("Atualizar e reiniciar");
     button.set_cursor_from_name(Some("pointer"));
     let progress = gtk::ProgressBar::new();
     progress.add_css_class("hub-update-progress");
-    progress.set_width_request(180);
+    progress.set_width_request(140);
+    progress.set_valign(gtk::Align::Center);
     progress.set_pulse_step(0.13);
     progress.set_visible(false);
+    content.append(&icon);
     content.append(&message);
     content.append(&progress);
     content.append(&button);
-    card.append(&content);
-    window.set_child(Some(&card));
+
+    let notes = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    notes.set_width_request(280);
+    let popover = gtk::Popover::new();
+    popover.add_css_class("hub-update-notes");
+    popover.set_position(gtk::PositionType::Bottom);
+    popover.set_has_arrow(false);
+    popover.set_autohide(false);
+    popover.set_focusable(false);
+    popover.set_child(Some(&notes));
+    popover.set_parent(&button);
+    popover.connect_map(|popover| {
+        if let Some(surface) = popover.surface() {
+            surface.set_input_region(Some(&cairo::Region::create()));
+        }
+    });
+    let weak_popover = popover.downgrade();
+    button.connect_destroy(move |_| {
+        if let Some(popover) = weak_popover.upgrade() {
+            popover.unparent();
+        }
+    });
 
     let hover = gtk::EventControllerMotion::new();
     button.add_controller(hover.clone());
     let sync_notes = Rc::new({
         let button = button.downgrade();
         let hover = hover.downgrade();
-        let notes = notes.clone();
+        let notes = notes.downgrade();
+        let popover = popover.downgrade();
         move || {
-            if let (Some(button), Some(hover)) = (button.upgrade(), hover.upgrade()) {
-                notes.set_visible(
-                    notes.first_child().is_some()
-                        && button.is_visible()
-                        && button.is_sensitive()
-                        && (button.has_focus() || hover.contains_pointer()),
-                );
+            if let (Some(button), Some(hover), Some(notes), Some(popover)) = (
+                button.upgrade(),
+                hover.upgrade(),
+                notes.upgrade(),
+                popover.upgrade(),
+            ) {
+                let show = notes.first_child().is_some()
+                    && button.is_mapped()
+                    && button.is_sensitive()
+                    && (button.has_focus() || hover.contains_pointer());
+                if show && !popover.is_visible() {
+                    popover.popup();
+                } else if !show && popover.is_visible() {
+                    popover.popdown();
+                }
             }
         }
     });
@@ -1101,25 +2151,30 @@ fn update_notice(app: &gtk::Application, dir: &Path, error: &gtk::Label) -> gtk:
                     button.set_sensitive(false);
                     waiting.set_text("Aguardando operações em andamento…");
                 }
-                Err(error) => {
-                    feedback.set_text("Falha ao solicitar a atualização.");
-                    feedback.set_tooltip_text(Some(&error.to_string()));
+                Err(_) => {
+                    feedback.show(crate::chrome_activity::shown_error(
+                        &request_dir,
+                        None,
+                        "atualizador.solicitacao",
+                        "Falha ao solicitar a atualização.",
+                    ), "");
                 }
             }
         }
     });
 
     let dir = dir.to_path_buf();
-    let notice = window.downgrade();
+    let notice = banner.downgrade();
+    let content = content.downgrade();
     let feedback = error.clone();
     let mut last_error = None;
     gtk::glib::timeout_add_local(Duration::from_millis(250), move || {
-        let Some(notice) = notice.upgrade() else {
+        let (Some(notice), Some(content)) = (notice.upgrade(), content.upgrade()) else {
             return gtk::glib::ControlFlow::Break;
         };
         let offer = read_update_offer(&dir);
         let download = if offer.is_none() {
-            read_update_json::<DownloadProgress>(&dir.join("update-download.json"), 512)
+            read_update_json::<DownloadProgress>(&dir.join(DOWNLOAD), 512)
         } else {
             None
         };
@@ -1134,14 +2189,16 @@ fn update_notice(app: &gtk::Application, dir: &Path, error: &gtk::Label) -> gtk:
         let restarting = dir.join(chrome_update::RESTARTING).exists();
         let error = std::fs::read_to_string(dir.join(chrome_update::ERROR)).ok();
         if error != last_error {
-            if let Some(text) = error.as_deref() {
-                feedback.set_text(text);
-                feedback.set_tooltip_text(Some(text));
-            } else if last_error.as_deref() == Some(feedback.text().as_str()) {
-                feedback.set_text("");
-                feedback.set_tooltip_text(None);
+            if error.is_some() {
+                feedback.show("Não foi possível atualizar o Hub.", "Tente novamente.");
             }
             last_error = error;
+        }
+        if offer.is_none() && download.is_none() {
+            if notice.is_visible() {
+                notice.popdown();
+            }
+            return gtk::glib::ControlFlow::Continue;
         }
         message.set_text(if offer.is_some() && restarting {
             "Reiniciando o Hub…"
@@ -1166,85 +2223,218 @@ fn update_notice(app: &gtk::Application, dir: &Path, error: &gtk::Label) -> gtk:
                 progress.pulse();
             }
         }
+        if let Some(anchor) = notice.parent() {
+            content.set_width_request(anchor.width());
+        }
+        if !notice.is_visible() {
+            notice.popup();
+        }
         sync_notes();
-        notice.set_visible(offer.is_some() || downloading);
         gtk::glib::ControlFlow::Continue
     });
-    window
 }
 
 fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
-    let extensions = gtk::Button::from_icon_name("application-x-addon-symbolic");
-    extensions.add_css_class("hub-extensions");
-    extensions.set_cursor_from_name(Some("pointer"));
-    extensions.set_tooltip_text(Some("Abrir extensões do Chrome"));
-    extensions.set_visible(false);
+    let agenda = gtk::Box::new(gtk::Orientation::Horizontal, 17);
+    agenda.set_valign(gtk::Align::Center);
+    agenda.set_margin_top(5);
+    agenda.set_margin_bottom(5);
+    let purchase = ScheduleReadout::new(false);
+    let sale = ScheduleReadout::new(true);
+    agenda.append(&purchase.row);
+    agenda.append(&sale.row);
 
-    let marker = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    marker.add_css_class("hub-status-marker");
-    marker.set_valign(gtk::Align::Start);
-    marker.set_margin_top(4);
-    let status_state = gtk::Label::new(None);
-    status_state.add_css_class("hub-status-state");
-    status_state.set_xalign(0.0);
-    let status_detail = StatusDetail::new();
-    let status_lines = gtk::Box::new(gtk::Orientation::Vertical, 1);
-    status_lines.append(&status_state);
-    status_lines.append(&status_detail.viewport);
-    let readout = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    readout.add_css_class("hub-status-readout");
-    // Keep the marker outside the shared text column.
-    readout.append(&marker);
-    readout.append(&status_lines);
-
-    let next_caption = gtk::Label::new(Some("Próximo"));
-    next_caption.add_css_class("hub-status-next-caption");
-    let status_time = gtk::Label::new(None);
-    status_time.add_css_class("hub-status-next-time");
-    let next_labels = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    next_labels.append(&next_caption);
-    next_labels.append(&status_time);
-    let status_next = gtk::CenterBox::new();
-    status_next.add_css_class("hub-status-next");
-    status_next.set_orientation(gtk::Orientation::Vertical);
-    status_next.set_center_widget(Some(&next_labels));
-    let status = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    status.append(&readout);
-    status.append(&status_next);
-
-    let error = gtk::Label::new(None);
-    error.set_halign(gtk::Align::Start);
-    error.add_css_class("error");
-    error.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    error.set_max_width_chars(28);
+    let error = chrome_pages::ErrorToast::new();
+    let notices = gtk::ApplicationWindow::new(app);
+    notices.set_decorated(false);
+    notices.init_layer_shell();
+    notices.set_namespace(Some("pokeafk-hub-notice"));
+    notices.set_layer(Layer::Overlay);
+    notices.set_anchor(Edge::Bottom, true);
+    notices.set_anchor(Edge::Left, true);
+    notices.set_keyboard_mode(KeyboardMode::OnDemand);
+    notices.set_child(Some(&error.root));
+    let notice_window = notices.downgrade();
+    error.root.connect_visible_notify(move |toast| {
+        if let Some(window) = notice_window.upgrade() {
+            window.set_visible(toast.is_visible());
+        }
+    });
 
     let toolbar = Rc::new(Toolbar {
         dir: dir.to_path_buf(),
-        account: Cell::new(1),
-        extensions: extensions.clone(),
-        status: status.clone(),
-        status_state,
-        status_detail,
-        status_next,
-        status_time,
+        account: Rc::new(Cell::new(1)),
+        agenda: agenda.clone(),
+        purchase,
+        sale,
         error: error.clone(),
     });
-    let profiles = AccountPicker::new(&toolbar);
+
+    let page_window = page_surface(app, "pokeafk-hub-page", true, Layer::Top);
+    page_window.add_css_class("hub-page");
+    let pages = gtk::Stack::new();
+    page_window.set_child(Some(&pages));
+
+    #[cfg(feature = "dev-logs")]
+    let log = DevLog::new(app, dir);
+    let alerts = chrome_pages::frame("Alertas");
+    alerts.append(&chrome_pages::note(
+        "Avisos e eventos do jogo aparecerão aqui.",
+    ));
+    pages.add_named(&alerts, Some("alertas"));
 
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     row.add_css_class("hub-nav");
     row.set_halign(gtk::Align::Center);
     row.set_valign(gtk::Align::Fill);
-    for label in ["JOGO", "LIVES", "ALERTAS", "AJUSTES"] {
-        let tab = gtk::Label::new(Some(label));
-        tab.add_css_class("nav-tab");
-        if label == "JOGO" {
-            tab.add_css_class("current-page");
-        } else {
-            tab.set_tooltip_text(Some("Em breve"));
-        }
-        row.append(&tab);
+    let nav = [
+        ("resumo", "RESUMO"),
+        ("jogo", "JOGO"),
+        ("lives", "LIVES"),
+        ("alertas", "ALERTAS"),
+        ("ajustes", "AJUSTES"),
+    ]
+    .map(|(route, label)| {
+        let button = gtk::Button::with_label(label);
+        button.add_css_class("nav-tab");
+        button.set_cursor_from_name(Some("pointer"));
+        row.append(&button);
+        (route, button)
+    });
+    let show_page: Rc<dyn Fn(&'static str)> = {
+        let page_window = page_window.clone();
+        let pages = pages.clone();
+        let nav = nav.clone();
+        Rc::new(move |route| {
+            for (name, button) in &nav {
+                if *name == route {
+                    button.add_css_class("current-page");
+                } else {
+                    button.remove_css_class("current-page");
+                }
+            }
+            if route == "jogo" {
+                page_window.set_visible(false);
+            } else {
+                pages.set_hhomogeneous(route != "lives");
+                pages.set_visible_child_name(route);
+                page_window.set_visible(true);
+            }
+        })
+    };
+    for (route, button) in &nav {
+        let show_page = show_page.clone();
+        let route = *route;
+        button.connect_clicked(move |_| show_page(route));
     }
+
+    let host_display = HostDisplay::from_env();
+    let open_official = {
+        let toolbar = toolbar.clone();
+        let pages = pages.downgrade();
+        let page_window = page_window.downgrade();
+        Rc::new(move |account, url: String, feedback: &chrome_pages::ErrorToast| {
+            match open_live_channels(&toolbar.dir, account, host_display.as_ref(), &url) {
+                Ok(receive) => {
+                    let toolbar = toolbar.clone();
+                    let feedback = feedback.clone();
+                    let pages = pages.clone();
+                    let page_window = page_window.clone();
+                    gtk::glib::timeout_add_local(Duration::from_millis(50), move || {
+                        if toolbar.account.get() != account
+                            || !page_window.upgrade().is_some_and(|window| window.is_visible())
+                            || !pages.upgrade().is_some_and(|pages| pages.visible_child_name().as_deref() == Some("lives"))
+                        {
+                            return gtk::glib::ControlFlow::Break;
+                        };
+                        match receive.try_recv() {
+                            Ok(Ok(())) => gtk::glib::ControlFlow::Break,
+                            Ok(Err(error)) => {
+                                show_live_error(&toolbar.dir, account, &feedback, error);
+                                gtk::glib::ControlFlow::Break
+                            }
+                            Err(TryRecvError::Empty) => gtk::glib::ControlFlow::Continue,
+                            Err(TryRecvError::Disconnected) => {
+                                show_live_error(&toolbar.dir, account, &feedback,
+                                    LivesOpenError::Browser(io::ErrorKind::BrokenPipe));
+                                gtk::glib::ControlFlow::Break
+                            }
+                        }
+                    });
+                }
+                Err(error) => show_live_error(&toolbar.dir, account, feedback, error),
+            }
+        })
+    };
+    let lives = chrome_lives::build(toolbar.account.clone(), open_official, Some(dir));
+    #[cfg(feature = "lives-media")]
+    let login_window = {
+        let login_window = lives_login_surface(app, &page_window);
+        lives.enable_media(dir);
+        lives.set_login_surface(login_window.upcast_ref());
+        login_window
+    };
+    pages.add_named(&lives.root, Some("lives"));
+    let lives_account_changed = Rc::new(Cell::new(false));
+    let select_account: Rc<dyn Fn(u8)> = {
+        let lives = lives.clone();
+        let changed = lives_account_changed.clone();
+        Rc::new(move |account| {
+            if lives.select_account(account) {
+                changed.set(true);
+            }
+        })
+    };
+    let profiles = AccountPicker::new(&toolbar, select_account.clone());
+    let summary = crate::chrome_summary::build(
+        dir,
+        toolbar.account.clone(),
+        {
+            let toolbar = toolbar.clone();
+            let profiles = profiles.clone();
+            let select_account = select_account.clone();
+            Rc::new(move |account| {
+                select_account(account);
+                profiles.refresh(&toolbar);
+            })
+        },
+        {
+            let show_page = show_page.clone();
+            Rc::new(move || show_page("jogo"))
+        },
+    );
+    pages.add_named(&summary, Some("resumo"));
+    let settings = chrome_pages::frame("Ajustes");
+    let settings_extensions = gtk::Button::with_label("Extensões da conta selecionada");
+    settings_extensions.add_css_class("hub-log-button");
+    settings_extensions.set_halign(gtk::Align::Start);
+    settings.append(&settings_extensions);
+    pages.add_named(&settings, Some("ajustes"));
+    let connect_extension_settings = |button: &gtk::Button| {
+        let toolbar = toolbar.clone();
+        let show_page = show_page.clone();
+        button.connect_clicked(move |_| {
+            match crate::chrome_restock::open_extension_settings(
+                &toolbar.dir,
+                toolbar.account.get(),
+            ) {
+                Ok(()) => {
+                    toolbar.error.hide();
+                    show_page("jogo");
+                }
+                Err(_) => {
+                    let message = crate::chrome_activity::shown_error(
+                        &toolbar.dir,
+                        Some(toolbar.account.get()),
+                        "barra.extensoes",
+                        "Falha ao abrir extensões",
+                    );
+                    toolbar.error.show(message, "");
+                }
+            }
+        });
+    };
+    connect_extension_settings(&settings_extensions);
     let brand = gtk::Stack::builder().hhomogeneous(false).build();
     brand.add_named(
         &brand_image(include_bytes!("../runtime/brand/assinatura.svg")),
@@ -1255,24 +2445,63 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
         Some("orbita"),
     );
     brand.set_margin_end(6);
-    let feedback = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let feedback = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     feedback.set_valign(gtk::Align::Center);
     feedback.append(&brand);
-    feedback.append(&status);
-    feedback.append(&error);
-    feedback.append(&extensions);
+    feedback.append(&agenda);
+    let controls = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+    controls.set_valign(gtk::Align::Center);
+    #[cfg(feature = "dev-logs")]
+    {
+        let extensions = gtk::Button::new();
+        extensions.set_valign(gtk::Align::Center);
+        extensions.set_child(Some(&toolbar_glyph(16, |cr| {
+            cr.move_to(6.0, 3.0);
+            cr.line_to(3.0, 3.0);
+            cr.line_to(3.0, 6.4);
+            cr.curve_to(5.0, 5.6, 6.2, 8.4, 3.0, 9.0);
+            cr.line_to(3.0, 13.0);
+            cr.line_to(7.0, 13.0);
+            cr.curve_to(6.0, 10.6, 9.7, 9.8, 10.2, 13.0);
+            cr.line_to(13.0, 13.0);
+            cr.line_to(13.0, 9.5);
+            cr.curve_to(15.4, 9.8, 15.4, 6.5, 13.0, 6.6);
+            cr.line_to(13.0, 3.0);
+            cr.line_to(9.0, 3.0);
+            cr.curve_to(9.7, 0.6, 6.5, 0.6, 6.0, 3.0);
+            cr.close_path();
+        })));
+        extensions.add_css_class("hub-dev-tool");
+        extensions.set_cursor_from_name(Some("pointer"));
+        extensions.set_tooltip_text(Some("Abrir extensões do Chrome"));
+        extensions.update_property(&[gtk::accessible::Property::Label(
+            "Abrir extensões do Chrome",
+        )]);
+        connect_extension_settings(&extensions);
+        controls.append(&log.button);
+        controls.append(&extensions);
+    }
+    controls.append(&profiles.button);
     let bar = gtk::CenterBox::new();
-    bar.set_margin_start(8);
-    bar.set_margin_end(8);
     bar.set_start_widget(Some(&feedback));
     bar.set_center_widget(Some(&row));
-    bar.set_end_widget(Some(&profiles.button));
+    bar.set_end_widget(Some(&controls));
 
     let window = gtk::ApplicationWindow::new(app);
-    window.set_title(Some("PokéAFK Hub"));
+    window.set_title(Some("PokéHUB"));
     window.set_decorated(false);
+    window.set_resizable(false);
     window.add_css_class("hub-toolbar");
-    window.set_child(Some(&bar));
+    let layout = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    layout.set_margin_start(8);
+    layout.set_margin_end(8);
+    layout.append(&bar);
+    let navigation = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::External)
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .child(&layout)
+        .build();
+    window.set_child(Some(&navigation));
     window.init_layer_shell();
     window.set_namespace(Some("pokeafk-hub-toolbar"));
     window.set_layer(Layer::Top);
@@ -1281,6 +2510,9 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
     window.set_anchor(Edge::Right, true);
     window.set_keyboard_mode(KeyboardMode::OnDemand);
     window.auto_exclusive_zone_enable();
+
+    #[cfg(feature = "dev-logs")]
+    log.connect_escape(&window, &page_window);
 
     if let Some(path) = mapped.map(Path::to_owned) {
         window.connect_map(move |_| {
@@ -1292,7 +2524,7 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
     let display = gtk::prelude::WidgetExt::display(&window);
     let css = gtk::CssProvider::new();
     css.connect_parsing_error(|_, _, error| eprintln!("Estilo da barra do Hub: {error}"));
-    css.load_from_data(TOOLBAR_CSS);
+    css.load_from_data(&format!("{TOOLBAR_CSS}\n{}\n{}", chrome_lives::STYLE, chrome_pages::TOAST_STYLE));
     gtk::style_context_add_provider_for_display(
         &display,
         &css,
@@ -1303,43 +2535,184 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
         .item(0)
         .and_then(|item| item.downcast::<gtk::gdk::Monitor>().ok())
     {
-        fit_toolbar(&bar, &brand, &monitor);
+        navigation.set_width_request(monitor.geometry().width());
+        fit_toolbar(&layout, &bar, &row, &brand, &agenda, &feedback, &monitor);
+        #[cfg(feature = "dev-logs")]
+        log.window
+            .set_default_size((monitor.geometry().width() / 2).max(1), -1);
+        #[cfg(feature = "dev-logs")]
+        let weak_log = log.window.downgrade();
+        let layout = layout.downgrade();
         let bar = bar.downgrade();
+        let row = row.downgrade();
         let brand = brand.downgrade();
+        let agenda = agenda.downgrade();
+        let feedback = feedback.downgrade();
+        let navigation = navigation.downgrade();
         monitor.connect_geometry_notify(move |monitor| {
-            if let (Some(bar), Some(brand)) = (bar.upgrade(), brand.upgrade()) {
-                fit_toolbar(&bar, &brand, monitor);
+            if let Some(navigation) = navigation.upgrade() {
+                navigation.set_width_request(monitor.geometry().width());
+            }
+            if let (Some(layout), Some(bar), Some(row), Some(brand), Some(agenda), Some(feedback)) = (
+                layout.upgrade(),
+                bar.upgrade(),
+                row.upgrade(),
+                brand.upgrade(),
+                agenda.upgrade(),
+                feedback.upgrade(),
+            ) {
+                fit_toolbar(&layout, &bar, &row, &brand, &agenda, &feedback, monitor);
+            }
+            #[cfg(feature = "dev-logs")]
+            if let Some(log) = weak_log.upgrade() {
+                log.set_default_size((monitor.geometry().width() / 2).max(1), -1);
             }
         });
     }
 
-    let extensions_toolbar = toolbar.clone();
-    extensions.connect_clicked(move |_| {
-        match crate::chrome_restock::open_extension_settings(
-            &extensions_toolbar.dir,
-            extensions_toolbar.account.get(),
-        ) {
-            Ok(()) => extensions_toolbar.error.set_text(""),
-            Err(error) => extensions_toolbar
-                .error
-                .set_text(&format!("Falha ao abrir extensões: {error}")),
-        }
-    });
-
-    toolbar.refresh_status();
     show_grid_background(app);
     window.present();
-    let notice = update_notice(app, dir, &error);
-    if let Err(problem) = watch_update_input(dir, &notice) {
-        notice.close();
-        let message = format!("Falha ao preparar o aviso de atualização: {problem}");
-        error.set_text(&message);
-        error.set_tooltip_text(Some(&message));
+    let input_windows = vec![
+        page_window.clone(),
+        #[cfg(feature = "dev-logs")]
+        log.window.clone(),
+        #[cfg(feature = "lives-media")]
+        login_window,
+    ];
+    match PageInput::watch(
+        dir,
+        input_windows,
+        #[cfg(feature = "dev-logs")]
+        &pages,
+    ) {
+        Ok(()) => {
+            update_notice(&navigation, dir, &error);
+            show_page("resumo");
+        }
+        Err(error) => {
+            show_page("jogo");
+            for (route, button) in &nav {
+                if *route != "jogo" {
+                    button.set_sensitive(false);
+                }
+            }
+            #[cfg(feature = "dev-logs")]
+            log.button.set_sensitive(false);
+            let message = crate::chrome_activity::shown_error(
+                &toolbar.dir,
+                None,
+                "barra.paginas",
+                "Falha ao preparar as páginas",
+            );
+            eprintln!("{message}: {error}");
+            toolbar.error.show(message, "");
+        }
     }
-    let refresh_toolbar = toolbar.clone();
+    #[cfg(feature = "dev-logs")]
+    let activity_dir = dir.to_path_buf();
+    #[cfg(feature = "dev-logs")]
+    let log_window = log.window.downgrade();
+    let schedule_toolbar = Rc::downgrade(&toolbar);
+    gtk::glib::timeout_add_seconds_local(1, move || {
+        let Some(toolbar) = schedule_toolbar.upgrade() else {
+            return gtk::glib::ControlFlow::Break;
+        };
+        toolbar.tick_schedules();
+        gtk::glib::ControlFlow::Continue
+    });
+    let catalog_toolbar = toolbar.clone();
+    let page_window_tick = page_window.downgrade();
+    let pages_tick = pages.clone();
+    let profiles_tick = profiles.clone();
+    let catalog_dir = dir.to_path_buf();
+    let mut catalogs: [LiveCatalogAccount; 4] = std::array::from_fn(|_| Default::default());
+    let mut was_selected = false;
+    let mut next_background_slot = 0;
+    let mut catalog_error_shown = false;
+    let mut last_catalog_notice = None;
     gtk::glib::timeout_add_seconds_local(2, move || {
-        refresh_toolbar.refresh_status();
-        profiles.refresh(&refresh_toolbar);
+        profiles_tick.refresh(&catalog_toolbar);
+        #[cfg(feature = "dev-logs")]
+        log.refresh_if_changed(&activity_dir);
+
+        let account = catalog_toolbar.account.get();
+        let focused = usize::from(account - 1);
+        let statuses: [_; 4] = std::array::from_fn(|index| load_lives_status(&catalog_dir, index as u8 + 1));
+        let account_changed = lives_account_changed.replace(false);
+        #[cfg(feature = "dev-logs")]
+        let log_visible = log_window.upgrade().is_some_and(|window| window.is_visible());
+        #[cfg(not(feature = "dev-logs"))]
+        let log_visible = false;
+        let lives_selected = page_window_tick.upgrade().is_some_and(|window| window.is_visible())
+            && pages_tick.visible_child_name().as_deref() == Some("lives")
+            && !profiles_tick.is_open() && !log_visible;
+        let show_cached = account_changed || (lives_selected && !was_selected);
+        was_selected = lives_selected;
+
+        let (scope_changed, selected_scope, tick_invalidated, event, mut no_history) = {
+            let mut scope_changed = std::array::from_fn::<_, 4, _>(|index| {
+                catalogs[index].sync_scope(&catalog_dir, LiveListScope::current(index as u8 + 1, &statuses[index]))
+            });
+            if (show_cached || scope_changed[focused]) && lives_selected {
+                catalogs[focused].prepare_reentry();
+            }
+            let (queue_changed, event) = tick_catalog_queue(&catalog_dir, &mut catalogs, &statuses, focused, &mut next_background_slot);
+            for index in 0..catalogs.len() { scope_changed[index] |= queue_changed[index]; }
+            let tick_invalidated = queue_changed[focused];
+            let selected_scope = catalogs[focused].scope.clone();
+            let no_history = catalogs[focused].last_known.iter().all(Option::is_none);
+            (scope_changed, selected_scope, tick_invalidated, event, no_history)
+        };
+
+        for (index, changed) in scope_changed.iter().enumerate() {
+            if *changed { lives.forget_saved_selection(index as u8 + 1); }
+        }
+        if tick_invalidated || (scope_changed[focused] && !account_changed) { lives.reset(account); }
+        if show_cached || scope_changed[focused] {
+            catalog_error_shown = false;
+            last_catalog_notice = None;
+        }
+        if lives_selected {
+            lives.set_auto_scope(account, selected_scope.as_ref().map(|scope| (scope.character.as_str(), scope.session.as_str())));
+            let mut scope_missing = selected_scope.is_none();
+            if catalogs[focused].should_publish_catalog(show_cached, event.as_ref(), Instant::now()) {
+                let (invalidated, presentation) = catalogs[focused].prepare_presentation(&catalog_dir);
+                if invalidated {
+                    lives.forget_saved_selection(account);
+                    lives.reset(account);
+                    scope_missing = true;
+                    no_history = true;
+                    catalog_error_shown = false;
+                    last_catalog_notice = None;
+                }
+                if let Some(presentation) = presentation { presentation.publish(&lives); }
+            }
+            let mut notice = |message| {
+                if last_catalog_notice.replace(message) != Some(message) && !lives.error.root.is_visible() {
+                    lives.error.inform(message);
+                }
+            };
+            match event {
+                Some(LiveCatalogEvent::Updated) => {
+                    catalog_error_shown = false;
+                }
+                Some(LiveCatalogEvent::Requested) => {}
+                Some(LiveCatalogEvent::Waiting) if no_history => notice("Aguardando o Jogo ficar livre."),
+                Some(LiveCatalogEvent::Waiting) => {}
+                Some(LiveCatalogEvent::Failed(message)) => {
+                    if no_history && !catalog_error_shown {
+                        lives.error.show(message, "Vamos tentar de novo.");
+                        catalog_error_shown = true;
+                    }
+                }
+                None if scope_missing => notice(if statuses[focused].connected {
+                    "Aguardando confirmação do Jogo para carregar as lives."
+                } else {
+                    "A conta selecionada está desconectada."
+                }),
+                None => {}
+            }
+        }
         gtk::glib::ControlFlow::Continue
     });
 }
@@ -1347,7 +2720,563 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chrome_restock::live_playback_preference;
     use std::fs;
+
+    fn fixture_pending_selection_during_tick(change_scope: bool, no_work: bool) -> io::Result<()> {
+        gtk::init().unwrap();
+        let dir = env_fixture("pending-selection-tick")?;
+        let mut status = Status::default();
+        status.connected = true;
+        status.character = Some("Fixture".into());
+        status.session = Some(format!("{}:1", std::process::id()));
+        status.document_href = Some("https://pokeafk.io/".into());
+        status.document_token = Some("doc-old".into());
+        let status_path = dir.join("conta-1-status.json");
+        fs::write(&status_path, serde_json::to_vec(&status)?)?;
+        let host = fs::File::create(dir.join("conta-1.lock"))?;
+        host.try_lock()?;
+        let session = status.session.as_deref().unwrap();
+        let now = UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+        let incoming = LiveDiscoveryResult { id:"fixture".into(), account:1, session:session.into(), expires:u64::MAX,
+            document_href:"https://pokeafk.io/".into(), document_token:"doc-old".into(),
+            status:LiveDiscoveryStatus::Complete, restored:true,
+            twitch:vec!["https://www.twitch.tv/fixturealpha".into()], kick:vec![], viewers:std::collections::BTreeMap::new(),
+            platform_captured_at:crate::chrome_restock::LiveCatalogTimes { twitch:Some(now), kick:Some(now) } };
+        let mut catalog = LiveCatalogAccount::default();
+        catalog.sync_scope(&dir, LiveListScope::current(1, &status));
+        assert!(catalog.merge(incoming));
+        let account = Rc::new(Cell::new(1));
+        let page = chrome_lives::build(account, Rc::new(|_, _, _| {}), Some(&dir));
+        page.set_auto_scope(1, Some(("Fixture", session)));
+        catalog.presentation().unwrap().publish(&page);
+        fn channel(widget: &gtk::Widget, selected: bool) -> Option<gtk::Button> {
+            if widget.has_css_class("lives-channel") && (!selected || widget.has_css_class("selected")) {
+                return widget.clone().downcast::<gtk::Button>().ok();
+            }
+            let mut child = widget.first_child();
+            while let Some(node) = child { if let Some(found) = channel(&node, selected) { return Some(found); } child = node.next_sibling(); }
+            None
+        }
+        channel(page.root.upcast_ref(), false).unwrap().emit_clicked();
+        assert!(channel(page.root.upcast_ref(), true).is_some(), "fixture must start with a selected channel");
+        page.select_account(2);
+        page.select_account(1);
+        page.set_auto_scope(1, Some(("Fixture", session)));
+        assert!(channel(page.root.upcast_ref(), true).is_none(), "selection must be pending");
+        if change_scope {
+            if !no_work {
+            assert!(matches!(catalog.tick_for_selection(&dir, &status, true, true), Some(LiveCatalogEvent::Requested)));
+            let ticket = &catalog.work.as_ref().unwrap().ticket;
+            let response = serde_json::json!({"id":ticket.id, "account":1, "session":session, "expires":serde_json::to_value(ticket)?["expires"],
+                "document_href":"https://pokeafk.io/", "document_token":"doc-old", "status":"complete", "restored":true,
+                "twitch":["https://www.twitch.tv/fixturealpha"], "kick":[], "viewers":{}, "platform_captured_at":{"twitch":now,"kick":now}});
+            fs::remove_file(dir.join("conta-1-buscar-lives.json"))?;
+            fs::write(dir.join("conta-1-buscar-lives-resultado.json"), serde_json::to_vec(&response)?)?;
+            }
+            let mut changed = status.clone();
+            changed.document_token = Some("doc-new".into());
+            let payload = serde_json::to_vec(&changed)?;
+            TEST_BEFORE_FOCUSED_TICK.with(|hook| hook.replace(Some(Box::new(move |_| fs::write(status_path, payload).unwrap()))));
+        } else {
+            TEST_BEFORE_FOCUSED_TICK.with(|hook| hook.replace(Some(Box::new(|catalog| {
+                catalog.fresh_until[0] = Some(Instant::now() - Duration::from_millis(1));
+            }))));
+        }
+        let (_event, presentation) = catalog.focused_tick_presentation(&dir, &status, !no_work, true);
+        if change_scope { assert!(catalog.scope.is_none() && catalog.cached().is_none(), "changed scope must invalidate authority"); }
+        if let Some(presentation) = presentation { presentation.publish(&page); }
+        assert!(channel(page.root.upcast_ref(), true).is_none(), "history or obsolete scope must never restore pending selection");
+        eprintln!("PENDING_SELECTION mode={} restored=false", if change_scope { "scope" } else { "expiry" });
+        drop(host);
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    #[ignore = "requires private GTK compositor; synthetic catalog only"]
+    fn fixture_pending_selection_not_restored_after_expiry_tick() -> io::Result<()> {
+        fixture_pending_selection_during_tick(false, false)
+    }
+
+    #[test]
+    #[ignore = "requires private GTK compositor; synthetic catalog only"]
+    fn fixture_pending_selection_not_restored_after_scope_change_tick() -> io::Result<()> {
+        fixture_pending_selection_during_tick(true, false)
+    }
+
+    #[test]
+    #[ignore = "requires private GTK compositor; synthetic catalog only"]
+    fn fixture_pending_selection_not_restored_when_scope_changes_without_work() -> io::Result<()> {
+        fixture_pending_selection_during_tick(true, true)
+    }
+
+    fn queue_fixture_status(dir: &Path, slot: u8, character: &str) -> io::Result<Status> {
+        let mut s = Status::default();
+        s.connected = true; s.character = Some(character.into()); s.session = Some(format!("{}:{slot}",std::process::id()));
+        s.document_href = Some("https://pokeafk.io/".into()); s.document_token = Some(format!("doc-{slot}"));
+        fs::write(dir.join(format!("conta-{slot}-status.json")), serde_json::to_vec(&s)?)?;
+        Ok(s)
+    }
+
+    fn queue_fixture_cached(dir: &Path, status: &Status) -> LiveCatalogAccount {
+        let now = UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+        let mut catalog = LiveCatalogAccount::default();
+        catalog.sync_scope(dir, LiveListScope::current(1, status));
+        assert!(catalog.merge(LiveDiscoveryResult { id:"fixture".into(), account:1, session:status.session.clone().unwrap(), expires:u64::MAX,
+            document_href:"https://pokeafk.io/".into(), document_token:"doc-1".into(),
+            status:LiveDiscoveryStatus::Complete, restored:true,
+            twitch:vec!["https://www.twitch.tv/fixturealpha".into()], kick:vec![], viewers:Default::default(),
+            platform_captured_at:crate::chrome_restock::LiveCatalogTimes { twitch:Some(now), kick:Some(now) } }));
+        catalog
+    }
+
+    #[test]
+    fn queue_must_not_deliver_snapshot_expired_during_other_slot() -> io::Result<()> {
+        let dir=env_fixture("queue-expiry")?;
+        let a=queue_fixture_status(&dir,1,"Alpha")?;
+        let b=queue_fixture_status(&dir,2,"Beta")?;
+        let host=fs::File::create(dir.join("conta-1.lock"))?; host.try_lock()?;
+        crate::chrome_restock::save_live_playback_preference(&dir,2,"Beta",b.session.as_deref().unwrap(),true)?;
+        let mut catalogs: [LiveCatalogAccount; 4] = std::array::from_fn(|_| Default::default());
+        catalogs[0]=queue_fixture_cached(&dir,&a);
+        catalogs[0].next_scan=Some(Instant::now()+Duration::from_secs(30));
+        catalogs[1].sync_scope(&dir, LiveListScope::current(2,&b));
+        let statuses=[a,b,Status::default(),Status::default()];
+        tick_catalog_queue(&dir,&mut catalogs,&statuses,0,&mut 0);
+        assert!(catalogs[1].work.is_some(), "other slot must actually run");
+        catalogs[0].fresh_until[0]=Some(Instant::now()-Duration::from_millis(1));
+        let (_,presentation)=catalogs[0].prepare_presentation(&dir);
+        let presentation=presentation.expect("presentation after expiry");
+        assert!(presentation.result.twitch.is_empty(), "expired snapshot must not authorize pending selection");
+        catalogs[1].cancel(&dir);
+        drop(host);
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn queue_must_not_deliver_snapshot_after_other_slot_changes_scope() -> io::Result<()> {
+        let dir=env_fixture("queue-scope")?;
+        let a=queue_fixture_status(&dir,1,"Alpha")?;
+        let b=queue_fixture_status(&dir,2,"Beta")?;
+        let host=fs::File::create(dir.join("conta-1.lock"))?; host.try_lock()?;
+        crate::chrome_restock::save_live_playback_preference(&dir,2,"Beta",b.session.as_deref().unwrap(),true)?;
+        let mut catalogs: [LiveCatalogAccount; 4] = std::array::from_fn(|_| Default::default());
+        catalogs[0]=queue_fixture_cached(&dir,&a);
+        catalogs[0].next_scan=Some(Instant::now()+Duration::from_secs(30));
+        catalogs[1].sync_scope(&dir, LiveListScope::current(2,&b));
+        let statuses=[a.clone(),b,Status::default(),Status::default()];
+        tick_catalog_queue(&dir,&mut catalogs,&statuses,0,&mut 0);
+        assert!(catalogs[1].work.is_some(), "other slot must actually run");
+        let mut changed=a.clone(); changed.document_token=Some("new-doc".into());
+        fs::write(dir.join("conta-1-status.json"),serde_json::to_vec(&changed)?)?;
+        let (invalidated,presentation)=catalogs[0].prepare_presentation(&dir);
+        assert!(invalidated && presentation.is_none(), "old scope snapshot must not be delivered");
+        catalogs[1].cancel(&dir);
+        drop(host);
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn queue_drops_presentation_when_native_host_has_exited() -> io::Result<()> {
+        let dir=env_fixture("queue-host-exit")?;
+        let a=queue_fixture_status(&dir,1,"Alpha")?;
+        let host=fs::File::create(dir.join("conta-1.lock"))?; host.try_lock()?;
+        let mut catalog=queue_fixture_cached(&dir,&a);
+        drop(host);
+        let (invalidated,presentation)=catalog.prepare_presentation(&dir);
+        assert!(invalidated && presentation.is_none() && catalog.scope.is_none());
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn queue_emission_spends_quota_even_if_cancel_is_contended() -> io::Result<()> {
+        let dir=env_fixture("queue-emission")?;
+        let a=queue_fixture_status(&dir,1,"Alpha")?;
+        let b=queue_fixture_status(&dir,2,"Beta")?;
+        let host=fs::File::create(dir.join("conta-1.lock"))?; host.try_lock()?;
+        crate::chrome_restock::save_live_playback_preference(&dir,2,"Beta",b.session.as_deref().unwrap(),true)?;
+        let mut catalogs: [LiveCatalogAccount; 4] = std::array::from_fn(|_| Default::default());
+        catalogs[0].sync_scope(&dir,LiveListScope::current(1,&a));
+        catalogs[1].sync_scope(&dir,LiveListScope::current(2,&b));
+        let held=Rc::new(RefCell::new(None));
+        let h=held.clone(); let status_path=dir.join("conta-1-status.json"); let lock_path=dir.join("conta-1-buscar-lives.lock");
+        let mut changed=a.clone(); changed.document_token=Some("new-doc".into());
+        let payload=serde_json::to_vec(&changed)?;
+        let scope_dir=dir.clone();
+        TEST_AFTER_FOCUSED_TICK.with(|hook| hook.replace(Some(Box::new(move |catalog| {
+            let file=fs::OpenOptions::new().write(true).open(lock_path).unwrap(); file.try_lock().unwrap();
+            h.replace(Some(file)); fs::write(status_path,payload).unwrap();
+            catalog.sync_scope(&scope_dir,None);
+        }))));
+        let statuses=[a,b,Status::default(),Status::default()];
+        let (_,event)=tick_catalog_queue(&dir,&mut catalogs,&statuses,0,&mut 0);
+        assert!(catalogs[0].pending_cancel.is_some(), "cancellation must actually be contended");
+        assert!(matches!(event, Some(LiveCatalogEvent::Requested)), "emission stays observable");
+        assert!(!dir.join("conta-2-buscar-lives.json").exists(), "first emitted request must spend this cycle's quota");
+        drop(held.borrow_mut().take());
+        catalogs[0].finish_cancel(&dir);
+        drop(host);
+        fs::remove_dir_all(dir)
+    }
+
+    fn fixture_late_expiry_after_other_slot(requested: bool, check_manual: bool) -> io::Result<()> {
+        gtk::init().unwrap();
+        let dir = env_fixture("late-expiry-open-lives")?;
+        let a = queue_fixture_status(&dir, 1, "Alpha")?;
+        let b = queue_fixture_status(&dir, 2, "Beta")?;
+        let host = fs::File::create(dir.join("conta-1.lock"))?;
+        host.try_lock()?;
+        crate::chrome_restock::save_live_playback_preference(&dir, 2, "Beta", b.session.as_deref().unwrap(), true)?;
+        let mut catalogs: [LiveCatalogAccount; 4] = std::array::from_fn(|_| Default::default());
+        catalogs[0] = queue_fixture_cached(&dir, &a);
+        if !requested { catalogs[0].next_scan = Some(Instant::now() + Duration::from_secs(30)); }
+        catalogs[1].sync_scope(&dir, LiveListScope::current(2, &b));
+        let account = Rc::new(Cell::new(1));
+        let page = chrome_lives::build(account, Rc::new(|_, _, _| {}), Some(&dir));
+        page.set_auto_scope(1, Some(("Alpha", a.session.as_deref().unwrap())));
+        catalogs[0].presentation().unwrap().publish(&page);
+        fn row(widget: &gtk::Widget) -> Option<gtk::Button> {
+            if widget.has_css_class("lives-channel") { return widget.clone().downcast::<gtk::Button>().ok(); }
+            let mut child = widget.first_child();
+            while let Some(node) = child { if let Some(found) = row(&node) { return Some(found); } child = node.next_sibling(); }
+            None
+        }
+        let initial_row = row(page.root.upcast_ref()).expect("GTK list must already be present");
+        initial_row.emit_clicked();
+        assert!(initial_row.has_css_class("selected"), "synthetic selection must exist before expiry");
+        if !requested {
+            page.select_account(2);
+            page.select_account(1);
+            catalogs[0].presentation().unwrap().publish(&page);
+            page.set_auto_scope(1, Some(("Alpha", a.session.as_deref().unwrap())));
+            assert!(!row(page.root.upcast_ref()).unwrap().has_css_class("selected"), "choice must remain pending before late expiry");
+        }
+        TEST_AFTER_FOCUSED_TICK.with(|hook| hook.replace(Some(Box::new(|catalog| {
+            catalog.fresh_until[0] = Some(Instant::now() - Duration::from_millis(1));
+        }))));
+        let statuses = [a, b, Status::default(), Status::default()];
+        let (_, event) = tick_catalog_queue(&dir, &mut catalogs, &statuses, 0, &mut 0);
+        if requested {
+            assert!(matches!(event, Some(LiveCatalogEvent::Requested)));
+            assert!(catalogs[1].work.is_none(), "quota prevents second request");
+        } else {
+            assert!(event.is_none());
+            assert!(catalogs[1].work.is_some(), "other slot actually ran");
+        }
+        let now = Instant::now();
+        assert!(catalogs[0].should_publish_catalog(false, event.as_ref(), now), "late expiry must trigger publication with Lives already open");
+        let (invalidated, presentation) = catalogs[0].prepare_presentation(&dir);
+        assert!(!invalidated);
+        let presentation = presentation.expect("late expiry presentation");
+        assert!(presentation.result.twitch.is_empty(), "expired data cannot authorize restoration");
+        assert!(presentation.stale[0].is_some(), "history must remain visible");
+        presentation.publish(&page);
+        let stale = row(page.root.upcast_ref()).expect("historical row remains visible");
+        assert_eq!(stale.has_css_class("selected"), requested, "expiry preserves an active selection but must not restore one");
+        if check_manual {
+            stale.emit_clicked();
+            assert!(stale.has_css_class("selected"), "explicit manual selection remains available");
+        }
+        catalogs[0].cancel(&dir); catalogs[1].cancel(&dir);
+        drop(host);
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    #[ignore = "requires private GTK compositor; synthetic catalog only"]
+    fn fixture_late_expiry_with_no_event_publishes_history() -> io::Result<()> {
+        fixture_late_expiry_after_other_slot(false, false)
+    }
+
+    #[test]
+    #[ignore = "requires private GTK compositor; synthetic catalog only"]
+    fn fixture_late_expiry_with_requested_event_publishes_history() -> io::Result<()> {
+        fixture_late_expiry_after_other_slot(true, false)
+    }
+
+    #[test]
+    #[ignore = "requires private GTK compositor; synthetic catalog only"]
+    fn fixture_historical_row_remains_manually_selectable() -> io::Result<()> {
+        fixture_late_expiry_after_other_slot(false, true)
+    }
+
+    #[test]
+    fn presentation_expires_only_one_platform_before_snapshot() {
+        let now = UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+        let mut catalog = LiveCatalogAccount::default();
+        let incoming = LiveDiscoveryResult {
+            id: "fixture".into(), account: 1, session: "1:1".into(), expires: u64::MAX,
+            document_href: "https://pokeafk.io/".into(), document_token: "doc".into(),
+            status: LiveDiscoveryStatus::Complete, restored: true,
+            twitch: vec!["https://www.twitch.tv/fixturealpha".into()],
+            kick: vec!["https://kick.com/fixturebeta".into()],
+            viewers: std::collections::BTreeMap::new(),
+            platform_captured_at: crate::chrome_restock::LiveCatalogTimes { twitch: Some(now), kick: Some(now) },
+        };
+        assert!(catalog.merge(incoming));
+        let boundary = Instant::now();
+        catalog.fresh_until[0] = Some(boundary);
+        catalog.fresh_until[1] = Some(boundary + Duration::from_nanos(1));
+        assert!(catalog.should_publish_catalog(false, None, boundary));
+        assert_eq!(catalog.fresh_until[0], Some(boundary), "decision must not consume expiry before publication");
+        assert!(catalog.presentation_at(boundary).is_none());
+        assert!(catalog.expire_at(boundary));
+        let view = catalog.presentation_at(boundary).unwrap();
+        assert!(view.result.twitch.is_empty(), "expired Twitch cannot authorize restoration");
+        assert_eq!(view.result.kick, ["https://kick.com/fixturebeta"]);
+        assert_eq!(view.stale[0].as_deref(), Some(["https://www.twitch.tv/fixturealpha".to_string()].as_slice()));
+        assert!(view.stale[1].is_none(), "fresh Kick must remain current");
+        assert!(view.result.status != LiveDiscoveryStatus::Complete);
+    }
+
+    #[test]
+    #[ignore = "requires private GTK compositor; synthetic accounts only"]
+    fn fixture_account_picker_real_row_activation() {
+        gtk::init().unwrap();
+        let dir=std::env::temp_dir().join(format!("fixture-picker-{}",std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let current=Rc::new(Cell::new(1));
+        let toolbar=Rc::new(Toolbar { dir, account:current.clone(), agenda:gtk::Box::new(gtk::Orientation::Horizontal,0),
+            purchase:ScheduleReadout::new(false), sale:ScheduleReadout::new(true), error:chrome_pages::ErrorToast::new() });
+        let lives=chrome_lives::build(current.clone(),Rc::new(|_,_,_|{}),None);
+        let events=Rc::new(RefCell::new(Vec::new()));
+        let callback={let lives=lives.clone(); let events=events.clone(); Rc::new(move |slot| {
+            let before=events.borrow().len(); let changed=lives.select_account(slot); events.borrow_mut().push((slot,changed,before));
+        })};
+        let picker=AccountPicker::new(&toolbar,callback);
+        let window=gtk::Window::builder().default_width(400).default_height(250).child(&picker.button).build();window.present();
+        let wait=|ms| {let l=gtk::glib::MainLoop::new(None,false);let q=l.clone();gtk::glib::timeout_add_local_once(Duration::from_millis(ms),move||q.quit());l.run();};
+        wait(200);
+        let popover=picker.button.popover().unwrap();
+        let revealer=popover.child().unwrap().downcast::<gtk::Revealer>().unwrap();
+        let scroll=revealer.child().unwrap().downcast::<gtk::ScrolledWindow>().unwrap();
+        let viewport=scroll.child().unwrap().downcast::<gtk::Viewport>().unwrap();
+        let list=viewport.child().unwrap().downcast::<gtk::ListBox>().unwrap();
+        for (slot,expected) in [(2,true),(2,false),(1,true)] {
+            popover.popup();wait(250);assert!(revealer.reveals_child());
+            let row=list.row_at_index(i32::from(slot)-1).unwrap();
+            list.emit_by_name::<()>("row-activated",&[&row]);wait(200);
+            assert_eq!(current.get(),slot);
+            assert_eq!(events.borrow().last().map(|(s,c,_)|(*s,*c)),Some((slot,expected)));
+        }
+        eprintln!("PICKER_REAL_ACTIVATE events={:?} final_current={}",events.borrow(),current.get());
+        window.close();
+    }
+
+    #[cfg(feature = "lives-media")]
+    #[test]
+    #[ignore = "requires a private Wayland compositor with layer shell"]
+    fn lives_login_uses_the_existing_pointer_barrier() {
+        gtk::init().unwrap();
+        let dir = std::env::temp_dir().join(format!("pokehub-layer-login-{}", std::process::id()));
+        crate::private_dir(&dir).unwrap();
+        let app = gtk::Application::new(None::<&str>, gtk::gio::ApplicationFlags::NON_UNIQUE);
+        app.register(gtk::gio::Cancellable::NONE).unwrap();
+        let game = gtk::ApplicationWindow::new(&app);
+        game.set_decorated(false);
+        let game_clicks = Rc::new(Cell::new(0));
+        let page_clicks = Rc::new(Cell::new(0));
+        let login_clicks = Rc::new(Cell::new(0));
+        let page_window = page_surface(&app, "fixture-lives", true, Layer::Top);
+        let log_window = page_surface(&app, "fixture-log", false, Layer::Overlay);
+        let login_window = lives_login_surface(&app, &page_window);
+        let provider = gtk::CssProvider::new();
+        provider.load_from_data(".login-fixture { background-color: #a81218; } .page-fixture { background-color: #003d77; } .fixture-edge { background-color: #e7cb40; }");
+        gtk::style_context_add_provider_for_display(
+            &gtk::prelude::WidgetExt::display(&login_window), &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        login_window.add_css_class("login-fixture");
+        page_window.add_css_class("page-fixture");
+        let fixture_edge = |edge: Edge, height: i32| {
+            let window = gtk::ApplicationWindow::new(&app);
+            window.init_layer_shell();
+            window.set_layer(Layer::Top);
+            window.set_anchor(edge, true);
+            window.set_anchor(Edge::Left, true);
+            window.set_anchor(Edge::Right, true);
+            window.set_exclusive_zone(height);
+            let area = gtk::DrawingArea::new();
+            area.set_height_request(height);
+            window.set_child(Some(&area));
+            window.add_css_class("fixture-edge");
+            window.present();
+            window
+        };
+        let top = fixture_edge(Edge::Top, 64);
+        let bottom = fixture_edge(Edge::Bottom, 32);
+        for (window, count) in [(&game, &game_clicks), (&page_window, &page_clicks), (&login_window, &login_clicks)] {
+            let click = gtk::GestureClick::new();
+            click.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let count = count.clone();
+            click.connect_pressed(move |_, _, _, _| count.set(count.get() + 1));
+            window.add_controller(click);
+        }
+        let entry = gtk::Entry::new();
+        entry.set_width_request(200);
+        entry.set_halign(gtk::Align::Center);
+        entry.set_valign(gtk::Align::Center);
+        login_window.set_child(Some(&entry));
+        let pages = gtk::Stack::new();
+        pages.add_named(&gtk::Label::new(Some("Lives")), Some("lives"));
+        page_window.set_child(Some(&pages));
+        let mut surfaces = vec![page_window.clone()];
+        #[cfg(feature = "dev-logs")]
+        surfaces.push(log_window.clone());
+        if std::env::var_os("POKEHUB_TEST_LOGIN_UNREGISTERED").is_none() {
+            surfaces.push(login_window.clone());
+        }
+        PageInput::watch(
+            &dir,
+            surfaces,
+            #[cfg(feature = "dev-logs")]
+            &pages,
+        ).unwrap();
+        let pointer = OpenOptions::new().write(true).open(dir.join("ponteiro.lock")).unwrap();
+        let access = crate::chrome_dashboard::overlay_access(&dir).unwrap();
+        let until = |stage: &str, predicate: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(3);
+            while !predicate() && Instant::now() < end {
+                while gtk::glib::MainContext::default().pending() {
+                    gtk::glib::MainContext::default().iteration(false);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(predicate(), "{stage}: game={}, login={}, page={}x{}, drawer={}x{} default={:?}", game_clicks.get(), login_clicks.get(), page_window.width(), page_window.height(), login_window.width(), login_window.height(), login_window.default_size());
+        };
+        let access_yielded = || match access.try_lock() {
+            Ok(()) => { access.unlock().unwrap(); true }
+            Err(std::fs::TryLockError::WouldBlock) => false,
+            Err(std::fs::TryLockError::Error(error)) => panic!("overlay lock: {error}"),
+        };
+        game.present();
+        page_window.present();
+        login_window.present();
+        until("map and acquire", &|| game.is_mapped() && page_window.is_mapped() && login_window.is_mapped() && !access_yielded());
+        let width: i32 = std::env::var("POKEHUB_TEST_OUTPUT_WIDTH").unwrap().parse().unwrap();
+        until("drawer geometry", &|| page_window.width() == width && page_window.height() == 804);
+        until("drawer width settled", &|| login_window.width() == 540.min(width - 32));
+        assert_eq!(login_window.width(), 540.min(width - 32), "drawer width must follow the output");
+        assert_eq!(login_window.height(), 804, "drawer height must stay between reserved bars");
+
+        let click_fixture = |target: &str| {
+            let path = std::env::var_os("POKEHUB_TEST_LOGIN_POINTER").unwrap();
+            let driver = RefCell::new(Command::new(path).arg(target).spawn().unwrap());
+            let result = Cell::new(None);
+            until("pointer driver completed", &|| {
+                if result.get().is_none() {
+                    result.set(driver.borrow_mut().try_wait().unwrap());
+                }
+                result.get().is_some()
+            });
+            assert!(result.get().unwrap().success());
+        };
+        let pointer_fixture = std::env::var_os("POKEHUB_TEST_LOGIN_POINTER").is_some();
+        let mut keyboard = pointer_fixture.then(|| Command::new("/usr/bin/wtype").args(["-s", "12000"]).spawn().unwrap());
+        if pointer_fixture {
+            until("fixture keyboard ready", &|| game.is_active() || page_window.is_active() || login_window.is_active());
+            let painted = Rc::new(Cell::new(false));
+            let frame_clock = login_window.surface().unwrap().frame_clock();
+            let id = frame_clock.connect_after_paint({
+                let painted = painted.clone();
+                move |_| painted.set(true)
+            });
+            login_window.surface().unwrap().queue_render();
+            until("layers painted before mouse test", &|| painted.get());
+            frame_clock.disconnect(id);
+            let display = gtk::prelude::WidgetExt::display(&login_window);
+            display.sync();
+            let image = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap()).join("before-click.png");
+            assert!(Command::new("/usr/bin/grim").arg(image).status().unwrap().success());
+            eprintln!("fixture sizes: login={}x{} page={}x{} game={}x{}",
+                login_window.width(), login_window.height(), page_window.width(), page_window.height(),
+                game.width(), game.height());
+            click_fixture("page");
+            until("click outside drawer", &|| page_clicks.get() == 1);
+            assert_eq!(login_clicks.get(), 0, "outside click must not hit the drawer");
+            until("page focused outside drawer", &|| page_window.is_active());
+            assert!(Command::new("/usr/bin/wtype").arg("fora").status().unwrap().success());
+            let quiet = gtk::glib::MainLoop::new(None, false);
+            let stop = quiet.clone();
+            gtk::glib::timeout_add_local_once(Duration::from_millis(100), move || stop.quit());
+            quiet.run();
+            assert!(entry.text().is_empty(), "keyboard input outside drawer must not reach login");
+            click_fixture("drawer");
+            until("click on login", &|| login_clicks.get() == 1);
+            eprintln!("focus after drawer click: active={} focus={:?} entry_focus={} page_active={} game_active={}", login_window.is_active(), gtk::prelude::GtkWindowExt::focus(&login_window).map(|w| w.type_().name().to_string()), entry.has_focus(), page_window.is_active(), game.is_active());
+            until("login entry focused", &|| login_window.is_active() && gtk::prelude::GtkWindowExt::focus(&login_window).is_some_and(|focus|
+                focus == entry.clone().upcast::<gtk::Widget>() || focus.is_ancestor(&entry)));
+            assert!(Command::new("/usr/bin/wtype").arg("teste").status().unwrap().success());
+            until("login entry receives keyboard", &|| entry.text() == "teste");
+            eprintln!("outside click reached page; drawer received keyboard text after focus");
+            assert_eq!(game_clicks.get(), 0);
+        }
+
+        pointer.lock().unwrap();
+        assert!(!access_yielded(), "click must wait for the painted input-region changes");
+        until("input barrier yielded", &access_yielded);
+        if pointer_fixture {
+            access.lock().unwrap();
+            click_fixture("drawer");
+            until("click on game", &|| game_clicks.get() == 1);
+            assert_eq!(login_clicks.get(), 1, "a game click must not reach the login");
+            eprintln!("pointer delivered to game only after the overlay lock was released");
+            access.unlock().unwrap();
+        }
+        pointer.unlock().unwrap();
+        until("input restored", &|| login_window.is_mapped() && !access_yielded());
+
+        if std::env::var_os("POKEHUB_TEST_DRAWER_RESIZE").is_some() {
+            let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
+            let socket = fs::read_dir(&runtime).unwrap().map(|entry| entry.unwrap().path())
+                .find(|path| path.file_name().unwrap().to_string_lossy().starts_with("sway-ipc.")).unwrap();
+            for next in [400, width] {
+                let status = Command::new(std::env::var_os("POKEHUB_TEST_SWAYMSG").unwrap())
+                    .arg("-s").arg(&socket).args(["output", "HEADLESS-1", "resolution", &format!("{next}x900")])
+                    .status().unwrap();
+                assert!(status.success());
+                until("drawer follows output resize", &|| page_window.width() == next && login_window.width() == 540.min(next - 32));
+                assert_eq!(login_window.height(), 804);
+                let image = runtime.join(format!("resize-{next}.png"));
+                assert!(Command::new("/usr/bin/grim").arg(image).status().unwrap().success());
+                eprintln!("live resize: page={} drawer={}x{}", page_window.width(), login_window.width(), login_window.height());
+            }
+        }
+
+        login_window.set_visible(false);
+        assert!(!login_window.is_mapped());
+        assert!(!login_window.is_active(), "closed drawer cannot retain focus");
+        page_window.set_visible(false);
+        until("login closed", &access_yielded);
+        until("focus returns to game", &|| game.is_active());
+        eprintln!("closed drawer released focus to game");
+        if let Some(keyboard) = keyboard.as_mut() { let _ = keyboard.kill(); let _ = keyboard.wait(); }
+        for window in [login_window, page_window, log_window, game, top, bottom] {
+            window.close();
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn schedule_counts_down_in_hours_minutes_and_seconds() {
+        let now = 100;
+        for (seconds, display) in [
+            (1, "00:00:01"),
+            (59, "00:00:59"),
+            (60, "00:01:00"),
+            (1021, "00:17:01"),
+            (3599, "00:59:59"),
+            (3600, "01:00:00"),
+            (5400, "01:30:00"),
+            (168 * 3600, "168:00:00"),
+        ] {
+            assert_eq!(schedule_time(false, Some(now + seconds), now), display);
+        }
+        assert_eq!(schedule_time(false, Some(now), now), "Agora");
+        assert_eq!(schedule_time(false, Some(now - 1), now), "Agora");
+        assert_eq!(schedule_time(false, None, now), "Sem horário");
+        assert_eq!(schedule_time(true, Some(600), now), "Pausada");
+    }
 
     #[test]
     fn download_reports_only_real_percentages() {
@@ -1360,6 +3289,815 @@ mod tests {
         assert_eq!(progress(u64::MAX - 1, Some(u64::MAX)).percent(), Some(99));
         assert_eq!(progress(4, None).percent(), None);
         assert_eq!(progress(0, Some(0)).percent(), None);
+    }
+
+    #[test]
+    fn lives_discards_connected_status_after_native_host_stops() -> io::Result<()> {
+        let dir = env_fixture("live-host-stopped")?;
+        let file = dir.join("conta-1-status.json");
+        let mut status = Status::default();
+        status.connected = true;
+        status.character = Some("Atlas".into());
+        status.session = Some(format!("{}:1", std::process::id()));
+        status.document_href = Some("https://pokeafk.io/".into());
+        status.document_token = Some("doc-1".into());
+        fs::write(&file, serde_json::to_vec(&status)?)?;
+        let owner = fs::File::create(dir.join("conta-1.lock"))?;
+        owner.try_lock()?;
+
+        let mut catalog = LiveCatalogAccount::default();
+        assert!(catalog.sync_scope(&dir, LiveListScope::current(1, &load_lives_status(&dir, 1))));
+        assert!(matches!(
+            catalog.tick(&dir, &status, true),
+            Some(LiveCatalogEvent::Requested)
+        ));
+        drop(owner);
+        assert!(load_status(&dir, 1).connected, "the status file outlives its writer");
+        let current = LiveListScope::current(1, &load_lives_status(&dir, 1));
+        assert!(catalog.sync_scope(&dir, current));
+        assert!(catalog.scope.is_none());
+        assert!(catalog.work.is_none());
+        assert!(!dir.join("conta-1-buscar-lives.json").exists());
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn live_list_is_bound_to_account_session_and_document() {
+        let mut status = Status::default();
+        status.connected = true;
+        status.character = Some("Trainer".into());
+        status.session = Some("100:1".into());
+        status.document_href = Some("https://pokeafk.io/".into());
+        status.document_token = Some("document-1".into());
+        let scope = LiveListScope::current(1, &status).unwrap();
+        assert_eq!(scope, LiveListScope::current(1, &status).unwrap());
+        assert_ne!(scope, LiveListScope::current(2, &status).unwrap());
+        let mut changed_session = status.clone();
+        changed_session.session = Some("100:2".into());
+        assert_ne!(scope, LiveListScope::current(1, &changed_session).unwrap());
+        let mut changed_character = status.clone();
+        changed_character.character = Some("Other".into());
+        assert_ne!(scope, LiveListScope::current(1, &changed_character).unwrap());
+        let mut changed_document = status.clone();
+        changed_document.document_token = Some("document-2".into());
+        assert_ne!(scope, LiveListScope::current(1, &changed_document).unwrap());
+        let mut missing_document = status.clone();
+        missing_document.document_token = None;
+        assert!(LiveListScope::current(1, &missing_document).is_none());
+        let mut disconnected = status;
+        disconnected.connected = false;
+        assert!(LiveListScope::current(1, &disconnected).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires private GTK display"]
+    fn fixture_expiry_is_presented_separately_from_current_channels() -> io::Result<()> {
+        gtk::init().unwrap();
+        let dir = env_fixture("catalog-presentation")?;
+        let mut status = Status::default();
+        status.connected = true;
+        status.character = Some("fixture".into());
+        status.session = Some("100:1".into());
+        status.document_href = Some("https://pokeafk.io/".into());
+        status.document_token = Some("doc-1".into());
+        fs::write(dir.join("conta-1-status.json"), serde_json::to_vec(&status)?)?;
+        let mut catalog = LiveCatalogAccount::default();
+        catalog.sync_scope(&dir, LiveListScope::current(1, &status));
+        let now = UNIX_EPOCH.elapsed().unwrap().as_millis() as u64 - 5_000;
+        let item = LiveDiscoveryResult { id:"fixture-1".into(), account:1, session:"100:1".into(), expires:u64::MAX,
+            document_href:"https://pokeafk.io/".into(), document_token:"doc-1".into(),
+            status:LiveDiscoveryStatus::Complete, restored:true,
+            twitch:vec!["https://www.twitch.tv/alpha".into()], kick:vec!["https://kick.com/beta".into()],
+            viewers:std::collections::BTreeMap::from([("https://www.twitch.tv/alpha".to_string(), 300), ("https://kick.com/beta".to_string(), 13)]),
+            platform_captured_at:crate::chrome_restock::LiveCatalogTimes { twitch:Some(now), kick:Some(now) } };
+        let page = chrome_lives::build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), None);
+        let window = gtk::Window::builder().default_width(1024).default_height(760).child(&page.root).build();
+        window.present();
+        let publish = |catalog: &LiveCatalogAccount| {
+            let result = catalog.cached().unwrap();
+            page.update_catalog_with_history(&result.twitch, &result.kick, &catalog.display_viewers,
+                result.status == LiveDiscoveryStatus::Complete,
+                catalog.stale_platform(0).map(|(_, urls)| urls), catalog.stale_platform(1).map(|(_, urls)| urls));
+        };
+        let text_count = |text: &str| {
+            fn count(widget: &gtk::Widget, text: &str) -> usize {
+                let mut result = usize::from(widget.clone().downcast::<gtk::Label>().is_ok_and(|label| label.text() == text));
+                let mut child = widget.first_child();
+                while let Some(node) = child { result += count(&node, text); child = node.next_sibling(); }
+                result
+            }
+            count(page.root.upcast_ref(), text)
+        };
+        assert!(catalog.merge(item.clone()));
+        publish(&catalog);
+        assert_eq!(text_count("Lista desatualizada"), 0);
+        catalog.fresh_until[0] = Some(Instant::now() - Duration::from_secs(1));
+        assert!(matches!(catalog.tick(&dir, &status, false), Some(LiveCatalogEvent::Updated)));
+        publish(&catalog);
+        assert_eq!(text_count("Lista desatualizada"), 0);
+        assert_eq!(text_count("alpha"), 1, "last-known Twitch is displayed");
+        assert!(catalog.cached().unwrap().twitch.is_empty());
+        assert_eq!(catalog.cached().unwrap().kick, ["https://kick.com/beta"]);
+        assert_eq!(catalog.display_viewers.get("https://www.twitch.tv/alpha"), Some(&300));
+        assert!(!catalog.cached().unwrap().viewers.contains_key("https://www.twitch.tv/alpha"), "retained metrics are presentation only");
+        catalog.next_scan = None;
+        assert!(matches!(catalog.tick(&dir, &status, true), Some(LiveCatalogEvent::Requested)));
+        let ticket = catalog.work.as_ref().unwrap().ticket.clone();
+        let response = serde_json::json!({"id":ticket.id, "account":1, "session":"100:1",
+            "expires":serde_json::to_value(&ticket)?["expires"], "document_href":"https://pokeafk.io/", "document_token":"doc-1",
+            "status":"unknown", "restored":true, "twitch":[], "kick":[], "viewers":{},
+            "platform_captured_at":{"twitch":now + 1}});
+        fs::remove_file(dir.join("conta-1-buscar-lives.json"))?;
+        fs::write(dir.join("conta-1-buscar-lives-resultado.json"), serde_json::to_vec(&response)?)?;
+        assert!(matches!(catalog.tick(&dir, &status, true), Some(LiveCatalogEvent::Updated)));
+        publish(&catalog);
+        assert_eq!(text_count("Lista desatualizada"), 0, "confirmed empty replaces stale presentation");
+        assert_eq!(text_count("alpha"), 0);
+        assert!(!catalog.display_viewers.contains_key("https://www.twitch.tv/alpha"));
+        assert_eq!(catalog.display_viewers.get("https://kick.com/beta"), Some(&13));
+        assert!(catalog.sync_scope(&dir, None));
+        page.reset(1);
+        assert_eq!(text_count("Lista desatualizada"), 0);
+        eprintln!("CATALOG_UI expiry_silent=ok current_kick=preserved bridge_empty=cleared scope=cleared");
+        window.close();
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn fixture_stale_platform_is_separate_from_current_catalog() -> io::Result<()> {
+        let dir = env_fixture("catalog-display-green")?;
+        let mut status = Status::default();
+        status.connected = true;
+        status.character = Some("fixture".into());
+        status.session = Some("100:1".into());
+        status.document_href = Some("https://pokeafk.io/".into());
+        status.document_token = Some("doc-1".into());
+        let mut catalog = LiveCatalogAccount::default();
+        catalog.sync_scope(&dir, LiveListScope::current(1, &status));
+        let now = UNIX_EPOCH.elapsed().unwrap().as_millis() as u64 - 5_000;
+        let item = LiveDiscoveryResult { id:"fixture-1".into(), account:1, session:"100:1".into(), expires:u64::MAX,
+            document_href:"https://pokeafk.io/".into(), document_token:"doc-1".into(),
+            status:LiveDiscoveryStatus::Complete, restored:true,
+            twitch:vec!["https://www.twitch.tv/alpha".into()], kick:vec!["https://kick.com/beta".into()],
+            viewers:std::collections::BTreeMap::from([("https://www.twitch.tv/alpha".into(), 7)]),
+            platform_captured_at:crate::chrome_restock::LiveCatalogTimes { twitch:Some(now), kick:Some(now) } };
+        assert!(catalog.merge(item.clone()));
+        catalog.fresh_until[0] = Some(Instant::now() - Duration::from_secs(1));
+        assert!(matches!(catalog.tick(&dir, &status, false), Some(LiveCatalogEvent::Updated)));
+        let current = catalog.cached().unwrap();
+        assert_ne!(current.status, LiveDiscoveryStatus::Complete);
+        assert!(current.twitch.is_empty(), "expired rows must not remain current");
+        assert!(!current.viewers.contains_key("https://www.twitch.tv/alpha"));
+        assert_eq!(current.kick, ["https://kick.com/beta"]);
+        assert_eq!(catalog.stale_platform(0), Some((now, ["https://www.twitch.tv/alpha".to_string()].as_slice())));
+        assert!(catalog.stale_platform(1).is_none(), "fresh Kick must not be presented as stale");
+        assert!(!catalog.merge(item.clone()), "same observation must not refresh timestamps");
+        assert_eq!(catalog.stale_platform(0).unwrap().0, now);
+        catalog.retry();
+        assert_eq!(catalog.stale_platform(0).unwrap().0, now, "a failure must not erase or refresh the last observation");
+        catalog.failures = 0;
+        catalog.next_scan = Some(Instant::now() + Duration::from_secs(30));
+        catalog.prepare_reentry();
+        assert!(catalog.next_scan.is_none(), "a stale presentation must not prevent eligible refresh");
+        let mut empty = item;
+        empty.status = LiveDiscoveryStatus::Unknown;
+        empty.twitch.clear(); empty.kick.clear(); empty.viewers.clear();
+        empty.platform_captured_at.twitch = Some(now + 1);
+        empty.platform_captured_at.kick = None;
+        assert!(catalog.merge(empty.clone()));
+        assert!(catalog.stale_platform(0).is_none(), "new verified empty list replaces stale Twitch");
+        assert!(catalog.cached().unwrap().twitch.is_empty());
+        assert_eq!(catalog.cached().unwrap().kick, ["https://kick.com/beta"]);
+        catalog.fresh_until = [Some(Instant::now() - Duration::from_secs(1)); 2];
+        assert!(matches!(catalog.tick(&dir, &status, false), Some(LiveCatalogEvent::Updated)));
+        assert_eq!(catalog.stale_platform(0), Some((now + 1, [].as_slice())));
+        assert_eq!(catalog.stale_platform(1), Some((now, ["https://kick.com/beta".to_string()].as_slice())));
+        assert_ne!(catalog.cached().unwrap().status, LiveDiscoveryStatus::Complete);
+        let mut recovered = empty;
+        recovered.status = LiveDiscoveryStatus::Complete;
+        recovered.kick = vec!["https://kick.com/beta".into()];
+        recovered.platform_captured_at.twitch = Some(now + 2);
+        recovered.platform_captured_at.kick = Some(now + 2);
+        assert!(catalog.merge(recovered), "a new response must recover without reentry");
+        assert_eq!(catalog.cached().unwrap().status, LiveDiscoveryStatus::Complete);
+        assert!(catalog.stale_platform(0).is_none() && catalog.stale_platform(1).is_none());
+        eprintln!("CATALOG_BOTH_EXPIRE recovered_without_reentry=true");
+        assert!(catalog.sync_scope(&dir, None));
+        assert!(catalog.cached().is_none() && catalog.stale_platform(0).is_none() && catalog.stale_platform(1).is_none());
+        eprintln!("CATALOG_HISTORY twitch=expired kick=fresh repeated=no_renew empty=replaced scope=cleared");
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn fixture_timeout_keeps_ambiguous_result() -> io::Result<()> {
+        for case in ["document", "expiry"] {
+            let dir = env_fixture("catalog-timeout-ambiguous")?;
+            let mut status = Status::default(); status.connected = true; status.character = Some("fixture".into());
+            status.session = Some("100:1".into()); status.document_href = Some("https://pokeafk.io/".into()); status.document_token = Some("doc-1".into());
+            fs::write(dir.join("conta-1-status.json"), serde_json::to_vec(&status)?)?;
+            let mut catalog = LiveCatalogAccount::default(); catalog.sync_scope(&dir, LiveListScope::current(1, &status));
+            assert!(matches!(catalog.tick(&dir, &status, true), Some(LiveCatalogEvent::Requested)));
+            let ticket = catalog.work.as_ref().unwrap().ticket.clone();
+            let expires = serde_json::to_value(&ticket)?["expires"].as_u64().unwrap() + u64::from(case == "expiry");
+            let result = serde_json::json!({"id":ticket.id,"account":1,"session":"100:1","expires":expires,
+                "document_href":"https://pokeafk.io/","document_token":if case == "document" {"doc-2"} else {"doc-1"},
+                "status":"complete","restored":true,"twitch":[],"kick":[],"viewers":{},"platform_captured_at":{}});
+            let path=dir.join("conta-1-buscar-lives-resultado.json"); fs::write(&path,serde_json::to_vec(&result)?)?;
+            let before=fs::read(&path)?; catalog.work.as_mut().unwrap().started=Instant::now()-Duration::from_secs(41);
+            assert!(matches!(catalog.tick(&dir,&status, true),Some(LiveCatalogEvent::Failed(_))));
+            assert_eq!(fs::read(&path)?,before); assert!(catalog.pending_cancel.is_some());
+            assert!(!dir.join("conta-1-buscar-lives-cancelamento.json").exists());
+            fs::remove_dir_all(dir)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fixture_scope_change_retries_cancel_after_contention() -> io::Result<()> {
+        let dir = env_fixture("catalog-scope-contention")?;
+        let mut status = Status::default(); status.connected = true; status.character = Some("fixture".into());
+        status.session = Some("100:1".into()); status.document_href = Some("https://pokeafk.io/".into()); status.document_token = Some("doc-1".into());
+        fs::write(dir.join("conta-1-status.json"), serde_json::to_vec(&status)?)?;
+        let mut catalog = LiveCatalogAccount::default(); catalog.sync_scope(&dir, LiveListScope::current(1, &status));
+        assert!(matches!(catalog.tick(&dir, &status, true), Some(LiveCatalogEvent::Requested)));
+        let original = catalog.work.as_ref().unwrap().ticket.id.clone();
+        let lock = fs::File::options().write(true).open(dir.join("conta-1-buscar-lives.lock"))?; lock.lock()?;
+        let mut next = status.clone(); next.document_token = Some("doc-2".into());
+        assert!(catalog.sync_scope(&dir, LiveListScope::current(1, &next)));
+        fs::write(dir.join("conta-1-status.json"), serde_json::to_vec(&next)?)?;
+        assert!(matches!(catalog.tick(&dir, &next, true), Some(LiveCatalogEvent::Waiting)));
+        drop(lock);
+        catalog.next_cancel_retry = Some(Instant::now());
+        assert!(matches!(catalog.tick(&dir, &next, true), Some(LiveCatalogEvent::Requested)));
+        assert_ne!(catalog.work.as_ref().unwrap().ticket.id, original);
+        let cancelled: String = serde_json::from_slice(&fs::read(dir.join("conta-1-buscar-lives-cancelamento.json"))?)?;
+        assert_eq!(cancelled, original);
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn fixture_pending_cancel_does_not_starve_other_account() -> io::Result<()> {
+        let dir=env_fixture("catalog-cancel-fairness")?;
+        let mut a=Status::default(); a.connected=true; a.character=Some("fixture-a".into()); a.session=Some("100:1".into()); a.document_href=Some("https://pokeafk.io/".into()); a.document_token=Some("doc-a".into());
+        let mut b=a.clone(); b.character=Some("fixture-b".into()); b.session=Some("100:2".into()); b.document_token=Some("doc-b".into());
+        fs::write(dir.join("conta-1-status.json"),serde_json::to_vec(&a)?)?; fs::write(dir.join("conta-2-status.json"),serde_json::to_vec(&b)?)?;
+        let mut catalogs=[LiveCatalogAccount::default(),LiveCatalogAccount::default()];
+        catalogs[0].sync_scope(&dir,LiveListScope::current(1,&a)); catalogs[1].sync_scope(&dir,LiveListScope::current(2,&b));
+        assert!(matches!(catalogs[0].tick(&dir,&a, true),Some(LiveCatalogEvent::Requested)));
+        let mailbox=fs::File::options().write(true).open(dir.join("conta-1-buscar-lives.lock"))?; mailbox.lock()?;
+        catalogs[0].cancel(&dir); assert!(catalogs[0].pending_cancel.is_some()); assert!(live_catalog_can_request(&catalogs));
+        assert!(matches!(catalogs[1].tick(&dir,&b, true),Some(LiveCatalogEvent::Requested)));
+        assert!(catalogs[0].pending_cancel.is_some()); drop(mailbox); catalogs[0].next_cancel_retry = Some(Instant::now()); assert!(catalogs[0].finish_cancel(&dir));
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn fixture_failed_consume_does_not_starve_another_account() -> io::Result<()> {
+        let dir = env_fixture("catalog-fairness")?;
+        let mut a = Status::default(); a.connected = true; a.character = Some("fixture-a".into()); a.session = Some("100:1".into());
+        a.document_href = Some("https://pokeafk.io/".into()); a.document_token = Some("doc-a".into());
+        let mut b = a.clone(); b.character = Some("fixture-b".into()); b.session = Some("100:2".into()); b.document_token = Some("doc-b".into());
+        fs::write(dir.join("conta-1-status.json"), serde_json::to_vec(&a)?)?;
+        fs::write(dir.join("conta-2-status.json"), serde_json::to_vec(&b)?)?;
+        let mut catalogs = [LiveCatalogAccount::default(), LiveCatalogAccount::default()];
+        catalogs[0].sync_scope(&dir, LiveListScope::current(1, &a));
+        catalogs[1].sync_scope(&dir, LiveListScope::current(2, &b));
+        assert!(matches!(catalogs[0].tick(&dir, &a, true), Some(LiveCatalogEvent::Requested)));
+        let ticket = catalogs[0].work.as_ref().unwrap().ticket.clone();
+        let result = serde_json::json!({"id":ticket.id,"account":1,"session":"100:1","expires":serde_json::to_value(&ticket)?["expires"],
+            "document_href":"https://pokeafk.io/","document_token":"doc-a","status":"complete","restored":true,
+            "twitch":[],"kick":[],"viewers":{},"platform_captured_at":{}});
+        fs::remove_file(dir.join("conta-1-buscar-lives.json"))?;
+        let path=dir.join("conta-1-buscar-lives-resultado.json"); fs::write(&path,serde_json::to_vec(&result)?)?;
+        let terminal=dir.join("conta-1-buscar-lives-concluido.json"); let broken=terminal.with_extension(format!("{}.new",std::process::id())); fs::create_dir(&broken)?;
+        catalogs[0].work.as_mut().unwrap().started=Instant::now()-Duration::from_secs(41);
+        assert!(matches!(catalogs[0].tick(&dir,&a, true),Some(LiveCatalogEvent::Waiting)));
+        assert!(path.exists());
+        catalogs[0].deferred_poll = Some(Instant::now());
+        assert!(matches!(catalogs[0].tick(&dir,&a, true),Some(LiveCatalogEvent::Waiting)));
+        assert!(path.exists());
+        assert!(live_catalog_can_request(&catalogs), "a stalled account must not monopolize the global queue");
+        let seat=fs::File::options().write(true).create(true).truncate(false).open(dir.join("seat-job.lock"))?; seat.lock()?;
+        assert!(matches!(catalogs[1].tick(&dir,&b, true),Some(LiveCatalogEvent::Waiting)));
+        assert!(catalogs[1].work.is_none()); drop(seat);
+        assert!(matches!(catalogs[1].tick(&dir,&b, true),Some(LiveCatalogEvent::Requested)));
+        assert!(path.exists() && catalogs[0].work.is_some());
+        fs::remove_dir(&broken)?;
+        catalogs[0].deferred_poll = Some(Instant::now());
+        catalogs[0].tick(&dir,&a, false);
+        assert!(!path.exists() && catalogs[0].work.is_none(), "A must consume its original result after recovery");
+        assert!(catalogs[1].work.is_some(), "recovering A must not replace B");
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn fixture_tick_retains_result_on_failed_consume() -> io::Result<()> {
+        let dir = env_fixture("catalog-consume-error")?;
+        let mut status = Status::default();
+        status.connected = true; status.character = Some("fixture".into()); status.session = Some("100:1".into());
+        status.document_href = Some("https://pokeafk.io/".into()); status.document_token = Some("doc-1".into());
+        fs::write(dir.join("conta-1-status.json"), serde_json::to_vec(&status)?)?;
+        let mut catalog = LiveCatalogAccount::default(); catalog.sync_scope(&dir, LiveListScope::current(1, &status));
+        assert!(matches!(catalog.tick(&dir, &status, true), Some(LiveCatalogEvent::Requested)));
+        let ticket = catalog.work.as_ref().unwrap().ticket.clone();
+        let now = UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+        let result = serde_json::json!({"id":ticket.id, "account":1, "session":"100:1", "expires":serde_json::to_value(&ticket)?["expires"],
+            "document_href":"https://pokeafk.io/", "document_token":"doc-1", "status":"complete", "restored":true,
+            "twitch":["https://www.twitch.tv/alpha"], "kick":[], "viewers":{}, "platform_captured_at":{"twitch":now}});
+        fs::remove_file(dir.join("conta-1-buscar-lives.json"))?;
+        let result_path = dir.join("conta-1-buscar-lives-resultado.json");
+        fs::write(&result_path, serde_json::to_vec(&result)?)?;
+        let terminal = dir.join("conta-1-buscar-lives-concluido.json");
+        let broken = terminal.with_extension(format!("{}.new", std::process::id())); fs::create_dir(&broken)?;
+        catalog.tick(&dir, &status, true);
+        assert!(catalog.work.is_some(), "failed consumption must retain the in-flight ticket");
+        assert!(result_path.exists(), "failed consumption must not delete the result");
+        assert!(!dir.join("conta-1-buscar-lives-cancelamento.json").exists());
+        fs::remove_dir(&broken)?;
+        catalog.deferred_poll = Some(Instant::now());
+        assert!(matches!(catalog.tick(&dir, &status, true), Some(LiveCatalogEvent::Updated)));
+        assert!(!result_path.exists());
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn fixture_timeout_retries_when_selected_scope_is_healthy() -> io::Result<()> {
+        let dir = env_fixture("catalog-retry-control")?;
+        let mut status = Status::default();
+        status.connected = true;
+        status.character = Some("fixture".into());
+        status.session = Some("100:1".into());
+        status.document_href = Some("https://pokeafk.io/".into());
+        status.document_token = Some("doc-1".into());
+        fs::write(dir.join("conta-1-status.json"), serde_json::to_vec(&status)?)?;
+        let mut catalog = LiveCatalogAccount::default();
+        catalog.sync_scope(&dir, LiveListScope::current(1, &status));
+        assert!(matches!(catalog.tick(&dir, &status, true), Some(LiveCatalogEvent::Requested)));
+        let due = Some(Instant::now() + Duration::from_secs(30));
+        catalog.next_scan = due;
+        catalog.prepare_reentry();
+        assert!(catalog.work.is_some() && catalog.next_scan == due, "reentry must not duplicate an in-flight request");
+        catalog.work.as_mut().unwrap().started = Instant::now() - Duration::from_secs(41);
+        assert!(matches!(catalog.tick(&dir, &status, true), Some(LiveCatalogEvent::Failed(_))));
+        assert!(catalog.work.is_none());
+        assert!(catalog.next_scan.is_some_and(|next| next > Instant::now()));
+        let backoff = catalog.next_scan;
+        catalog.prepare_reentry();
+        assert_eq!(catalog.next_scan, backoff, "reentry must respect failure backoff");
+        catalog.next_scan = Some(Instant::now() - Duration::from_millis(1));
+        assert!(matches!(catalog.tick(&dir, &status, true), Some(LiveCatalogEvent::Requested)), "selected healthy account must request again after backoff");
+        eprintln!("RETRY timeout=failed delay=scheduled selected_healthy=requested_again");
+        let ticket = catalog.work.as_ref().unwrap().ticket.clone();
+        let failure = serde_json::json!({"id":ticket.id, "account":1, "session":"100:1",
+            "expires":serde_json::to_value(&ticket)?["expires"], "document_href":"", "document_token":"",
+            "status":"failed", "restored":false, "twitch":[], "kick":[], "viewers":{}, "platform_captured_at":{} });
+        fs::remove_file(dir.join("conta-1-buscar-lives.json"))?;
+        fs::write(dir.join("conta-1-buscar-lives-resultado.json"), serde_json::to_vec(&failure)?)?;
+        assert!(matches!(catalog.tick(&dir, &status, true), Some(LiveCatalogEvent::Failed("Não foi possível ler os canais."))));
+        assert!(catalog.next_scan.is_some_and(|next| next > Instant::now()));
+        catalog.next_scan = Some(Instant::now() - Duration::from_millis(1));
+        assert!(matches!(catalog.tick(&dir, &status, true), Some(LiveCatalogEvent::Requested)));
+        let retry = catalog.work.as_ref().unwrap().ticket.clone();
+        assert_ne!(ticket.id, retry.id);
+        let now = UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+        let complete = serde_json::json!({"id":retry.id, "account":1, "session":"100:1",
+            "expires":serde_json::to_value(&retry)?["expires"], "document_href":"https://pokeafk.io/", "document_token":"doc-1",
+            "status":"complete", "restored":true, "twitch":["https://www.twitch.tv/alpha"], "kick":["https://kick.com/beta"],
+            "viewers":{}, "platform_captured_at":{"twitch":now,"kick":now}});
+        fs::remove_file(dir.join("conta-1-buscar-lives.json"))?;
+        fs::write(dir.join("conta-1-buscar-lives-resultado.json"), serde_json::to_vec(&complete)?)?;
+        assert!(matches!(catalog.tick(&dir, &status, true), Some(LiveCatalogEvent::Updated)));
+        let result = catalog.cached().unwrap();
+        assert_eq!(result.status, LiveDiscoveryStatus::Complete);
+        assert_eq!(result.twitch, ["https://www.twitch.tv/alpha"]);
+        assert_eq!(result.kick, ["https://kick.com/beta"]);
+        let scheduled_refresh = catalog.next_scan;
+        catalog.prepare_reentry();
+        assert_eq!(catalog.next_scan, scheduled_refresh, "a complete fresh cache keeps its normal refresh schedule");
+        eprintln!("RETRY failed_response=failed delay=scheduled fresh_response=accepted complete_reentry=no_duplicate");
+        catalog.next_scan = None;
+        assert!(matches!(catalog.tick(&dir, &status, true), Some(LiveCatalogEvent::Requested)));
+        let old_ticket = catalog.work.as_ref().unwrap().ticket.clone();
+        let mut next_status = status.clone();
+        next_status.document_token = Some("doc-2".into());
+        assert!(catalog.sync_scope(&dir, LiveListScope::current(1, &next_status)));
+        assert!(catalog.cached().is_none() && catalog.stale_platform(0).is_none());
+        fs::write(dir.join("conta-1-status.json"), serde_json::to_vec(&next_status)?)?;
+        assert!(matches!(catalog.tick(&dir, &next_status, true), Some(LiveCatalogEvent::Requested)));
+        let current_ticket = catalog.work.as_ref().unwrap().ticket.clone();
+        assert_ne!(old_ticket.id, current_ticket.id);
+        let late = serde_json::json!({"id":old_ticket.id, "account":1, "session":"100:1",
+            "expires":serde_json::to_value(&old_ticket)?["expires"], "document_href":"https://pokeafk.io/", "document_token":"doc-1",
+            "status":"complete", "restored":true, "twitch":["https://www.twitch.tv/stale"], "kick":[],
+            "viewers":{}, "platform_captured_at":{"twitch":now,"kick":now}});
+        fs::write(dir.join("conta-1-buscar-lives-resultado.json"), serde_json::to_vec(&late)?)?;
+        assert!(catalog.tick(&dir, &next_status, true).is_none());
+        assert!(catalog.work.is_some() && catalog.cached().is_none() && catalog.stale_platform(0).is_none(),
+            "a late result from the previous document must not populate either cache");
+        eprintln!("RETRY document_changed=cleared late_response=rejected");
+        catalog.work.as_mut().unwrap().started = Instant::now() - Duration::from_secs(41);
+        assert!(matches!(catalog.tick(&dir, &next_status, true), Some(LiveCatalogEvent::Failed(_))));
+        assert!(dir.join("conta-1-buscar-lives-resultado.json").exists());
+        let stale = fs::read(dir.join("conta-1-buscar-lives-resultado.json"))?;
+        catalog.next_scan = Some(Instant::now() - Duration::from_millis(1));
+        assert!(matches!(catalog.tick(&dir, &next_status, true), Some(LiveCatalogEvent::Requested)));
+        assert!(!dir.join("conta-1-buscar-lives-resultado.json").exists(), "proven old result is consumed before retry");
+        assert!(!stale.is_empty());
+        let retry = catalog.work.as_ref().unwrap().ticket.clone();
+        let current = serde_json::json!({"id":retry.id, "account":1, "session":"100:1",
+            "expires":serde_json::to_value(&retry)?["expires"], "document_href":"https://pokeafk.io/", "document_token":"doc-2",
+            "status":"complete", "restored":true, "twitch":["https://www.twitch.tv/current"], "kick":[],
+            "viewers":{}, "platform_captured_at":{"twitch":now,"kick":now}});
+        fs::remove_file(dir.join("conta-1-buscar-lives.json"))?;
+        fs::write(dir.join("conta-1-buscar-lives-resultado.json"), serde_json::to_vec(&current)?)?;
+        assert!(matches!(catalog.tick(&dir, &next_status, true), Some(LiveCatalogEvent::Updated)));
+        assert_eq!(catalog.cached().unwrap().twitch, ["https://www.twitch.tv/current"]);
+        eprintln!("RETRY late_result=consumed retry=requested current_scope=accepted");
+        assert!(catalog.sync_scope(&dir, None));
+        assert!(catalog.cached().is_none(), "disconnection discards cached result");
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn partial_catalog_replaces_verified_platform_without_renewing_unknown() -> io::Result<()> {
+        let dir = env_fixture("live-catalog-partial-freshness")?;
+        let mut status = Status::default();
+        status.connected = true;
+        status.character = Some("Atlas".into());
+        status.session = Some("100:1".into());
+        status.document_href = Some("https://pokeafk.io/".into());
+        status.document_token = Some("document-1".into());
+        fs::write(dir.join("conta-1-status.json"), serde_json::to_vec(&status)?)?;
+        let mut catalog = LiveCatalogAccount::default();
+        catalog.sync_scope(&dir, LiveListScope::current(1, &status));
+        let now = UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+        let deliver = |catalog: &mut LiveCatalogAccount, twitch: Vec<&str>, kick: Vec<&str>, state: &str, times: serde_json::Value| -> io::Result<()> {
+            catalog.next_scan = None;
+            assert!(matches!(catalog.tick(&dir, &status, true), Some(LiveCatalogEvent::Requested)));
+            let ticket = &catalog.work.as_ref().unwrap().ticket;
+            let result = serde_json::json!({ "id":ticket.id, "account":1, "session":"100:1", "expires":serde_json::to_value(ticket)?["expires"],
+                "document_href":"https://pokeafk.io/", "document_token":"document-1", "status":state, "restored":true,
+                "twitch":twitch, "kick":kick, "viewers":{}, "platform_captured_at":times });
+            fs::remove_file(dir.join("conta-1-buscar-lives.json"))?;
+            fs::write(dir.join("conta-1-buscar-lives-resultado.json"), serde_json::to_vec(&result)?)?;
+            assert!(matches!(catalog.tick(&dir, &status, true), Some(LiveCatalogEvent::Updated)));
+            Ok(())
+        };
+        deliver(&mut catalog, vec!["https://www.twitch.tv/alpha", "https://www.twitch.tv/beta"], vec!["https://kick.com/gamma"], "complete", serde_json::json!({"twitch":now-10, "kick":now-10}))?;
+        deliver(&mut catalog, vec!["https://www.twitch.tv/alpha"], vec![], "unknown", serde_json::json!({"twitch":now-1}))?;
+        assert_eq!(catalog.cached().unwrap().twitch, ["https://www.twitch.tv/alpha"], "a newer verified Twitch list can remove beta");
+        assert_eq!(catalog.cached().unwrap().kick, ["https://kick.com/gamma"], "an unknown Kick result preserves its prior observation");
+        let old = catalog.cached().unwrap().clone();
+        let deadlines = catalog.fresh_until;
+        assert!(!catalog.merge(old.clone()), "repeated observations must not renew either platform");
+        assert_eq!(catalog.fresh_until, deadlines);
+        deliver(&mut catalog, vec![], vec![], "unknown", serde_json::json!({"twitch":now}))?;
+        assert!(catalog.cached().unwrap().twitch.is_empty(), "verified empty Twitch must remove stale channels");
+        assert_eq!(catalog.cached().unwrap().kick, ["https://kick.com/gamma"]);
+        catalog.fresh_until[1] = Some(Instant::now() - Duration::from_millis(1));
+        assert!(matches!(catalog.tick(&dir, &status, false), Some(LiveCatalogEvent::Updated)), "expiry must publish without another result");
+        assert!(catalog.cached().unwrap().twitch.is_empty());
+        assert!(catalog.cached().unwrap().kick.is_empty());
+        assert!(!catalog.merge(old), "expired data cannot be revived by repeating the old feed");
+        assert!(catalog.cached().unwrap().kick.is_empty());
+        assert_eq!(catalog.scope, LiveListScope::current(1, &status), "expiry must not reset account scope");
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn catalog_follows_its_own_account_and_document_independently_of_auto() -> io::Result<()> {
+        let dir = env_fixture("live-catalog-accounts")?;
+        let write_status = |slot, trainer, session, document| -> io::Result<Status> {
+            let mut status = Status::default();
+            status.connected = true;
+            status.character = Some(trainer);
+            status.session = Some(session);
+            status.document_href = Some("https://pokeafk.io/".into());
+            status.document_token = Some(document);
+            fs::write(dir.join(format!("conta-{slot}-status.json")), serde_json::to_vec(&status)?)?;
+            Ok(status)
+        };
+        let atlas = write_status(1, "Atlas".into(), "100:1".into(), "document-1".into())?;
+        let boreal = write_status(2, "Boreal".into(), "200:1".into(), "document-2".into())?;
+        let first = dir.join("conta-1-buscar-lives.json");
+        let second = dir.join("conta-2-buscar-lives.json");
+        let mut one = LiveCatalogAccount::default();
+        let mut two = LiveCatalogAccount::default();
+        one.sync_scope(&dir, LiveListScope::current(1, &atlas));
+        two.sync_scope(&dir, LiveListScope::current(2, &boreal));
+
+        assert!(!live_playback_preference(&dir, 1, "Atlas"));
+        assert!(matches!(one.tick(&dir, &atlas, true), Some(LiveCatalogEvent::Requested)));
+        assert!(first.is_file());
+        assert!(two.tick(&dir, &boreal, live_catalog_can_request(std::slice::from_ref(&one))).is_none());
+        assert!(!second.exists());
+
+        let ticket = one.work.as_ref().unwrap().ticket.clone();
+        let complete = serde_json::json!({
+            "id": ticket.id, "account": 1, "session": "100:1",
+            "expires": serde_json::to_value(&ticket)?["expires"],
+            "document_href": "https://pokeafk.io/", "document_token": "document-1",
+            "status": "complete", "restored": true, "twitch": ["https://www.twitch.tv/atlas"],
+            "kick": [], "viewers": {}, "platform_captured_at": {"twitch": UNIX_EPOCH.elapsed().unwrap().as_millis() as u64, "kick": UNIX_EPOCH.elapsed().unwrap().as_millis() as u64}
+        });
+        fs::remove_file(&first)?;
+        fs::write(dir.join("conta-1-buscar-lives-resultado.json"), serde_json::to_vec(&complete)?)?;
+        assert!(matches!(one.tick(&dir, &atlas, true), Some(LiveCatalogEvent::Updated)));
+        assert_eq!(one.cached.as_ref().unwrap().1.twitch, ["https://www.twitch.tv/atlas"]);
+        assert!(two.cached.is_none());
+        one.next_scan = None;
+        assert!(matches!(one.tick(&dir, &atlas, true), Some(LiveCatalogEvent::Requested)));
+        let mut unknown = complete;
+        unknown["id"] = serde_json::json!(one.work.as_ref().unwrap().ticket.id);
+        unknown["expires"] = serde_json::to_value(&one.work.as_ref().unwrap().ticket)?["expires"].clone();
+        unknown["status"] = serde_json::json!("unknown");
+        unknown["twitch"] = serde_json::json!([]);
+        unknown["platform_captured_at"] = serde_json::json!({});
+        fs::remove_file(&first)?;
+        fs::write(dir.join("conta-1-buscar-lives-resultado.json"), serde_json::to_vec(&unknown)?)?;
+        let collected_at = one.cached.as_ref().unwrap().0;
+        assert!(one.tick(&dir, &atlas, true).is_none());
+        assert_eq!(one.cached.as_ref().unwrap().0, collected_at);
+        assert_eq!(one.cached().unwrap().twitch, ["https://www.twitch.tv/atlas"]);
+        assert!(matches!(two.tick(&dir, &boreal, true), Some(LiveCatalogEvent::Requested)));
+        assert!(second.is_file());
+
+        let reloaded = write_status(1, "Atlas".into(), "100:1".into(), "new-document".into())?;
+        assert!(one.sync_scope(&dir, LiveListScope::current(1, &reloaded)));
+        assert!(one.cached.is_none());
+        assert!(matches!(one.tick(&dir, &reloaded, true), Some(LiveCatalogEvent::Requested)));
+        assert!(first.is_file());
+        let current = one.work.as_ref().unwrap().ticket.id.clone();
+        crate::chrome_restock::save_live_playback_preference(&dir, 1, "Atlas", "100:1", true)?;
+        assert!(one.tick(&dir, &reloaded, true).is_none());
+        crate::chrome_restock::save_live_playback_preference(&dir, 1, "Atlas", "100:1", false)?;
+        assert!(one.tick(&dir, &reloaded, true).is_none());
+        assert_eq!(one.work.as_ref().unwrap().ticket.id, current);
+        assert!(first.is_file());
+        assert!(second.is_file());
+
+        assert!(two.sync_scope(&dir, None));
+        assert!(!second.exists());
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn catalog_rejects_changed_scope_before_request_without_backoff() -> io::Result<()> {
+        let dir = env_fixture("live-catalog-admission-race")?;
+        let path = dir.join("conta-2-status.json");
+        let mut b = Status::default();
+        b.connected = true;
+        b.character = Some("Boreal".into());
+        b.session = Some("200:1".into());
+        b.document_href = Some("https://pokeafk.io/".into());
+        b.document_token = Some("doc-b".into());
+        fs::write(&path, serde_json::to_vec(&b)?)?;
+        crate::chrome_restock::save_live_playback_preference(&dir, 2, "Boreal", "200:1", true)?;
+        let mut catalog = LiveCatalogAccount::default();
+        catalog.sync_scope(&dir, LiveListScope::current(2, &b));
+        let mut other = b.clone();
+        other.character = Some("Outro".into());
+        other.session = Some("200:2".into());
+        other.document_token = Some("doc-other".into());
+        fs::write(&path, serde_json::to_vec(&other)?)?;
+        let result = catalog.tick_for_selection(&dir, &b, true, false);
+        assert!(!matches!(result, Some(LiveCatalogEvent::Requested)), "stale Boreal scope must not request Outro");
+        assert!(!dir.join("conta-2-buscar-lives.json").exists());
+        assert_eq!(catalog.failures, 0);
+        assert!(catalog.next_scan.is_none());
+        assert!(catalog.sync_scope(&dir, LiveListScope::current(2, &other)));
+        assert!(catalog.tick_for_selection(&dir, &other, true, false).is_none());
+        assert!(!dir.join("conta-2-buscar-lives.json").exists());
+        assert!(matches!(catalog.tick_for_selection(&dir, &other, true, true), Some(LiveCatalogEvent::Requested)));
+        catalog.cancel(&dir);
+        crate::chrome_restock::save_live_playback_preference(&dir, 2, "Outro", "200:2", true)?;
+        assert!(matches!(catalog.tick_for_selection(&dir, &other, true, false), Some(LiveCatalogEvent::Requested)));
+        catalog.cancel(&dir);
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn catalog_checks_each_scope_field_at_admission() -> io::Result<()> {
+        let dir = env_fixture("live-catalog-scope-fields")?;
+        let path = dir.join("conta-2-status.json");
+        let mut b = Status::default();
+        b.connected = true;
+        b.character = Some("Boreal".into());
+        b.session = Some("200:1".into());
+        b.document_href = Some("https://pokeafk.io/".into());
+        b.document_token = Some("doc-b".into());
+        fs::write(&path, serde_json::to_vec(&b)?)?;
+        crate::chrome_restock::save_live_playback_preference(&dir, 2, "Boreal", "200:1", true)?;
+        for field in ["character", "session", "href", "token"] {
+            let mut catalog = LiveCatalogAccount::default();
+            catalog.sync_scope(&dir, LiveListScope::current(2, &b));
+            let mut changed = b.clone();
+            match field {
+                "character" => changed.character = Some("Outro".into()),
+                "session" => changed.session = Some("200:2".into()),
+                "href" => changed.document_href = Some("https://pokeafk.io/other".into()),
+                "token" => changed.document_token = Some("doc-other".into()),
+                _ => unreachable!(),
+            }
+            fs::write(&path, serde_json::to_vec(&changed)?)?;
+            assert!(matches!(catalog.tick_for_selection(&dir, &b, true, false), Some(LiveCatalogEvent::Waiting)), "{field}");
+            assert!(!dir.join("conta-2-buscar-lives.json").exists(), "{field}");
+            assert!(catalog.next_scan.is_none() && catalog.failures == 0, "{field}");
+        }
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn catalog_admits_focused_or_background_auto_and_finishes_pending() -> io::Result<()> {
+        let dir = env_fixture("live-catalog-selection-gate")?;
+        let write_status = |slot, character: &str, session: &str, document: &str| -> io::Result<Status> {
+            let mut status = Status::default();
+            status.connected = true;
+            status.character = Some(character.into());
+            status.session = Some(session.into());
+            status.document_href = Some("https://pokeafk.io/".into());
+            status.document_token = Some(document.into());
+            fs::write(dir.join(format!("conta-{slot}-status.json")), serde_json::to_vec(&status)?)?;
+            Ok(status)
+        };
+        let a = write_status(1, "Atlas", "100:1", "document-1")?;
+        let b = write_status(2, "Boreal", "200:1", "document-2")?;
+        let mut catalogs: [LiveCatalogAccount; 2] = std::array::from_fn(|_| Default::default());
+        for (index, status) in [&a, &b].into_iter().enumerate() {
+            catalogs[index].sync_scope(&dir, LiveListScope::current(index as u8 + 1, status));
+        }
+        let request_a = dir.join("conta-1-buscar-lives.json");
+        let request_b = dir.join("conta-2-buscar-lives.json");
+        assert!(!live_playback_preference(&dir, 1, "Atlas"));
+        assert!(!live_playback_preference(&dir, 2, "Boreal"));
+        assert!(matches!(catalogs[0].tick_for_selection(&dir, &a, true, true), Some(LiveCatalogEvent::Requested)));
+        let available = live_catalog_can_request(&catalogs);
+        assert!(catalogs[1].tick_for_selection(&dir, &b, available, false).is_none());
+        assert!(!request_b.exists());
+        let finish = |slot: u8, catalog: &LiveCatalogAccount, session: &str, document: &str| -> io::Result<()> {
+            let ticket = &catalog.work.as_ref().unwrap().ticket;
+            let response = serde_json::json!({
+                "id": ticket.id, "account": slot, "session": session,
+                "expires": serde_json::to_value(ticket)?["expires"],
+                "document_href": "https://pokeafk.io/", "document_token": document,
+                "status": "complete", "restored": true,
+                "twitch": ["https://www.twitch.tv/example"], "kick": [], "viewers": {},
+                "platform_captured_at": {"twitch": UNIX_EPOCH.elapsed().unwrap().as_millis() as u64, "kick": UNIX_EPOCH.elapsed().unwrap().as_millis() as u64}
+            });
+            fs::remove_file(dir.join(format!("conta-{slot}-buscar-lives.json")))?;
+            fs::write(dir.join(format!("conta-{slot}-buscar-lives-resultado.json")), serde_json::to_vec(&response)?)
+        };
+        finish(1, &catalogs[0], "100:1", "document-1")?;
+        assert!(matches!(catalogs[0].tick_for_selection(&dir, &a, true, true), Some(LiveCatalogEvent::Updated)));
+        let available = live_catalog_can_request(&catalogs);
+        assert!(catalogs[1].tick_for_selection(&dir, &b, available, false).is_none());
+        assert!(!request_b.exists());
+        fs::write(dir.join("conta-2-lives-playback.json"), br#"{"account":2,"character":"Outro","enabled":true}"#)?;
+        assert!(catalogs[1].tick_for_selection(&dir, &b, true, false).is_none());
+        assert!(!request_b.exists(), "another character's preference cannot admit the request");
+        crate::chrome_restock::save_live_playback_preference(&dir, 2, "Boreal", "200:1", true)?;
+        assert!(!live_playback_preference(&dir, 2, "Outro"));
+        assert!(matches!(catalogs[1].tick_for_selection(&dir, &b, true, false), Some(LiveCatalogEvent::Requested)));
+        assert!(request_b.exists());
+        crate::chrome_restock::save_live_playback_preference(&dir, 2, "Boreal", "200:1", false)?;
+        finish(2, &catalogs[1], "200:1", "document-2")?;
+        assert!(matches!(catalogs[1].tick_for_selection(&dir, &b, false, false), Some(LiveCatalogEvent::Updated)));
+        assert_eq!(catalogs[1].cached().unwrap().twitch, ["https://www.twitch.tv/example"]);
+        catalogs[1].next_scan = None;
+        assert!(catalogs[1].tick_for_selection(&dir, &b, true, false).is_none());
+        assert!(!request_b.exists());
+        assert!(matches!(catalogs[1].tick_for_selection(&dir, &b, true, true), Some(LiveCatalogEvent::Requested)));
+        assert!(request_b.exists());
+        assert!(catalogs[1].tick_for_selection(&dir, &b, false, false).is_none());
+        assert!(catalogs[1].work.is_some(), "changing focus must not discard pending work");
+        finish(2, &catalogs[1], "200:1", "document-2")?;
+        assert!(matches!(catalogs[1].tick_for_selection(&dir, &b, false, false), None | Some(LiveCatalogEvent::Updated)));
+        assert!(catalogs[1].work.is_none(), "the response must be consumed after losing focus");
+        assert!(!dir.join("conta-2-buscar-lives-resultado.json").exists());
+        catalogs[1].next_scan = None;
+        assert!(catalogs[1].tick_for_selection(&dir, &b, true, false).is_none());
+        assert!(!request_a.exists() && !request_b.exists());
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn auto_driver_uses_real_catalog_and_persisted_account_preference() -> io::Result<()> {
+        use crate::chrome_lives_auto::{Auto, Channel, Platform, Player, Scope, Snapshot};
+        #[derive(Default)]
+        struct Fake { starts: Vec<(u8, String)>, closes: Vec<(u8, String)> }
+        impl Player for Fake {
+            type Handle = (u8, String);
+            type Error = io::Error;
+            fn start(&mut self, scope: &Scope, channel: &Channel) -> io::Result<Self::Handle> {
+                let handle = (scope.account, channel.url.clone());
+                self.starts.push(handle.clone());
+                Ok(handle)
+            }
+            fn close(&mut self, handle: &mut Self::Handle) -> io::Result<()> {
+                self.closes.push(handle.clone());
+                Ok(())
+            }
+        }
+        // Platform eligibility remains a fixture; discovery supplies the bounded confirmation.
+        fn snapshot(dir: &Path, account: u8, catalog: &LiveCatalogAccount, now: u64) -> Option<Snapshot> {
+            let status = load_status(dir, account);
+            let current = LiveListScope::current(account, &status)?;
+            if catalog.scope.as_ref() != Some(&current) { return None; }
+            let result = catalog.cached()?;
+            let expires = result.confirmed_until(account, &status, now)?;
+            let scope = Scope { account, character: current.character, session: current.session,
+                document_href: current.href, document_token: current.token };
+            let channels = [(Platform::Twitch, &result.twitch), (Platform::Kick, &result.kick)]
+                .into_iter().flat_map(|(platform, urls)| urls.iter().map(move |url| Channel { platform, url: url.clone() })).collect();
+            Some(Snapshot { preference_enabled: live_playback_preference(dir, account, &scope.character),
+                current: scope.clone(), catalog_scope: scope, bridge_valid_until: expires,
+                catalog_valid_until: expires, complete: true, twitch_supported: true, kick_supported: true, channels })
+        }
+        fn status(dir: &Path, account: u8, name: &str, session: &str, document: &str) -> io::Result<Status> {
+            let mut s = Status::default();
+            s.connected = true; s.character = Some(name.into()); s.session = Some(session.into());
+            s.document_href = Some("https://pokeafk.io/".into()); s.document_token = Some(document.into());
+            fs::write(dir.join(format!("conta-{account}-status.json")), serde_json::to_vec(&s)?)?;
+            Ok(s)
+        }
+        fn fetch_fixture(dir: &Path, account: u8, s: &Status, catalog: &mut LiveCatalogAccount) -> io::Result<()> {
+            catalog.sync_scope(dir, LiveListScope::current(account, s));
+            assert!(matches!(catalog.tick(dir, s, true), Some(LiveCatalogEvent::Requested)));
+            let ticket = &catalog.work.as_ref().unwrap().ticket;
+            let result = serde_json::json!({ "id":ticket.id, "account":account, "session":s.session,
+                "expires":serde_json::to_value(ticket)?["expires"], "document_href":s.document_href, "document_token":s.document_token,
+                "status":"complete", "restored":true,
+                "twitch":["https://www.twitch.tv/a", "https://www.twitch.tv/b", "https://www.twitch.tv/c"],
+                "kick":["https://kick.com/a", "https://kick.com/b", "https://kick.com/c"], "viewers":{},
+                "platform_captured_at":{"twitch":UNIX_EPOCH.elapsed().unwrap().as_millis() as u64,"kick":UNIX_EPOCH.elapsed().unwrap().as_millis() as u64} });
+            fs::remove_file(dir.join(format!("conta-{account}-buscar-lives.json")))?;
+            fs::write(dir.join(format!("conta-{account}-buscar-lives-resultado.json")), serde_json::to_vec(&result)?)?;
+            assert!(matches!(catalog.tick(dir, s, true), Some(LiveCatalogEvent::Updated)));
+            Ok(())
+        }
+        let dir = env_fixture("auto-driver")?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let first = status(&dir, 1, "Atlas", "100:1", "doc-1")?;
+        let second = status(&dir, 2, "Boreal", "200:1", "doc-2")?;
+        crate::chrome_restock::save_live_playback_preference(&dir, 1, "Atlas", "100:1", true)?;
+        crate::chrome_restock::save_live_playback_preference(&dir, 2, "Boreal", "200:1", true)?;
+        let mut catalogs: [LiveCatalogAccount; 2] = std::array::from_fn(|_| Default::default());
+        fetch_fixture(&dir, 1, &first, &mut catalogs[0])?;
+        fetch_fixture(&dir, 2, &second, &mut catalogs[1])?;
+        assert!(snapshot(&dir, 2, &catalogs[0], now).is_none());
+        let mut other_session = first.clone();
+        other_session.session = Some("100:2".into());
+        fs::write(dir.join("conta-1-status.json"), serde_json::to_vec(&other_session)?)?;
+        assert!(snapshot(&dir, 1, &catalogs[0], now).is_none());
+        fs::write(dir.join("conta-1-status.json"), serde_json::to_vec(&first)?)?;
+        let mut auto = Auto::new(Fake::default());
+        for account in 1..=2 { auto.reconcile(account, snapshot(&dir, account, &catalogs[usize::from(account - 1)], now).as_ref(), now)?; }
+        assert_eq!(auto.player.starts.len(), 8);
+        // Focus and page do not enter this loop; reordering accounts changes no players.
+        for account in (1..=2).rev() { auto.reconcile(account, snapshot(&dir, account, &catalogs[usize::from(account - 1)], now).as_ref(), now)?; }
+        assert_eq!(auto.player.starts.len(), 8);
+        let replaced = status(&dir, 1, "Atlas", "100:1", "doc-new")?;
+        auto.reconcile(1, snapshot(&dir, 1, &catalogs[0], now).as_ref(), now)?;
+        assert_eq!(auto.player.closes.len(), 4);
+        assert!(auto.player.closes.iter().all(|(account, _)| *account == 1));
+        fetch_fixture(&dir, 1, &replaced, &mut catalogs[0])?;
+        auto.reconcile(1, snapshot(&dir, 1, &catalogs[0], now).as_ref(), now)?;
+        assert_eq!(auto.player.starts.len(), 12);
+        let deadline = snapshot(&dir, 1, &catalogs[0], now).unwrap().bridge_valid_until;
+        assert!(snapshot(&dir, 1, &catalogs[0], deadline).is_none());
+        auto.reconcile(1, snapshot(&dir, 1, &catalogs[0], deadline).as_ref(), deadline)?;
+        assert_eq!(auto.player.closes.len(), 8);
+        let mut disconnected = second.clone(); disconnected.connected = false;
+        fs::write(dir.join("conta-2-status.json"), serde_json::to_vec(&disconnected)?)?;
+        auto.reconcile(2, snapshot(&dir, 2, &catalogs[1], now).as_ref(), now)?;
+        assert_eq!(auto.player.closes.len(), 12);
+        assert!(catalogs[1].sync_scope(&dir, LiveListScope::current(2, &disconnected)));
+        assert!(catalogs[1].cached.is_none());
+        // Reconstructing the controller is insufficient until a fresh catalog arrives.
+        let mut restarted = Auto::new(Fake::default());
+        let mut fresh: LiveCatalogAccount = Default::default();
+        let logged_in = status(&dir, 2, "Boreal", "200:2", "doc-3")?;
+        assert!(snapshot(&dir, 2, &fresh, now).is_none());
+        restarted.reconcile(2, None, now)?;
+        fetch_fixture(&dir, 2, &logged_in, &mut fresh)?;
+        restarted.reconcile(2, snapshot(&dir, 2, &fresh, now).as_ref(), now)?;
+        assert_eq!(restarted.player.starts.len(), 4);
+        crate::chrome_restock::save_live_playback_preference(&dir, 2, "Boreal", "200:2", false)?;
+        restarted.reconcile(2, snapshot(&dir, 2, &fresh, now).as_ref(), now)?;
+        assert_eq!(restarted.player.closes.len(), 4);
+        crate::chrome_restock::save_live_playback_preference(&dir, 2, "Boreal", "200:2", true)?;
+        restarted.reconcile(2, snapshot(&dir, 2, &fresh, now).as_ref(), now)?;
+        assert_eq!(restarted.player.starts.len(), 8);
+        restarted.reconcile(2, snapshot(&dir, 2, &fresh, now + 60).as_ref(), now + 60)?;
+        assert_eq!(restarted.player.closes.len(), 8);
+        fs::remove_dir_all(dir)
+    }
+
+    fn env_fixture(name: &str) -> io::Result<PathBuf> {
+        let tick = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("pokehub-{name}-{}-{tick}", std::process::id()));
+        fs::create_dir(&dir)?;
+        Ok(dir)
     }
 
     #[test]
@@ -1406,5 +4144,123 @@ mod tests {
     fn reserves_space_for_the_top_toolbar() {
         assert_eq!(toolbar_space([2376, 1287]), 26);
         assert_eq!(toolbar_space([1800, 1000]), 26);
+    }
+
+    #[test]
+    fn channel_command_uses_account_profile_and_outer_wayland_only() {
+        let dir = Path::new("/data/automacao");
+        let first_profile = lives_profile_path(dir, 1);
+        let second_profile = lives_profile_path(dir, 2);
+        assert_eq!(first_profile, Path::new("/data/chrome-lives/conta-1"));
+        assert_eq!(second_profile, Path::new("/data/chrome-lives/conta-2"));
+        assert_ne!(first_profile, second_profile);
+        assert!(!first_profile.to_string_lossy().contains("chrome-app"));
+
+        let host =
+            HostDisplay::from_values(Some("wayland-host".into()), Some("/run/user/1000".into()))
+                .unwrap();
+        let command = lives_command(&first_profile, "https://www.twitch.tv/first", &host);
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "--user-data-dir=/data/chrome-lives/conta-1".to_owned(),
+                "--no-first-run".to_owned(),
+                "--no-default-browser-check".to_owned(),
+                "--new-window".to_owned(),
+                "--ozone-platform=wayland".to_owned(),
+                "https://www.twitch.tv/first".to_owned(),
+            ]
+        );
+        assert!(
+            args.iter()
+                .all(|arg| !arg.contains("pokeafk.io") && !arg.starts_with("--app="))
+        );
+        assert_eq!(command.get_program(), std::ffi::OsStr::new(crate::CHROME));
+        let env_value = |name: &str| {
+            command
+                .get_envs()
+                .find(|(key, _)| *key == std::ffi::OsStr::new(name))
+                .and_then(|(_, value)| value.map(std::ffi::OsStr::to_os_string))
+        };
+        assert_eq!(
+            env_value("WAYLAND_DISPLAY").as_deref(),
+            Some(std::ffi::OsStr::new("wayland-host"))
+        );
+        assert_eq!(
+            env_value("XDG_RUNTIME_DIR").as_deref(),
+            Some(std::ffi::OsStr::new("/run/user/1000"))
+        );
+        assert!(command.get_envs().any(|(key, value)| {
+            key == std::ffi::OsStr::new("WAYLAND_SOCKET") && value.is_none()
+        }));
+        assert!(
+            command
+                .get_envs()
+                .any(|(key, value)| { key == std::ffi::OsStr::new("DISPLAY") && value.is_none() })
+        );
+    }
+
+    #[test]
+    fn unavailable_outer_display_is_rejected_before_launch() {
+        assert!(HostDisplay::from_values(None, Some("/run/user/1000".into())).is_none());
+        assert!(HostDisplay::from_values(Some("wayland-0".into()), None).is_none());
+        assert!(HostDisplay::from_values(Some("".into()), Some("/run/user/1000".into())).is_none());
+        assert!(
+            HostDisplay::from_values(Some("../wayland-0".into()), Some("/run/user/1000".into()))
+                .is_none()
+        );
+        assert!(
+            HostDisplay::from_values(Some("wayland-0".into()), Some("runtime".into())).is_none()
+        );
+        let relative =
+            HostDisplay::from_values(Some("wayland-2".into()), Some("/run/user/1000".into()))
+                .unwrap();
+        assert_eq!(
+            relative.socket_path(),
+            Path::new("/run/user/1000/wayland-2")
+        );
+        let absolute = HostDisplay::from_values(
+            Some("/run/user/1000/wayland-2".into()),
+            Some("/run/user/1000".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            absolute.socket_path(),
+            Path::new("/run/user/1000/wayland-2")
+        );
+    }
+
+    #[test]
+    fn an_unavailable_display_does_not_create_a_channel_profile() {
+        let dir = std::env::temp_dir().join(format!("pokeafk-live-missing-display-{}", std::process::id())).join("automacao");
+        assert!(matches!(
+            open_live_channels(&dir, 1, None, "https://www.twitch.tv/one"),
+            Err(LivesOpenError::NoHostDisplay)
+        ));
+        assert!(!dir.with_file_name("chrome-lives").exists());
+    }
+
+    #[test]
+    fn stale_wayland_socket_is_not_treated_as_a_launchable_display() -> io::Result<()> {
+        let socket = std::env::temp_dir().join(format!(
+            "pokeafk-stale-wayland-{}-{}.sock",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        drop(std::os::unix::net::UnixListener::bind(&socket)?);
+        let host = HostDisplay::from_values(
+            Some(socket.as_os_str().to_owned()),
+            Some(std::env::temp_dir().into_os_string()),
+        )
+        .unwrap();
+        assert!(!host.is_available());
+        fs::remove_file(socket)
     }
 }
