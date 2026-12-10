@@ -1,0 +1,650 @@
+--- a/src/chrome_toolbar.rs
++++ b/src/chrome_toolbar.rs
+@@ -351,8 +351,28 @@
+     failures: u8,
+ }
+ 
++struct LiveCatalogPresentation {
++    result: LiveDiscoveryResult,
++    viewers: std::collections::BTreeMap<String, u32>,
++    stale: [Option<Vec<String>>; 2],
++}
++
++impl LiveCatalogPresentation {
++    fn publish(&self, lives: &Rc<chrome_lives::LivesPage>) {
++        lives.update_catalog_with_history(&self.result.twitch, &self.result.kick, &self.viewers,
++            self.result.status == LiveDiscoveryStatus::Complete,
++            self.stale[0].as_deref(), self.stale[1].as_deref());
++    }
++}
++
+ fn live_catalog_can_request(catalogs: &[LiveCatalogAccount]) -> bool {
+     !catalogs.iter().any(|catalog| catalog.work.is_some() && catalog.deferred_poll.is_none())
++}
++
++#[cfg(test)]
++thread_local! {
++    static TEST_BEFORE_FOCUSED_TICK: RefCell<Option<Box<dyn FnOnce(&mut LiveCatalogAccount)>>> = RefCell::new(None);
++    static TEST_AFTER_FOCUSED_TICK: RefCell<Option<Box<dyn FnOnce(&mut LiveCatalogAccount)>>> = RefCell::new(None);
+ }
+ 
+ enum LiveCatalogEvent {
+@@ -399,18 +419,40 @@
+         self.next_scan = Some(Instant::now() + live_catalog_retry_delay(self.failures));
+     }
+ 
++    fn cached_at(&self, now: Instant) -> Option<&LiveDiscoveryResult> {
++        self.cached.as_ref()
++            .filter(|_| self.fresh_until.iter().flatten().all(|until| *until > now))
++            .map(|(_, result)| result)
++    }
++
+     fn cached(&self) -> Option<&LiveDiscoveryResult> {
+-        self.cached.as_ref()
+-            .filter(|_| self.fresh_until.iter().flatten().all(|until| *until > Instant::now()))
+-            .map(|(_, result)| result)
++        self.cached_at(Instant::now())
++    }
++
++    fn presentation_at(&self, now: Instant) -> Option<LiveCatalogPresentation> {
++        Some(LiveCatalogPresentation {
++            result: self.cached_at(now)?.clone(),
++            viewers: self.display_viewers.clone(),
++            stale: std::array::from_fn(|index| self.stale_platform_at(index, now).map(|(_, urls)| urls.to_vec())),
++        })
++    }
++
++    #[cfg(test)]
++    fn presentation(&self) -> Option<LiveCatalogPresentation> {
++        self.presentation_at(Instant::now())
+     }
+ 
+     // Presentation only; never a source of current catalog or restore authority.
++    fn stale_platform_at(&self, platform: usize, now: Instant) -> Option<(u64, &[String])> {
++        if self.fresh_until.get(platform)?.is_some_and(|until| until > now) {
++            return None;
++        }
++        self.last_known.get(platform)?.as_ref().map(|(at, urls)| (*at, urls.as_slice()))
++    }
++
++    #[cfg(test)]
+     fn stale_platform(&self, platform: usize) -> Option<(u64, &[String])> {
+-        if self.fresh_until.get(platform)?.is_some_and(|until| until > Instant::now()) {
+-            return None;
+-        }
+-        self.last_known.get(platform)?.as_ref().map(|(at, urls)| (*at, urls.as_slice()))
++        self.stale_platform_at(platform, Instant::now())
+     }
+ 
+     fn prepare_reentry(&mut self) {
+@@ -422,8 +464,11 @@
+     }
+ 
+     fn expire(&mut self) -> bool {
++        self.expire_at(Instant::now())
++    }
++
++    fn expire_at(&mut self, now: Instant) -> bool {
+         let Some((_, result)) = self.cached.as_mut() else { return false };
+-        let now = Instant::now();
+         let mut changed = false;
+         for (index, (urls, at)) in [(&mut result.twitch, &mut result.platform_captured_at.twitch),
+             (&mut result.kick, &mut result.platform_captured_at.kick)].into_iter().enumerate() {
+@@ -483,6 +528,38 @@
+         changed
+     }
+ 
++    fn should_publish_catalog(&self, show_cached: bool, event: Option<&LiveCatalogEvent>, now: Instant) -> bool {
++        show_cached || matches!(event, Some(LiveCatalogEvent::Updated))
++            || (self.cached.is_some() && self.fresh_until.iter().flatten().any(|until| *until <= now))
++    }
++
++    fn prepare_presentation(&mut self, dir: &Path) -> (bool, Option<LiveCatalogPresentation>) {
++        if self.cached.is_none() { return (false, None); }
++        let Some(scope) = self.scope.as_ref() else { return (false, None) };
++        let observed = load_lives_status(dir, scope.account);
++        if LiveListScope::current(scope.account, &observed).as_ref() != Some(scope) {
++            self.sync_scope(dir, None);
++            return (true, None);
++        }
++        let now = Instant::now();
++        self.expire_at(now);
++        (false, self.presentation_at(now))
++    }
++
++    #[cfg(test)]
++    fn focused_tick_presentation(
++        &mut self, dir: &Path, current: &Status, can_request: bool, show_cached: bool,
++    ) -> (Option<LiveCatalogEvent>, Option<LiveCatalogPresentation>) {
++        TEST_BEFORE_FOCUSED_TICK.with(|hook| {
++            if let Some(hook) = hook.borrow_mut().take() { hook(self); }
++        });
++        let event = self.tick_for_selection(dir, current, can_request, true);
++        let presentation = if show_cached || matches!(event, Some(LiveCatalogEvent::Updated)) {
++            self.prepare_presentation(dir).1
++        } else { None };
++        (event, presentation)
++    }
++
+     fn tick_for_selection(
+         &mut self,
+         dir: &Path,
+@@ -511,14 +588,16 @@
+             return Some(LiveCatalogEvent::Waiting);
+         }
+         if let Some(work) = self.work.take() {
+-            return match crate::chrome_restock::poll_live_discovery(dir, &work.ticket) {
++            let result = crate::chrome_restock::poll_live_discovery(dir, &work.ticket);
++            let observed = load_status(dir, account);
++            if LiveListScope::current(account, &observed).as_ref() != Some(scope) {
++                self.work = Some(work);
++                self.sync_scope(dir, None);
++                return Some(LiveCatalogEvent::Waiting);
++            }
++            return match result {
+                 Ok(Some(result)) => {
+                     self.deferred_poll = None;
+-                    let current = load_status(dir, account);
+-                    if LiveListScope::current(account, &current).as_ref() != Some(scope) {
+-                        self.cached = None;
+-                        return Some(LiveCatalogEvent::Waiting);
+-                    }
+                     if result.status == LiveDiscoveryStatus::Failed {
+                         self.retry();
+                         return Some(LiveCatalogEvent::Failed("Não foi possível ler os canais."));
+@@ -573,6 +652,35 @@
+             }
+         }
+     }
++}
++
++fn tick_catalog_queue(
++    dir: &Path, catalogs: &mut [LiveCatalogAccount; 4], statuses: &[Status; 4],
++    focused: usize, next_background_slot: &mut usize,
++) -> ([bool; 4], Option<LiveCatalogEvent>) {
++    let mut changed = [false; 4];
++    let mut event = None;
++    let mut can_request = live_catalog_can_request(catalogs);
++    let slots = catalogs.len();
++    let start = *next_background_slot;
++    let background = (0..slots).map(move |offset| (start + offset) % slots);
++    for index in std::iter::once(focused).chain(background.filter(|index| *index != focused)) {
++        let had_scope = catalogs[index].scope.is_some();
++        let update = catalogs[index].tick_for_selection(dir, &statuses[index], can_request, index == focused);
++        if matches!(update, Some(LiveCatalogEvent::Requested)) {
++            can_request = false;
++            if index != focused { *next_background_slot = (index + 1) % slots; }
++        }
++        #[cfg(test)]
++        if index == focused {
++            TEST_AFTER_FOCUSED_TICK.with(|hook| {
++                if let Some(hook) = hook.borrow_mut().take() { hook(&mut catalogs[index]); }
++            });
++        }
++        changed[index] = had_scope && catalogs[index].scope.is_none();
++        if index == focused { event = update; }
++    }
++    (changed, event)
+ }
+ 
+ fn live_catalog_retry_delay(failures: u8) -> Duration {
+@@ -2529,102 +2637,74 @@
+         let account = catalog_toolbar.account.get();
+         let focused = usize::from(account - 1);
+         let statuses: [_; 4] = std::array::from_fn(|index| load_lives_status(&catalog_dir, index as u8 + 1));
+-        let scope_changed = std::array::from_fn::<_, 4, _>(|index| {
+-            let scope = LiveListScope::current(index as u8 + 1, &statuses[index]);
+-            catalogs[index].sync_scope(&catalog_dir, scope)
+-        });
++        let account_changed = lives_account_changed.replace(false);
++        #[cfg(feature = "dev-logs")]
++        let log_visible = log_window.upgrade().is_some_and(|window| window.is_visible());
++        #[cfg(not(feature = "dev-logs"))]
++        let log_visible = false;
++        let lives_selected = page_window_tick.upgrade().is_some_and(|window| window.is_visible())
++            && pages_tick.visible_child_name().as_deref() == Some("lives")
++            && !profiles_tick.is_open() && !log_visible;
++        let show_cached = account_changed || (lives_selected && !was_selected);
++        was_selected = lives_selected;
++
++        let (scope_changed, selected_scope, tick_invalidated, event, mut no_history) = {
++            let mut scope_changed = std::array::from_fn::<_, 4, _>(|index| {
++                catalogs[index].sync_scope(&catalog_dir, LiveListScope::current(index as u8 + 1, &statuses[index]))
++            });
++            if (show_cached || scope_changed[focused]) && lives_selected {
++                catalogs[focused].prepare_reentry();
++            }
++            let (queue_changed, event) = tick_catalog_queue(&catalog_dir, &mut catalogs, &statuses, focused, &mut next_background_slot);
++            for index in 0..catalogs.len() { scope_changed[index] |= queue_changed[index]; }
++            let tick_invalidated = queue_changed[focused];
++            let selected_scope = catalogs[focused].scope.clone();
++            let no_history = catalogs[focused].last_known.iter().all(Option::is_none);
++            (scope_changed, selected_scope, tick_invalidated, event, no_history)
++        };
++
+         for (index, changed) in scope_changed.iter().enumerate() {
+             if *changed { lives.forget_saved_selection(index as u8 + 1); }
+         }
+-        let account_changed = lives_account_changed.replace(false);
+-
+-        #[cfg(feature = "dev-logs")]
+-        let log_visible = log_window
+-            .upgrade()
+-            .is_some_and(|window| window.is_visible());
+-        #[cfg(not(feature = "dev-logs"))]
+-        let log_visible = false;
+-        let lives_selected = page_window_tick
+-            .upgrade()
+-            .is_some_and(|window| window.is_visible())
+-            && pages_tick.visible_child_name().as_deref() == Some("lives")
+-            && !profiles_tick.is_open()
+-            && !log_visible;
+-
+-        if scope_changed[focused] && !account_changed {
+-            lives.reset(account);
+-        }
+-        let show_cached = account_changed || (lives_selected && !was_selected);
++        if tick_invalidated || (scope_changed[focused] && !account_changed) { lives.reset(account); }
+         if show_cached || scope_changed[focused] {
+-            if lives_selected {
+-                catalogs[focused].prepare_reentry();
+-            }
+             catalog_error_shown = false;
+             last_catalog_notice = None;
+         }
+-        was_selected = lives_selected;
+-
+         if lives_selected {
+-            let scope = catalogs[focused].scope.as_ref();
+-            lives.set_auto_scope(account, scope.map(|scope| {
+-                (scope.character.as_str(), scope.session.as_str())
+-            }));
+-            if show_cached && let Some(result) = catalogs[focused].cached() {
+-                lives.update_catalog_with_history(&result.twitch, &result.kick, &catalogs[focused].display_viewers,
+-                    result.status == LiveDiscoveryStatus::Complete,
+-                    catalogs[focused].stale_platform(0).map(|(_, urls)| urls),
+-                    catalogs[focused].stale_platform(1).map(|(_, urls)| urls));
+-            }
+-        }
+-
+-        let mut event = None;
+-        let mut can_request = live_catalog_can_request(&catalogs);
+-        let slots = catalogs.len();
+-        let start = next_background_slot;
+-        let background = (0..slots).map(move |offset| (start + offset) % slots);
+-        for index in std::iter::once(focused).chain(background.filter(|index| *index != focused)) {
+-            let update = catalogs[index].tick_for_selection(
+-                &catalog_dir, &statuses[index], can_request, index == focused,
+-            );
+-            if matches!(update, Some(LiveCatalogEvent::Requested)) {
+-                can_request = false;
+-                if index != focused {
+-                    next_background_slot = (index + 1) % catalogs.len();
++            lives.set_auto_scope(account, selected_scope.as_ref().map(|scope| (scope.character.as_str(), scope.session.as_str())));
++            let mut scope_missing = selected_scope.is_none();
++            if catalogs[focused].should_publish_catalog(show_cached, event.as_ref(), Instant::now()) {
++                let (invalidated, presentation) = catalogs[focused].prepare_presentation(&catalog_dir);
++                if invalidated {
++                    lives.forget_saved_selection(account);
++                    lives.reset(account);
++                    scope_missing = true;
++                    no_history = true;
++                    catalog_error_shown = false;
++                    last_catalog_notice = None;
+                 }
+-            }
+-            if index == focused {
+-                event = update;
+-            }
+-        }
+-
+-        if lives_selected {
++                if let Some(presentation) = presentation { presentation.publish(&lives); }
++            }
+             let mut notice = |message| {
+-                if last_catalog_notice.replace(message) != Some(message)
+-                    && !lives.error.root.is_visible()
+-                {
++                if last_catalog_notice.replace(message) != Some(message) && !lives.error.root.is_visible() {
+                     lives.error.inform(message);
+                 }
+             };
+             match event {
+                 Some(LiveCatalogEvent::Updated) => {
+-                    if let Some(result) = catalogs[focused].cached() {
+-                        lives.update_catalog_with_history(&result.twitch, &result.kick, &catalogs[focused].display_viewers,
+-                            result.status == LiveDiscoveryStatus::Complete,
+-                            catalogs[focused].stale_platform(0).map(|(_, urls)| urls),
+-                            catalogs[focused].stale_platform(1).map(|(_, urls)| urls));
+-                    }
+                     catalog_error_shown = false;
+                 }
+                 Some(LiveCatalogEvent::Requested) => {}
+-                Some(LiveCatalogEvent::Waiting) if catalogs[focused].last_known.iter().all(Option::is_none) => notice("Aguardando o Jogo ficar livre."),
++                Some(LiveCatalogEvent::Waiting) if no_history => notice("Aguardando o Jogo ficar livre."),
+                 Some(LiveCatalogEvent::Waiting) => {}
+                 Some(LiveCatalogEvent::Failed(message)) => {
+-                    if catalogs[focused].last_known.iter().all(Option::is_none) && !catalog_error_shown {
++                    if no_history && !catalog_error_shown {
+                         lives.error.show(message, "Vamos tentar de novo.");
+                         catalog_error_shown = true;
+                     }
+                 }
+-                None if catalogs[focused].scope.is_none() => notice(if statuses[focused].connected {
++                None if scope_missing => notice(if statuses[focused].connected {
+                     "Aguardando confirmação do Jogo para carregar as lives."
+                 } else {
+                     "A conta selecionada está desconectada."
+@@ -2641,6 +2721,312 @@
+     use super::*;
+     use crate::chrome_restock::live_playback_preference;
+     use std::fs;
++
++    fn fixture_pending_selection_during_tick(change_scope: bool, no_work: bool) -> io::Result<()> {
++        gtk::init().unwrap();
++        let dir = env_fixture("pending-selection-tick")?;
++        let mut status = Status::default();
++        status.connected = true;
++        status.character = Some("Fixture".into());
++        status.session = Some(format!("{}:1", std::process::id()));
++        status.document_href = Some("https://pokeafk.io/".into());
++        status.document_token = Some("doc-old".into());
++        let status_path = dir.join("conta-1-status.json");
++        fs::write(&status_path, serde_json::to_vec(&status)?)?;
++        let host = fs::File::create(dir.join("conta-1.lock"))?;
++        host.try_lock()?;
++        let session = status.session.as_deref().unwrap();
++        let now = UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
++        let incoming = LiveDiscoveryResult { id:"fixture".into(), account:1, session:session.into(), expires:u64::MAX,
++            document_href:"https://pokeafk.io/".into(), document_token:"doc-old".into(),
++            status:LiveDiscoveryStatus::Complete, restored:true,
++            twitch:vec!["https://www.twitch.tv/fixturealpha".into()], kick:vec![], viewers:std::collections::BTreeMap::new(),
++            platform_captured_at:crate::chrome_restock::LiveCatalogTimes { twitch:Some(now), kick:Some(now) } };
++        let mut catalog = LiveCatalogAccount::default();
++        catalog.sync_scope(&dir, LiveListScope::current(1, &status));
++        assert!(catalog.merge(incoming));
++        let account = Rc::new(Cell::new(1));
++        let page = chrome_lives::build(account, Rc::new(|_, _, _| {}), Some(&dir));
++        page.set_auto_scope(1, Some(("Fixture", session)));
++        catalog.presentation().unwrap().publish(&page);
++        fn channel(widget: &gtk::Widget, selected: bool) -> Option<gtk::Button> {
++            if widget.has_css_class("lives-channel") && (!selected || widget.has_css_class("selected")) {
++                return widget.clone().downcast::<gtk::Button>().ok();
++            }
++            let mut child = widget.first_child();
++            while let Some(node) = child { if let Some(found) = channel(&node, selected) { return Some(found); } child = node.next_sibling(); }
++            None
++        }
++        channel(page.root.upcast_ref(), false).unwrap().emit_clicked();
++        assert!(channel(page.root.upcast_ref(), true).is_some(), "fixture must start with a selected channel");
++        page.select_account(2);
++        page.select_account(1);
++        page.set_auto_scope(1, Some(("Fixture", session)));
++        assert!(channel(page.root.upcast_ref(), true).is_none(), "selection must be pending");
++        if change_scope {
++            if !no_work {
++            assert!(matches!(catalog.tick_for_selection(&dir, &status, true, true), Some(LiveCatalogEvent::Requested)));
++            let ticket = &catalog.work.as_ref().unwrap().ticket;
++            let response = serde_json::json!({"id":ticket.id, "account":1, "session":session, "expires":serde_json::to_value(ticket)?["expires"],
++                "document_href":"https://pokeafk.io/", "document_token":"doc-old", "status":"complete", "restored":true,
++                "twitch":["https://www.twitch.tv/fixturealpha"], "kick":[], "viewers":{}, "platform_captured_at":{"twitch":now,"kick":now}});
++            fs::remove_file(dir.join("conta-1-buscar-lives.json"))?;
++            fs::write(dir.join("conta-1-buscar-lives-resultado.json"), serde_json::to_vec(&response)?)?;
++            }
++            let mut changed = status.clone();
++            changed.document_token = Some("doc-new".into());
++            let payload = serde_json::to_vec(&changed)?;
++            TEST_BEFORE_FOCUSED_TICK.with(|hook| hook.replace(Some(Box::new(move |_| fs::write(status_path, payload).unwrap()))));
++        } else {
++            TEST_BEFORE_FOCUSED_TICK.with(|hook| hook.replace(Some(Box::new(|catalog| {
++                catalog.fresh_until[0] = Some(Instant::now() - Duration::from_millis(1));
++            }))));
++        }
++        let (_event, presentation) = catalog.focused_tick_presentation(&dir, &status, !no_work, true);
++        if change_scope { assert!(catalog.scope.is_none() && catalog.cached().is_none(), "changed scope must invalidate authority"); }
++        if let Some(presentation) = presentation { presentation.publish(&page); }
++        assert!(channel(page.root.upcast_ref(), true).is_none(), "history or obsolete scope must never restore pending selection");
++        eprintln!("PENDING_SELECTION mode={} restored=false", if change_scope { "scope" } else { "expiry" });
++        drop(host);
++        fs::remove_dir_all(dir)
++    }
++
++    #[test]
++    #[ignore = "requires private GTK compositor; synthetic catalog only"]
++    fn fixture_pending_selection_not_restored_after_expiry_tick() -> io::Result<()> {
++        fixture_pending_selection_during_tick(false, false)
++    }
++
++    #[test]
++    #[ignore = "requires private GTK compositor; synthetic catalog only"]
++    fn fixture_pending_selection_not_restored_after_scope_change_tick() -> io::Result<()> {
++        fixture_pending_selection_during_tick(true, false)
++    }
++
++    #[test]
++    #[ignore = "requires private GTK compositor; synthetic catalog only"]
++    fn fixture_pending_selection_not_restored_when_scope_changes_without_work() -> io::Result<()> {
++        fixture_pending_selection_during_tick(true, true)
++    }
++
++    fn queue_fixture_status(dir: &Path, slot: u8, character: &str) -> io::Result<Status> {
++        let mut s = Status::default();
++        s.connected = true; s.character = Some(character.into()); s.session = Some(format!("{}:{slot}",std::process::id()));
++        s.document_href = Some("https://pokeafk.io/".into()); s.document_token = Some(format!("doc-{slot}"));
++        fs::write(dir.join(format!("conta-{slot}-status.json")), serde_json::to_vec(&s)?)?;
++        Ok(s)
++    }
++
++    fn queue_fixture_cached(dir: &Path, status: &Status) -> LiveCatalogAccount {
++        let now = UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
++        let mut catalog = LiveCatalogAccount::default();
++        catalog.sync_scope(dir, LiveListScope::current(1, status));
++        assert!(catalog.merge(LiveDiscoveryResult { id:"fixture".into(), account:1, session:status.session.clone().unwrap(), expires:u64::MAX,
++            document_href:"https://pokeafk.io/".into(), document_token:"doc-1".into(),
++            status:LiveDiscoveryStatus::Complete, restored:true,
++            twitch:vec!["https://www.twitch.tv/fixturealpha".into()], kick:vec![], viewers:Default::default(),
++            platform_captured_at:crate::chrome_restock::LiveCatalogTimes { twitch:Some(now), kick:Some(now) } }));
++        catalog
++    }
++
++    #[test]
++    fn queue_must_not_deliver_snapshot_expired_during_other_slot() -> io::Result<()> {
++        let dir=env_fixture("queue-expiry")?;
++        let a=queue_fixture_status(&dir,1,"Alpha")?;
++        let b=queue_fixture_status(&dir,2,"Beta")?;
++        let host=fs::File::create(dir.join("conta-1.lock"))?; host.try_lock()?;
++        crate::chrome_restock::save_live_playback_preference(&dir,2,"Beta",b.session.as_deref().unwrap(),true)?;
++        let mut catalogs: [LiveCatalogAccount; 4] = std::array::from_fn(|_| Default::default());
++        catalogs[0]=queue_fixture_cached(&dir,&a);
++        catalogs[0].next_scan=Some(Instant::now()+Duration::from_secs(30));
++        catalogs[1].sync_scope(&dir, LiveListScope::current(2,&b));
++        let statuses=[a,b,Status::default(),Status::default()];
++        tick_catalog_queue(&dir,&mut catalogs,&statuses,0,&mut 0);
++        assert!(catalogs[1].work.is_some(), "other slot must actually run");
++        catalogs[0].fresh_until[0]=Some(Instant::now()-Duration::from_millis(1));
++        let (_,presentation)=catalogs[0].prepare_presentation(&dir);
++        let presentation=presentation.expect("presentation after expiry");
++        assert!(presentation.result.twitch.is_empty(), "expired snapshot must not authorize pending selection");
++        catalogs[1].cancel(&dir);
++        drop(host);
++        fs::remove_dir_all(dir)
++    }
++
++    #[test]
++    fn queue_must_not_deliver_snapshot_after_other_slot_changes_scope() -> io::Result<()> {
++        let dir=env_fixture("queue-scope")?;
++        let a=queue_fixture_status(&dir,1,"Alpha")?;
++        let b=queue_fixture_status(&dir,2,"Beta")?;
++        let host=fs::File::create(dir.join("conta-1.lock"))?; host.try_lock()?;
++        crate::chrome_restock::save_live_playback_preference(&dir,2,"Beta",b.session.as_deref().unwrap(),true)?;
++        let mut catalogs: [LiveCatalogAccount; 4] = std::array::from_fn(|_| Default::default());
++        catalogs[0]=queue_fixture_cached(&dir,&a);
++        catalogs[0].next_scan=Some(Instant::now()+Duration::from_secs(30));
++        catalogs[1].sync_scope(&dir, LiveListScope::current(2,&b));
++        let statuses=[a.clone(),b,Status::default(),Status::default()];
++        tick_catalog_queue(&dir,&mut catalogs,&statuses,0,&mut 0);
++        assert!(catalogs[1].work.is_some(), "other slot must actually run");
++        let mut changed=a.clone(); changed.document_token=Some("new-doc".into());
++        fs::write(dir.join("conta-1-status.json"),serde_json::to_vec(&changed)?)?;
++        let (invalidated,presentation)=catalogs[0].prepare_presentation(&dir);
++        assert!(invalidated && presentation.is_none(), "old scope snapshot must not be delivered");
++        catalogs[1].cancel(&dir);
++        drop(host);
++        fs::remove_dir_all(dir)
++    }
++
++    #[test]
++    fn queue_drops_presentation_when_native_host_has_exited() -> io::Result<()> {
++        let dir=env_fixture("queue-host-exit")?;
++        let a=queue_fixture_status(&dir,1,"Alpha")?;
++        let host=fs::File::create(dir.join("conta-1.lock"))?; host.try_lock()?;
++        let mut catalog=queue_fixture_cached(&dir,&a);
++        drop(host);
++        let (invalidated,presentation)=catalog.prepare_presentation(&dir);
++        assert!(invalidated && presentation.is_none() && catalog.scope.is_none());
++        fs::remove_dir_all(dir)
++    }
++
++    #[test]
++    fn queue_emission_spends_quota_even_if_cancel_is_contended() -> io::Result<()> {
++        let dir=env_fixture("queue-emission")?;
++        let a=queue_fixture_status(&dir,1,"Alpha")?;
++        let b=queue_fixture_status(&dir,2,"Beta")?;
++        let host=fs::File::create(dir.join("conta-1.lock"))?; host.try_lock()?;
++        crate::chrome_restock::save_live_playback_preference(&dir,2,"Beta",b.session.as_deref().unwrap(),true)?;
++        let mut catalogs: [LiveCatalogAccount; 4] = std::array::from_fn(|_| Default::default());
++        catalogs[0].sync_scope(&dir,LiveListScope::current(1,&a));
++        catalogs[1].sync_scope(&dir,LiveListScope::current(2,&b));
++        let held=Rc::new(RefCell::new(None));
++        let h=held.clone(); let status_path=dir.join("conta-1-status.json"); let lock_path=dir.join("conta-1-buscar-lives.lock");
++        let mut changed=a.clone(); changed.document_token=Some("new-doc".into());
++        let payload=serde_json::to_vec(&changed)?;
++        let scope_dir=dir.clone();
++        TEST_AFTER_FOCUSED_TICK.with(|hook| hook.replace(Some(Box::new(move |catalog| {
++            let file=fs::OpenOptions::new().write(true).open(lock_path).unwrap(); file.try_lock().unwrap();
++            h.replace(Some(file)); fs::write(status_path,payload).unwrap();
++            catalog.sync_scope(&scope_dir,None);
++        }))));
++        let statuses=[a,b,Status::default(),Status::default()];
++        let (_,event)=tick_catalog_queue(&dir,&mut catalogs,&statuses,0,&mut 0);
++        assert!(catalogs[0].pending_cancel.is_some(), "cancellation must actually be contended");
++        assert!(matches!(event, Some(LiveCatalogEvent::Requested)), "emission stays observable");
++        assert!(!dir.join("conta-2-buscar-lives.json").exists(), "first emitted request must spend this cycle's quota");
++        drop(held.borrow_mut().take());
++        catalogs[0].finish_cancel(&dir);
++        drop(host);
++        fs::remove_dir_all(dir)
++    }
++
++    fn fixture_late_expiry_after_other_slot(requested: bool, check_manual: bool) -> io::Result<()> {
++        gtk::init().unwrap();
++        let dir = env_fixture("late-expiry-open-lives")?;
++        let a = queue_fixture_status(&dir, 1, "Alpha")?;
++        let b = queue_fixture_status(&dir, 2, "Beta")?;
++        let host = fs::File::create(dir.join("conta-1.lock"))?;
++        host.try_lock()?;
++        crate::chrome_restock::save_live_playback_preference(&dir, 2, "Beta", b.session.as_deref().unwrap(), true)?;
++        let mut catalogs: [LiveCatalogAccount; 4] = std::array::from_fn(|_| Default::default());
++        catalogs[0] = queue_fixture_cached(&dir, &a);
++        if !requested { catalogs[0].next_scan = Some(Instant::now() + Duration::from_secs(30)); }
++        catalogs[1].sync_scope(&dir, LiveListScope::current(2, &b));
++        let account = Rc::new(Cell::new(1));
++        let page = chrome_lives::build(account, Rc::new(|_, _, _| {}), Some(&dir));
++        page.set_auto_scope(1, Some(("Alpha", a.session.as_deref().unwrap())));
++        catalogs[0].presentation().unwrap().publish(&page);
++        fn row(widget: &gtk::Widget) -> Option<gtk::Button> {
++            if widget.has_css_class("lives-channel") { return widget.clone().downcast::<gtk::Button>().ok(); }
++            let mut child = widget.first_child();
++            while let Some(node) = child { if let Some(found) = row(&node) { return Some(found); } child = node.next_sibling(); }
++            None
++        }
++        let initial_row = row(page.root.upcast_ref()).expect("GTK list must already be present");
++        initial_row.emit_clicked();
++        assert!(initial_row.has_css_class("selected"), "synthetic selection must exist before expiry");
++        if !requested {
++            page.select_account(2);
++            page.select_account(1);
++            catalogs[0].presentation().unwrap().publish(&page);
++            page.set_auto_scope(1, Some(("Alpha", a.session.as_deref().unwrap())));
++            assert!(!row(page.root.upcast_ref()).unwrap().has_css_class("selected"), "choice must remain pending before late expiry");
++        }
++        TEST_AFTER_FOCUSED_TICK.with(|hook| hook.replace(Some(Box::new(|catalog| {
++            catalog.fresh_until[0] = Some(Instant::now() - Duration::from_millis(1));
++        }))));
++        let statuses = [a, b, Status::default(), Status::default()];
++        let (_, event) = tick_catalog_queue(&dir, &mut catalogs, &statuses, 0, &mut 0);
++        if requested {
++            assert!(matches!(event, Some(LiveCatalogEvent::Requested)));
++            assert!(catalogs[1].work.is_none(), "quota prevents second request");
++        } else {
++            assert!(event.is_none());
++            assert!(catalogs[1].work.is_some(), "other slot actually ran");
++        }
++        let now = Instant::now();
++        assert!(catalogs[0].should_publish_catalog(false, event.as_ref(), now), "late expiry must trigger publication with Lives already open");
++        let (invalidated, presentation) = catalogs[0].prepare_presentation(&dir);
++        assert!(!invalidated);
++        let presentation = presentation.expect("late expiry presentation");
++        assert!(presentation.result.twitch.is_empty(), "expired data cannot authorize restoration");
++        assert!(presentation.stale[0].is_some(), "history must remain visible");
++        presentation.publish(&page);
++        let stale = row(page.root.upcast_ref()).expect("historical row remains visible");
++        assert_eq!(stale.has_css_class("selected"), requested, "expiry preserves an active selection but must not restore one");
++        if check_manual {
++            stale.emit_clicked();
++            assert!(stale.has_css_class("selected"), "explicit manual selection remains available");
++        }
++        catalogs[0].cancel(&dir); catalogs[1].cancel(&dir);
++        drop(host);
++        fs::remove_dir_all(dir)
++    }
++
++    #[test]
++    #[ignore = "requires private GTK compositor; synthetic catalog only"]
++    fn fixture_late_expiry_with_no_event_publishes_history() -> io::Result<()> {
++        fixture_late_expiry_after_other_slot(false, false)
++    }
++
++    #[test]
++    #[ignore = "requires private GTK compositor; synthetic catalog only"]
++    fn fixture_late_expiry_with_requested_event_publishes_history() -> io::Result<()> {
++        fixture_late_expiry_after_other_slot(true, false)
++    }
++
++    #[test]
++    #[ignore = "requires private GTK compositor; synthetic catalog only"]
++    fn fixture_historical_row_remains_manually_selectable() -> io::Result<()> {
++        fixture_late_expiry_after_other_slot(false, true)
++    }
++
++    #[test]
++    fn presentation_expires_only_one_platform_before_snapshot() {
++        let now = UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
++        let mut catalog = LiveCatalogAccount::default();
++        let incoming = LiveDiscoveryResult {
++            id: "fixture".into(), account: 1, session: "1:1".into(), expires: u64::MAX,
++            document_href: "https://pokeafk.io/".into(), document_token: "doc".into(),
++            status: LiveDiscoveryStatus::Complete, restored: true,
++            twitch: vec!["https://www.twitch.tv/fixturealpha".into()],
++            kick: vec!["https://kick.com/fixturebeta".into()],
++            viewers: std::collections::BTreeMap::new(),
++            platform_captured_at: crate::chrome_restock::LiveCatalogTimes { twitch: Some(now), kick: Some(now) },
++        };
++        assert!(catalog.merge(incoming));
++        let boundary = Instant::now();
++        catalog.fresh_until[0] = Some(boundary);
++        catalog.fresh_until[1] = Some(boundary + Duration::from_nanos(1));
++        assert!(catalog.should_publish_catalog(false, None, boundary));
++        assert_eq!(catalog.fresh_until[0], Some(boundary), "decision must not consume expiry before publication");
++        assert!(catalog.presentation_at(boundary).is_none());
++        assert!(catalog.expire_at(boundary));
++        let view = catalog.presentation_at(boundary).unwrap();
++        assert!(view.result.twitch.is_empty(), "expired Twitch cannot authorize restoration");
++        assert_eq!(view.result.kick, ["https://kick.com/fixturebeta"]);
++        assert_eq!(view.stale[0].as_deref(), Some(["https://www.twitch.tv/fixturealpha".to_string()].as_slice()));
++        assert!(view.stale[1].is_none(), "fresh Kick must remain current");
++        assert!(view.result.status != LiveDiscoveryStatus::Complete);
++    }
+ 
+     #[test]
+     #[ignore = "requires private GTK compositor; synthetic accounts only"]
