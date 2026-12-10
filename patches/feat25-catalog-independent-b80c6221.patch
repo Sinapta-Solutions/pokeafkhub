@@ -1,0 +1,417 @@
+--- a/src/chrome_toolbar.rs
++++ b/src/chrome_toolbar.rs
+@@ -3,7 +3,7 @@
+ use crate::{chrome_lives, chrome_pages};
+ use crate::chrome_restock::{
+     LiveDiscoveryResult, LiveDiscoveryStatus, LiveDiscoveryTicket, Status,
+-    live_catalog_discovery_ready, live_playback_preference, load_control, load_lives_status, load_status,
++    live_catalog_discovery_ready, load_control, load_lives_status, load_status,
+     valid_avatar,
+ };
+ use crate::chrome_update::{self, DOWNLOAD, DownloadProgress, MAX_NOTES, ReleaseNotes};
+@@ -487,18 +487,12 @@
+         &mut self,
+         dir: &Path,
+         current: &Status,
+-        foreground: bool,
+         can_request: bool,
+     ) -> Option<LiveCatalogEvent> {
+         if !self.finish_cancel(dir) { return Some(LiveCatalogEvent::Waiting); }
+         if self.expire() { return Some(LiveCatalogEvent::Updated); }
+         let scope = self.scope.as_ref()?;
+         let account = scope.account;
+-        if !foreground && !live_playback_preference(dir, account, &scope.character) {
+-            self.cancel(dir);
+-            self.next_scan = None;
+-            return None;
+-        }
+ 
+         if self.deferred_poll.is_some_and(|at| Instant::now() < at) {
+             return Some(LiveCatalogEvent::Waiting);
+@@ -2574,7 +2568,7 @@
+         let background = (0..slots).map(move |offset| (start + offset) % slots);
+         for index in std::iter::once(focused).chain(background.filter(|index| *index != focused)) {
+             let update = catalogs[index].tick(
+-                &catalog_dir, &statuses[index], index == focused && lives_selected, can_request,
++                &catalog_dir, &statuses[index], can_request,
+             );
+             if matches!(update, Some(LiveCatalogEvent::Requested)) {
+                 can_request = false;
+@@ -2629,6 +2623,7 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use crate::chrome_restock::live_playback_preference;
+     use std::fs;
+ 
+     #[test]
+@@ -2910,7 +2905,7 @@
+         let mut catalog = LiveCatalogAccount::default();
+         assert!(catalog.sync_scope(&dir, LiveListScope::current(1, &load_lives_status(&dir, 1))));
+         assert!(matches!(
+-            catalog.tick(&dir, &status, true, true),
++            catalog.tick(&dir, &status, true),
+             Some(LiveCatalogEvent::Requested)
+         ));
+         drop(owner);
+@@ -2994,7 +2989,7 @@
+         publish(&catalog);
+         assert_eq!(text_count("Lista desatualizada"), 0);
+         catalog.fresh_until[0] = Some(Instant::now() - Duration::from_secs(1));
+-        assert!(matches!(catalog.tick(&dir, &status, true, false), Some(LiveCatalogEvent::Updated)));
++        assert!(matches!(catalog.tick(&dir, &status, false), Some(LiveCatalogEvent::Updated)));
+         publish(&catalog);
+         assert_eq!(text_count("Lista desatualizada"), 0);
+         assert_eq!(text_count("alpha"), 1, "last-known Twitch is displayed");
+@@ -3003,7 +2998,7 @@
+         assert_eq!(catalog.display_viewers.get("https://www.twitch.tv/alpha"), Some(&300));
+         assert!(!catalog.cached().unwrap().viewers.contains_key("https://www.twitch.tv/alpha"), "retained metrics are presentation only");
+         catalog.next_scan = None;
+-        assert!(matches!(catalog.tick(&dir, &status, true, true), Some(LiveCatalogEvent::Requested)));
++        assert!(matches!(catalog.tick(&dir, &status, true), Some(LiveCatalogEvent::Requested)));
+         let ticket = catalog.work.as_ref().unwrap().ticket.clone();
+         let response = serde_json::json!({"id":ticket.id, "account":1, "session":"100:1",
+             "expires":serde_json::to_value(&ticket)?["expires"], "document_href":"https://pokeafk.io/", "document_token":"doc-1",
+@@ -3011,7 +3006,7 @@
+             "platform_captured_at":{"twitch":now + 1}});
+         fs::remove_file(dir.join("conta-1-buscar-lives.json"))?;
+         fs::write(dir.join("conta-1-buscar-lives-resultado.json"), serde_json::to_vec(&response)?)?;
+-        assert!(matches!(catalog.tick(&dir, &status, true, true), Some(LiveCatalogEvent::Updated)));
++        assert!(matches!(catalog.tick(&dir, &status, true), Some(LiveCatalogEvent::Updated)));
+         publish(&catalog);
+         assert_eq!(text_count("Lista desatualizada"), 0, "confirmed empty replaces stale presentation");
+         assert_eq!(text_count("alpha"), 0);
+@@ -3045,7 +3040,7 @@
+             platform_captured_at:crate::chrome_restock::LiveCatalogTimes { twitch:Some(now), kick:Some(now) } };
+         assert!(catalog.merge(item.clone()));
+         catalog.fresh_until[0] = Some(Instant::now() - Duration::from_secs(1));
+-        assert!(matches!(catalog.tick(&dir, &status, true, false), Some(LiveCatalogEvent::Updated)));
++        assert!(matches!(catalog.tick(&dir, &status, false), Some(LiveCatalogEvent::Updated)));
+         let current = catalog.cached().unwrap();
+         assert_ne!(current.status, LiveDiscoveryStatus::Complete);
+         assert!(current.twitch.is_empty(), "expired rows must not remain current");
+@@ -3071,7 +3066,7 @@
+         assert!(catalog.cached().unwrap().twitch.is_empty());
+         assert_eq!(catalog.cached().unwrap().kick, ["https://kick.com/beta"]);
+         catalog.fresh_until = [Some(Instant::now() - Duration::from_secs(1)); 2];
+-        assert!(matches!(catalog.tick(&dir, &status, true, false), Some(LiveCatalogEvent::Updated)));
++        assert!(matches!(catalog.tick(&dir, &status, false), Some(LiveCatalogEvent::Updated)));
+         assert_eq!(catalog.stale_platform(0), Some((now + 1, [].as_slice())));
+         assert_eq!(catalog.stale_platform(1), Some((now, ["https://kick.com/beta".to_string()].as_slice())));
+         assert_ne!(catalog.cached().unwrap().status, LiveDiscoveryStatus::Complete);
+@@ -3098,7 +3093,7 @@
+             status.session = Some("100:1".into()); status.document_href = Some("https://pokeafk.io/".into()); status.document_token = Some("doc-1".into());
+             fs::write(dir.join("conta-1-status.json"), serde_json::to_vec(&status)?)?;
+             let mut catalog = LiveCatalogAccount::default(); catalog.sync_scope(&dir, LiveListScope::current(1, &status));
+-            assert!(matches!(catalog.tick(&dir, &status, true, true), Some(LiveCatalogEvent::Requested)));
++            assert!(matches!(catalog.tick(&dir, &status, true), Some(LiveCatalogEvent::Requested)));
+             let ticket = catalog.work.as_ref().unwrap().ticket.clone();
+             let expires = serde_json::to_value(&ticket)?["expires"].as_u64().unwrap() + u64::from(case == "expiry");
+             let result = serde_json::json!({"id":ticket.id,"account":1,"session":"100:1","expires":expires,
+@@ -3106,7 +3101,7 @@
+                 "status":"complete","restored":true,"twitch":[],"kick":[],"viewers":{},"platform_captured_at":{}});
+             let path=dir.join("conta-1-buscar-lives-resultado.json"); fs::write(&path,serde_json::to_vec(&result)?)?;
+             let before=fs::read(&path)?; catalog.work.as_mut().unwrap().started=Instant::now()-Duration::from_secs(41);
+-            assert!(matches!(catalog.tick(&dir,&status,true,true),Some(LiveCatalogEvent::Failed(_))));
++            assert!(matches!(catalog.tick(&dir,&status, true),Some(LiveCatalogEvent::Failed(_))));
+             assert_eq!(fs::read(&path)?,before); assert!(catalog.pending_cancel.is_some());
+             assert!(!dir.join("conta-1-buscar-lives-cancelamento.json").exists());
+             fs::remove_dir_all(dir)?;
+@@ -3121,16 +3116,16 @@
+         status.session = Some("100:1".into()); status.document_href = Some("https://pokeafk.io/".into()); status.document_token = Some("doc-1".into());
+         fs::write(dir.join("conta-1-status.json"), serde_json::to_vec(&status)?)?;
+         let mut catalog = LiveCatalogAccount::default(); catalog.sync_scope(&dir, LiveListScope::current(1, &status));
+-        assert!(matches!(catalog.tick(&dir, &status, true, true), Some(LiveCatalogEvent::Requested)));
++        assert!(matches!(catalog.tick(&dir, &status, true), Some(LiveCatalogEvent::Requested)));
+         let original = catalog.work.as_ref().unwrap().ticket.id.clone();
+         let lock = fs::File::options().write(true).open(dir.join("conta-1-buscar-lives.lock"))?; lock.lock()?;
+         let mut next = status.clone(); next.document_token = Some("doc-2".into());
+         assert!(catalog.sync_scope(&dir, LiveListScope::current(1, &next)));
+         fs::write(dir.join("conta-1-status.json"), serde_json::to_vec(&next)?)?;
+-        assert!(matches!(catalog.tick(&dir, &next, true, true), Some(LiveCatalogEvent::Waiting)));
++        assert!(matches!(catalog.tick(&dir, &next, true), Some(LiveCatalogEvent::Waiting)));
+         drop(lock);
+         catalog.next_cancel_retry = Some(Instant::now());
+-        assert!(matches!(catalog.tick(&dir, &next, true, true), Some(LiveCatalogEvent::Requested)));
++        assert!(matches!(catalog.tick(&dir, &next, true), Some(LiveCatalogEvent::Requested)));
+         assert_ne!(catalog.work.as_ref().unwrap().ticket.id, original);
+         let cancelled: String = serde_json::from_slice(&fs::read(dir.join("conta-1-buscar-lives-cancelamento.json"))?)?;
+         assert_eq!(cancelled, original);
+@@ -3145,10 +3140,10 @@
+         fs::write(dir.join("conta-1-status.json"),serde_json::to_vec(&a)?)?; fs::write(dir.join("conta-2-status.json"),serde_json::to_vec(&b)?)?;
+         let mut catalogs=[LiveCatalogAccount::default(),LiveCatalogAccount::default()];
+         catalogs[0].sync_scope(&dir,LiveListScope::current(1,&a)); catalogs[1].sync_scope(&dir,LiveListScope::current(2,&b));
+-        assert!(matches!(catalogs[0].tick(&dir,&a,true,true),Some(LiveCatalogEvent::Requested)));
++        assert!(matches!(catalogs[0].tick(&dir,&a, true),Some(LiveCatalogEvent::Requested)));
+         let mailbox=fs::File::options().write(true).open(dir.join("conta-1-buscar-lives.lock"))?; mailbox.lock()?;
+         catalogs[0].cancel(&dir); assert!(catalogs[0].pending_cancel.is_some()); assert!(live_catalog_can_request(&catalogs));
+-        assert!(matches!(catalogs[1].tick(&dir,&b,true,true),Some(LiveCatalogEvent::Requested)));
++        assert!(matches!(catalogs[1].tick(&dir,&b, true),Some(LiveCatalogEvent::Requested)));
+         assert!(catalogs[0].pending_cancel.is_some()); drop(mailbox); catalogs[0].next_cancel_retry = Some(Instant::now()); assert!(catalogs[0].finish_cancel(&dir));
+         fs::remove_dir_all(dir)
+     }
+@@ -3164,7 +3159,7 @@
+         let mut catalogs = [LiveCatalogAccount::default(), LiveCatalogAccount::default()];
+         catalogs[0].sync_scope(&dir, LiveListScope::current(1, &a));
+         catalogs[1].sync_scope(&dir, LiveListScope::current(2, &b));
+-        assert!(matches!(catalogs[0].tick(&dir, &a, true, true), Some(LiveCatalogEvent::Requested)));
++        assert!(matches!(catalogs[0].tick(&dir, &a, true), Some(LiveCatalogEvent::Requested)));
+         let ticket = catalogs[0].work.as_ref().unwrap().ticket.clone();
+         let result = serde_json::json!({"id":ticket.id,"account":1,"session":"100:1","expires":serde_json::to_value(&ticket)?["expires"],
+             "document_href":"https://pokeafk.io/","document_token":"doc-a","status":"complete","restored":true,
+@@ -3173,20 +3168,20 @@
+         let path=dir.join("conta-1-buscar-lives-resultado.json"); fs::write(&path,serde_json::to_vec(&result)?)?;
+         let terminal=dir.join("conta-1-buscar-lives-concluido.json"); let broken=terminal.with_extension(format!("{}.new",std::process::id())); fs::create_dir(&broken)?;
+         catalogs[0].work.as_mut().unwrap().started=Instant::now()-Duration::from_secs(41);
+-        assert!(matches!(catalogs[0].tick(&dir,&a,true,true),Some(LiveCatalogEvent::Waiting)));
++        assert!(matches!(catalogs[0].tick(&dir,&a, true),Some(LiveCatalogEvent::Waiting)));
+         assert!(path.exists());
+         catalogs[0].deferred_poll = Some(Instant::now());
+-        assert!(matches!(catalogs[0].tick(&dir,&a,true,true),Some(LiveCatalogEvent::Waiting)));
++        assert!(matches!(catalogs[0].tick(&dir,&a, true),Some(LiveCatalogEvent::Waiting)));
+         assert!(path.exists());
+         assert!(live_catalog_can_request(&catalogs), "a stalled account must not monopolize the global queue");
+         let seat=fs::File::options().write(true).create(true).truncate(false).open(dir.join("seat-job.lock"))?; seat.lock()?;
+-        assert!(matches!(catalogs[1].tick(&dir,&b,true,true),Some(LiveCatalogEvent::Waiting)));
++        assert!(matches!(catalogs[1].tick(&dir,&b, true),Some(LiveCatalogEvent::Waiting)));
+         assert!(catalogs[1].work.is_none()); drop(seat);
+-        assert!(matches!(catalogs[1].tick(&dir,&b,true,true),Some(LiveCatalogEvent::Requested)));
++        assert!(matches!(catalogs[1].tick(&dir,&b, true),Some(LiveCatalogEvent::Requested)));
+         assert!(path.exists() && catalogs[0].work.is_some());
+         fs::remove_dir(&broken)?;
+         catalogs[0].deferred_poll = Some(Instant::now());
+-        catalogs[0].tick(&dir,&a,true,false);
++        catalogs[0].tick(&dir,&a, false);
+         assert!(!path.exists() && catalogs[0].work.is_none(), "A must consume its original result after recovery");
+         assert!(catalogs[1].work.is_some(), "recovering A must not replace B");
+         fs::remove_dir_all(dir)
+@@ -3200,7 +3195,7 @@
+         status.document_href = Some("https://pokeafk.io/".into()); status.document_token = Some("doc-1".into());
+         fs::write(dir.join("conta-1-status.json"), serde_json::to_vec(&status)?)?;
+         let mut catalog = LiveCatalogAccount::default(); catalog.sync_scope(&dir, LiveListScope::current(1, &status));
+-        assert!(matches!(catalog.tick(&dir, &status, true, true), Some(LiveCatalogEvent::Requested)));
++        assert!(matches!(catalog.tick(&dir, &status, true), Some(LiveCatalogEvent::Requested)));
+         let ticket = catalog.work.as_ref().unwrap().ticket.clone();
+         let now = UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+         let result = serde_json::json!({"id":ticket.id, "account":1, "session":"100:1", "expires":serde_json::to_value(&ticket)?["expires"],
+@@ -3211,13 +3206,13 @@
+         fs::write(&result_path, serde_json::to_vec(&result)?)?;
+         let terminal = dir.join("conta-1-buscar-lives-concluido.json");
+         let broken = terminal.with_extension(format!("{}.new", std::process::id())); fs::create_dir(&broken)?;
+-        catalog.tick(&dir, &status, true, true);
++        catalog.tick(&dir, &status, true);
+         assert!(catalog.work.is_some(), "failed consumption must retain the in-flight ticket");
+         assert!(result_path.exists(), "failed consumption must not delete the result");
+         assert!(!dir.join("conta-1-buscar-lives-cancelamento.json").exists());
+         fs::remove_dir(&broken)?;
+         catalog.deferred_poll = Some(Instant::now());
+-        assert!(matches!(catalog.tick(&dir, &status, true, true), Some(LiveCatalogEvent::Updated)));
++        assert!(matches!(catalog.tick(&dir, &status, true), Some(LiveCatalogEvent::Updated)));
+         assert!(!result_path.exists());
+         fs::remove_dir_all(dir)
+     }
+@@ -3234,20 +3229,20 @@
+         fs::write(dir.join("conta-1-status.json"), serde_json::to_vec(&status)?)?;
+         let mut catalog = LiveCatalogAccount::default();
+         catalog.sync_scope(&dir, LiveListScope::current(1, &status));
+-        assert!(matches!(catalog.tick(&dir, &status, true, true), Some(LiveCatalogEvent::Requested)));
++        assert!(matches!(catalog.tick(&dir, &status, true), Some(LiveCatalogEvent::Requested)));
+         let due = Some(Instant::now() + Duration::from_secs(30));
+         catalog.next_scan = due;
+         catalog.prepare_reentry();
+         assert!(catalog.work.is_some() && catalog.next_scan == due, "reentry must not duplicate an in-flight request");
+         catalog.work.as_mut().unwrap().started = Instant::now() - Duration::from_secs(41);
+-        assert!(matches!(catalog.tick(&dir, &status, true, true), Some(LiveCatalogEvent::Failed(_))));
++        assert!(matches!(catalog.tick(&dir, &status, true), Some(LiveCatalogEvent::Failed(_))));
+         assert!(catalog.work.is_none());
+         assert!(catalog.next_scan.is_some_and(|next| next > Instant::now()));
+         let backoff = catalog.next_scan;
+         catalog.prepare_reentry();
+         assert_eq!(catalog.next_scan, backoff, "reentry must respect failure backoff");
+         catalog.next_scan = Some(Instant::now() - Duration::from_millis(1));
+-        assert!(matches!(catalog.tick(&dir, &status, true, true), Some(LiveCatalogEvent::Requested)), "selected healthy account must request again after backoff");
++        assert!(matches!(catalog.tick(&dir, &status, true), Some(LiveCatalogEvent::Requested)), "selected healthy account must request again after backoff");
+         eprintln!("RETRY timeout=failed delay=scheduled selected_healthy=requested_again");
+         let ticket = catalog.work.as_ref().unwrap().ticket.clone();
+         let failure = serde_json::json!({"id":ticket.id, "account":1, "session":"100:1",
+@@ -3255,10 +3250,10 @@
+             "status":"failed", "restored":false, "twitch":[], "kick":[], "viewers":{}, "platform_captured_at":{} });
+         fs::remove_file(dir.join("conta-1-buscar-lives.json"))?;
+         fs::write(dir.join("conta-1-buscar-lives-resultado.json"), serde_json::to_vec(&failure)?)?;
+-        assert!(matches!(catalog.tick(&dir, &status, true, true), Some(LiveCatalogEvent::Failed("Não foi possível ler os canais."))));
++        assert!(matches!(catalog.tick(&dir, &status, true), Some(LiveCatalogEvent::Failed("Não foi possível ler os canais."))));
+         assert!(catalog.next_scan.is_some_and(|next| next > Instant::now()));
+         catalog.next_scan = Some(Instant::now() - Duration::from_millis(1));
+-        assert!(matches!(catalog.tick(&dir, &status, true, true), Some(LiveCatalogEvent::Requested)));
++        assert!(matches!(catalog.tick(&dir, &status, true), Some(LiveCatalogEvent::Requested)));
+         let retry = catalog.work.as_ref().unwrap().ticket.clone();
+         assert_ne!(ticket.id, retry.id);
+         let now = UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+@@ -3268,7 +3263,7 @@
+             "viewers":{}, "platform_captured_at":{"twitch":now,"kick":now}});
+         fs::remove_file(dir.join("conta-1-buscar-lives.json"))?;
+         fs::write(dir.join("conta-1-buscar-lives-resultado.json"), serde_json::to_vec(&complete)?)?;
+-        assert!(matches!(catalog.tick(&dir, &status, true, true), Some(LiveCatalogEvent::Updated)));
++        assert!(matches!(catalog.tick(&dir, &status, true), Some(LiveCatalogEvent::Updated)));
+         let result = catalog.cached().unwrap();
+         assert_eq!(result.status, LiveDiscoveryStatus::Complete);
+         assert_eq!(result.twitch, ["https://www.twitch.tv/alpha"]);
+@@ -3278,14 +3273,14 @@
+         assert_eq!(catalog.next_scan, scheduled_refresh, "a complete fresh cache keeps its normal refresh schedule");
+         eprintln!("RETRY failed_response=failed delay=scheduled fresh_response=accepted complete_reentry=no_duplicate");
+         catalog.next_scan = None;
+-        assert!(matches!(catalog.tick(&dir, &status, true, true), Some(LiveCatalogEvent::Requested)));
++        assert!(matches!(catalog.tick(&dir, &status, true), Some(LiveCatalogEvent::Requested)));
+         let old_ticket = catalog.work.as_ref().unwrap().ticket.clone();
+         let mut next_status = status.clone();
+         next_status.document_token = Some("doc-2".into());
+         assert!(catalog.sync_scope(&dir, LiveListScope::current(1, &next_status)));
+         assert!(catalog.cached().is_none() && catalog.stale_platform(0).is_none());
+         fs::write(dir.join("conta-1-status.json"), serde_json::to_vec(&next_status)?)?;
+-        assert!(matches!(catalog.tick(&dir, &next_status, true, true), Some(LiveCatalogEvent::Requested)));
++        assert!(matches!(catalog.tick(&dir, &next_status, true), Some(LiveCatalogEvent::Requested)));
+         let current_ticket = catalog.work.as_ref().unwrap().ticket.clone();
+         assert_ne!(old_ticket.id, current_ticket.id);
+         let late = serde_json::json!({"id":old_ticket.id, "account":1, "session":"100:1",
+@@ -3293,16 +3288,16 @@
+             "status":"complete", "restored":true, "twitch":["https://www.twitch.tv/stale"], "kick":[],
+             "viewers":{}, "platform_captured_at":{"twitch":now,"kick":now}});
+         fs::write(dir.join("conta-1-buscar-lives-resultado.json"), serde_json::to_vec(&late)?)?;
+-        assert!(catalog.tick(&dir, &next_status, true, true).is_none());
++        assert!(catalog.tick(&dir, &next_status, true).is_none());
+         assert!(catalog.work.is_some() && catalog.cached().is_none() && catalog.stale_platform(0).is_none(),
+             "a late result from the previous document must not populate either cache");
+         eprintln!("RETRY document_changed=cleared late_response=rejected");
+         catalog.work.as_mut().unwrap().started = Instant::now() - Duration::from_secs(41);
+-        assert!(matches!(catalog.tick(&dir, &next_status, true, true), Some(LiveCatalogEvent::Failed(_))));
++        assert!(matches!(catalog.tick(&dir, &next_status, true), Some(LiveCatalogEvent::Failed(_))));
+         assert!(dir.join("conta-1-buscar-lives-resultado.json").exists());
+         let stale = fs::read(dir.join("conta-1-buscar-lives-resultado.json"))?;
+         catalog.next_scan = Some(Instant::now() - Duration::from_millis(1));
+-        assert!(matches!(catalog.tick(&dir, &next_status, true, true), Some(LiveCatalogEvent::Requested)));
++        assert!(matches!(catalog.tick(&dir, &next_status, true), Some(LiveCatalogEvent::Requested)));
+         assert!(!dir.join("conta-1-buscar-lives-resultado.json").exists(), "proven old result is consumed before retry");
+         assert!(!stale.is_empty());
+         let retry = catalog.work.as_ref().unwrap().ticket.clone();
+@@ -3312,7 +3307,7 @@
+             "viewers":{}, "platform_captured_at":{"twitch":now,"kick":now}});
+         fs::remove_file(dir.join("conta-1-buscar-lives.json"))?;
+         fs::write(dir.join("conta-1-buscar-lives-resultado.json"), serde_json::to_vec(&current)?)?;
+-        assert!(matches!(catalog.tick(&dir, &next_status, true, true), Some(LiveCatalogEvent::Updated)));
++        assert!(matches!(catalog.tick(&dir, &next_status, true), Some(LiveCatalogEvent::Updated)));
+         assert_eq!(catalog.cached().unwrap().twitch, ["https://www.twitch.tv/current"]);
+         eprintln!("RETRY late_result=consumed retry=requested current_scope=accepted");
+         assert!(catalog.sync_scope(&dir, None));
+@@ -3335,14 +3330,14 @@
+         let now = UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+         let deliver = |catalog: &mut LiveCatalogAccount, twitch: Vec<&str>, kick: Vec<&str>, state: &str, times: serde_json::Value| -> io::Result<()> {
+             catalog.next_scan = None;
+-            assert!(matches!(catalog.tick(&dir, &status, true, true), Some(LiveCatalogEvent::Requested)));
++            assert!(matches!(catalog.tick(&dir, &status, true), Some(LiveCatalogEvent::Requested)));
+             let ticket = &catalog.work.as_ref().unwrap().ticket;
+             let result = serde_json::json!({ "id":ticket.id, "account":1, "session":"100:1", "expires":serde_json::to_value(ticket)?["expires"],
+                 "document_href":"https://pokeafk.io/", "document_token":"document-1", "status":state, "restored":true,
+                 "twitch":twitch, "kick":kick, "viewers":{}, "platform_captured_at":times });
+             fs::remove_file(dir.join("conta-1-buscar-lives.json"))?;
+             fs::write(dir.join("conta-1-buscar-lives-resultado.json"), serde_json::to_vec(&result)?)?;
+-            assert!(matches!(catalog.tick(&dir, &status, true, true), Some(LiveCatalogEvent::Updated)));
++            assert!(matches!(catalog.tick(&dir, &status, true), Some(LiveCatalogEvent::Updated)));
+             Ok(())
+         };
+         deliver(&mut catalog, vec!["https://www.twitch.tv/alpha", "https://www.twitch.tv/beta"], vec!["https://kick.com/gamma"], "complete", serde_json::json!({"twitch":now-10, "kick":now-10}))?;
+@@ -3357,7 +3352,7 @@
+         assert!(catalog.cached().unwrap().twitch.is_empty(), "verified empty Twitch must remove stale channels");
+         assert_eq!(catalog.cached().unwrap().kick, ["https://kick.com/gamma"]);
+         catalog.fresh_until[1] = Some(Instant::now() - Duration::from_millis(1));
+-        assert!(matches!(catalog.tick(&dir, &status, true, false), Some(LiveCatalogEvent::Updated)), "expiry must publish without another result");
++        assert!(matches!(catalog.tick(&dir, &status, false), Some(LiveCatalogEvent::Updated)), "expiry must publish without another result");
+         assert!(catalog.cached().unwrap().twitch.is_empty());
+         assert!(catalog.cached().unwrap().kick.is_empty());
+         assert!(!catalog.merge(old), "expired data cannot be revived by repeating the old feed");
+@@ -3367,7 +3362,7 @@
+     }
+ 
+     #[test]
+-    fn auto_catalog_follows_its_own_account_and_document() -> io::Result<()> {
++    fn catalog_follows_its_own_account_and_document_independently_of_auto() -> io::Result<()> {
+         let dir = env_fixture("live-catalog-accounts")?;
+         let write_status = |slot, trainer, session, document| -> io::Result<Status> {
+             let mut status = Status::default();
+@@ -3388,12 +3383,10 @@
+         one.sync_scope(&dir, LiveListScope::current(1, &atlas));
+         two.sync_scope(&dir, LiveListScope::current(2, &boreal));
+ 
+-        assert!(one.tick(&dir, &atlas, false, true).is_none());
+-        assert!(!first.exists());
+-        crate::chrome_restock::save_live_playback_preference(&dir, 1, "Atlas", "100:1", true)?;
+-        assert!(matches!(one.tick(&dir, &atlas, false, true), Some(LiveCatalogEvent::Requested)));
++        assert!(!live_playback_preference(&dir, 1, "Atlas"));
++        assert!(matches!(one.tick(&dir, &atlas, true), Some(LiveCatalogEvent::Requested)));
+         assert!(first.is_file());
+-        assert!(two.tick(&dir, &boreal, true, false).is_none());
++        assert!(two.tick(&dir, &boreal, live_catalog_can_request(std::slice::from_ref(&one))).is_none());
+         assert!(!second.exists());
+ 
+         let ticket = one.work.as_ref().unwrap().ticket.clone();
+@@ -3406,11 +3399,11 @@
+         });
+         fs::remove_file(&first)?;
+         fs::write(dir.join("conta-1-buscar-lives-resultado.json"), serde_json::to_vec(&complete)?)?;
+-        assert!(matches!(one.tick(&dir, &atlas, false, true), Some(LiveCatalogEvent::Updated)));
++        assert!(matches!(one.tick(&dir, &atlas, true), Some(LiveCatalogEvent::Updated)));
+         assert_eq!(one.cached.as_ref().unwrap().1.twitch, ["https://www.twitch.tv/atlas"]);
+         assert!(two.cached.is_none());
+         one.next_scan = None;
+-        assert!(matches!(one.tick(&dir, &atlas, false, true), Some(LiveCatalogEvent::Requested)));
++        assert!(matches!(one.tick(&dir, &atlas, true), Some(LiveCatalogEvent::Requested)));
+         let mut unknown = complete;
+         unknown["id"] = serde_json::json!(one.work.as_ref().unwrap().ticket.id);
+         unknown["expires"] = serde_json::to_value(&one.work.as_ref().unwrap().ticket)?["expires"].clone();
+@@ -3420,20 +3413,24 @@
+         fs::remove_file(&first)?;
+         fs::write(dir.join("conta-1-buscar-lives-resultado.json"), serde_json::to_vec(&unknown)?)?;
+         let collected_at = one.cached.as_ref().unwrap().0;
+-        assert!(one.tick(&dir, &atlas, false, true).is_none());
++        assert!(one.tick(&dir, &atlas, true).is_none());
+         assert_eq!(one.cached.as_ref().unwrap().0, collected_at);
+         assert_eq!(one.cached().unwrap().twitch, ["https://www.twitch.tv/atlas"]);
+-        assert!(matches!(two.tick(&dir, &boreal, true, true), Some(LiveCatalogEvent::Requested)));
++        assert!(matches!(two.tick(&dir, &boreal, true), Some(LiveCatalogEvent::Requested)));
+         assert!(second.is_file());
+ 
+         let reloaded = write_status(1, "Atlas".into(), "100:1".into(), "new-document".into())?;
+         assert!(one.sync_scope(&dir, LiveListScope::current(1, &reloaded)));
+         assert!(one.cached.is_none());
+-        assert!(matches!(one.tick(&dir, &reloaded, false, true), Some(LiveCatalogEvent::Requested)));
++        assert!(matches!(one.tick(&dir, &reloaded, true), Some(LiveCatalogEvent::Requested)));
+         assert!(first.is_file());
++        let current = one.work.as_ref().unwrap().ticket.id.clone();
++        crate::chrome_restock::save_live_playback_preference(&dir, 1, "Atlas", "100:1", true)?;
++        assert!(one.tick(&dir, &reloaded, true).is_none());
+         crate::chrome_restock::save_live_playback_preference(&dir, 1, "Atlas", "100:1", false)?;
+-        assert!(one.tick(&dir, &reloaded, false, true).is_none());
+-        assert!(!first.exists());
++        assert!(one.tick(&dir, &reloaded, true).is_none());
++        assert_eq!(one.work.as_ref().unwrap().ticket.id, current);
++        assert!(first.is_file());
+         assert!(second.is_file());
+ 
+         assert!(two.sync_scope(&dir, None));
+@@ -3483,7 +3480,7 @@
+         }
+         fn fetch_fixture(dir: &Path, account: u8, s: &Status, catalog: &mut LiveCatalogAccount) -> io::Result<()> {
+             catalog.sync_scope(dir, LiveListScope::current(account, s));
+-            assert!(matches!(catalog.tick(dir, s, false, true), Some(LiveCatalogEvent::Requested)));
++            assert!(matches!(catalog.tick(dir, s, true), Some(LiveCatalogEvent::Requested)));
+             let ticket = &catalog.work.as_ref().unwrap().ticket;
+             let result = serde_json::json!({ "id":ticket.id, "account":account, "session":s.session,
+                 "expires":serde_json::to_value(ticket)?["expires"], "document_href":s.document_href, "document_token":s.document_token,
+@@ -3493,7 +3490,7 @@
+                 "platform_captured_at":{"twitch":UNIX_EPOCH.elapsed().unwrap().as_millis() as u64,"kick":UNIX_EPOCH.elapsed().unwrap().as_millis() as u64} });
+             fs::remove_file(dir.join(format!("conta-{account}-buscar-lives.json")))?;
+             fs::write(dir.join(format!("conta-{account}-buscar-lives-resultado.json")), serde_json::to_vec(&result)?)?;
+-            assert!(matches!(catalog.tick(dir, s, false, true), Some(LiveCatalogEvent::Updated)));
++            assert!(matches!(catalog.tick(dir, s, true), Some(LiveCatalogEvent::Updated)));
+             Ok(())
+         }
+         let dir = env_fixture("auto-driver")?;
