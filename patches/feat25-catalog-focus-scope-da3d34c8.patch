@@ -1,0 +1,239 @@
+--- a/src/chrome_toolbar.rs
++++ b/src/chrome_toolbar.rs
+@@ -481,6 +481,19 @@
+             self.cached = Some((now, aggregate));
+         }
+         changed
++    }
++
++    fn tick_for_selection(
++        &mut self,
++        dir: &Path,
++        current: &Status,
++        can_request: bool,
++        focused: bool,
++    ) -> Option<LiveCatalogEvent> {
++        let eligible = focused || self.scope.as_ref().is_some_and(|scope| {
++            crate::chrome_restock::live_playback_preference(dir, scope.account, &scope.character)
++        });
++        self.tick(dir, current, can_request && eligible)
+     }
+ 
+     fn tick(
+@@ -545,12 +558,15 @@
+             self.next_scan = Some(Instant::now() + live_catalog_retry_delay(self.failures.max(1)));
+             return Some(LiveCatalogEvent::Waiting);
+         }
+-        match crate::chrome_restock::request_live_discovery(dir, account) {
++        if LiveListScope::current(account, current).as_ref() != Some(scope) {
++            return Some(LiveCatalogEvent::Waiting);
++        }
++        match crate::chrome_restock::request_live_discovery(dir, account, current) {
+             Ok(ticket) => {
+                 self.work = Some(LiveCatalogWork { ticket, started: Instant::now() });
+                 Some(LiveCatalogEvent::Requested)
+             }
+-            Err(crate::chrome_restock::LiveDiscoveryRequestError::Busy) => Some(LiveCatalogEvent::Waiting),
++            Err(crate::chrome_restock::LiveDiscoveryRequestError::Busy | crate::chrome_restock::LiveDiscoveryRequestError::ScopeChanged) => Some(LiveCatalogEvent::Waiting),
+             Err(crate::chrome_restock::LiveDiscoveryRequestError::Failed) => {
+                 self.retry();
+                 Some(LiveCatalogEvent::Failed("Não foi possível iniciar a atualização dos canais."))
+@@ -2567,8 +2583,8 @@
+         let start = next_background_slot;
+         let background = (0..slots).map(move |offset| (start + offset) % slots);
+         for index in std::iter::once(focused).chain(background.filter(|index| *index != focused)) {
+-            let update = catalogs[index].tick(
+-                &catalog_dir, &statuses[index], can_request,
++            let update = catalogs[index].tick_for_selection(
++                &catalog_dir, &statuses[index], can_request, index == focused,
+             );
+             if matches!(update, Some(LiveCatalogEvent::Requested)) {
+                 can_request = false;
+@@ -3439,6 +3455,145 @@
+     }
+ 
+     #[test]
++    fn catalog_rejects_changed_scope_before_request_without_backoff() -> io::Result<()> {
++        let dir = env_fixture("live-catalog-admission-race")?;
++        let path = dir.join("conta-2-status.json");
++        let mut b = Status::default();
++        b.connected = true;
++        b.character = Some("Boreal".into());
++        b.session = Some("200:1".into());
++        b.document_href = Some("https://pokeafk.io/".into());
++        b.document_token = Some("doc-b".into());
++        fs::write(&path, serde_json::to_vec(&b)?)?;
++        crate::chrome_restock::save_live_playback_preference(&dir, 2, "Boreal", "200:1", true)?;
++        let mut catalog = LiveCatalogAccount::default();
++        catalog.sync_scope(&dir, LiveListScope::current(2, &b));
++        let mut other = b.clone();
++        other.character = Some("Outro".into());
++        other.session = Some("200:2".into());
++        other.document_token = Some("doc-other".into());
++        fs::write(&path, serde_json::to_vec(&other)?)?;
++        let result = catalog.tick_for_selection(&dir, &b, true, false);
++        assert!(!matches!(result, Some(LiveCatalogEvent::Requested)), "stale Boreal scope must not request Outro");
++        assert!(!dir.join("conta-2-buscar-lives.json").exists());
++        assert_eq!(catalog.failures, 0);
++        assert!(catalog.next_scan.is_none());
++        assert!(catalog.sync_scope(&dir, LiveListScope::current(2, &other)));
++        assert!(catalog.tick_for_selection(&dir, &other, true, false).is_none());
++        assert!(!dir.join("conta-2-buscar-lives.json").exists());
++        assert!(matches!(catalog.tick_for_selection(&dir, &other, true, true), Some(LiveCatalogEvent::Requested)));
++        catalog.cancel(&dir);
++        crate::chrome_restock::save_live_playback_preference(&dir, 2, "Outro", "200:2", true)?;
++        assert!(matches!(catalog.tick_for_selection(&dir, &other, true, false), Some(LiveCatalogEvent::Requested)));
++        catalog.cancel(&dir);
++        fs::remove_dir_all(dir)
++    }
++
++    #[test]
++    fn catalog_checks_each_scope_field_at_admission() -> io::Result<()> {
++        let dir = env_fixture("live-catalog-scope-fields")?;
++        let path = dir.join("conta-2-status.json");
++        let mut b = Status::default();
++        b.connected = true;
++        b.character = Some("Boreal".into());
++        b.session = Some("200:1".into());
++        b.document_href = Some("https://pokeafk.io/".into());
++        b.document_token = Some("doc-b".into());
++        fs::write(&path, serde_json::to_vec(&b)?)?;
++        crate::chrome_restock::save_live_playback_preference(&dir, 2, "Boreal", "200:1", true)?;
++        for field in ["character", "session", "href", "token"] {
++            let mut catalog = LiveCatalogAccount::default();
++            catalog.sync_scope(&dir, LiveListScope::current(2, &b));
++            let mut changed = b.clone();
++            match field {
++                "character" => changed.character = Some("Outro".into()),
++                "session" => changed.session = Some("200:2".into()),
++                "href" => changed.document_href = Some("https://pokeafk.io/other".into()),
++                "token" => changed.document_token = Some("doc-other".into()),
++                _ => unreachable!(),
++            }
++            fs::write(&path, serde_json::to_vec(&changed)?)?;
++            assert!(matches!(catalog.tick_for_selection(&dir, &b, true, false), Some(LiveCatalogEvent::Waiting)), "{field}");
++            assert!(!dir.join("conta-2-buscar-lives.json").exists(), "{field}");
++            assert!(catalog.next_scan.is_none() && catalog.failures == 0, "{field}");
++        }
++        fs::remove_dir_all(dir)
++    }
++
++    #[test]
++    fn catalog_admits_focused_or_background_auto_and_finishes_pending() -> io::Result<()> {
++        let dir = env_fixture("live-catalog-selection-gate")?;
++        let write_status = |slot, character: &str, session: &str, document: &str| -> io::Result<Status> {
++            let mut status = Status::default();
++            status.connected = true;
++            status.character = Some(character.into());
++            status.session = Some(session.into());
++            status.document_href = Some("https://pokeafk.io/".into());
++            status.document_token = Some(document.into());
++            fs::write(dir.join(format!("conta-{slot}-status.json")), serde_json::to_vec(&status)?)?;
++            Ok(status)
++        };
++        let a = write_status(1, "Atlas", "100:1", "document-1")?;
++        let b = write_status(2, "Boreal", "200:1", "document-2")?;
++        let mut catalogs: [LiveCatalogAccount; 2] = std::array::from_fn(|_| Default::default());
++        for (index, status) in [&a, &b].into_iter().enumerate() {
++            catalogs[index].sync_scope(&dir, LiveListScope::current(index as u8 + 1, status));
++        }
++        let request_a = dir.join("conta-1-buscar-lives.json");
++        let request_b = dir.join("conta-2-buscar-lives.json");
++        assert!(!live_playback_preference(&dir, 1, "Atlas"));
++        assert!(!live_playback_preference(&dir, 2, "Boreal"));
++        assert!(matches!(catalogs[0].tick_for_selection(&dir, &a, true, true), Some(LiveCatalogEvent::Requested)));
++        let available = live_catalog_can_request(&catalogs);
++        assert!(catalogs[1].tick_for_selection(&dir, &b, available, false).is_none());
++        assert!(!request_b.exists());
++        let finish = |slot: u8, catalog: &LiveCatalogAccount, session: &str, document: &str| -> io::Result<()> {
++            let ticket = &catalog.work.as_ref().unwrap().ticket;
++            let response = serde_json::json!({
++                "id": ticket.id, "account": slot, "session": session,
++                "expires": serde_json::to_value(ticket)?["expires"],
++                "document_href": "https://pokeafk.io/", "document_token": document,
++                "status": "complete", "restored": true,
++                "twitch": ["https://www.twitch.tv/example"], "kick": [], "viewers": {},
++                "platform_captured_at": {"twitch": UNIX_EPOCH.elapsed().unwrap().as_millis() as u64, "kick": UNIX_EPOCH.elapsed().unwrap().as_millis() as u64}
++            });
++            fs::remove_file(dir.join(format!("conta-{slot}-buscar-lives.json")))?;
++            fs::write(dir.join(format!("conta-{slot}-buscar-lives-resultado.json")), serde_json::to_vec(&response)?)
++        };
++        finish(1, &catalogs[0], "100:1", "document-1")?;
++        assert!(matches!(catalogs[0].tick_for_selection(&dir, &a, true, true), Some(LiveCatalogEvent::Updated)));
++        let available = live_catalog_can_request(&catalogs);
++        assert!(catalogs[1].tick_for_selection(&dir, &b, available, false).is_none());
++        assert!(!request_b.exists());
++        fs::write(dir.join("conta-2-lives-playback.json"), br#"{"account":2,"character":"Outro","enabled":true}"#)?;
++        assert!(catalogs[1].tick_for_selection(&dir, &b, true, false).is_none());
++        assert!(!request_b.exists(), "another character's preference cannot admit the request");
++        crate::chrome_restock::save_live_playback_preference(&dir, 2, "Boreal", "200:1", true)?;
++        assert!(!live_playback_preference(&dir, 2, "Outro"));
++        assert!(matches!(catalogs[1].tick_for_selection(&dir, &b, true, false), Some(LiveCatalogEvent::Requested)));
++        assert!(request_b.exists());
++        crate::chrome_restock::save_live_playback_preference(&dir, 2, "Boreal", "200:1", false)?;
++        finish(2, &catalogs[1], "200:1", "document-2")?;
++        assert!(matches!(catalogs[1].tick_for_selection(&dir, &b, false, false), Some(LiveCatalogEvent::Updated)));
++        assert_eq!(catalogs[1].cached().unwrap().twitch, ["https://www.twitch.tv/example"]);
++        catalogs[1].next_scan = None;
++        assert!(catalogs[1].tick_for_selection(&dir, &b, true, false).is_none());
++        assert!(!request_b.exists());
++        assert!(matches!(catalogs[1].tick_for_selection(&dir, &b, true, true), Some(LiveCatalogEvent::Requested)));
++        assert!(request_b.exists());
++        assert!(catalogs[1].tick_for_selection(&dir, &b, false, false).is_none());
++        assert!(catalogs[1].work.is_some(), "changing focus must not discard pending work");
++        finish(2, &catalogs[1], "200:1", "document-2")?;
++        assert!(matches!(catalogs[1].tick_for_selection(&dir, &b, false, false), None | Some(LiveCatalogEvent::Updated)));
++        assert!(catalogs[1].work.is_none(), "the response must be consumed after losing focus");
++        assert!(!dir.join("conta-2-buscar-lives-resultado.json").exists());
++        catalogs[1].next_scan = None;
++        assert!(catalogs[1].tick_for_selection(&dir, &b, true, false).is_none());
++        assert!(!request_a.exists() && !request_b.exists());
++        fs::remove_dir_all(dir)
++    }
++
++    #[test]
+     fn auto_driver_uses_real_catalog_and_persisted_account_preference() -> io::Result<()> {
+         use crate::chrome_lives_auto::{Auto, Channel, Platform, Player, Scope, Snapshot};
+         #[derive(Default)]
+--- a/src/chrome_restock.rs
++++ b/src/chrome_restock.rs
+@@ -1594,7 +1594,7 @@
+ }
+ 
+ #[derive(Debug)]
+-pub(crate) enum LiveDiscoveryRequestError { Busy, Failed }
++pub(crate) enum LiveDiscoveryRequestError { Busy, ScopeChanged, Failed }
+ 
+ impl From<&str> for LiveDiscoveryRequestError {
+     fn from(_: &str) -> Self { Self::Failed }
+@@ -1608,6 +1608,7 @@
+ pub(crate) fn request_live_discovery(
+     dir: &Path,
+     account: u8,
++    expected: &Status,
+ ) -> Result<LiveDiscoveryTicket, LiveDiscoveryRequestError> {
+     if !(1..=4).contains(&account) {
+         return Err("Selecione uma Conta disponível.".into());
+@@ -1619,6 +1620,11 @@
+         .ok_or(LiveDiscoveryRequestError::Busy)?;
+     let _mailbox = try_lock_live_discovery(dir, account).map_err(request_lock_error)?;
+     let status = load_status(dir, account);
++    if status.character != expected.character || status.session != expected.session
++        || status.document_href != expected.document_href || status.document_token != expected.document_token
++    {
++        return Err(LiveDiscoveryRequestError::ScopeChanged);
++    }
+     if !live_catalog_discovery_ready(dir, account, &status) {
+         return Err("A Conta ou o Jogo ainda não está livre para atualizar as lives.".into());
+     }
+@@ -5806,6 +5812,10 @@
+ 
+ #[cfg(test)]
+ mod tests {
++    fn request_live_discovery(dir: &std::path::Path, account: u8) -> Result<super::LiveDiscoveryTicket, super::LiveDiscoveryRequestError> {
++        super::request_live_discovery(dir, account, &super::load_status(dir, account))
++    }
++
+     #[test]
+     fn live_catalog_timestamp_contract_fails_closed_for_legacy_and_invalid_results() {
+         use super::*;
