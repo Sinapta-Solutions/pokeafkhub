@@ -1,0 +1,121 @@
+--- a/src/chrome_dashboard.rs
++++ b/src/chrome_dashboard.rs
+@@ -366,7 +366,7 @@
+     if let Some(telemetry) = read_telemetry(dir, account)? {
+         data.effects = telemetry.effects;
+         data.boosts = telemetry.boosts;
+-        data.hunt = telemetry.hunt;
++        // shortcut: session counts are not species history, restore when the historical source is verified.
+         data.effects_at = telemetry.effects_at;
+         data.hunt_at = telemetry.hunt_at;
+     }
+@@ -378,6 +378,109 @@
+     use super::*;
+ 
+     #[test]
++    fn summary_keeps_unverified_shiny_counts_unavailable() {
++        let dir = std::env::temp_dir().join(format!("pokehub-39-{}-{}", std::process::id(), now()));
++        fs::create_dir(&dir).unwrap();
++        record_collection(&dir, 1, [12, 4]).unwrap();
++        telemetry(&dir, 1, Telemetry {
++            hunt: Some(Hunt { shiny_seen: Some(7), shiny_caught: Some(3), details: vec![] }),
++            ..Default::default()
++        }).unwrap();
++        let data = read_period(&dir, 1, 0).unwrap();
++        assert!(data.hunt.is_none(), "session counts must not be presented as species history");
++        assert_eq!(data.in_pc, Some([12, 4]));
++        assert_eq!(read_telemetry(&dir, 1).unwrap().unwrap().hunt.unwrap().shiny_seen, Some(7));
++        telemetry(&dir, 1, Telemetry::default()).unwrap();
++        assert!(read_period(&dir, 1, 0).unwrap().hunt.is_none());
++        for (account, seen, caught, species) in [(1, 0, 0, "Wartortle"), (2, 9, 2, "Electrode")] {
++            telemetry(&dir, account, Telemetry {
++                hunt: Some(Hunt { shiny_seen: Some(seen), shiny_caught: Some(caught), details: vec![] }),
++                hunt_target: Some(HuntTarget { name: species.into(), level: Some(35), sprite: None }),
++                ..Default::default()
++            }).unwrap();
++            assert!(read_period(&dir, account, 0).unwrap().hunt.is_none());
++            let saved = read_telemetry(&dir, account).unwrap().unwrap();
++            assert_eq!(saved.hunt.unwrap().shiny_seen, Some(seen));
++            assert_eq!(saved.hunt_target.unwrap().name, species);
++        }
++        assert!(read_period(&dir, 3, 0).unwrap().hunt.is_none());
++        begin(&dir, 1).unwrap();
++        assert!(read_period(&dir, 1, 0).unwrap().hunt.is_none());
++        assert_eq!(read_period(&dir, 1, 0).unwrap().in_pc, Some([12, 4]));
++        fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[cfg(feature = "toolbar")]
++    #[test]
++    #[ignore = "requires an isolated GTK display"]
++    fn summary_shiny_widgets_do_not_show_unverified_session_counts() {
++        use gtk4 as gtk;
++        use gtk::prelude::*;
++        use std::{cell::Cell, rc::Rc};
++        fn find(widget: &gtk::Widget, class: &str) -> Option<gtk::Widget> {
++            if widget.has_css_class(class) { return Some(widget.clone()); }
++            let mut child = widget.first_child();
++            while let Some(current) = child {
++                if let Some(found) = find(&current, class) { return Some(found); }
++                child = current.next_sibling();
++            }
++            None
++        }
++        fn values(widget: &gtk::Widget, output: &mut Vec<String>) {
++            if widget.has_css_class("resumo-stat-value") {
++                output.push(widget.downcast_ref::<gtk::Label>().unwrap().text().to_string());
++            }
++            let mut child = widget.first_child();
++            while let Some(current) = child { values(&current, output); child = current.next_sibling(); }
++        }
++        gtk::init().unwrap();
++        let dir = std::env::temp_dir().join(format!("pokehub-39-gtk-{}", std::process::id()));
++        fs::create_dir(&dir).unwrap();
++        record_collection(&dir, 1, [12, 4]).unwrap();
++        telemetry(&dir, 1, Telemetry {
++            hunt: Some(Hunt { shiny_seen: Some(7), shiny_caught: Some(3), details: vec![] }),
++            ..Default::default()
++        }).unwrap();
++        record_collection(&dir, 2, [6, 2]).unwrap();
++        telemetry(&dir, 2, Telemetry {
++            hunt: Some(Hunt { shiny_seen: Some(0), shiny_caught: Some(0), details: vec![] }),
++            hunt_target: Some(HuntTarget { name: "Wartortle".into(), level: Some(35), sprite: None }),
++            ..Default::default()
++        }).unwrap();
++        let current = Rc::new(Cell::new(1));
++        let page = crate::chrome_summary::build(&dir, current.clone(), Rc::new(|_| {}), Rc::new(|| {}));
++        let check = |widget: &gtk::Widget, stocks: [&str; 2]| {
++            for (class, expected) in [
++                ("resumo-stat-shiny", ["—", "—"]),
++                ("resumo-stat-t1", [stocks[0], "0"]),
++                ("resumo-stat-t2", [stocks[1], "0"]),
++            ] {
++                let card = find(widget, class).unwrap();
++                let mut actual = Vec::new();
++                values(&card, &mut actual);
++                assert_eq!(actual, expected, "{class}");
++            }
++        };
++        check(page.upcast_ref(), ["12", "4"]);
++        fn accounts(widget: &gtk::Widget, out: &mut Vec<gtk::Button>) {
++            if widget.has_css_class("resumo-account") {
++                out.push(widget.clone().downcast::<gtk::Button>().unwrap());
++            }
++            let mut child = widget.first_child();
++            while let Some(item) = child { accounts(&item, out); child = item.next_sibling(); }
++        }
++        let mut buttons = Vec::new();
++        accounts(page.upcast_ref(), &mut buttons);
++        assert_eq!(buttons.len(), 4);
++        buttons[1].emit_clicked();
++        assert_eq!(current.get(), 2);
++        check(page.upcast_ref(), ["6", "2"]);
++        let restarted = crate::chrome_summary::build(&dir, Rc::new(Cell::new(2)), Rc::new(|_| {}), Rc::new(|| {}));
++        check(restarted.upcast_ref(), ["6", "2"]);
++        fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[test]
+     fn reset_starts_a_new_account_window_and_keeps_the_audit_history() {
+         let dir = std::env::temp_dir().join(format!("pokeafk-resumo-{}", std::process::id()));
+         fs::create_dir(&dir).unwrap();
