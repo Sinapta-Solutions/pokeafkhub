@@ -381,6 +381,59 @@ fn update_event(dir: &Path, level: &str, code: &str, message: &str) {
     );
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum HostWatchStep<T> {
+    Window(T),
+    Stop,
+    ChildExited,
+    Retry,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ChildWatchStep {
+    Continue,
+    Stop,
+    ChildExited,
+    Retry,
+}
+
+fn child_watch_step(cancelled: bool, child_alive: Option<bool>) -> ChildWatchStep {
+    if cancelled {
+        return ChildWatchStep::Stop;
+    }
+    match child_alive {
+        Some(true) => ChildWatchStep::Continue,
+        Some(false) => ChildWatchStep::ChildExited,
+        None => ChildWatchStep::Retry,
+    }
+}
+
+fn child_is_alive(child: &mut Child) -> Option<bool> {
+    match child.try_wait() {
+        Ok(None) => Some(true),
+        Ok(Some(_)) => Some(false),
+        Err(_) => None,
+    }
+}
+
+fn host_watch_step<T>(
+    cancelled: bool,
+    child_alive: Option<bool>,
+    host: Result<Option<T>, ()>,
+) -> HostWatchStep<T> {
+    match child_watch_step(cancelled, child_alive) {
+        ChildWatchStep::Stop => HostWatchStep::Stop,
+        ChildWatchStep::ChildExited => HostWatchStep::ChildExited,
+        ChildWatchStep::Retry => HostWatchStep::Retry,
+        ChildWatchStep::Continue => match host {
+            Ok(Some(host)) => HostWatchStep::Window(host),
+            // shortcut: an unmapped window also returns None; revisit with a trusted close signal.
+            Ok(None) => HostWatchStep::Stop,
+            Err(()) => HostWatchStep::Retry,
+        },
+    }
+}
+
 fn watch_output(
     runtime: &Runtime,
     socket: &Path,
@@ -392,16 +445,65 @@ fn watch_output(
     runtime_status: &mut Option<RuntimeStatus>,
 ) -> Result<Option<Restart>, String> {
     let mut previous_error = None;
+    let mut host_error = None;
     let mut update_error = None;
     let mut seen = None;
     let mut offered = None;
     let mut releases = chrome_update::release::Checker::new();
     let cancel = dir.join(format!("cancel-{}", std::process::id()));
-    while let Some(host) = host_window(pid)? {
-        if runtime_status.as_mut().is_some_and(|status| !status.live(sway)) {
+    loop {
+        if cancel.exists() {
+            break;
+        }
+        let first_child = child_is_alive(sway);
+        match child_watch_step(cancel.exists(), first_child) {
+            ChildWatchStep::Stop => break,
+            ChildWatchStep::ChildExited => return Err("O compositor do Hub terminou durante a sessão.".into()),
+            ChildWatchStep::Retry => {
+                if chrome_activity::error_episode(&mut host_error, Some(())) {
+                    eprintln!("Estado do host do Hub temporariamente indisponível.");
+                }
+                thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+            ChildWatchStep::Continue => {}
+        }
+        let observed = host_window(pid).map_err(|_| ());
+        let child_alive = child_is_alive(sway);
+        let host = match host_watch_step(cancel.exists(), child_alive, observed) {
+            HostWatchStep::Window(host) => host,
+            HostWatchStep::Stop => break,
+            HostWatchStep::ChildExited => {
+                return Err("O compositor do Hub terminou durante a sessão.".into());
+            }
+            HostWatchStep::Retry => {
+                if chrome_activity::error_episode(&mut host_error, Some(())) {
+                    eprintln!("Estado do host do Hub temporariamente indisponível.");
+                }
+                thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+        };
+        if runtime_status.as_ref().is_some_and(|status| !status.channel_live()) {
+            let channel_child = child_is_alive(sway);
+            match child_watch_step(cancel.exists(), channel_child) {
+                ChildWatchStep::Stop => break,
+                ChildWatchStep::ChildExited => {
+                    return Err("O compositor do Hub terminou durante a sessão.".into());
+                }
+                ChildWatchStep::Retry => {
+                    if chrome_activity::error_episode(&mut host_error, Some(())) {
+                        eprintln!("Estado do host do Hub temporariamente indisponível.");
+                    }
+                    thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+                ChildWatchStep::Continue => {}
+            }
             runtime_status.take();
             update_event(automation, "info", "runtime.status.encerrado", "Canal neutro do compositor encerrado.");
         }
+        chrome_activity::error_episode(&mut host_error, None);
         if cancel.exists() {
             break;
         }
@@ -732,8 +834,12 @@ unsafe extern "C" {
 
 impl RuntimeStatus {
     fn live(&mut self, child: &mut Child) -> bool {
-        use std::os::fd::AsRawFd;
         if !matches!(child.try_wait(), Ok(None)) { return false; }
+        self.channel_live()
+    }
+
+    fn channel_live(&self) -> bool {
+        use std::os::fd::AsRawFd;
         let mut byte = [0u8];
         // MSG_PEEK | MSG_DONTWAIT: any data or EOF invalidates this one-event protocol.
         let n = unsafe { recv(self.channel.as_raw_fd(), byte.as_mut_ptr().cast(), 1, 2 | 0x40) };
@@ -1614,5 +1720,68 @@ mod status_protocol_tests {
             eprintln!("runtime {index}: expected status and child cleanup passed");
         }
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod host_watch_policy {
+    use super::*;
+    #[test]
+    fn cancellation_after_first_child_read_wins_over_exit() {
+        assert_eq!(child_watch_step(true,Some(false)),ChildWatchStep::Stop);
+        assert_eq!(child_watch_step(true,None),ChildWatchStep::Stop);
+        assert_eq!(child_watch_step(false,Some(false)),ChildWatchStep::ChildExited);
+    }
+    #[test]
+    fn observed_child_exit_prevents_processing_a_valid_host() {
+        assert_eq!(host_watch_step(false,Some(false),Ok(Some(7))),HostWatchStep::ChildExited);
+        assert_eq!(host_watch_step(false,None,Ok(Some(7))),HostWatchStep::Retry);
+        assert_eq!(host_watch_step(false,Some(true),Ok(Some(7))),HostWatchStep::Window(7));
+        // The channel-only read cannot take or consume a child exit status.
+        let _: fn(&RuntimeStatus) -> bool = RuntimeStatus::channel_live;
+    }
+    #[test]
+    fn neutral_channel_loss_requires_an_independent_child_observation() {
+        assert_eq!(child_watch_step(false,Some(false)),ChildWatchStep::ChildExited);
+        assert_eq!(child_watch_step(false,None),ChildWatchStep::Retry);
+        assert_eq!(child_watch_step(false,Some(true)),ChildWatchStep::Continue);
+        assert_eq!(child_watch_step(true,Some(false)),ChildWatchStep::Stop);
+    }
+    #[test]
+    fn query_error_retries_and_valid_observation_recovers() {
+        assert_eq!(host_watch_step(false,Some(true),Err::<Option<u8>,_>(())),HostWatchStep::Retry);
+        assert_eq!(host_watch_step(false,Some(true),Ok(Some(7))),HostWatchStep::Window(7));
+    }
+    #[test]
+    fn cancellation_and_exit_take_priority_over_query_failure() {
+        assert_eq!(host_watch_step(true,Some(true),Err::<Option<u8>,_>(())),HostWatchStep::Stop);
+        assert_eq!(host_watch_step(false,Some(false),Err::<Option<u8>,_>(())),HostWatchStep::ChildExited);
+        assert_eq!(host_watch_step(true,Some(false),Err::<Option<u8>,_>(())),HostWatchStep::Stop);
+    }
+    #[test]
+    fn unknown_child_status_never_uses_window() {
+        assert_eq!(host_watch_step(false,None,Ok(Some(7))),HostWatchStep::Retry);
+        assert_eq!(host_watch_step(false,None,Ok::<Option<u8>,()>(None)),HostWatchStep::Retry);
+    }
+    #[test]
+    fn repeated_query_errors_do_not_hide_cancel_or_exit() {
+        for _ in 0..8 {
+            assert_eq!(host_watch_step(false,Some(true),Err::<Option<u8>,_>(())),HostWatchStep::Retry);
+        }
+        assert_eq!(host_watch_step(true,Some(true),Err::<Option<u8>,_>(())),HostWatchStep::Stop);
+        assert_eq!(host_watch_step(false,Some(false),Ok(Some(7))),HostWatchStep::ChildExited);
+        assert_eq!(host_watch_step(true,Some(true),Ok(Some(7))),HostWatchStep::Stop);
+    }
+    #[test]
+    fn absent_window_keeps_legacy_stop_behavior() {
+        assert_eq!(host_watch_step(false,Some(true),Ok::<Option<u8>,()>(None)),HostWatchStep::Stop);
+    }
+    #[test]
+    fn outage_diagnostic_occurs_once_per_episode() {
+        let mut last = None;
+        assert!(chrome_activity::error_episode(&mut last,Some(())));
+        assert!(!chrome_activity::error_episode(&mut last,Some(())));
+        assert!(!chrome_activity::error_episode(&mut last,None));
+        assert!(chrome_activity::error_episode(&mut last,Some(())));
     }
 }
