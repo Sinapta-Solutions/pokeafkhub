@@ -1,0 +1,161 @@
+--- a/src/chrome_lives.rs
++++ b/src/chrome_lives.rs
+@@ -304,6 +304,24 @@
+     }
+ }
+ 
++fn balance_coin() -> gtk::DrawingArea {
++    let coin = gtk::DrawingArea::new();
++    coin.set_content_width(10);
++    coin.set_content_height(10);
++    coin.set_valign(gtk::Align::Center);
++    coin.add_css_class("lives-balance-value");
++    coin.set_draw_func(|widget, cr, _, _| {
++        let color = widget.color();
++        cr.set_source_rgb(color.red().into(), color.green().into(), color.blue().into());
++        for (x, y, w, h) in [(2., 0., 6., 2.), (0., 2., 10., 1.), (0., 3., 4., 4.),
++            (6., 3., 4., 4.), (0., 7., 10., 1.), (2., 8., 6., 2.)] {
++            cr.rectangle(x, y, w, h);
++        }
++        let _ = cr.fill();
++    });
++    coin
++}
++
+ fn balance_strip(points: Option<u64>) -> gtk::Overlay {
+     let strip = gtk::Overlay::new();
+     let plate = gtk::DrawingArea::new();
+@@ -328,20 +346,7 @@
+     caption.append(&label("Saldo", "lives-balance-caption"));
+     let reading = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+     if let Some(points) = points {
+-        let coin = gtk::DrawingArea::new();
+-        coin.set_content_width(10);
+-        coin.set_content_height(10);
+-        coin.set_valign(gtk::Align::Center);
+-        coin.add_css_class("lives-balance-value");
+-        coin.set_draw_func(|widget, cr, _, _| {
+-            let color = widget.color();
+-            cr.set_source_rgb(color.red().into(), color.green().into(), color.blue().into());
+-            for (x, y, w, h) in [(2., 0., 6., 2.), (0., 2., 10., 1.), (0., 3., 4., 4.),
+-                (6., 3., 4., 4.), (0., 7., 10., 1.), (2., 8., 6., 2.)] {
+-                cr.rectangle(x, y, w, h);
+-            }
+-            let _ = cr.fill();
+-        });
++        let coin = balance_coin();
+         reading.append(&coin);
+         reading.append(&label(&format!("{} pts", grouped_digits(points)), "lives-balance-value"));
+     } else {
+@@ -1384,6 +1389,7 @@
+         let description = points.map(|p| format!("Saldo: {} pontos", grouped_digits(p)))
+             .unwrap_or_else(|| "Saldo indisponível".to_owned());
+         inline.set_text(&text);
++        if let Some(coin) = inline.prev_sibling() { coin.set_visible(inline.is_visible() && points.is_some()); }
+         inline.set_tooltip_text(Some(&description));
+         inline.update_property(&[gtk::accessible::Property::Label(&description)]);
+         let Some(parent) = compact.parent().and_then(|p| p.downcast::<gtk::Box>().ok()) else { return };
+@@ -2306,13 +2312,20 @@
+         #[cfg(not(feature = "lives-media"))]
+         let points: Option<u64> = None;
+         let inline_balance = label(&points.map(grouped_digits).unwrap_or_else(|| "—".to_owned()), "lives-balance-inline");
+-        inline_balance.set_width_request(74);
+-        inline_balance.set_xalign(0.5);
++        let inline_group = gtk::CenterBox::new();
++        inline_group.set_width_request(74);
++        inline_group.set_valign(gtk::Align::Center);
++        let reading = gtk::Box::new(gtk::Orientation::Horizontal, 3);
++        let coin = balance_coin();
++        coin.set_visible(self.balance_inline.get() && points.is_some());
++        reading.append(&coin);
++        reading.append(&inline_balance);
++        inline_group.set_center_widget(Some(&reading));
+         let description = points.map(|p| format!("Saldo: {} pontos", grouped_digits(p)))
+             .unwrap_or_else(|| "Saldo indisponível".to_owned());
+         inline_balance.set_tooltip_text(Some(&description));
+         inline_balance.update_property(&[gtk::accessible::Property::Label(&description)]);
+-        row.append(&inline_balance);
++        row.append(&inline_group);
+ 
+         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+         actions.set_hexpand(false);
+@@ -2399,6 +2412,7 @@
+         item_root.append(&compact_balance);
+         let wide = self.balance_inline.get();
+         inline_balance.set_visible(wide);
++        inline_group.set_visible(wide);
+         compact_balance.set_visible(!wide);
+         self.balance_rows.borrow_mut().push((inline_balance, compact_balance));
+         self.list.append(&item_root);
+@@ -2890,6 +2904,8 @@
+                     });
+                     for (inline, compact) in page.balance_rows.borrow().iter() {
+                         inline.set_visible(wide);
++                        if let Some(group) = inline.parent().and_then(|reading| reading.parent()) { group.set_visible(wide); }
++                        if let Some(coin) = inline.prev_sibling() { coin.set_visible(wide && inline.text() != "—"); }
+                         compact.set_visible(!wide);
+                     }
+                 }
+@@ -3958,6 +3974,10 @@
+     #[ignore = "requires isolated GTK and WebKit"]
+     fn selected_twitch_chat_reflects_only_its_channel_points() {
+         gtk::init().unwrap();
++        let css = gtk::CssProvider::new();
++        css.load_from_data(STYLE);
++        gtk::style_context_add_provider_for_display(&gtk::gdk::Display::default().unwrap(), &css,
++            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+         let dir = std::env::temp_dir().join(format!("pokehub-balance-{}", std::process::id()));
+         let account = Rc::new(Cell::new(1));
+         let page = build(account.clone(), Rc::new(|_, _, _| {}), None);
+@@ -3986,12 +4006,51 @@
+         let (inline, compact) = page.balance_rows.borrow()[0].clone();
+         assert_eq!(inline.is_visible(), width == 1440);
+         assert_eq!(compact.is_visible(), width == 1024);
++        let coin = inline.prev_sibling().expect("desktop balance has a coin before its value");
++        assert!(coin.is::<gtk::DrawingArea>());
++        assert_eq!(coin.is_visible(), width == 1440);
++        let unknown = page.balance_rows.borrow()[1].0.clone();
++        assert!(!unknown.prev_sibling().unwrap().is_visible(), "unknown has no coin");
++        let capture = |state: &str| {
++            if let Some(dir) = std::env::var_os("POKEHUB_LIVES_CAPTURE_DIR") {
++                let paint = gtk::glib::MainLoop::new(None, false);
++                let quit = paint.clone();
++                gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(300), move || quit.quit());
++                paint.run();
++                let snapshot = gtk::Snapshot::new();
++                window.snapshot_child(&page.root, &snapshot);
++                window.renderer().unwrap().render_texture(&snapshot.to_node().unwrap(), None)
++                    .save_to_png(std::path::Path::new(&dir).join(format!("coin-{width}-{state}.png"))).unwrap();
++            }
++        };
++        let group = inline.parent().unwrap().parent().unwrap();
++        if width == 1440 {
++            let row = group.parent().unwrap();
++            let bounds = group.compute_bounds(&row).unwrap();
++            let actions = group.next_sibling().unwrap().compute_bounds(&row).unwrap();
++            assert!(bounds.x() + bounds.width() <= actions.x(), "balance must not overlap actions");
++        }
++        capture("available-and-unknown");
++        let before = if width == 1440 { group.compute_bounds(&page.list) } else { None };
++        if width == 1440 {
++            let before = before.unwrap();
++            let unknown_group = unknown.parent().unwrap().parent().unwrap();
++            let unknown_bounds = unknown_group.compute_bounds(&page.list).unwrap();
++            assert_eq!((before.x(), before.width()), (unknown_bounds.x(), unknown_bounds.width()));
++        }
+         let compact_text = |strip: &gtk::Overlay| strip.last_child().unwrap().last_child().unwrap().last_child().unwrap().downcast::<gtk::Label>().unwrap().text();
+         assert_eq!(compact_text(&compact), "300 pts");
+         chat.load_html("<title>zero</title><div class='community-points-summary'><span data-test-selector='bits-balance-string'>300</span><span data-test-selector='copo-balance-string'>0</span></div>", Some("https://www.twitch.tv/popout/alpha/chat?darkpopout"));
+         wait(&|| chat.title().as_deref() == Some("zero") && !chat.is_loading());
+         wait(&|| page.balance_rows.borrow()[0].0.text() == "0");
+         assert_eq!(compact_text(&page.balance_rows.borrow()[0].1), "0 pts");
++        assert_eq!(coin.is_visible(), width == 1440, "zero is a known balance");
++        capture("zero");
++        if width == 1440 {
++            let after = group.compute_bounds(&page.list).unwrap();
++            let before = before.unwrap();
++            assert_eq!((before.x(), before.width()), (after.x(), after.width()), "zero does not move the balance column");
++        }
+         let old_revision = page.chat_balance_revision.get();
+         let old_uri = chat.uri().unwrap();
+         let alpha = Channel::named(Platform::Twitch, "alpha").unwrap();

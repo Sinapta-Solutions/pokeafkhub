@@ -1,0 +1,374 @@
+--- a/src/chrome_grid.rs
++++ b/src/chrome_grid.rs
+@@ -25,9 +25,9 @@
+ use serde_json::Value;
+ use std::env;
+ use std::fs::{self, DirBuilder, File};
+-use std::io;
++use std::io::{self, Write};
+ use std::os::unix::fs::{DirBuilderExt, FileTypeExt};
+-use std::os::unix::process::CommandExt;
++use std::os::unix::process::{CommandExt, ExitStatusExt};
+ use std::path::{Path, PathBuf};
+ use std::process::{Child, Command, ExitCode, Stdio};
+ use std::thread;
+@@ -228,6 +228,7 @@
+                 .arg(socket)
+                 .arg("--raw")
+                 .args(args),
++            None,
+         )?;
+         serde_json::from_str(&out).map_err(|e| format!("Resposta do Sway inválida: {e}"))
+     }
+@@ -242,11 +243,94 @@
+     }
+ }
+ 
+-fn output(command: &mut Command) -> Result<String, String> {
+-    let out = command
+-        .output()
+-        .map_err(|e| format!("{:?}: {e}", command.get_program()))?;
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct Diagnostic {
++    category: &'static str,
++    code: Option<i32>,
++    signal: Option<i32>,
++}
++
++impl Diagnostic {
++    fn category(category: &'static str) -> Self {
++        Self { category, code: None, signal: None }
++    }
++
++    fn query_ok(category: &'static str) -> Self {
++        Self { category, code: Some(0), signal: None }
++    }
++
++    fn exited(status: std::process::ExitStatus) -> Self {
++        Self { category: "process_exit", code: status.code(), signal: status.signal() }
++    }
++}
++
++fn write_diagnostic(writer: &mut impl Write, elapsed: Duration, stage: &str, state: Diagnostic) {
++    let _ = writeln!(writer, "Hub diagnóstico: t_us={} etapa={} categoria={} codigo={:?} sinal={:?}",
++        elapsed.as_micros(), stage, state.category, state.code, state.signal);
++}
++
++fn diagnostic_at(elapsed: Duration, stage: &str, state: Diagnostic) {
++    write_diagnostic(&mut io::stderr(), elapsed, stage, state);
++}
++
++fn diagnostic(start: Instant, stage: &str, state: Diagnostic) {
++    diagnostic_at(start.elapsed(), stage, state);
++}
++
++#[derive(Clone, Copy)]
++struct QueryObservation {
++    before: Duration,
++    completed: Duration,
++    result: Diagnostic,
++}
++
++#[derive(Default)]
++struct WatchDiagnostics {
++    last_query: Option<QueryObservation>,
++    query_pending: bool,
++    previous_query: Option<Diagnostic>,
++    previous_child: Option<Diagnostic>,
++}
++
++impl WatchDiagnostics {
++    fn latest_query(&mut self, writer: &mut impl Write) {
++        if self.query_pending && let Some(query) = self.last_query {
++            write_diagnostic(writer, query.before, "compositor_before_query", Diagnostic::category("alive"));
++            write_diagnostic(writer, query.completed, "host_query", query.result);
++            self.query_pending = false;
++        }
++    }
++
++    fn query(&mut self, writer: &mut impl Write, query: QueryObservation) -> bool {
++        let changed = self.previous_query != Some(query.result);
++        self.last_query = Some(query);
++        self.query_pending = true;
++        if changed {
++            self.latest_query(writer);
++            self.previous_query = Some(query.result);
++        }
++        changed
++    }
++
++    fn child(&mut self, writer: &mut impl Write, elapsed: Duration, stage: &str,
++             state: Diagnostic, force: bool, query_already_reported: bool) {
++        if self.previous_child != Some(state) || force {
++            if !query_already_reported && state.category != "alive" {
++                self.latest_query(writer);
++            }
++            write_diagnostic(writer, elapsed, stage, state);
++            self.previous_child = Some(state);
++        }
++    }
++}
++
++fn output(command: &mut Command, mut observed: Option<&mut Diagnostic>) -> Result<String, String> {
++    let out = command.output().map_err(|e| {
++        if let Some(state) = observed.as_deref_mut() { *state = Diagnostic::category("command_output_error"); }
++        format!("{:?}: {e}", command.get_program())
++    })?;
+     if !out.status.success() {
++        if let Some(state) = observed.as_deref_mut() { *state = Diagnostic::exited(out.status); }
+         let detail = if out.stderr.is_empty() {
+             &out.stdout
+         } else {
+@@ -258,14 +342,22 @@
+             String::from_utf8_lossy(detail).trim()
+         ));
+     }
+-    String::from_utf8(out.stdout).map_err(|e| e.to_string())
++    String::from_utf8(out.stdout).map_err(|e| {
++        if let Some(state) = observed { *state = Diagnostic::query_ok("invalid_utf8"); }
++        e.to_string()
++    })
+ }
+ 
+ fn hypr(args: &[&str]) -> Result<String, String> {
++    hypr_observed(args, None)
++}
++
++fn hypr_observed(args: &[&str], observed: Option<&mut Diagnostic>) -> Result<String, String> {
+     output(
+         Command::new("/usr/bin/timeout")
+             .args(["2s", "hyprctl"])
+             .args(args),
++        observed,
+     )
+ }
+ 
+@@ -304,12 +396,20 @@
+ }
+ 
+ fn host_window(pid: u32) -> Result<Option<HostWindow>, String> {
+-    let clients: Vec<HostWindow> = serde_json::from_str(&hypr(&["-j", "clients"])?)
+-        .map_err(|e| format!("Hyprland retornou uma lista de janelas inválida: {e}"))?;
++    host_window_observed(pid, &mut Diagnostic::category("unknown"))
++}
++
++fn host_window_observed(pid: u32, observed: &mut Diagnostic) -> Result<Option<HostWindow>, String> {
++    let clients: Vec<HostWindow> = serde_json::from_str(&hypr_observed(&["-j", "clients"], Some(&mut *observed))?)
++        .map_err(|e| {
++            *observed = Diagnostic::query_ok("invalid_json");
++            format!("Hyprland retornou uma lista de janelas inválida: {e}")
++        })?;
+     let mut matches = clients
+         .into_iter()
+         .filter(|w| w.pid == pid && w.class == "wlroots" && w.mapped);
+     let Some(window) = matches.next() else {
++        *observed = Diagnostic::query_ok("window_absent_or_unmapped");
+         return Ok(None);
+     };
+     let address = window.address.strip_prefix("0x").unwrap_or("");
+@@ -317,8 +417,10 @@
+         || address.is_empty()
+         || !address.bytes().all(|b| b.is_ascii_hexdigit())
+     {
++        *observed = Diagnostic::query_ok("window_ambiguous_or_invalid");
+         return Err("O Hub esperava uma única janela do compositor interno.".into());
+     }
++    *observed = Diagnostic::query_ok("window_present");
+     Ok(Some(window))
+ }
+ 
+@@ -408,11 +510,11 @@
+     }
+ }
+ 
+-fn child_is_alive(child: &mut Child) -> Option<bool> {
++fn child_is_alive(child: &mut Child) -> (Option<bool>, Diagnostic) {
+     match child.try_wait() {
+-        Ok(None) => Some(true),
+-        Ok(Some(_)) => Some(false),
+-        Err(_) => None,
++        Ok(None) => (Some(true), Diagnostic::category("alive")),
++        Ok(Some(status)) => (Some(false), Diagnostic::exited(status)),
++        Err(_) => (None, Diagnostic::category("status_unknown")),
+     }
+ }
+ 
+@@ -443,7 +545,10 @@
+     installation: Option<&Installation>,
+     sway: &mut Child,
+     runtime_status: &mut Option<RuntimeStatus>,
++    start: Instant,
+ ) -> Result<Option<Restart>, String> {
++    let mut watch_diagnostics = WatchDiagnostics::default();
++    let mut channel_reported = false;
+     let mut previous_error = None;
+     let mut host_error = None;
+     let mut update_error = None;
+@@ -455,7 +560,9 @@
+         if cancel.exists() {
+             break;
+         }
+-        let first_child = child_is_alive(sway);
++        let (first_child, child_state) = child_is_alive(sway);
++        let before_query = start.elapsed();
++        watch_diagnostics.child(&mut io::stderr(), before_query, "compositor_before_query", child_state, false, false);
+         match child_watch_step(cancel.exists(), first_child) {
+             ChildWatchStep::Stop => break,
+             ChildWatchStep::ChildExited => return Err("O compositor do Hub terminou durante a sessão.".into()),
+@@ -468,8 +575,16 @@
+             }
+             ChildWatchStep::Continue => {}
+         }
+-        let observed = host_window(pid).map_err(|_| ());
+-        let child_alive = child_is_alive(sway);
++        let mut query = Diagnostic::category("unknown");
++        let observed = host_window_observed(pid, &mut query).map_err(|_| ());
++        let completed = start.elapsed();
++        let (child_alive, child_state) = child_is_alive(sway);
++        let child_time = start.elapsed();
++        let changed = watch_diagnostics.query(&mut io::stderr(), QueryObservation {
++            before: before_query, completed, result: query,
++        });
++        watch_diagnostics.child(&mut io::stderr(), child_time, "compositor_after_query", child_state,
++            changed, changed);
+         let host = match host_watch_step(cancel.exists(), child_alive, observed) {
+             HostWatchStep::Window(host) => host,
+             HostWatchStep::Stop => break,
+@@ -485,7 +600,17 @@
+             }
+         };
+         if runtime_status.as_ref().is_some_and(|status| !status.channel_live()) {
+-            let channel_child = child_is_alive(sway);
++            let channel_time = start.elapsed();
++            let (channel_child, child_state) = child_is_alive(sway);
++            let child_time = start.elapsed();
++            let channel_changed = !channel_reported;
++            if channel_changed {
++                watch_diagnostics.latest_query(&mut io::stderr());
++                diagnostic_at(channel_time, "status_channel", Diagnostic::category("unavailable"));
++                channel_reported = true;
++            }
++            watch_diagnostics.child(&mut io::stderr(), child_time, "compositor_after_channel", child_state,
++                channel_changed, channel_changed);
+             match child_watch_step(cancel.exists(), channel_child) {
+                 ChildWatchStep::Stop => break,
+                 ChildWatchStep::ChildExited => {
+@@ -544,6 +669,7 @@
+                             "atualizador.aplicacao_autorizada",
+                             "Pedido confirmado. Operações em andamento encerradas.",
+                         );
++                        watch_diagnostics.latest_query(&mut io::stderr());
+                         return Ok(Some(Restart {
+                             id,
+                             workspace: host.workspace.clone(),
+@@ -618,6 +744,7 @@
+         previous_error = error;
+         thread::sleep(Duration::from_millis(500));
+     }
++    watch_diagnostics.latest_query(&mut io::stderr());
+     Ok(None)
+ }
+ 
+@@ -930,6 +1057,8 @@
+     installation: Option<&Installation>,
+ ) -> Result<Option<Restart>, String> {
+     let _owner = file_lock(&dir.join("compositor.lock"))?;
++    let start = Instant::now();
++    diagnostic(start, "serve_begin", Diagnostic::category("start"));
+     for index in 1..=4 {
+         let profile = profiles.join(format!("conta-{index}"));
+         if profile_pid(&profile)?.is_some_and(|pid| {
+@@ -995,7 +1124,11 @@
+     }
+     let pid = sway.id();
+     let socket = match wait_for("o socket do Sway", 8, || {
+-        if let Some(status) = sway.try_wait().map_err(|e| e.to_string())? {
++        if let Some(status) = sway.try_wait().map_err(|e| {
++            diagnostic(start, "compositor_wait_socket", Diagnostic::category("status_unknown"));
++            e.to_string()
++        })? {
++            diagnostic(start, "compositor_wait_socket", Diagnostic::exited(status));
+             return Err(format!(
+                 "Sway terminou com {status}. Consulte {}.",
+                 dir.join("sway.log").display()
+@@ -1007,6 +1140,7 @@
+     }) {
+         Ok(socket) => socket,
+         Err(error) => {
++            diagnostic(start, "cleanup_begin", Diagnostic::category("socket_wait_error"));
+             let _ = sway.kill();
+             let _ = sway.wait();
+             let _ = fs::remove_dir_all(&session);
+@@ -1121,8 +1255,9 @@
+                 build: installation.map(|installation| installation.id.clone()),
+             }),
+         )?;
+-        watch_output(&runtime, &socket, pid, dir, &automation, installation, &mut sway, &mut runtime_status)
++        watch_output(&runtime, &socket, pid, dir, &automation, installation, &mut sway, &mut runtime_status, start)
+     })();
++    diagnostic(start, "cleanup_begin", Diagnostic::category(if result.is_err() { "error" } else { "normal_or_restart" }));
+     stop_sway(&runtime, &socket, &mut sway, &mut browsers);
+     let _ = fs::remove_file(automation.join("desktop.json"));
+     if let Some(ref mut toolbar) = toolbar {
+@@ -1785,3 +1920,61 @@
+         assert!(chrome_activity::error_episode(&mut last,Some(())));
+     }
+ }
++
++#[cfg(test)]
++mod diagnostic_tests {
++    use super::*;
++    use std::os::unix::process::ExitStatusExt;
++
++    struct BrokenWriter;
++
++    impl Write for BrokenWriter {
++        fn write(&mut self, _: &[u8]) -> io::Result<usize> { Err(io::ErrorKind::BrokenPipe.into()) }
++        fn flush(&mut self) -> io::Result<()> { Err(io::ErrorKind::BrokenPipe.into()) }
++    }
++
++    #[test]
++    fn failed_diagnostic_write_does_not_panic_or_interrupt_caller() {
++        write_diagnostic(&mut BrokenWriter, Duration::ZERO, "cleanup_begin", Diagnostic::category("error"));
++        let mut next = Vec::new();
++        write_diagnostic(&mut next, Duration::ZERO, "next", Diagnostic::category("ok"));
++        assert!(!next.is_empty());
++    }
++
++    #[test]
++    fn repeated_query_is_replayed_before_child_exit_without_flood() {
++        let mut watch = WatchDiagnostics::default();
++        let mut log = Vec::new();
++        let result = Diagnostic::exited(std::process::ExitStatus::from_raw(124 << 8));
++        assert!(watch.query(&mut log, QueryObservation {
++            before: Duration::from_micros(10), completed: Duration::from_micros(20), result,
++        }));
++        let initial_size = log.len();
++        assert!(!watch.query(&mut log, QueryObservation {
++            before: Duration::from_micros(30), completed: Duration::from_micros(40), result,
++        }));
++        assert_eq!(log.len(), initial_size);
++        watch.child(&mut log, Duration::from_micros(50), "compositor_after_query",
++            Diagnostic::exited(std::process::ExitStatus::from_raw(9)), false, false);
++        let text = std::str::from_utf8(&log).unwrap();
++        let lines: Vec<_> = text.lines().collect();
++        assert_eq!(lines.len(), 5);
++        assert!(lines[2].contains("t_us=30 etapa=compositor_before_query"));
++        assert!(lines[3].contains("t_us=40 etapa=host_query categoria=process_exit codigo=Some(124)"));
++        assert!(lines[4].contains("t_us=50 etapa=compositor_after_query categoria=process_exit codigo=None sinal=Some(9)"));
++        let terminal_size = log.len();
++        watch.latest_query(&mut log);
++        assert_eq!(log.len(), terminal_size);
++    }
++
++    #[test]
++    fn exit_status_preserves_code_and_signal_without_guessing_timeout() {
++        assert_eq!(Diagnostic::exited(std::process::ExitStatus::from_raw(124 << 8)),
++            Diagnostic { category: "process_exit", code: Some(124), signal: None });
++        assert_eq!(Diagnostic::exited(std::process::ExitStatus::from_raw(9)),
++            Diagnostic { category: "process_exit", code: None, signal: Some(9) });
++        assert_eq!(Diagnostic::query_ok("invalid_json").code, Some(0));
++        assert_ne!(Diagnostic::query_ok("window_absent_or_unmapped"),
++            Diagnostic::query_ok("window_ambiguous_or_invalid"));
++    }
++}
