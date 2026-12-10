@@ -1,0 +1,1872 @@
+--- a/src/chrome_restock.rs
++++ b/src/chrome_restock.rs
+@@ -1031,6 +1031,16 @@
+     Ok(lock)
+ }
+ 
++fn try_lock_control(dir: &Path) -> io::Result<fs::File> {
++    let lock = fs::File::options().write(true).create(true).truncate(false)
++        .open(dir.join("identidades-controle.lock"))?;
++    match lock.try_lock() {
++        Ok(()) => Ok(lock),
++        Err(TryLockError::WouldBlock) => Err(io::ErrorKind::WouldBlock.into()),
++        Err(TryLockError::Error(error)) => Err(error),
++    }
++}
++
+ fn try_seat_job(dir: &Path) -> io::Result<Option<fs::File>> {
+     let lock = fs::File::options()
+         .write(true)
+@@ -1491,6 +1501,55 @@
+     dir.join(format!("conta-{account}-buscar-lives-cancelamento.json"))
+ }
+ 
++fn live_discovery_completed_file(dir: &Path, account: u8) -> PathBuf {
++    dir.join(format!("conta-{account}-buscar-lives-concluido.json"))
++}
++
++fn live_discovery_completed(dir: &Path, ticket: &LiveDiscoveryTicket) -> io::Result<bool> {
++    match fs::read(live_discovery_completed_file(dir, ticket.account)) {
++        Ok(bytes) => serde_json::from_slice::<String>(&bytes).map(|id| id == ticket.id)
++            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
++        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
++        Err(error) => Err(error),
++    }
++}
++
++fn live_discovery_owner_file(dir: &Path, account: u8) -> PathBuf {
++    dir.join(format!("conta-{account}-buscar-lives-dono.json"))
++}
++
++#[cfg(test)]
++fn lock_live_discovery(dir: &Path, account: u8) -> io::Result<fs::File> {
++    let lock = fs::File::options().write(true).create(true).truncate(false).mode(0o600)
++        .open(dir.join(format!("conta-{account}-buscar-lives.lock")))?;
++    lock.lock()?;
++    Ok(lock)
++}
++
++fn try_lock_live_discovery(dir: &Path, account: u8) -> io::Result<fs::File> {
++    let lock = fs::File::options().write(true).create(true).truncate(false).mode(0o600)
++        .open(dir.join(format!("conta-{account}-buscar-lives.lock")))?;
++    match lock.try_lock() {
++        Ok(()) => Ok(lock),
++        Err(TryLockError::WouldBlock) => Err(io::ErrorKind::WouldBlock.into()),
++        Err(TryLockError::Error(error)) => Err(error),
++    }
++}
++
++fn live_discovery_owner(dir: &Path, account: u8) -> io::Result<Option<LiveDiscoveryTicket>> {
++    match fs::read(live_discovery_owner_file(dir, account)) {
++        Ok(bytes) => {
++            let owner: LiveDiscoveryTicket = serde_json::from_slice(&bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
++            if owner.account != account || !live_discovery_id(&owner.id) || owner.session.is_empty() {
++                return Err(io::Error::new(io::ErrorKind::InvalidData, "Dono de busca inválido."));
++            }
++            Ok(Some(owner))
++        },
++        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
++        Err(error) => Err(error),
++    }
++}
++
+ fn live_discovery_id(id: &str) -> bool {
+     !id.is_empty()
+         && id.len() <= 64
+@@ -1530,21 +1589,35 @@
+ 
+ fn live_ticket_matches(left: &LiveDiscoveryTicket, right: &LiveDiscoveryTicket) -> bool {
+     left.id == right.id && left.account == right.account && left.session == right.session
++        && left.document_href == right.document_href && left.document_token == right.document_token
++        && left.expires == right.expires
++}
++
++#[derive(Debug)]
++pub(crate) enum LiveDiscoveryRequestError { Busy, Failed }
++
++impl From<&str> for LiveDiscoveryRequestError {
++    fn from(_: &str) -> Self { Self::Failed }
++}
++
++fn request_lock_error(error: io::Error) -> LiveDiscoveryRequestError {
++    if error.kind() == io::ErrorKind::WouldBlock { LiveDiscoveryRequestError::Busy }
++    else { LiveDiscoveryRequestError::Failed }
+ }
+ 
+ pub(crate) fn request_live_discovery(
+     dir: &Path,
+     account: u8,
+-) -> Result<LiveDiscoveryTicket, String> {
++) -> Result<LiveDiscoveryTicket, LiveDiscoveryRequestError> {
+     if !(1..=4).contains(&account) {
+         return Err("Selecione uma Conta disponível.".into());
+     }
+-    let _admission =
+-        chrome_update::admit(dir).map_err(|_| "O Hub está ocupado. Tente novamente.")?;
+-    let _control = lock_control(dir).map_err(|_| "A Conta está ocupada. Tente novamente.")?;
+-    let _seat = try_seat_job(dir)
+-        .map_err(|_| "A Conta está ocupada. Tente novamente.")?
+-        .ok_or("A Conta está ocupada. Tente novamente.")?;
++    let _admission = chrome_update::try_job(dir).map_err(|_| LiveDiscoveryRequestError::Failed)?
++        .ok_or(LiveDiscoveryRequestError::Busy)?;
++    let _control = try_lock_control(dir).map_err(request_lock_error)?;
++    let _seat = try_seat_job(dir).map_err(|_| LiveDiscoveryRequestError::Failed)?
++        .ok_or(LiveDiscoveryRequestError::Busy)?;
++    let _mailbox = try_lock_live_discovery(dir, account).map_err(request_lock_error)?;
+     let status = load_status(dir, account);
+     if !live_catalog_discovery_ready(dir, account, &status) {
+         return Err("A Conta ou o Jogo ainda não está livre para atualizar as lives.".into());
+@@ -1568,16 +1641,11 @@
+         _ => return Err("A página do jogo ainda não está confirmada.".into()),
+     };
+     let now = epoch_seconds();
+-    match fs::remove_file(live_discovery_cancel_file(dir, account)) {
+-        Ok(()) => {}
+-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+-        Err(_) => return Err("Não foi possível limpar uma busca anterior.".into()),
+-    }
++    let previous_owner = live_discovery_owner(dir, account).map_err(|_| "Não foi possível verificar a busca anterior.")?;
+     let request = live_discovery_request_file(dir, account);
+     if request.exists() {
+-        let fresh = fs::read(&request)
+-            .ok()
+-            .and_then(|bytes| serde_json::from_slice::<LiveDiscoveryTicket>(&bytes).ok())
++        let bytes = fs::read(&request).map_err(|_| "Não foi possível verificar a busca anterior.")?;
++        let fresh = serde_json::from_slice::<LiveDiscoveryTicket>(&bytes).ok()
+             .is_some_and(|ticket| ticket.expires > now);
+         if fresh {
+             return Err("Já há uma busca de lives em andamento.".into());
+@@ -1586,14 +1654,44 @@
+     }
+     let result = live_discovery_result_file(dir, account);
+     if result.exists() {
+-        let fresh = fs::read(&result)
+-            .ok()
+-            .and_then(|bytes| serde_json::from_slice::<LiveDiscoveryResult>(&bytes).ok())
+-            .is_some_and(|result| result.expires > now);
+-        if fresh {
+-            return Err("Já há um resultado de lives aguardando leitura.".into());
++        let bytes = fs::read(&result).map_err(|_| "Não foi possível verificar o resultado anterior.")?;
++        let old = serde_json::from_slice::<LiveDiscoveryResult>(&bytes)
++            .map_err(|_| "Não foi possível verificar o resultado anterior.")?;
++        if old.expires > now {
++            let found = old;
++            let owner_matches = previous_owner.as_ref().filter(|owner|
++                owner.id == found.id && owner.account == found.account
++                    && owner.session == found.session && owner.expires == found.expires);
++            if previous_owner.as_ref().is_some_and(|owner| owner.id == found.id
++                && (owner_matches.is_none() || (found.status != LiveDiscoveryStatus::Failed
++                    && (owner.document_href.as_deref() != Some(found.document_href.as_str())
++                        || owner.document_token.as_deref() != Some(found.document_token.as_str()))))) {
++                return Err("Não foi possível verificar o resultado anterior.".into());
++            }
++            let old_document_valid = found.status != LiveDiscoveryStatus::Failed && found.restored
++                && valid_discovery_document(&LiveDiscoveryDocument {
++                    href: found.document_href.clone(), token: found.document_token.clone(),
++                });
++            let superseded = found.account == account && !found.session.is_empty() && (found.session != session
++                || (old_document_valid
++                    && (Some(found.document_href.as_str()) != document_href.as_deref()
++                        || Some(found.document_token.as_str()) != document_token.as_deref()))
++                || owner_matches.is_some_and(|owner|
++                    owner.document_href.as_ref().zip(owner.document_token.as_ref()).is_some_and(|(href, token)|
++                        valid_discovery_document(&LiveDiscoveryDocument { href: href.clone(), token: token.clone() })
++                            && (owner.document_href != document_href || owner.document_token != document_token))));
++            if !superseded { return Err("Já há um resultado de lives aguardando leitura.".into()); }
++            if previous_owner.as_ref().is_some_and(|owner| owner.id != found.id
++                && owner.expires > now && !live_discovery_cancelled(dir, owner)) {
++                return Err("Já há uma busca de lives em andamento.".into());
++            }
++            if !live_discovery_id(&found.id) { return Err("Não foi possível verificar o resultado anterior.".into()); }
++            atomic_write(&live_discovery_completed_file(dir, account), &found.id)
++                .map_err(|_| "Não foi possível concluir a busca anterior.")?;
++            fs::remove_file(&result).map_err(|_| "Não foi possível limpar um resultado anterior.")?;
++        } else {
++            fs::remove_file(&result).map_err(|_| "Não foi possível limpar um resultado expirado.")?;
+         }
+-        fs::remove_file(&result).map_err(|_| "Não foi possível limpar um resultado expirado.")?;
+     }
+     let ticket = LiveDiscoveryTicket {
+         id: format!(
+@@ -1610,33 +1708,58 @@
+     if !live_discovery_id(&ticket.id) {
+         return Err("Não foi possível iniciar a busca de lives.".into());
+     }
+-    atomic_write(&request, &ticket).map_err(|_| "Não foi possível iniciar a busca de lives.")?;
++    let owner = live_discovery_owner_file(dir, account);
++    atomic_write(&owner, &ticket).map_err(|_| "Não foi possível iniciar a busca de lives.")?;
++    if atomic_write(&request, &ticket).is_err() {
++        let rollback = match previous_owner {
++            Some(previous) => atomic_write(&owner, &previous),
++            None => fs::remove_file(&owner),
++        };
++        if rollback.is_err() { return Err("Não foi possível restaurar a busca anterior.".into()); }
++        return Err("Não foi possível iniciar a busca de lives.".into());
++    }
+     Ok(ticket)
+ }
+ 
++fn live_result_matches(result: &LiveDiscoveryResult, ticket: &LiveDiscoveryTicket) -> bool {
++    result.id == ticket.id && result.account == ticket.account && result.session == ticket.session
++        && result.expires == ticket.expires
++        && (result.status == LiveDiscoveryStatus::Failed
++            || (Some(result.document_href.as_str()) == ticket.document_href.as_deref()
++                && Some(result.document_token.as_str()) == ticket.document_token.as_deref()))
++}
++
++#[cfg(test)]
++static LIVE_POLL_TEST_BARRIER: std::sync::Mutex<Option<(PathBuf, std::sync::Arc<std::sync::Barrier>, std::sync::Arc<std::sync::Barrier>)>> = std::sync::Mutex::new(None);
++
+ pub(crate) fn poll_live_discovery(
+     dir: &Path,
+     ticket: &LiveDiscoveryTicket,
+ ) -> io::Result<Option<LiveDiscoveryResult>> {
++    let _mailbox = try_lock_live_discovery(dir, ticket.account)?;
++    let owner = live_discovery_owner(dir, ticket.account)?;
++    if owner.as_ref().is_some_and(|owner| !live_ticket_matches(owner, ticket)) {
++        return Ok(None);
++    }
+     let path = live_discovery_result_file(dir, ticket.account);
+     let bytes = match fs::read(&path) {
+         Ok(bytes) => bytes,
+         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+         Err(error) => return Err(error),
+     };
+-    let result: LiveDiscoveryResult = match serde_json::from_slice(&bytes) {
+-        Ok(result) => result,
+-        Err(_) => {
+-            fs::remove_file(path)?;
+-            return Ok(None);
+-        }
+-    };
+-    if result.id != ticket.id
+-        || result.account != ticket.account
+-        || result.session != ticket.session
+-    {
+-        return Ok(None);
++    let result: LiveDiscoveryResult = serde_json::from_slice(&bytes)
++        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
++    if !live_result_matches(&result, ticket)
++        || (result.status == LiveDiscoveryStatus::Failed && owner.is_none()) { return Ok(None); }
++    #[cfg(test)]
++    let test_barrier = LIVE_POLL_TEST_BARRIER.lock().unwrap().as_ref()
++        .filter(|(watched, _, _)| watched == &path).map(|(_, a, b)| (a.clone(), b.clone()));
++    #[cfg(test)]
++    if let Some((entered, resume)) = test_barrier {
++        entered.wait();
++        resume.wait();
+     }
++    atomic_write(&live_discovery_completed_file(dir, ticket.account), &ticket.id)?;
+     fs::remove_file(path)?;
+     let current = load_status(dir, ticket.account);
+     let connected_session_matches =
+@@ -1718,32 +1841,61 @@
+     Ok(valid.then_some(result))
+ }
+ 
++#[cfg(test)]
++static LIVE_CANCEL_TEST_BARRIER: std::sync::Mutex<Option<(PathBuf, String, std::sync::Arc<std::sync::Barrier>, std::sync::Arc<std::sync::Barrier>)>> = std::sync::Mutex::new(None);
++
+ pub(crate) fn cancel_live_discovery(dir: &Path, ticket: &LiveDiscoveryTicket) -> io::Result<()> {
+-    atomic_write(&live_discovery_cancel_file(dir, ticket.account), &ticket.id)?;
+-    let request = live_discovery_request_file(dir, ticket.account);
+-    for path in [request, live_discovery_result_file(dir, ticket.account)] {
+-        let bytes = match fs::read(&path) {
+-            Ok(bytes) => bytes,
+-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
++    let _mailbox = try_lock_live_discovery(dir, ticket.account)?;
++    let owner = live_discovery_owner(dir, ticket.account)?;
++    if owner.as_ref().is_some_and(|owner| !live_ticket_matches(owner, ticket)) {
++        return Ok(());
++    }
++    if owner.is_none() {
++        match fs::read(live_discovery_cancel_file(dir, ticket.account)) {
++            Ok(bytes) if serde_json::from_slice::<String>(&bytes).ok().as_deref() != Some(ticket.id.as_str()) =>
++                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Cancelamento anterior aguardando confirmação.")),
++            Ok(_) => {},
++            Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+             Err(error) => return Err(error),
+-        };
+-        let matches = if path == live_discovery_request_file(dir, ticket.account) {
+-            serde_json::from_slice::<LiveDiscoveryTicket>(&bytes)
+-                .ok()
+-                .is_some_and(|found| live_ticket_matches(&found, ticket))
+-        } else {
+-            serde_json::from_slice::<LiveDiscoveryResult>(&bytes)
+-                .ok()
+-                .is_some_and(|found| {
+-                    found.id == ticket.id
+-                        && found.account == ticket.account
+-                        && found.session == ticket.session
+-                })
+-        };
+-        if matches {
+-            fs::remove_file(path)?;
+         }
+     }
++    #[cfg(test)]
++    let test_barrier = LIVE_CANCEL_TEST_BARRIER.lock().unwrap().as_ref()
++        .filter(|(watched, id, _, _)| watched == dir && id == &ticket.id)
++        .map(|(_, _, a, b)| (a.clone(), b.clone()));
++    #[cfg(test)]
++    if let Some((entered, resume)) = test_barrier { entered.wait(); resume.wait(); }
++    let request = live_discovery_request_file(dir, ticket.account);
++    let result = live_discovery_result_file(dir, ticket.account);
++    let read = |path: &Path| -> io::Result<Option<Vec<u8>>> {
++        match fs::read(path) {
++            Ok(bytes) => Ok(Some(bytes)),
++            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
++            Err(error) => Err(error),
++        }
++    };
++    let request_bytes = read(&request)?;
++    let result_bytes = read(&result)?;
++    let remove_request = if let Some(bytes) = request_bytes.as_ref() {
++        let found: LiveDiscoveryTicket = serde_json::from_slice(bytes)
++            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
++        if found.id == ticket.id && !live_ticket_matches(&found, ticket) {
++            return Err(io::Error::new(io::ErrorKind::InvalidData, "Pedido de busca ambíguo."));
++        }
++        live_ticket_matches(&found, ticket)
++    } else { false };
++    let remove_result = if let Some(bytes) = result_bytes.as_ref() {
++        let found: LiveDiscoveryResult = serde_json::from_slice(bytes)
++            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
++        if found.id == ticket.id && (!live_result_matches(&found, ticket)
++            || (found.status == LiveDiscoveryStatus::Failed && owner.is_none())) {
++            return Err(io::Error::new(io::ErrorKind::InvalidData, "Resultado de busca ambíguo."));
++        }
++        live_result_matches(&found, ticket)
++    } else { false };
++    atomic_write(&live_discovery_cancel_file(dir, ticket.account), &ticket.id)?;
++    if remove_request { fs::remove_file(request)?; }
++    if remove_result { fs::remove_file(result)?; }
+     Ok(())
+ }
+ 
+@@ -1756,6 +1908,14 @@
+ }
+ 
+ fn clear_live_discovery_cancel(dir: &Path, ticket: &LiveDiscoveryTicket) -> io::Result<()> {
++    let _mailbox = try_lock_live_discovery(dir, ticket.account)?;
++    if live_discovery_owner(dir, ticket.account)?.as_ref().is_some_and(|owner| live_ticket_matches(owner, ticket)) {
++        return Ok(());
++    }
++    clear_live_discovery_cancel_locked(dir, ticket)
++}
++
++fn clear_live_discovery_cancel_locked(dir: &Path, ticket: &LiveDiscoveryTicket) -> io::Result<()> {
+     if live_discovery_cancelled(dir, ticket) {
+         match fs::remove_file(live_discovery_cancel_file(dir, ticket.account)) {
+             Ok(()) => {}
+@@ -2215,22 +2375,40 @@
+     account: u8,
+     session: &str,
+ ) -> io::Result<Option<LiveDiscoveryTicket>> {
++    let _mailbox = try_lock_live_discovery(dir, account)?;
+     let path = live_discovery_request_file(dir, account);
+     let bytes = match fs::read(&path) {
+         Ok(bytes) => bytes,
+         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+         Err(error) => return Err(error),
+     };
+-    fs::remove_file(path)?;
+     let Ok(ticket) = serde_json::from_slice::<LiveDiscoveryTicket>(&bytes) else {
++        fs::remove_file(path)?;
+         return Ok(None);
+     };
++    let owner = live_discovery_owner(dir, account)?;
++    if ticket.account != account || ticket.session != session { return Ok(None); }
++    let now = epoch_seconds();
++    let replacing = owner.as_ref().is_some_and(|owner| !live_ticket_matches(owner, &ticket));
++    if replacing && owner.as_ref().is_some_and(|owner| owner.expires > now && !live_discovery_cancelled(dir, owner)) {
++        return Ok(None);
++    }
++    if owner.is_none() || replacing {
++        match fs::read(live_discovery_result_file(dir, account)) {
++            Ok(bytes) => {
++                let result: LiveDiscoveryResult = serde_json::from_slice(&bytes)
++                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
++                if result.expires > now { return Ok(None); }
++            }
++            Err(error) if error.kind() == io::ErrorKind::NotFound => {},
++            Err(error) => return Err(error),
++        }
++    }
+     if live_discovery_cancelled(dir, &ticket) {
+-        clear_live_discovery_cancel(dir, &ticket)?;
++        fs::remove_file(path)?;
+         return Ok(None);
+     }
+-    let now = epoch_seconds();
+-    Ok((ticket.account == account
++    let valid = ticket.account == account
+         && ticket.session == session
+         && live_discovery_id(&ticket.id)
+         && ticket.expires > now
+@@ -2246,10 +2424,15 @@
+             (None, None) => false,
+             _ => false,
+         }
+-        && (1..=4).contains(&ticket.account))
+-    .then_some(ticket))
++        && (1..=4).contains(&ticket.account);
++    if valid && (owner.is_none() || replacing) {
++        atomic_write(&live_discovery_owner_file(dir, account), &ticket)?;
++    }
++    fs::remove_file(path)?;
++    Ok(valid.then_some(ticket))
+ }
+ 
++#[cfg(test)]
+ fn save_live_discovery_result(
+     dir: &Path,
+     ticket: &LiveDiscoveryTicket,
+@@ -2261,12 +2444,60 @@
+     viewers: BTreeMap<String, u32>,
+     platform_captured_at: LiveCatalogTimes,
+ ) -> io::Result<()> {
+-    if ticket.expires <= epoch_seconds()
+-        || !live_discovery_id(&ticket.id)
+-        || live_discovery_cancelled(dir, ticket)
+-    {
++    let _mailbox = lock_live_discovery(dir, ticket.account)?;
++    save_live_discovery_result_locked(dir, ticket, status, restored, document, twitch, kick, viewers, platform_captured_at)
++}
++
++fn try_save_live_discovery_result(
++    dir: &Path,
++    ticket: &LiveDiscoveryTicket,
++    status: LiveDiscoveryStatus,
++    restored: bool,
++    document: Option<&LiveDiscoveryDocument>,
++    twitch: Vec<String>,
++    kick: Vec<String>,
++    viewers: BTreeMap<String, u32>,
++    platform_captured_at: LiveCatalogTimes,
++) -> io::Result<()> {
++    let _mailbox = try_lock_live_discovery(dir, ticket.account)?;
++    save_live_discovery_result_locked(dir, ticket, status, restored, document, twitch, kick, viewers, platform_captured_at)
++}
++
++fn save_live_discovery_result_locked(
++    dir: &Path,
++    ticket: &LiveDiscoveryTicket,
++    status: LiveDiscoveryStatus,
++    restored: bool,
++    document: Option<&LiveDiscoveryDocument>,
++    twitch: Vec<String>,
++    kick: Vec<String>,
++    viewers: BTreeMap<String, u32>,
++    platform_captured_at: LiveCatalogTimes,
++) -> io::Result<()> {
++    let owner = live_discovery_owner(dir, ticket.account)?;
++    if ticket.expires <= epoch_seconds() || !live_discovery_id(&ticket.id) || live_discovery_cancelled(dir, ticket) {
+         return Ok(());
+     }
++    let Some(owner) = owner else {
++        return Err(io::Error::new(io::ErrorKind::NotFound, "Dono da busca indisponível."));
++    };
++    if !live_ticket_matches(&owner, ticket) || live_discovery_completed(dir, ticket)? { return Ok(()); }
++    match fs::read(live_discovery_result_file(dir, ticket.account)) {
++        Ok(bytes) => {
++            let existing: LiveDiscoveryResult = serde_json::from_slice(&bytes)
++                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
++            if existing.id == ticket.id && existing.account == ticket.account && existing.session == ticket.session
++                && existing.expires == ticket.expires
++                && (existing.status == LiveDiscoveryStatus::Failed
++                    || (Some(existing.document_href.as_str()) == ticket.document_href.as_deref()
++                        && Some(existing.document_token.as_str()) == ticket.document_token.as_deref())) {
++                return Ok(());
++            }
++            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Resultado anterior aguardando confirmação."));
++        }
++        Err(error) if error.kind() == io::ErrorKind::NotFound => {},
++        Err(error) => return Err(error),
++    }
+     let current = load_status(dir, ticket.account);
+     if !current.connected || current.session.as_deref() != Some(ticket.session.as_str()) {
+         return Ok(());
+@@ -4435,6 +4666,18 @@
+         .find(|reason| message.contains(reason))
+ }
+ 
++#[cfg(test)]
++static LIVE_PUBLISH_TEST_EVENTS: std::sync::Mutex<Option<(PathBuf, std::sync::mpsc::Sender<u8>)>> = std::sync::Mutex::new(None);
++
++#[cfg(test)]
++static LIVE_SAVE_GATE: std::sync::Mutex<Option<(PathBuf, std::sync::mpsc::Sender<u8>, std::sync::mpsc::Receiver<()>)>> = std::sync::Mutex::new(None);
++
++#[cfg(test)]
++static LIVE_CLAIM_STARTED: std::sync::Mutex<Option<(PathBuf, std::sync::mpsc::Sender<()>)>> = std::sync::Mutex::new(None);
++
++#[cfg(test)]
++static LIVE_CLAIM_TEST_EVENTS: std::sync::Mutex<Option<(PathBuf, std::sync::mpsc::Sender<u8>)>> = std::sync::Mutex::new(None);
++
+ fn serve_bridge(
+     dir: &Path,
+     account: u8,
+@@ -4453,6 +4696,9 @@
+     }
+     activity(dir, account, "info", "Extensão", "Extensão conectada.");
+     let mut return_probe_after = None;
++    let mut claim_failure_logged = false;
++    let mut publication_failure_logged = false;
++    let mut pending_discovery: Option<(LiveDiscoveryTicket, Option<LiveDiscoveryResult>)> = None;
+     loop {
+         let before = status.clone();
+         let (revision, session, profile) = {
+@@ -4511,14 +4757,24 @@
+                     let now = epoch_seconds();
+                     let has_test = test_file(dir, account).exists();
+                     let has_vote = vote_file(dir, account).exists();
+-                    let claimed = claim_live_discovery(dir, account, &session).map_err(|_| {
+-                        log_live_discovery_failure(
+-                            dir,
+-                            account,
+-                            "live_discovery.claim.read_failed",
+-                        );
+-                        "Falha ao reivindicar a busca de lives.".to_owned()
+-                    })?;
++                    #[cfg(test)]
++                    if let Some((_, sender)) = LIVE_CLAIM_STARTED.lock().unwrap().as_ref().filter(|(path, _)| path == dir) { let _ = sender.send(()); }
++                    let claim = if pending_discovery.is_none() { claim_live_discovery(dir, account, &session) } else { Ok(None) };
++                    #[cfg(test)]
++                    if let Some((_, sender)) = LIVE_CLAIM_TEST_EVENTS.lock().unwrap().as_ref().filter(|(path, _)| path == dir) {
++                        let _ = sender.send(match &claim { Err(_) => 0, Ok(None) => 1, Ok(Some(_)) => 2 });
++                    }
++                    let claimed = match claim {
++                        Ok(claimed) => { claim_failure_logged = false; claimed }
++                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => None,
++                        Err(_) => {
++                            if !claim_failure_logged {
++                                log_live_discovery_failure(dir, account, "live_discovery.claim.read_failed");
++                                claim_failure_logged = true;
++                            }
++                            None
++                        }
++                    };
+                     if let Some(ticket) = claimed {
+                         let blocked = admission.is_none()
+                             || live.revision != revision
+@@ -4531,34 +4787,22 @@
+                             || has_test
+                             || has_vote;
+                         if blocked {
+-                            save_live_discovery_result(
+-                                dir,
+-                                &ticket,
+-                                LiveDiscoveryStatus::Failed,
+-                                false,
+-                                None,
+-                                Vec::new(),
+-                                Vec::new(),
+-                                BTreeMap::new(),
+-                                LiveCatalogTimes::default(),
+-                            )
+-                            .map_err(|error| error.to_string())?;
++                            #[cfg(test)]
++                            if let Some((_, ready, resume)) = {
++                                let mut gate = LIVE_SAVE_GATE.lock().unwrap();
++                                if gate.as_ref().is_some_and(|(path, _, _)| path == dir) { gate.take() } else { None }
++                            } { let _ = ready.send(1); let _ = resume.recv_timeout(Duration::from_secs(3)); }
++                            pending_discovery = Some((ticket, None));
+                             return Ok((None, None, None));
+                         }
+                         seat_job_guard = try_seat_job(dir).map_err(|error| error.to_string())?;
+                         if seat_job_guard.is_none() {
+-                            save_live_discovery_result(
+-                                dir,
+-                                &ticket,
+-                                LiveDiscoveryStatus::Failed,
+-                                false,
+-                                None,
+-                                Vec::new(),
+-                                Vec::new(),
+-                                BTreeMap::new(),
+-                                LiveCatalogTimes::default(),
+-                            )
+-                            .map_err(|error| error.to_string())?;
++                            #[cfg(test)]
++                            if let Some((_, ready, resume)) = {
++                                let mut gate = LIVE_SAVE_GATE.lock().unwrap();
++                                if gate.as_ref().is_some_and(|(path, _, _)| path == dir) { gate.take() } else { None }
++                            } { let _ = ready.send(2); let _ = resume.recv_timeout(Duration::from_secs(3)); }
++                            pending_discovery = Some((ticket, None));
+                             return Ok((None, None, None));
+                         }
+                         live_discovery = Some(ticket);
+@@ -4669,51 +4913,47 @@
+         if let Some(ticket) = live_discovery.take() {
+             let character = bridge.character.clone();
+             let result = match run_live_discovery(dir, account, &character, &ticket, bridge) {
+-                Ok(result) => {
+-                    let document = LiveDiscoveryDocument {
+-                        href: result.document_href.clone(),
+-                        token: result.document_token.clone(),
+-                    };
+-                    save_live_discovery_result(
+-                        dir,
+-                        &ticket,
+-                        result.status,
+-                        result.restored,
+-                        Some(&document),
+-                        result.twitch,
+-                        result.kick,
+-                        result.viewers,
+-                        result.platform_captured_at,
+-                    )
+-                }
++                Ok(result) => Some(result),
+                 Err(error) => {
+                     if let Some(code) = live_discovery_log_code(&error) {
+                         log_live_discovery_failure(dir, account, code);
+                     }
+-                    save_live_discovery_result(
+-                        dir,
+-                        &ticket,
+-                        LiveDiscoveryStatus::Failed,
+-                        false,
+-                        None,
+-                        Vec::new(),
+-                        Vec::new(),
+-                        BTreeMap::new(),
+-                        LiveCatalogTimes::default(),
+-                    )
++                    None
+                 }
+             };
+-            let _ = clear_live_discovery_cancel(dir, &ticket);
+-            if result.is_err() {
+-                log_live_discovery_failure(dir, account, "live_discovery.result.persist_failed");
+-            }
+-            result.map_err(|_| "Falha ao salvar o resultado da busca de lives.".to_owned())?;
++            pending_discovery = Some((ticket, result));
+             status.busy = false;
+-            if status.connected && !status.failed {
+-                status.message = "Pronto para consultar".into();
+-            }
++            if status.connected && !status.failed { status.message = "Pronto para consultar".into(); }
+             atomic_write(&path, &status).map_err(|error| error.to_string())?;
+         }
++        if let Some((ticket, result)) = pending_discovery.as_ref() {
++            let document = result.as_ref().map(|result| LiveDiscoveryDocument {
++                href: result.document_href.clone(), token: result.document_token.clone(),
++            });
++            let saved = try_save_live_discovery_result(
++                dir, ticket,
++                result.as_ref().map_or(LiveDiscoveryStatus::Failed, |r| r.status),
++                result.as_ref().is_some_and(|r| r.restored), document.as_ref(),
++                result.as_ref().map_or_else(Vec::new, |r| r.twitch.clone()),
++                result.as_ref().map_or_else(Vec::new, |r| r.kick.clone()),
++                result.as_ref().map_or_else(BTreeMap::new, |r| r.viewers.clone()),
++                result.as_ref().map_or_else(LiveCatalogTimes::default, |r| r.platform_captured_at.clone()),
++            );
++            #[cfg(test)]
++            if let Some((_, sender)) = LIVE_PUBLISH_TEST_EVENTS.lock().unwrap().as_ref().filter(|(path, _)| path == dir) {
++                let _ = sender.send(match &saved { Ok(()) => 2, Err(error) if error.kind() == io::ErrorKind::WouldBlock => 1, Err(_) => 0 });
++            }
++            match saved {
++                Ok(()) => { let _ = clear_live_discovery_cancel(dir, ticket); pending_discovery = None; publication_failure_logged = false; }
++                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
++                Err(_) => {
++                    if !publication_failure_logged {
++                        log_live_discovery_failure(dir, account, "live_discovery.result.persist_failed");
++                        publication_failure_logged = true;
++                    }
++                }
++            }
++        }
+         let ran_job = work.is_some();
+         if let Some((character, control, test, job)) = work {
+             let verifying_return = job == Job::VerifyReturn;
+@@ -6515,6 +6755,735 @@
+ 
+     #[cfg(feature = "toolbar")]
+     #[test]
++    fn old_document_result_must_not_block_new_discovery() {
++        let dir = env::temp_dir().join(format!("live-late-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
++        fs::create_dir(&dir).unwrap();
++        let current = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()),
++            document_href:Some("https://pokeafk.io/".into()), document_token:Some("document-2".into()), ..Status::default() };
++        atomic_write(&status_file(&dir, 1), &current).unwrap();
++        let old = LiveDiscoveryResult { id:"old-1".into(), account:1, session:"100:1".into(), expires:epoch_seconds()+30,
++            document_href:"https://pokeafk.io/".into(), document_token:"document-1".into(), status:LiveDiscoveryStatus::Complete,
++            restored:true, twitch:vec![], kick:vec![], viewers:BTreeMap::new(), platform_captured_at:LiveCatalogTimes::default() };
++        atomic_write(&live_discovery_result_file(&dir, 1), &old).unwrap();
++        let requested = request_live_discovery(&dir, 1);
++        assert!(requested.is_ok(), "old document must not block current request: {:?}", requested.as_ref().err());
++        assert_eq!(requested.unwrap().document_token.as_deref(), Some("document-2"));
++        fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[cfg(feature = "toolbar")]
++    #[test]
++    fn concurrent_same_scope_result_is_preserved_and_expired_result_clears() {
++        let dir = env::temp_dir().join(format!("live-contend-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
++        fs::create_dir(&dir).unwrap();
++        let current = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()),
++            document_href:Some("https://pokeafk.io/".into()), document_token:Some("document-2".into()), ..Status::default() };
++        atomic_write(&status_file(&dir, 1), &current).unwrap();
++        let mut result = LiveDiscoveryResult { id:"current-1".into(), account:1, session:"100:1".into(), expires:epoch_seconds()+30,
++            document_href:"https://pokeafk.io/".into(), document_token:"document-2".into(), status:LiveDiscoveryStatus::Complete,
++            restored:true, twitch:vec![], kick:vec![], viewers:BTreeMap::new(), platform_captured_at:LiveCatalogTimes::default() };
++        let path = live_discovery_result_file(&dir, 1); atomic_write(&path, &result).unwrap();
++        let before = fs::read(&path).unwrap();
++        let barrier = std::sync::Barrier::new(2);
++        std::thread::scope(|scope| {
++            let a = scope.spawn(|| { barrier.wait(); request_live_discovery(&dir, 1) });
++            let b = scope.spawn(|| { barrier.wait(); request_live_discovery(&dir, 1) });
++            assert!(a.join().unwrap().is_err()); assert!(b.join().unwrap().is_err());
++        });
++        assert_eq!(fs::read(&path).unwrap(), before, "active same-scope result must not be deleted or changed");
++        let unknown_owner = LiveDiscoveryTicket { id:"other-1".into(), account:1, session:"100:1".into(),
++            document_href:current.document_href.clone(), document_token:current.document_token.clone(), expires:result.expires };
++        atomic_write(&live_discovery_owner_file(&dir, 1), &unknown_owner).unwrap();
++        assert!(request_live_discovery(&dir, 1).is_err(), "unrelated owner alone does not prove a same-scope result stale");
++        assert_eq!(fs::read(&path).unwrap(), before);
++        result.expires = epoch_seconds().saturating_sub(1); atomic_write(&path, &result).unwrap();
++        let ticket = request_live_discovery(&dir, 1).expect("expired result must not block");
++        assert_eq!(ticket.document_token.as_deref(), Some("document-2"));
++        assert!(!path.exists());
++        eprintln!("SAME_SCOPE concurrent_requests=blocked result=preserved expired=retry_allowed");
++        fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[cfg(feature = "toolbar")]
++    #[test]
++    fn old_poll_must_not_remove_new_same_scope_result() {
++        let dir = env::temp_dir().join(format!("live-race-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
++        fs::create_dir(&dir).unwrap();
++        let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()),
++            document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), ..Status::default() };
++        atomic_write(&status_file(&dir, 1), &status).unwrap();
++        let old = LiveDiscoveryTicket { id:"old-1".into(), account:1, session:"100:1".into(),
++            document_href:status.document_href.clone(), document_token:status.document_token.clone(), expires:epoch_seconds()+30 };
++        let doc = LiveDiscoveryDocument { href:status.document_href.clone().unwrap(), token:status.document_token.clone().unwrap() };
++        let save = |ticket: &LiveDiscoveryTicket| save_live_discovery_result(&dir, ticket, LiveDiscoveryStatus::Complete, true,
++            Some(&doc), vec![], vec![], BTreeMap::new(), LiveCatalogTimes::default());
++        atomic_write(&live_discovery_owner_file(&dir, 1), &old).unwrap();
++        save(&old).unwrap();
++        let path = live_discovery_result_file(&dir, 1);
++        let entered = std::sync::Arc::new(std::sync::Barrier::new(2));
++        let resume = std::sync::Arc::new(std::sync::Barrier::new(2));
++        *LIVE_POLL_TEST_BARRIER.lock().unwrap() = Some((path.clone(), entered.clone(), resume.clone()));
++        let next = std::thread::scope(|scope| {
++            let poll = scope.spawn(|| poll_live_discovery(&dir, &old));
++            entered.wait();
++            let probe = fs::File::options().write(true).create(true).truncate(false).mode(0o600)
++                .open(dir.join("conta-1-buscar-lives.lock")).unwrap();
++            let locked = match probe.try_lock() {
++                Ok(()) => { drop(probe); false },
++                Err(TryLockError::WouldBlock) => true,
++                Err(TryLockError::Error(error)) => panic!("mailbox probe: {error}"),
++            };
++            assert!(matches!(cancel_live_discovery(&dir, &old), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
++            assert!(matches!(request_live_discovery(&dir, 1), Err(LiveDiscoveryRequestError::Busy)));
++            resume.wait(); poll.join().unwrap().unwrap();
++            cancel_live_discovery(&dir, &old).unwrap();
++            let next = request_live_discovery(&dir, 1).unwrap();
++            assert_eq!(claim_live_discovery(&dir, 1, "100:1").unwrap(), Some(next.clone()));
++            save(&next).unwrap();
++            eprintln!("RACE mailbox_held_during_poll={locked} deferred=true"); next
++        });
++        *LIVE_POLL_TEST_BARRIER.lock().unwrap() = None;
++        let saved = poll_live_discovery(&dir, &next).unwrap().expect("new result must survive old poll");
++        assert_eq!(saved.id, next.id);
++        assert!(poll_live_discovery(&dir, &next).unwrap().is_none(), "new result is delivered exactly once");
++        fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[cfg(feature = "toolbar")]
++    #[test]
++    fn old_cancel_must_not_replace_current_cancel() {
++        let dir = env::temp_dir().join(format!("live-cancel-race-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
++        fs::create_dir(&dir).unwrap();
++        let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()),
++            document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), ..Status::default() };
++        atomic_write(&status_file(&dir, 1), &status).unwrap();
++        let old = request_live_discovery(&dir, 1).unwrap();
++        assert!(claim_live_discovery(&dir, 1, "100:1").unwrap().is_some());
++        cancel_live_discovery(&dir, &old).unwrap();
++        let current = request_live_discovery(&dir, 1).unwrap();
++        assert!(claim_live_discovery(&dir, 1, "100:1").unwrap().is_some());
++        cancel_live_discovery(&dir, &current).unwrap();
++        cancel_live_discovery(&dir, &old).unwrap();
++        assert!(live_discovery_cancelled(&dir, &current), "old cancel must not overwrite current cancellation");
++        fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[cfg(feature = "toolbar")]
++    #[test]
++    fn old_save_must_not_overwrite_new_owner_result() {
++        let dir = env::temp_dir().join(format!("live-save-race-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
++        fs::create_dir(&dir).unwrap();
++        let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()),
++            document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), ..Status::default() };
++        atomic_write(&status_file(&dir, 1), &status).unwrap();
++        let old = request_live_discovery(&dir, 1).unwrap();
++        assert!(claim_live_discovery(&dir, 1, "100:1").unwrap().is_some());
++        cancel_live_discovery(&dir, &old).unwrap();
++        let current = request_live_discovery(&dir, 1).unwrap();
++        assert!(claim_live_discovery(&dir, 1, "100:1").unwrap().is_some());
++        let doc = LiveDiscoveryDocument { href:status.document_href.clone().unwrap(), token:status.document_token.clone().unwrap() };
++        for ticket in [&current, &old] {
++            save_live_discovery_result(&dir, ticket, LiveDiscoveryStatus::Complete, true, Some(&doc), vec![], vec![], BTreeMap::new(), LiveCatalogTimes::default()).unwrap();
++        }
++        let result: LiveDiscoveryResult = serde_json::from_slice(&fs::read(live_discovery_result_file(&dir, 1)).unwrap()).unwrap();
++        assert_eq!(result.id, current.id, "late old save must not overwrite current owner");
++        assert!(poll_live_discovery(&dir, &current).unwrap().is_some());
++        assert!(poll_live_discovery(&dir, &current).unwrap().is_none());
++        fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[cfg(feature = "toolbar")]
++    #[test]
++    fn failed_new_request_restores_previous_owner_and_cancel() {
++        let dir = env::temp_dir().join(format!("live-rollback-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
++        fs::create_dir(&dir).unwrap();
++        let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()),
++            document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), ..Status::default() };
++        atomic_write(&status_file(&dir, 1), &status).unwrap();
++        let old = request_live_discovery(&dir, 1).unwrap(); cancel_live_discovery(&dir, &old).unwrap();
++        let before_owner = fs::read(live_discovery_owner_file(&dir, 1)).unwrap();
++        let before_cancel = fs::read(live_discovery_cancel_file(&dir, 1)).unwrap();
++        let temporary = live_discovery_request_file(&dir, 1).with_extension(format!("{}.new", std::process::id()));
++        fs::create_dir(&temporary).unwrap();
++        assert!(request_live_discovery(&dir, 1).is_err());
++        assert!(!live_discovery_request_file(&dir, 1).exists());
++        assert_eq!(fs::read(live_discovery_owner_file(&dir, 1)).unwrap(), before_owner);
++        assert_eq!(fs::read(live_discovery_cancel_file(&dir, 1)).unwrap(), before_cancel);
++        eprintln!("ROLLBACK request_write=failed previous_owner=restored cancellation=preserved");
++        fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[cfg(feature = "toolbar")]
++    #[test]
++    fn rejected_request_preserves_cancellation_marker() {
++        let dir = env::temp_dir().join(format!("live-marker-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
++        fs::create_dir(&dir).unwrap();
++        let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()),
++            document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), ..Status::default() };
++        atomic_write(&status_file(&dir, 1), &status).unwrap();
++        let ticket = request_live_discovery(&dir, 1).unwrap(); cancel_live_discovery(&dir, &ticket).unwrap();
++        let result = LiveDiscoveryResult { id:ticket.id.clone(), account:1, session:ticket.session.clone(), expires:ticket.expires,
++            document_href:status.document_href.clone().unwrap(), document_token:status.document_token.clone().unwrap(),
++            status:LiveDiscoveryStatus::Complete, restored:true, twitch:vec![], kick:vec![], viewers:BTreeMap::new(),
++            platform_captured_at:LiveCatalogTimes::default() };
++        atomic_write(&live_discovery_result_file(&dir, 1), &result).unwrap();
++        let before = fs::read(live_discovery_cancel_file(&dir, 1)).unwrap();
++        assert!(request_live_discovery(&dir, 1).is_err());
++        assert_eq!(fs::read(live_discovery_cancel_file(&dir, 1)).unwrap(), before);
++        assert!(live_discovery_cancelled(&dir, &ticket));
++        eprintln!("REJECT same_scope_result=preserved cancellation=preserved");
++        fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[cfg(feature = "toolbar")]
++    #[test]
++    fn concurrent_old_cancel_cannot_erase_new_cancel() {
++        let dir = env::temp_dir().join(format!("live-cancel-barrier-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
++        fs::create_dir(&dir).unwrap();
++        let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()),
++            document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), ..Status::default() };
++        atomic_write(&status_file(&dir, 1), &status).unwrap();
++        let old = request_live_discovery(&dir, 1).unwrap();
++        assert!(claim_live_discovery(&dir, 1, "100:1").unwrap().is_some());
++        let entered = std::sync::Arc::new(std::sync::Barrier::new(2));
++        let resume = std::sync::Arc::new(std::sync::Barrier::new(2));
++        *LIVE_CANCEL_TEST_BARRIER.lock().unwrap() = Some((dir.clone(), old.id.clone(), entered.clone(), resume.clone()));
++        let current = std::thread::scope(|scope| {
++            let prior = scope.spawn(|| cancel_live_discovery(&dir, &old)); entered.wait();
++            let probe = fs::File::options().write(true).create(true).truncate(false).mode(0o600)
++                .open(dir.join("conta-1-buscar-lives.lock")).unwrap();
++            let locked = match probe.try_lock() {
++                Ok(()) => { drop(probe); false }, Err(TryLockError::WouldBlock) => true,
++                Err(TryLockError::Error(error)) => panic!("mailbox probe: {error}"),
++            };
++            assert!(matches!(request_live_discovery(&dir, 1), Err(LiveDiscoveryRequestError::Busy)));
++            resume.wait(); prior.join().unwrap().unwrap();
++            let ticket = request_live_discovery(&dir, 1).unwrap();
++            assert!(claim_live_discovery(&dir, 1, "100:1").unwrap().is_some());
++            cancel_live_discovery(&dir, &ticket).unwrap();
++            eprintln!("CANCEL_RACE mailbox_held_during_cancel={locked} deferred=true"); ticket
++        });
++        *LIVE_CANCEL_TEST_BARRIER.lock().unwrap() = None;
++        assert!(live_discovery_cancelled(&dir, &current), "current cancellation must survive old cancel");
++        fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[cfg(feature = "toolbar")]
++    #[test]
++    fn fresh_failed_result_requires_proven_old_owner() {
++        let dir = env::temp_dir().join(format!("live-failed-owner-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
++        fs::create_dir(&dir).unwrap();
++        let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()),
++            document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-2".into()), ..Status::default() };
++        atomic_write(&status_file(&dir, 1), &status).unwrap();
++        let old = LiveDiscoveryTicket { id:"old-failed".into(), account:1, session:"100:1".into(),
++            document_href:status.document_href.clone(), document_token:Some("doc-1".into()), expires:epoch_seconds()+30 };
++        let result = LiveDiscoveryResult { id:old.id.clone(), account:1, session:old.session.clone(), expires:old.expires,
++            document_href:String::new(), document_token:String::new(), status:LiveDiscoveryStatus::Failed, restored:false,
++            twitch:vec![], kick:vec![], viewers:BTreeMap::new(), platform_captured_at:LiveCatalogTimes::default() };
++        let path = live_discovery_result_file(&dir, 1); atomic_write(&path, &result).unwrap();
++        assert!(request_live_discovery(&dir, 1).is_err(), "unbound failure must remain pending");
++        assert!(path.exists());
++        atomic_write(&live_discovery_owner_file(&dir, 1), &old).unwrap();
++        let next = request_live_discovery(&dir, 1).expect("bound old document must allow a new request");
++        assert_eq!(next.document_token.as_deref(), Some("doc-2"));
++        assert!(!path.exists(), "proven superseded result must be retired");
++        assert!(live_discovery_completed(&dir, &old).unwrap(), "retirement records the original terminal");
++        eprintln!("FAILED_RESULT unbound=preserved bound_old=retry_allowed");
++        fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[cfg(feature = "toolbar")]
++    #[test]
++    fn ambiguous_old_result_never_displaces_active_owner() {
++        for case in ["empty_token", "owner_document", "owner_expiry", "failed_owner_empty_token"] {
++            let dir = env::temp_dir().join(format!("live-ambiguous-{}-{}-{}", case, std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
++            fs::create_dir(&dir).unwrap();
++            let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()), document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-2".into()), ..Status::default() };
++            atomic_write(&status_file(&dir, 1), &status).unwrap();
++            let result = LiveDiscoveryResult { id:"same-a".into(), account:1, session:"100:1".into(), expires:epoch_seconds()+30,
++                document_href:"https://pokeafk.io/".into(), document_token:if case == "empty_token" { "" } else { "doc-1" }.into(), status:if case == "failed_owner_empty_token" { LiveDiscoveryStatus::Failed } else { LiveDiscoveryStatus::Complete },
++                restored:case != "failed_owner_empty_token", twitch:vec![], kick:vec![], viewers:BTreeMap::new(), platform_captured_at:LiveCatalogTimes::default() };
++            let owner = LiveDiscoveryTicket { id:result.id.clone(), account:1, session:result.session.clone(), expires:result.expires + u64::from(case == "owner_expiry"),
++                document_href:Some(result.document_href.clone()), document_token:Some(if case == "owner_document" { "doc-2" } else if case == "failed_owner_empty_token" { "" } else { "doc-1" }.into()) };
++            if case != "empty_token" { atomic_write(&live_discovery_owner_file(&dir, 1), &owner).unwrap(); }
++            let path = live_discovery_result_file(&dir, 1); atomic_write(&path, &result).unwrap(); let original = fs::read(&path).unwrap();
++            assert!(request_live_discovery(&dir, 1).is_err(), "{case}: ambiguity must block admission");
++            assert_eq!(fs::read(&path).unwrap(), original, "{case}: preserve result");
++            assert!(!live_discovery_completed_file(&dir, 1).exists(), "{case}: do not terminate an incompatible owner");
++            fs::remove_dir_all(dir).unwrap();
++        }
++    }
++
++    #[cfg(feature = "toolbar")]
++    #[test]
++    fn legacy_unowned_result_is_not_overwritten_by_another_ticket() {
++        let dir = env::temp_dir().join(format!("live-legacy-result-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
++        fs::create_dir(&dir).unwrap();
++        let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()),
++            document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), ..Status::default() };
++        atomic_write(&status_file(&dir, 1), &status).unwrap();
++        let a = LiveDiscoveryTicket { id:"old-a".into(), account:1, session:"100:1".into(), document_href:status.document_href.clone(), document_token:status.document_token.clone(), expires:epoch_seconds()+30 };
++        let b = LiveDiscoveryTicket { id:"current-b".into(), ..a.clone() };
++        let doc = LiveDiscoveryDocument { href:status.document_href.unwrap(), token:status.document_token.unwrap() };
++        let save = |ticket: &LiveDiscoveryTicket| save_live_discovery_result(&dir, ticket, LiveDiscoveryStatus::Complete, true, Some(&doc), vec![], vec![], BTreeMap::new(), LiveCatalogTimes::default());
++        let result = LiveDiscoveryResult { id:b.id.clone(), account:b.account, session:b.session.clone(), expires:b.expires,
++            document_href:doc.href.clone(), document_token:doc.token.clone(), status:LiveDiscoveryStatus::Complete, restored:true,
++            twitch:vec![], kick:vec![], viewers:BTreeMap::new(), platform_captured_at:LiveCatalogTimes::default() };
++        atomic_write(&live_discovery_result_file(&dir, 1), &result).unwrap();
++        assert!(save(&a).is_err(), "unowned result cannot be displaced by another ticket");
++        let found: LiveDiscoveryResult = serde_json::from_slice(&fs::read(live_discovery_result_file(&dir, 1)).unwrap()).unwrap();
++        assert_eq!(found.id, b.id); fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[cfg(feature = "toolbar")]
++    #[test]
++    fn legacy_unowned_cancel_preserves_other_marker() {
++        let dir = env::temp_dir().join(format!("live-legacy-cancel-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
++        fs::create_dir(&dir).unwrap();
++        let a = LiveDiscoveryTicket { id:"old-a".into(), account:1, session:"100:1".into(),
++            document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), expires:epoch_seconds()+30 };
++        let path = live_discovery_cancel_file(&dir, 1); atomic_write(&path, &"current-b").unwrap();
++        assert!(cancel_live_discovery(&dir, &a).is_err(), "unowned cancellation cannot replace a different marker");
++        let found: String = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
++        assert_eq!(found, "current-b"); fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[cfg(feature = "toolbar")]
++    #[test]
++    fn unreadable_result_is_preserved_and_request_fails() {
++        use std::os::unix::fs::PermissionsExt;
++        let dir = env::temp_dir().join(format!("live-unreadable-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
++        fs::create_dir(&dir).unwrap();
++        let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()),
++            document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), ..Status::default() };
++        atomic_write(&status_file(&dir, 1), &status).unwrap();
++        let result = LiveDiscoveryResult { id:"current".into(), account:1, session:"100:1".into(), expires:epoch_seconds()+30,
++            document_href:status.document_href.unwrap(), document_token:status.document_token.unwrap(), status:LiveDiscoveryStatus::Complete,
++            restored:true, twitch:vec![], kick:vec![], viewers:BTreeMap::new(), platform_captured_at:LiveCatalogTimes::default() };
++        let path = live_discovery_result_file(&dir, 1); atomic_write(&path, &result).unwrap();
++        fs::set_permissions(&path, fs::Permissions::from_mode(0)).unwrap();
++        assert!(request_live_discovery(&dir, 1).is_err(), "unreadable result must block admission");
++        assert!(path.exists(), "unreadable result must not be deleted");
++        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap(); fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[cfg(feature = "toolbar")]
++    #[test]
++    fn supported_next_request_is_claimed_after_previous_result_is_consumed() {
++        let dir = env::temp_dir().join(format!("live-legacy-next-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
++        fs::create_dir(&dir).unwrap();
++        let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()),
++            document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), ..Status::default() };
++        atomic_write(&status_file(&dir, 1), &status).unwrap();
++        let old = LiveDiscoveryTicket { id:"legacy-a".into(), account:1, session:"100:1".into(),
++            document_href:status.document_href.clone(), document_token:status.document_token.clone(), expires:epoch_seconds()+30 };
++        let doc = LiveDiscoveryDocument { href:status.document_href.unwrap(), token:status.document_token.unwrap() };
++        atomic_write(&live_discovery_request_file(&dir, 1), &old).unwrap();
++        assert!(claim_live_discovery(&dir, 1, "100:1").unwrap().is_some());
++        save_live_discovery_result(&dir, &old, LiveDiscoveryStatus::Complete, true, Some(&doc), vec![], vec![], BTreeMap::new(), LiveCatalogTimes::default()).unwrap();
++        fs::remove_file(live_discovery_result_file(&dir, 1)).unwrap();
++        let next = request_live_discovery(&dir, 1).expect("supported producer must replace completed owner");
++        assert_eq!(live_discovery_owner(&dir, 1).unwrap(), Some(next.clone()));
++        let claimed = claim_live_discovery(&dir, 1, "100:1").unwrap();
++        assert_eq!(claimed, Some(next), "next supported request must not be blocked by completed owner");
++        fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[cfg(feature = "toolbar")]
++    #[test]
++    fn cancelled_generation_cannot_publish_after_cleanup() {
++        let dir = env::temp_dir().join(format!("live-cancel-cleanup-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
++        fs::create_dir(&dir).unwrap();
++        let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()),
++            document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), ..Status::default() };
++        atomic_write(&status_file(&dir, 1), &status).unwrap();
++        let ticket = request_live_discovery(&dir, 1).unwrap();
++        assert!(claim_live_discovery(&dir, 1, "100:1").unwrap().is_some());
++        cancel_live_discovery(&dir, &ticket).unwrap();
++        let doc = LiveDiscoveryDocument { href:status.document_href.unwrap(), token:status.document_token.unwrap() };
++        let save = || save_live_discovery_result(&dir, &ticket, LiveDiscoveryStatus::Complete, true, Some(&doc), vec![], vec![], BTreeMap::new(), LiveCatalogTimes::default());
++        save().unwrap(); clear_live_discovery_cancel(&dir, &ticket).unwrap(); save().unwrap();
++        assert!(!live_discovery_result_file(&dir, 1).exists(), "cancelled ticket must not publish after cleanup");
++        fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[cfg(feature = "toolbar")]
++    #[test]
++    fn legacy_fresh_result_blocks_unowned_claim() {
++        let dir = env::temp_dir().join(format!("live-legacy-pending-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos())); fs::create_dir(&dir).unwrap();
++        let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()), document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), ..Status::default() };
++        atomic_write(&status_file(&dir, 1), &status).unwrap();
++        let ticket = LiveDiscoveryTicket { id:"legacy-b".into(), account:1, session:"100:1".into(), document_href:status.document_href.clone(), document_token:status.document_token.clone(), expires:epoch_seconds()+30 };
++        let result = LiveDiscoveryResult { id:"legacy-a".into(), account:1, session:ticket.session.clone(), expires:ticket.expires, document_href:status.document_href.unwrap(), document_token:status.document_token.unwrap(), status:LiveDiscoveryStatus::Complete, restored:true, twitch:vec![], kick:vec![], viewers:BTreeMap::new(), platform_captured_at:LiveCatalogTimes::default() };
++        atomic_write(&live_discovery_request_file(&dir, 1), &ticket).unwrap(); atomic_write(&live_discovery_result_file(&dir, 1), &result).unwrap();
++        assert!(claim_live_discovery(&dir, 1, "100:1").unwrap().is_none(), "fresh result must not be displaced");
++        assert!(live_discovery_request_file(&dir, 1).exists());
++        let found: LiveDiscoveryResult = serde_json::from_slice(&fs::read(live_discovery_result_file(&dir, 1)).unwrap()).unwrap(); assert_eq!(found.id, "legacy-a");
++        fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[cfg(feature = "toolbar")]
++    #[test]
++    fn expired_crashed_owner_allows_valid_legacy_successor() {
++        let dir = env::temp_dir().join(format!("live-crash-owner-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos())); fs::create_dir(&dir).unwrap();
++        let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()), document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), ..Status::default() };
++        atomic_write(&status_file(&dir, 1), &status).unwrap();
++        let next = LiveDiscoveryTicket { id:"legacy-b".into(), account:1, session:"100:1".into(), document_href:status.document_href.clone(), document_token:status.document_token.clone(), expires:epoch_seconds()+30 };
++        let old = LiveDiscoveryTicket { id:"crashed-a".into(), expires:epoch_seconds().saturating_sub(1), ..next.clone() };
++        atomic_write(&live_discovery_owner_file(&dir, 1), &old).unwrap(); atomic_write(&live_discovery_request_file(&dir, 1), &next).unwrap();
++        assert_eq!(claim_live_discovery(&dir, 1, "100:1").unwrap(), Some(next.clone()), "expired owner cannot block a valid successor");
++        assert_eq!(live_discovery_owner(&dir, 1).unwrap(), Some(next));
++        fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[cfg(feature = "toolbar")]
++    #[test]
++    fn published_legacy_result_cannot_reappear_before_successor_claim() {
++        let dir = env::temp_dir().join(format!("live-legacy-done-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos())); fs::create_dir(&dir).unwrap();
++        let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()), document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), ..Status::default() };
++        atomic_write(&status_file(&dir, 1), &status).unwrap();
++        let old = LiveDiscoveryTicket { id:"legacy-a".into(), account:1, session:"100:1".into(), document_href:status.document_href.clone(), document_token:status.document_token.clone(), expires:epoch_seconds()+30 };
++        atomic_write(&live_discovery_request_file(&dir, 1), &old).unwrap(); assert!(claim_live_discovery(&dir, 1, "100:1").unwrap().is_some());
++        save_live_discovery_result(&dir, &old, LiveDiscoveryStatus::Failed, false, None, vec![], vec![], BTreeMap::new(), LiveCatalogTimes::default()).unwrap();
++        assert!(poll_live_discovery(&dir, &old).unwrap().is_some());
++        let _ = save_live_discovery_result(&dir, &old, LiveDiscoveryStatus::Failed, false, None, vec![], vec![], BTreeMap::new(), LiveCatalogTimes::default());
++        assert!(!live_discovery_result_file(&dir, 1).exists(), "completed A must not reappear before B request");
++        let next = request_live_discovery(&dir, 1).unwrap();
++        let _ = save_live_discovery_result(&dir, &old, LiveDiscoveryStatus::Failed, false, None, vec![], vec![], BTreeMap::new(), LiveCatalogTimes::default());
++        assert!(!live_discovery_result_file(&dir, 1).exists(), "completed A must not reappear before B claim");
++        assert_eq!(claim_live_discovery(&dir, 1, "100:1").unwrap(), Some(next.clone()));
++        save_live_discovery_result(&dir, &next, LiveDiscoveryStatus::Failed, false, None, vec![], vec![], BTreeMap::new(), LiveCatalogTimes::default()).unwrap();
++        assert!(poll_live_discovery(&dir, &next).unwrap().is_some()); assert!(poll_live_discovery(&dir, &next).unwrap().is_none());
++        fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[cfg(feature = "toolbar")]
++    #[test]
++    fn malformed_catalog_result_is_preserved() {
++        let dir = env::temp_dir().join(format!("live-malformed-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
++        fs::create_dir(&dir).unwrap();
++        let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()), document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), ..Status::default() };
++        atomic_write(&status_file(&dir, 1), &status).unwrap();
++        let ticket = LiveDiscoveryTicket { id:"scan-a".into(), account:1, session:"100:1".into(), document_href:status.document_href, document_token:status.document_token, expires:epoch_seconds()+30 };
++        atomic_write(&live_discovery_owner_file(&dir, 1), &ticket).unwrap();
++        let path = live_discovery_result_file(&dir, 1); fs::write(&path, b"malformed").unwrap();
++        assert!(poll_live_discovery(&dir, &ticket).is_err());
++        assert_eq!(fs::read(&path).unwrap(), b"malformed");
++        assert!(request_live_discovery(&dir, 1).is_err());
++        assert_eq!(fs::read(&path).unwrap(), b"malformed");
++        fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[cfg(feature = "toolbar")]
++    #[test]
++    fn poll_preserves_unowned_failed_result() {
++        let dir = env::temp_dir().join(format!("catalog-unowned-failed-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos())); fs::create_dir(&dir).unwrap();
++        let status = Status { connected:true, session:Some("100:1".into()), document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), ..Status::default() }; atomic_write(&status_file(&dir, 1), &status).unwrap();
++        let ticket = LiveDiscoveryTicket { id:"scan-a".into(), account:1, session:"100:1".into(), document_href:status.document_href, document_token:status.document_token, expires:epoch_seconds()+30 };
++        let result = LiveDiscoveryResult { id:ticket.id.clone(), account:1, session:ticket.session.clone(), expires:ticket.expires, document_href:String::new(), document_token:String::new(), status:LiveDiscoveryStatus::Failed, restored:false, twitch:vec![], kick:vec![], viewers:BTreeMap::new(), platform_captured_at:LiveCatalogTimes::default() };
++        let path=live_discovery_result_file(&dir,1); atomic_write(&path,&result).unwrap(); let before=fs::read(&path).unwrap();
++        assert!(poll_live_discovery(&dir,&ticket).unwrap().is_none()); assert_eq!(fs::read(&path).unwrap(),before);
++        assert!(!live_discovery_completed_file(&dir,1).exists()); fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[cfg(feature = "toolbar")]
++    #[test]
++    fn poll_preserves_result_with_conflicting_generation() {
++        let dir = env::temp_dir().join(format!("live-poll-conflict-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
++        fs::create_dir(&dir).unwrap();
++        let ticket = LiveDiscoveryTicket { id:"same-a".into(), account:1, session:"100:1".into(), document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), expires:epoch_seconds()+30 };
++        let result = LiveDiscoveryResult { id:ticket.id.clone(), account:1, session:ticket.session.clone(), expires:ticket.expires+1, document_href:ticket.document_href.clone().unwrap(), document_token:ticket.document_token.clone().unwrap(), status:LiveDiscoveryStatus::Complete, restored:true, twitch:vec![], kick:vec![], viewers:BTreeMap::new(), platform_captured_at:LiveCatalogTimes::default() };
++        atomic_write(&live_discovery_owner_file(&dir, 1), &ticket).unwrap();
++        let path = live_discovery_result_file(&dir, 1); atomic_write(&path, &result).unwrap(); let before = fs::read(&path).unwrap();
++        assert!(poll_live_discovery(&dir, &ticket).unwrap().is_none());
++        assert_eq!(fs::read(&path).unwrap(), before);
++        assert!(!live_discovery_completed_file(&dir, 1).exists());
++        fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[cfg(feature = "toolbar")]
++    #[test]
++    fn bridge_catalog_contention_keeps_control_available() {
++        let dir = env::temp_dir().join(format!("catalog-control-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
++        fs::create_dir(&dir).unwrap();
++        let identity = Mutex::new(LiveIdentity { revision:1, profile:Some(AccountIdentity {
++            character:Some("fixture".into()), email:None, avatar:None, level:None, lives:LiveHudSignal::default(),
++            href:Some("https://pokeafk.io/".into()), token:Some("doc-1".into()) }), manual:None });
++        let ticket = LiveDiscoveryTicket { id:"scan-a".into(), account:1, session:format!("{}:1",std::process::id()),
++            document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), expires:epoch_seconds()+30 };
++        atomic_write(&live_discovery_request_file(&dir, 1), &ticket).unwrap();
++        let update = fs::File::options().read(true).write(true).create(true).truncate(false).open(dir.join("update-work.lock")).unwrap(); update.lock().unwrap();
++        let mailbox = lock_live_discovery(&dir, 1).unwrap();
++        let (started_tx, started_rx) = std::sync::mpsc::channel();
++        *LIVE_CLAIM_STARTED.lock().unwrap() = Some((dir.clone(), started_tx));
++        let (events_tx, events_rx) = std::sync::mpsc::channel();
++        *LIVE_CLAIM_TEST_EVENTS.lock().unwrap() = Some((dir.clone(), events_tx));
++        let (reply_tx, replies) = std::sync::mpsc::channel();
++        let (done_tx, done_rx) = std::sync::mpsc::channel();
++        std::thread::scope(|scope| {
++            let dir_ref = &dir; let identity_ref = &identity;
++            let bridge = scope.spawn(move || {
++                let mut bridge = Bridge { identity:identity_ref, revision:1, character:"fixture".into(), output:Vec::new(), replies, sequence:0,
++                    #[cfg(feature="dev-logs")] failure:None, #[cfg(feature="dev-logs")] last_stage:None, #[cfg(feature="dev-logs")] failure_evidence:None };
++                let _ = done_tx.send(serve_bridge(dir_ref, 1, &mut bridge));
++            });
++            started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
++            let (control_tx, control_rx) = std::sync::mpsc::channel();
++            let control_dir = &dir;
++            let waiter = scope.spawn(move || { let guard = lock_control(control_dir).unwrap(); let _ = control_tx.send(()); drop(guard); });
++            let available = control_rx.recv_timeout(Duration::from_millis(400)).is_ok();
++            drop(mailbox);
++            waiter.join().unwrap();
++            let deadline = Instant::now() + Duration::from_secs(3);
++            let mut recovered = false;
++            while Instant::now() < deadline {
++                if matches!(events_rx.recv_timeout(Duration::from_millis(500)), Ok(2)) { recovered = true; break; }
++            }
++            drop(reply_tx);
++            let finished = done_rx.recv_timeout(Duration::from_secs(5)); bridge.join().unwrap();
++            assert!(available, "catalog mailbox contention must not hold the shared control lock");
++            assert!(recovered, "the bridge must claim the ticket after the mailbox is released");
++            assert!(matches!(finished, Ok(Ok(()))), "bridge must remain usable after contention");
++        });
++        *LIVE_CLAIM_STARTED.lock().unwrap() = None;
++        *LIVE_CLAIM_TEST_EVENTS.lock().unwrap() = None;
++        drop(update); fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[cfg(feature = "toolbar")]
++    fn exercise_bridge_publication_contention(seat_busy: bool) {
++        let dir = env::temp_dir().join(format!("catalog-publication-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos())); fs::create_dir(&dir).unwrap();
++        let identity = Mutex::new(LiveIdentity { revision:1, profile:Some(AccountIdentity { character:Some("fixture".into()), email:None, avatar:None, level:None, lives:LiveHudSignal::default(), href:Some("https://pokeafk.io/".into()), token:Some("doc-1".into()) }), manual:None });
++        let ticket = LiveDiscoveryTicket { id:"scan-a".into(), account:1, session:format!("{}:1",std::process::id()), document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), expires:epoch_seconds()+30 };
++        atomic_write(&live_discovery_request_file(&dir,1), &ticket).unwrap();
++        let update=fs::File::options().read(true).write(true).create(true).truncate(false).open(dir.join(if seat_busy { "seat-job.lock" } else { "update-work.lock" })).unwrap(); update.lock().unwrap();
++        let (ready_tx,ready_rx)=std::sync::mpsc::channel(); let (resume_tx,resume_rx)=std::sync::mpsc::channel();
++        *LIVE_SAVE_GATE.lock().unwrap()=Some((dir.clone(),ready_tx,resume_rx));
++        let (reply_tx,replies)=std::sync::mpsc::channel(); let (done_tx,done_rx)=std::sync::mpsc::channel();
++        std::thread::scope(|scope| {
++            let dir_ref=&dir; let identity_ref=&identity;
++            let bridge=scope.spawn(move || { let mut bridge=Bridge { identity:identity_ref,revision:1,character:"fixture".into(),output:Vec::new(),replies,sequence:0,
++                #[cfg(feature="dev-logs")] failure:None, #[cfg(feature="dev-logs")] last_stage:None, #[cfg(feature="dev-logs")] failure_evidence:None }; let _=done_tx.send(serve_bridge(dir_ref,1,&mut bridge)); });
++            assert_eq!(ready_rx.recv_timeout(Duration::from_secs(3)).unwrap(), if seat_busy { 2 } else { 1 });
++            let mailbox=lock_live_discovery(&dir,1).unwrap(); resume_tx.send(()).unwrap();
++            let (control_tx,control_rx)=std::sync::mpsc::channel(); let control_dir=&dir;
++            let waiter=scope.spawn(move || { let guard=lock_control(control_dir).unwrap(); let _=control_tx.send(()); drop(guard); });
++            let available=control_rx.recv_timeout(Duration::from_millis(400)).is_ok(); drop(mailbox); waiter.join().unwrap();
++            let deadline=Instant::now()+Duration::from_secs(3); while !live_discovery_result_file(&dir,1).exists() && Instant::now()<deadline { std::thread::yield_now(); }
++            let published=live_discovery_result_file(&dir,1).exists(); drop(reply_tx); let finished=done_rx.recv_timeout(Duration::from_secs(5)); bridge.join().unwrap();
++            assert!(available,"publication contention must not hold the shared control lock");
++            assert!(published,"claimed ticket must be eventually published after contention"); assert!(matches!(finished,Ok(Ok(()))));
++        });
++        drop(update); fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[cfg(feature = "toolbar")]
++    #[test]
++    fn bridge_publication_contention_keeps_control_available() { exercise_bridge_publication_contention(false); }
++
++    #[cfg(feature = "toolbar")]
++    #[test]
++    fn bridge_seat_busy_publication_keeps_control_available() { exercise_bridge_publication_contention(true); }
++
++    #[cfg(feature = "toolbar")]
++    fn exercise_bridge_publication_retry(io_error: bool) {
++        let dir=env::temp_dir().join(format!("catalog-publish-retry-{}-{}",std::process::id(),UNIX_EPOCH.elapsed().unwrap().as_nanos())); fs::create_dir(&dir).unwrap();
++        let identity=Mutex::new(LiveIdentity {revision:1,profile:Some(AccountIdentity {character:Some("fixture".into()),email:None,avatar:None,level:None,lives:LiveHudSignal::default(),href:Some("https://pokeafk.io/".into()),token:Some("doc-1".into())}),manual:None});
++        let ticket=LiveDiscoveryTicket {id:"scan-a".into(),account:1,session:format!("{}:1",std::process::id()),document_href:Some("https://pokeafk.io/".into()),document_token:Some("doc-1".into()),expires:epoch_seconds()+30};
++        atomic_write(&live_discovery_request_file(&dir,1),&ticket).unwrap();
++        let update=fs::File::options().read(true).write(true).create(true).truncate(false).open(dir.join("update-work.lock")).unwrap(); update.lock().unwrap();
++        let (ready_tx,ready_rx)=std::sync::mpsc::channel(); let (resume_tx,resume_rx)=std::sync::mpsc::channel(); *LIVE_SAVE_GATE.lock().unwrap()=Some((dir.clone(),ready_tx,resume_rx));
++        let (event_tx,event_rx)=std::sync::mpsc::channel(); *LIVE_PUBLISH_TEST_EVENTS.lock().unwrap()=Some((dir.clone(),event_tx));
++        let (reply_tx,replies)=std::sync::mpsc::channel(); let (done_tx,done_rx)=std::sync::mpsc::channel();
++        std::thread::scope(|scope| {
++            let dir_ref=&dir; let identity_ref=&identity;
++            let bridge=scope.spawn(move || {let mut bridge=Bridge {identity:identity_ref,revision:1,character:"fixture".into(),output:Vec::new(),replies,sequence:0,
++                #[cfg(feature="dev-logs")] failure:None, #[cfg(feature="dev-logs")] last_stage:None, #[cfg(feature="dev-logs")] failure_evidence:None}; let _=done_tx.send(serve_bridge(dir_ref,1,&mut bridge));});
++            assert_eq!(ready_rx.recv_timeout(Duration::from_secs(3)).unwrap(), 1);
++            let broken = live_discovery_result_file(&dir,1).with_extension(format!("{}.new",std::process::id()));
++            if io_error { fs::create_dir(&broken).unwrap(); } else { fs::write(live_discovery_owner_file(&dir,1),b"invalid").unwrap(); }
++            resume_tx.send(()).unwrap();
++            assert_eq!(event_rx.recv_timeout(Duration::from_secs(3)).unwrap(),0); assert!(done_rx.try_recv().is_err());
++            let guard=try_lock_control(&dir).unwrap(); drop(guard);
++            if io_error { fs::remove_dir(&broken).unwrap(); } else { atomic_write(&live_discovery_owner_file(&dir,1),&ticket).unwrap(); }
++            assert_eq!(event_rx.recv_timeout(Duration::from_secs(3)).unwrap(),2);
++            assert!(live_discovery_result_file(&dir,1).exists()); drop(reply_tx);
++            assert!(matches!(done_rx.recv_timeout(Duration::from_secs(3)),Ok(Ok(())))); bridge.join().unwrap();
++        });
++        *LIVE_PUBLISH_TEST_EVENTS.lock().unwrap()=None; drop(update); fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[cfg(feature = "toolbar")]
++    #[test]
++    fn bridge_retries_failed_catalog_publication_without_disconnect() { exercise_bridge_publication_retry(false); }
++
++    #[cfg(feature = "toolbar")]
++    #[test]
++    fn bridge_retries_catalog_publication_io_without_disconnect() { exercise_bridge_publication_retry(true); }
++
++    #[cfg(feature = "toolbar")]
++    fn exercise_catalog_claim_failure(io_error: bool) {
++        let dir = env::temp_dir().join(format!("catalog-bridge-error-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
++        fs::create_dir(&dir).unwrap();
++        let identity = Mutex::new(LiveIdentity { revision:1, profile:Some(AccountIdentity {
++            character:Some("fixture".into()), email:None, avatar:None, level:None, lives:LiveHudSignal::default(),
++            href:Some("https://pokeafk.io/".into()), token:Some("doc-1".into()) }), manual:None });
++        let ticket = LiveDiscoveryTicket { id:"scan-a".into(), account:1, session:format!("{}:1",std::process::id()),
++            document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), expires:epoch_seconds()+30 };
++        atomic_write(&live_discovery_request_file(&dir, 1), &ticket).unwrap();
++        if io_error { fs::create_dir(live_discovery_owner_file(&dir, 1)).unwrap(); }
++        else { fs::write(live_discovery_owner_file(&dir, 1), b"invalid").unwrap(); }
++        let update = fs::File::options().read(true).write(true).create(true).truncate(false).open(dir.join("update-work.lock")).unwrap(); update.lock().unwrap();
++        let (events_tx, events_rx) = std::sync::mpsc::channel();
++        *LIVE_CLAIM_TEST_EVENTS.lock().unwrap() = Some((dir.clone(), events_tx));
++        let (reply_tx, replies) = std::sync::mpsc::channel();
++        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
++        std::thread::scope(|scope| {
++            let dir_ref = &dir; let identity_ref = &identity;
++            let handle = scope.spawn(move || {
++                let mut bridge = Bridge { identity:identity_ref, revision:1, character:"fixture".into(), output:Vec::new(), replies, sequence:0,
++                    #[cfg(feature="dev-logs")] failure:None, #[cfg(feature="dev-logs")] last_stage:None, #[cfg(feature="dev-logs")] failure_evidence:None };
++                let _ = finished_tx.send(serve_bridge(dir_ref, 1, &mut bridge));
++            });
++            let first = events_rx.recv_timeout(Duration::from_secs(3));
++            let second = events_rx.recv_timeout(Duration::from_secs(2));
++            let still_running = finished_rx.try_recv().is_err();
++            let mut manual = None;
++            let drawer = drawer_request(&dir, 1, DrawerRequest::State {}, Some("fixture"), None, &ticket.session, &mut manual);
++            if matches!(second, Ok(0)) {
++                if io_error { fs::remove_dir(live_discovery_owner_file(&dir, 1)).unwrap(); }
++                atomic_write(&live_discovery_owner_file(&dir, 1), &ticket).unwrap();
++            }
++            let recovered = events_rx.recv_timeout(Duration::from_secs(3));
++            drop(reply_tx); let finish = finished_rx.recv_timeout(Duration::from_secs(3)); handle.join().unwrap();
++            assert_eq!(first.ok(), Some(0));
++            assert_eq!(second.ok(), Some(0), "claim error must be retried within the same bridge loop");
++            assert!(still_running, "claim error must not close the native bridge");
++            assert_eq!(drawer.unwrap()["connected"], true, "read-only drawer state remains available");
++            assert_eq!(recovered.ok(), Some(2), "claim must recover after owner repair");
++            assert!(matches!(finish, Ok(Ok(()))));
++        });
++        *LIVE_CLAIM_TEST_EVENTS.lock().unwrap() = None;
++        drop(update); fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[cfg(feature = "toolbar")]
++    #[test]
++    fn bridge_recovers_from_catalog_claim_error_without_disconnect() { exercise_catalog_claim_failure(false); }
++
++    #[cfg(feature = "toolbar")]
++    #[test]
++    fn bridge_recovers_from_catalog_claim_io_error_without_disconnect() { exercise_catalog_claim_failure(true); }
++
++    #[cfg(feature = "toolbar")]
++    #[test]
++    fn cancel_does_not_consume_ambiguous_result() {
++        for case in ["expires", "document", "malformed"] {
++            let dir = env::temp_dir().join(format!("catalog-cancel-scope-{case}-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
++            fs::create_dir(&dir).unwrap();
++            let ticket = LiveDiscoveryTicket { id:"scan-a".into(), account:1, session:"100:1".into(), document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), expires:epoch_seconds()+30 };
++            atomic_write(&live_discovery_owner_file(&dir, 1), &ticket).unwrap();
++            let result = LiveDiscoveryResult { id:ticket.id.clone(), account:1, session:ticket.session.clone(), expires:ticket.expires + u64::from(case == "expires"),
++                document_href:ticket.document_href.clone().unwrap(), document_token:if case == "document" { "doc-2" } else { "doc-1" }.into(), status:LiveDiscoveryStatus::Complete, restored:true, twitch:vec![], kick:vec![], viewers:BTreeMap::new(), platform_captured_at:LiveCatalogTimes::default() };
++            let path = live_discovery_result_file(&dir, 1);
++            if case == "malformed" { fs::write(&path, b"ambiguous").unwrap(); } else { atomic_write(&path, &result).unwrap(); }
++            let before = fs::read(&path).unwrap();
++            assert!(cancel_live_discovery(&dir, &ticket).is_err(), "{case} must not be cancelled as this generation");
++            assert_eq!(fs::read(&path).unwrap(), before);
++            assert!(!live_discovery_cancel_file(&dir, 1).exists());
++            fs::remove_dir_all(dir).unwrap();
++        }
++    }
++
++    #[cfg(feature = "toolbar")]
++    #[test]
++    fn gtk_catalog_operations_never_wait_for_held_locks() {
++        for operation in ["request_control", "request_mailbox", "poll", "cancel"] {
++            let dir = env::temp_dir().join(format!("catalog-contention-{operation}-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
++            fs::create_dir(&dir).unwrap();
++            let ticket = LiveDiscoveryTicket { id:"scan-a".into(), account:1, session:"100:1".into(), document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), expires:epoch_seconds()+30 };
++            let guard = if operation == "request_control" { lock_control(&dir).unwrap() } else { lock_live_discovery(&dir, 1).unwrap() };
++            let (tx, rx) = std::sync::mpsc::channel();
++            std::thread::scope(|scope| {
++                let path = &dir;
++                scope.spawn(move || {
++                    let denied = match operation {
++                        "request_control" | "request_mailbox" => matches!(request_live_discovery(path, 1), Err(LiveDiscoveryRequestError::Busy)),
++                        "poll" => poll_live_discovery(path, &ticket).is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock),
++                        "cancel" => cancel_live_discovery(path, &ticket).is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock),
++                        _ => unreachable!(),
++                    };
++                    tx.send(denied).unwrap();
++                });
++                let outcome = rx.recv_timeout(Duration::from_millis(250));
++                drop(guard);
++                if outcome.is_err() { let _ = rx.recv_timeout(Duration::from_secs(2)); }
++                assert!(matches!(outcome, Ok(true)), "{operation} waited or failed to identify contention");
++            });
++            fs::remove_dir_all(dir).unwrap();
++        }
++    }
++
++    #[cfg(feature = "toolbar")]
++    #[test]
++    fn mailbox_lock_interoperates_with_fixture_flock() {
++        let dir = env::temp_dir().join(format!("live-lock-fixture-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
++        fs::create_dir(&dir).unwrap();
++        let path = dir.join("conta-1-buscar-lives.lock");
++        let locked = lock_live_discovery(&dir, 1).unwrap();
++        let attempt = || std::process::Command::new("flock").arg("-n").arg(&path).arg("true").status().unwrap().success();
++        assert!(!attempt(), "fixture must not enter while Rust holds the lock");
++        drop(locked);
++        assert!(attempt(), "fixture may enter after Rust releases the lock");
++        fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[cfg(feature = "toolbar")]
++    #[test]
++    fn published_result_survives_crash_gap_and_is_consumed_once() {
++        let dir = env::temp_dir().join(format!("live-publish-crash-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos())); fs::create_dir(&dir).unwrap();
++        let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()), document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), ..Status::default() };
++        atomic_write(&status_file(&dir, 1), &status).unwrap();
++        let a = request_live_discovery(&dir, 1).unwrap(); assert_eq!(claim_live_discovery(&dir, 1, "100:1").unwrap(), Some(a.clone()));
++        let doc = LiveDiscoveryDocument { href:status.document_href.clone().unwrap(), token:status.document_token.clone().unwrap() };
++        let save = |ticket: &LiveDiscoveryTicket, urls: Vec<String>| save_live_discovery_result(&dir, ticket, LiveDiscoveryStatus::Complete, true, Some(&doc), urls, vec![], BTreeMap::new(), LiveCatalogTimes::default());
++        save(&a, vec!["https://www.twitch.tv/alpha".into()]).unwrap();
++        let path = live_discovery_result_file(&dir, 1); let before = fs::read(&path).unwrap();
++        let terminal = live_discovery_completed_file(&dir, 1); if terminal.exists() { fs::remove_file(&terminal).unwrap(); }
++        save(&a, vec!["https://www.twitch.tv/changed".into()]).unwrap();
++        assert_eq!(fs::read(&path).unwrap(), before, "published A must be immutable across missing terminal");
++        atomic_write(&terminal, &a.id).unwrap();
++        save(&a, vec!["https://www.twitch.tv/changed".into()]).unwrap();
++        assert_eq!(fs::read(&path).unwrap(), before, "terminal plus result must survive a crash before remove");
++        assert_eq!(poll_live_discovery(&dir, &a).unwrap().unwrap().twitch, ["https://www.twitch.tv/alpha"]);
++        assert!(live_discovery_completed(&dir, &a).unwrap(), "poll records terminal before removal");
++        let _ = save(&a, vec![]); assert!(!path.exists(), "consumed A must not reappear");
++        let b = request_live_discovery(&dir, 1).unwrap(); assert_eq!(claim_live_discovery(&dir, 1, "100:1").unwrap(), Some(b.clone()));
++        save(&b, vec![]).unwrap(); assert!(poll_live_discovery(&dir, &b).unwrap().is_some()); assert!(poll_live_discovery(&dir, &b).unwrap().is_none());
++        eprintln!("CRASH_GAP original=immutable terminal=before_remove old_replay=denied new=once"); fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[cfg(feature = "toolbar")]
++    #[test]
++    fn poll_preserves_result_when_terminal_write_fails() {
++        let dir = env::temp_dir().join(format!("live-terminal-fail-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos())); fs::create_dir(&dir).unwrap();
++        let status = Status { connected:true, character:Some("fixture".into()), session:Some("100:1".into()), document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), ..Status::default() };
++        atomic_write(&status_file(&dir, 1), &status).unwrap();
++        let a = request_live_discovery(&dir, 1).unwrap(); assert!(claim_live_discovery(&dir, 1, "100:1").unwrap().is_some());
++        let doc = LiveDiscoveryDocument { href:status.document_href.unwrap(), token:status.document_token.unwrap() };
++        save_live_discovery_result(&dir, &a, LiveDiscoveryStatus::Complete, true, Some(&doc), vec![], vec![], BTreeMap::new(), LiveCatalogTimes::default()).unwrap();
++        let path = live_discovery_result_file(&dir, 1); let before = fs::read(&path).unwrap();
++        let terminal = live_discovery_completed_file(&dir, 1); if terminal.exists() { fs::remove_file(&terminal).unwrap(); }
++        let temporary = terminal.with_extension(format!("{}.new", std::process::id())); fs::create_dir(&temporary).unwrap();
++        assert!(poll_live_discovery(&dir, &a).is_err(), "terminal failure must be reported");
++        assert_eq!(fs::read(&path).unwrap(), before, "failed terminal write must preserve result");
++        fs::remove_dir(&temporary).unwrap(); assert!(poll_live_discovery(&dir, &a).unwrap().is_some());
++        eprintln!("TERMINAL_FAIL result=preserved retry=delivered"); fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[cfg(feature = "toolbar")]
++    #[test]
+     fn live_discovery_request_is_account_session_scoped_and_consumed_once() {
+         let dir = env::temp_dir().join(format!(
+             "pokeafk-live-mailbox-{}-{}",
+@@ -6552,7 +7521,8 @@
+         assert!(ticket.id.len() <= 64);
+         assert!(live_discovery_request_file(&dir, 1).exists());
+         assert!(claim_live_discovery(&dir, 1, "100:2").unwrap().is_none());
+-        assert!(!live_discovery_request_file(&dir, 1).exists());
++        assert!(live_discovery_request_file(&dir, 1).exists());
++        assert_eq!(claim_live_discovery(&dir, 1, "100:1").unwrap(), Some(ticket));
+ 
+         let ticket = request_live_discovery(&dir, 1).unwrap();
+         let other_account = request_live_discovery(&dir, 2).unwrap();
+@@ -6603,7 +7573,7 @@
+         clear_live_discovery_cancel(&dir, &active).unwrap();
+ 
+         let next = request_live_discovery(&dir, 1).unwrap();
+-        assert!(!live_discovery_cancel_file(&dir, 1).exists());
++        assert!(!live_discovery_cancelled(&dir, &next));
+         cancel_live_discovery(&dir, &next).unwrap();
+ 
+         let expired = LiveDiscoveryTicket {
+@@ -6611,6 +7581,7 @@
+             expires: epoch_seconds().saturating_sub(1),
+             ..ticket
+         };
++        atomic_write(&live_discovery_owner_file(&dir, 1), &expired).unwrap();
+         atomic_write(&live_discovery_request_file(&dir, 1), &expired).unwrap();
+         assert!(claim_live_discovery(&dir, 1, "100:1").unwrap().is_none());
+         assert!(!live_discovery_request_file(&dir, 1).exists());
+@@ -6649,6 +7620,7 @@
+             href: "https://pokeafk.io/".into(),
+             token: "document-1".into(),
+         };
++        atomic_write(&live_discovery_owner_file(&dir, 1), &ticket).unwrap();
+         save_live_discovery_result(
+             &dir,
+             &ticket,
+@@ -6684,8 +7656,11 @@
+         extended.expires = ticket.expires + 60;
+         atomic_write(&live_discovery_result_file(&dir, 1), &extended).unwrap();
+         assert!(poll_live_discovery(&dir, &ticket).unwrap().is_none());
++        assert!(live_discovery_result_file(&dir, 1).exists());
++        fs::remove_file(live_discovery_result_file(&dir, 1)).unwrap(); // Remove the injected conflicting fixture.
+ 
+         ticket.id = "scan-2".into();
++        atomic_write(&live_discovery_owner_file(&dir, 1), &ticket).unwrap();
+         save_live_discovery_result(
+             &dir,
+             &ticket,
+@@ -6703,6 +7678,7 @@
+         assert!(result.twitch.is_empty() && result.kick.is_empty());
+ 
+         ticket.id = "scan-3".into();
++        atomic_write(&live_discovery_owner_file(&dir, 1), &ticket).unwrap();
+         save_live_discovery_result(
+             &dir,
+             &ticket,
+@@ -6720,6 +7696,7 @@
+         assert!(result.twitch.is_empty() && result.kick.is_empty());
+ 
+         ticket.id = "scan-4".into();
++        atomic_write(&live_discovery_owner_file(&dir, 1), &ticket).unwrap();
+         save_live_discovery_result(
+             &dir,
+             &ticket,
+@@ -6738,6 +7715,7 @@
+         assert!(result.kick.is_empty());
+ 
+         ticket.id = "scan-5".into();
++        atomic_write(&live_discovery_owner_file(&dir, 1), &ticket).unwrap();
+         save_live_discovery_result(
+             &dir,
+             &ticket,
+@@ -6755,6 +7733,7 @@
+ 
+         ticket.id = "scan-5".into();
+         ticket.expires = epoch_seconds().saturating_sub(1);
++        atomic_write(&live_discovery_owner_file(&dir, 1), &ticket).unwrap();
+         atomic_write(
+             &live_discovery_result_file(&dir, 1),
+             &LiveDiscoveryResult {
+@@ -6811,6 +7790,7 @@
+             expires: epoch_seconds() + 30,
+         };
+ 
++        atomic_write(&live_discovery_owner_file(&dir, 1), &ticket).unwrap();
+         save_live_discovery_result(
+             &dir,
+             &ticket,
+@@ -6840,6 +7820,7 @@
+             },
+         )
+         .unwrap();
++        atomic_write(&live_discovery_owner_file(&dir, 1), &ticket).unwrap();
+         save_live_discovery_result(
+             &dir,
+             &ticket,
+--- a/src/chrome_toolbar.rs
++++ b/src/chrome_toolbar.rs
+@@ -339,6 +339,9 @@
+ struct LiveCatalogAccount {
+     scope: Option<LiveListScope>,
+     work: Option<LiveCatalogWork>,
++    pending_cancel: Option<LiveDiscoveryTicket>,
++    next_cancel_retry: Option<Instant>,
++    deferred_poll: Option<Instant>,
+     cached: Option<(Instant, LiveDiscoveryResult)>,
+     fresh_until: [Option<Instant>; 2],
+     last_observed: [Option<u64>; 2],
+@@ -348,6 +351,10 @@
+     failures: u8,
+ }
+ 
++fn live_catalog_can_request(catalogs: &[LiveCatalogAccount]) -> bool {
++    !catalogs.iter().any(|catalog| catalog.work.is_some() && catalog.deferred_poll.is_none())
++}
++
+ enum LiveCatalogEvent {
+     Waiting,
+     Requested,
+@@ -358,7 +365,22 @@
+ impl LiveCatalogAccount {
+     fn cancel(&mut self, dir: &Path) {
+         if let Some(work) = self.work.take() {
+-            let _ = crate::chrome_restock::cancel_live_discovery(dir, &work.ticket);
++            self.pending_cancel = Some(work.ticket);
++        }
++        self.deferred_poll = None;
++        self.finish_cancel(dir);
++    }
++
++    fn finish_cancel(&mut self, dir: &Path) -> bool {
++        if self.pending_cancel.is_none() { return true; }
++        if self.next_cancel_retry.is_some_and(|at| Instant::now() < at) { return false; }
++        if crate::chrome_restock::cancel_live_discovery(dir, self.pending_cancel.as_ref().unwrap()).is_ok() {
++            self.pending_cancel = None;
++            self.next_cancel_retry = None;
++            true
++        } else {
++            self.next_cancel_retry = Some(Instant::now() + Duration::from_secs(2));
++            false
+         }
+     }
+ 
+@@ -367,7 +389,8 @@
+             return false;
+         }
+         self.cancel(dir);
+-        *self = Self { scope, ..Self::default() };
++        let pending_cancel = self.pending_cancel.take();
++        *self = Self { scope, pending_cancel, ..Self::default() };
+         true
+     }
+ 
+@@ -467,6 +490,7 @@
+         foreground: bool,
+         can_request: bool,
+     ) -> Option<LiveCatalogEvent> {
++        if !self.finish_cancel(dir) { return Some(LiveCatalogEvent::Waiting); }
+         if self.expire() { return Some(LiveCatalogEvent::Updated); }
+         let scope = self.scope.as_ref()?;
+         let account = scope.account;
+@@ -476,9 +500,13 @@
+             return None;
+         }
+ 
++        if self.deferred_poll.is_some_and(|at| Instant::now() < at) {
++            return Some(LiveCatalogEvent::Waiting);
++        }
+         if let Some(work) = self.work.take() {
+             return match crate::chrome_restock::poll_live_discovery(dir, &work.ticket) {
+                 Ok(Some(result)) => {
++                    self.deferred_poll = None;
+                     let current = load_status(dir, account);
+                     if LiveListScope::current(account, &current).as_ref() != Some(scope) {
+                         self.cached = None;
+@@ -497,15 +525,22 @@
+                     self.merge(result).then_some(LiveCatalogEvent::Updated)
+                 }
+                 Ok(None) if work.started.elapsed() < Duration::from_secs(40) => {
++                    self.deferred_poll = None;
+                     self.work = Some(work);
+                     None
+                 }
+-                Ok(None) | Err(_) => {
++                Ok(None) => {
++                    self.deferred_poll = None;
+                     self.work = Some(work);
+                     self.cancel(dir);
+                     self.retry();
+                     Some(LiveCatalogEvent::Failed("Não foi possível atualizar os canais."))
+                 }
++                Err(_) => {
++                    self.deferred_poll = Some(Instant::now() + Duration::from_secs(2));
++                    self.work = Some(work);
++                    Some(LiveCatalogEvent::Waiting)
++                }
+             };
+         }
+ 
+@@ -521,7 +556,8 @@
+                 self.work = Some(LiveCatalogWork { ticket, started: Instant::now() });
+                 Some(LiveCatalogEvent::Requested)
+             }
+-            Err(_) => {
++            Err(crate::chrome_restock::LiveDiscoveryRequestError::Busy) => Some(LiveCatalogEvent::Waiting),
++            Err(crate::chrome_restock::LiveDiscoveryRequestError::Failed) => {
+                 self.retry();
+                 Some(LiveCatalogEvent::Failed("Não foi possível iniciar a atualização dos canais."))
+             }
+@@ -2532,7 +2568,7 @@
+         }
+ 
+         let mut event = None;
+-        let mut can_request = !catalogs.iter().any(|catalog| catalog.work.is_some());
++        let mut can_request = live_catalog_can_request(&catalogs);
+         let slots = catalogs.len();
+         let start = next_background_slot;
+         let background = (0..slots).map(move |offset| (start + offset) % slots);
+@@ -3021,6 +3057,138 @@
+     }
+ 
+     #[test]
++    fn fixture_timeout_keeps_ambiguous_result() -> io::Result<()> {
++        for case in ["document", "expiry"] {
++            let dir = env_fixture("catalog-timeout-ambiguous")?;
++            let mut status = Status::default(); status.connected = true; status.character = Some("fixture".into());
++            status.session = Some("100:1".into()); status.document_href = Some("https://pokeafk.io/".into()); status.document_token = Some("doc-1".into());
++            fs::write(dir.join("conta-1-status.json"), serde_json::to_vec(&status)?)?;
++            let mut catalog = LiveCatalogAccount::default(); catalog.sync_scope(&dir, LiveListScope::current(1, &status));
++            assert!(matches!(catalog.tick(&dir, &status, true, true), Some(LiveCatalogEvent::Requested)));
++            let ticket = catalog.work.as_ref().unwrap().ticket.clone();
++            let expires = serde_json::to_value(&ticket)?["expires"].as_u64().unwrap() + u64::from(case == "expiry");
++            let result = serde_json::json!({"id":ticket.id,"account":1,"session":"100:1","expires":expires,
++                "document_href":"https://pokeafk.io/","document_token":if case == "document" {"doc-2"} else {"doc-1"},
++                "status":"complete","restored":true,"twitch":[],"kick":[],"viewers":{},"platform_captured_at":{}});
++            let path=dir.join("conta-1-buscar-lives-resultado.json"); fs::write(&path,serde_json::to_vec(&result)?)?;
++            let before=fs::read(&path)?; catalog.work.as_mut().unwrap().started=Instant::now()-Duration::from_secs(41);
++            assert!(matches!(catalog.tick(&dir,&status,true,true),Some(LiveCatalogEvent::Failed(_))));
++            assert_eq!(fs::read(&path)?,before); assert!(catalog.pending_cancel.is_some());
++            assert!(!dir.join("conta-1-buscar-lives-cancelamento.json").exists());
++            fs::remove_dir_all(dir)?;
++        }
++        Ok(())
++    }
++
++    #[test]
++    fn fixture_scope_change_retries_cancel_after_contention() -> io::Result<()> {
++        let dir = env_fixture("catalog-scope-contention")?;
++        let mut status = Status::default(); status.connected = true; status.character = Some("fixture".into());
++        status.session = Some("100:1".into()); status.document_href = Some("https://pokeafk.io/".into()); status.document_token = Some("doc-1".into());
++        fs::write(dir.join("conta-1-status.json"), serde_json::to_vec(&status)?)?;
++        let mut catalog = LiveCatalogAccount::default(); catalog.sync_scope(&dir, LiveListScope::current(1, &status));
++        assert!(matches!(catalog.tick(&dir, &status, true, true), Some(LiveCatalogEvent::Requested)));
++        let original = catalog.work.as_ref().unwrap().ticket.id.clone();
++        let lock = fs::File::options().write(true).open(dir.join("conta-1-buscar-lives.lock"))?; lock.lock()?;
++        let mut next = status.clone(); next.document_token = Some("doc-2".into());
++        assert!(catalog.sync_scope(&dir, LiveListScope::current(1, &next)));
++        fs::write(dir.join("conta-1-status.json"), serde_json::to_vec(&next)?)?;
++        assert!(matches!(catalog.tick(&dir, &next, true, true), Some(LiveCatalogEvent::Waiting)));
++        drop(lock);
++        catalog.next_cancel_retry = Some(Instant::now());
++        assert!(matches!(catalog.tick(&dir, &next, true, true), Some(LiveCatalogEvent::Requested)));
++        assert_ne!(catalog.work.as_ref().unwrap().ticket.id, original);
++        let cancelled: String = serde_json::from_slice(&fs::read(dir.join("conta-1-buscar-lives-cancelamento.json"))?)?;
++        assert_eq!(cancelled, original);
++        fs::remove_dir_all(dir)
++    }
++
++    #[test]
++    fn fixture_pending_cancel_does_not_starve_other_account() -> io::Result<()> {
++        let dir=env_fixture("catalog-cancel-fairness")?;
++        let mut a=Status::default(); a.connected=true; a.character=Some("fixture-a".into()); a.session=Some("100:1".into()); a.document_href=Some("https://pokeafk.io/".into()); a.document_token=Some("doc-a".into());
++        let mut b=a.clone(); b.character=Some("fixture-b".into()); b.session=Some("100:2".into()); b.document_token=Some("doc-b".into());
++        fs::write(dir.join("conta-1-status.json"),serde_json::to_vec(&a)?)?; fs::write(dir.join("conta-2-status.json"),serde_json::to_vec(&b)?)?;
++        let mut catalogs=[LiveCatalogAccount::default(),LiveCatalogAccount::default()];
++        catalogs[0].sync_scope(&dir,LiveListScope::current(1,&a)); catalogs[1].sync_scope(&dir,LiveListScope::current(2,&b));
++        assert!(matches!(catalogs[0].tick(&dir,&a,true,true),Some(LiveCatalogEvent::Requested)));
++        let mailbox=fs::File::options().write(true).open(dir.join("conta-1-buscar-lives.lock"))?; mailbox.lock()?;
++        catalogs[0].cancel(&dir); assert!(catalogs[0].pending_cancel.is_some()); assert!(live_catalog_can_request(&catalogs));
++        assert!(matches!(catalogs[1].tick(&dir,&b,true,true),Some(LiveCatalogEvent::Requested)));
++        assert!(catalogs[0].pending_cancel.is_some()); drop(mailbox); catalogs[0].next_cancel_retry = Some(Instant::now()); assert!(catalogs[0].finish_cancel(&dir));
++        fs::remove_dir_all(dir)
++    }
++
++    #[test]
++    fn fixture_failed_consume_does_not_starve_another_account() -> io::Result<()> {
++        let dir = env_fixture("catalog-fairness")?;
++        let mut a = Status::default(); a.connected = true; a.character = Some("fixture-a".into()); a.session = Some("100:1".into());
++        a.document_href = Some("https://pokeafk.io/".into()); a.document_token = Some("doc-a".into());
++        let mut b = a.clone(); b.character = Some("fixture-b".into()); b.session = Some("100:2".into()); b.document_token = Some("doc-b".into());
++        fs::write(dir.join("conta-1-status.json"), serde_json::to_vec(&a)?)?;
++        fs::write(dir.join("conta-2-status.json"), serde_json::to_vec(&b)?)?;
++        let mut catalogs = [LiveCatalogAccount::default(), LiveCatalogAccount::default()];
++        catalogs[0].sync_scope(&dir, LiveListScope::current(1, &a));
++        catalogs[1].sync_scope(&dir, LiveListScope::current(2, &b));
++        assert!(matches!(catalogs[0].tick(&dir, &a, true, true), Some(LiveCatalogEvent::Requested)));
++        let ticket = catalogs[0].work.as_ref().unwrap().ticket.clone();
++        let result = serde_json::json!({"id":ticket.id,"account":1,"session":"100:1","expires":serde_json::to_value(&ticket)?["expires"],
++            "document_href":"https://pokeafk.io/","document_token":"doc-a","status":"complete","restored":true,
++            "twitch":[],"kick":[],"viewers":{},"platform_captured_at":{}});
++        fs::remove_file(dir.join("conta-1-buscar-lives.json"))?;
++        let path=dir.join("conta-1-buscar-lives-resultado.json"); fs::write(&path,serde_json::to_vec(&result)?)?;
++        let terminal=dir.join("conta-1-buscar-lives-concluido.json"); let broken=terminal.with_extension(format!("{}.new",std::process::id())); fs::create_dir(&broken)?;
++        catalogs[0].work.as_mut().unwrap().started=Instant::now()-Duration::from_secs(41);
++        assert!(matches!(catalogs[0].tick(&dir,&a,true,true),Some(LiveCatalogEvent::Waiting)));
++        assert!(path.exists());
++        catalogs[0].deferred_poll = Some(Instant::now());
++        assert!(matches!(catalogs[0].tick(&dir,&a,true,true),Some(LiveCatalogEvent::Waiting)));
++        assert!(path.exists());
++        assert!(live_catalog_can_request(&catalogs), "a stalled account must not monopolize the global queue");
++        let seat=fs::File::options().write(true).create(true).truncate(false).open(dir.join("seat-job.lock"))?; seat.lock()?;
++        assert!(matches!(catalogs[1].tick(&dir,&b,true,true),Some(LiveCatalogEvent::Waiting)));
++        assert!(catalogs[1].work.is_none()); drop(seat);
++        assert!(matches!(catalogs[1].tick(&dir,&b,true,true),Some(LiveCatalogEvent::Requested)));
++        assert!(path.exists() && catalogs[0].work.is_some());
++        fs::remove_dir(&broken)?;
++        catalogs[0].deferred_poll = Some(Instant::now());
++        catalogs[0].tick(&dir,&a,true,false);
++        assert!(!path.exists() && catalogs[0].work.is_none(), "A must consume its original result after recovery");
++        assert!(catalogs[1].work.is_some(), "recovering A must not replace B");
++        fs::remove_dir_all(dir)
++    }
++
++    #[test]
++    fn fixture_tick_retains_result_on_failed_consume() -> io::Result<()> {
++        let dir = env_fixture("catalog-consume-error")?;
++        let mut status = Status::default();
++        status.connected = true; status.character = Some("fixture".into()); status.session = Some("100:1".into());
++        status.document_href = Some("https://pokeafk.io/".into()); status.document_token = Some("doc-1".into());
++        fs::write(dir.join("conta-1-status.json"), serde_json::to_vec(&status)?)?;
++        let mut catalog = LiveCatalogAccount::default(); catalog.sync_scope(&dir, LiveListScope::current(1, &status));
++        assert!(matches!(catalog.tick(&dir, &status, true, true), Some(LiveCatalogEvent::Requested)));
++        let ticket = catalog.work.as_ref().unwrap().ticket.clone();
++        let now = UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
++        let result = serde_json::json!({"id":ticket.id, "account":1, "session":"100:1", "expires":serde_json::to_value(&ticket)?["expires"],
++            "document_href":"https://pokeafk.io/", "document_token":"doc-1", "status":"complete", "restored":true,
++            "twitch":["https://www.twitch.tv/alpha"], "kick":[], "viewers":{}, "platform_captured_at":{"twitch":now}});
++        fs::remove_file(dir.join("conta-1-buscar-lives.json"))?;
++        let result_path = dir.join("conta-1-buscar-lives-resultado.json");
++        fs::write(&result_path, serde_json::to_vec(&result)?)?;
++        let terminal = dir.join("conta-1-buscar-lives-concluido.json");
++        let broken = terminal.with_extension(format!("{}.new", std::process::id())); fs::create_dir(&broken)?;
++        catalog.tick(&dir, &status, true, true);
++        assert!(catalog.work.is_some(), "failed consumption must retain the in-flight ticket");
++        assert!(result_path.exists(), "failed consumption must not delete the result");
++        assert!(!dir.join("conta-1-buscar-lives-cancelamento.json").exists());
++        fs::remove_dir(&broken)?;
++        catalog.deferred_poll = Some(Instant::now());
++        assert!(matches!(catalog.tick(&dir, &status, true, true), Some(LiveCatalogEvent::Updated)));
++        assert!(!result_path.exists());
++        fs::remove_dir_all(dir)
++    }
++
++    #[test]
+     fn fixture_timeout_retries_when_selected_scope_is_healthy() -> io::Result<()> {
+         let dir = env_fixture("catalog-retry-control")?;
+         let mut status = Status::default();
+@@ -3098,10 +3266,21 @@
+         catalog.work.as_mut().unwrap().started = Instant::now() - Duration::from_secs(41);
+         assert!(matches!(catalog.tick(&dir, &next_status, true, true), Some(LiveCatalogEvent::Failed(_))));
+         assert!(dir.join("conta-1-buscar-lives-resultado.json").exists());
++        let stale = fs::read(dir.join("conta-1-buscar-lives-resultado.json"))?;
+         catalog.next_scan = Some(Instant::now() - Duration::from_millis(1));
+-        assert!(matches!(catalog.tick(&dir, &next_status, true, true), Some(LiveCatalogEvent::Failed("Não foi possível iniciar a atualização dos canais."))));
+-        assert!(catalog.work.is_none() && catalog.next_scan.is_some_and(|next| next > Instant::now()));
+-        eprintln!("RETRY late_result=retained retry=deferred_until_result_expires_or_is_replaced");
++        assert!(matches!(catalog.tick(&dir, &next_status, true, true), Some(LiveCatalogEvent::Requested)));
++        assert!(!dir.join("conta-1-buscar-lives-resultado.json").exists(), "proven old result is consumed before retry");
++        assert!(!stale.is_empty());
++        let retry = catalog.work.as_ref().unwrap().ticket.clone();
++        let current = serde_json::json!({"id":retry.id, "account":1, "session":"100:1",
++            "expires":serde_json::to_value(&retry)?["expires"], "document_href":"https://pokeafk.io/", "document_token":"doc-2",
++            "status":"complete", "restored":true, "twitch":["https://www.twitch.tv/current"], "kick":[],
++            "viewers":{}, "platform_captured_at":{"twitch":now,"kick":now}});
++        fs::remove_file(dir.join("conta-1-buscar-lives.json"))?;
++        fs::write(dir.join("conta-1-buscar-lives-resultado.json"), serde_json::to_vec(&current)?)?;
++        assert!(matches!(catalog.tick(&dir, &next_status, true, true), Some(LiveCatalogEvent::Updated)));
++        assert_eq!(catalog.cached().unwrap().twitch, ["https://www.twitch.tv/current"]);
++        eprintln!("RETRY late_result=consumed retry=requested current_scope=accepted");
+         assert!(catalog.sync_scope(&dir, None));
+         assert!(catalog.cached().is_none(), "disconnection discards cached result");
+         fs::remove_dir_all(dir)
+--- a/scripts/test-drawer-upgrade.cjs
++++ b/scripts/test-drawer-upgrade.cjs
+@@ -106,6 +106,35 @@
+     let server;
+     const sockets = [];
+ 
++    // The test fixture must use the same mailbox lock and terminal-before-remove order as the host.
++    function catalogFixture(operation, ticket) {
++        const script = `
++            const fs = require('node:fs');
++            const path = require('node:path');
++            const [dir, op, raw] = process.argv.slice(1);
++            const ticket = JSON.parse(raw);
++            const file = suffix => path.join(dir, 'conta-1-buscar-lives' + suffix + '.json');
++            const write = (target, value) => {
++                const tmp = target + '.' + process.pid + '.fixture';
++                fs.writeFileSync(tmp, JSON.stringify(value), {mode:0o600});
++                fs.renameSync(tmp, target);
++            };
++            if (op === 'request') {
++                if (fs.existsSync(file('')) || fs.existsSync(file('-resultado'))) throw Error('mailbox occupied');
++                write(file('-dono'), ticket);
++                write(file(''), ticket);
++            } else {
++                const result = JSON.parse(fs.readFileSync(file('-resultado'), 'utf8'));
++                if (result.id !== ticket.id || result.account !== ticket.account || result.session !== ticket.session)
++                    throw Error('unexpected catalog result');
++                write(file('-concluido'), ticket.id);
++                fs.unlinkSync(file('-resultado'));
++            }
++        `;
++        execFileSync('flock', ['-x', path.join(state, 'conta-1-buscar-lives.lock'),
++            process.execPath, '-e', script, state, operation, JSON.stringify(ticket)], {timeout:5000});
++    }
++
+     async function closeBrowser() {
+         if (!browser) return;
+         if (browser.child.exitCode === null && browser.child.signalCode === null) {
+@@ -264,13 +293,12 @@
+             const oldTicket = {id:"old-catalog-fixture", account:1, session:oldStatus.session,
+                 document_href:oldStatus.document_href, document_token:oldStatus.document_token,
+                 expires:Math.floor(Date.now()/1000)+40};
+-            await fs.writeFile(path.join(state, "old-catalog.tmp"), JSON.stringify(oldTicket));
+-            await fs.rename(path.join(state, "old-catalog.tmp"), path.join(state, "conta-1-buscar-lives.json"));
++            catalogFixture("request", oldTicket);
+             const oldCatalog = await until(async () => readJson(path.join(state, "conta-1-buscar-lives-resultado.json")), "Old catalog did not finish");
+             assert.equal(oldCatalog.status, "failed", "an old extension cannot prove observation freshness");
+             assert.deepEqual(oldCatalog.twitch, []);
+             assert.deepEqual(oldCatalog.kick, []);
+-            await fs.rm(path.join(state, "conta-1-buscar-lives-resultado.json"));
++            catalogFixture("consume", oldTicket);
+             console.log("Old extension catalog fails closed without observation timestamps.");
+         }
+         await closeBrowser();
+@@ -341,9 +369,7 @@
+         const ticket = {id: "catalog-fixture-1", account: 1, session: status.session,
+             document_href: status.document_href, document_token: status.document_token,
+             expires: Math.floor(Date.now() / 1000) + 40};
+-        const pending = path.join(state, "catalog-fixture.tmp");
+-        await fs.writeFile(pending, JSON.stringify(ticket));
+-        await fs.rename(pending, path.join(state, "conta-1-buscar-lives.json"));
++        catalogFixture("request", ticket);
+         const catalog = await until(async () => readJson(path.join(state, "conta-1-buscar-lives-resultado.json")),
+             "Catalog request did not complete after upgrade");
+         assert.equal(catalog.status, "complete", `catalog sizes: twitch=${catalog.twitch.length}, kick=${catalog.kick.length}`);
+@@ -352,6 +378,7 @@
+         assert.equal(catalog.viewers["https://www.twitch.tv/fixture1"], 1200);
+         assert.equal(catalog.viewers["https://kick.com/fixture6"], 1205);
+         assert.deepEqual(catalog.platform_captured_at, {twitch:JSON.parse(source).at, kick:JSON.parse(source).at});
++        catalogFixture("consume", ticket);
+         const target = await browser.connection.send("Target.getTargets");
+         const entry = (await readJson(path.join(extension, "manifest.json"))).background.service_worker;
+         assert.ok(target.targetInfos.some(info => info.type === "service_worker" &&
