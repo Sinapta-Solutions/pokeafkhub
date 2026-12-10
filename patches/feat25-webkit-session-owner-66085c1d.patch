@@ -1,0 +1,93 @@
+--- a/src/chrome_lives.rs
++++ b/src/chrome_lives.rs
+@@ -810,7 +810,8 @@
+     #[cfg(feature = "lives-media")]
+     media: RefCell<Option<(u8, Media)>>,
+     #[cfg(feature = "lives-media")]
+-    login_session: RefCell<Option<(u8, webkit6::NetworkSession)>>,
++    // This owns storage only; game scope and platform login validity are checked separately.
++    media_sessions: RefCell<[Option<webkit6::NetworkSession>; 4]>,
+     #[cfg(feature = "lives-media")]
+     login_window: RefCell<Option<gtk::Window>>,
+     #[cfg(feature = "lives-media")]
+@@ -893,7 +894,6 @@
+         #[cfg(feature = "lives-media")]
+         {
+             self.close_login();
+-            self.login_session.borrow_mut().take();
+             self.invalidate_chat_balance();
+             self.invalidate_video_recovery();
+             self.video_crash_retried.set(false);
+@@ -1176,6 +1176,20 @@
+     }
+ 
+     #[cfg(feature = "lives-media")]
++    fn media_session(&self, account: u8) -> Option<webkit6::NetworkSession> {
++        let index = usize::from(account.checked_sub(1)?);
++        let mut sessions = self.media_sessions.borrow_mut();
++        let owner = sessions.get_mut(index)?;
++        if let Some(session) = owner {
++            return Some(session.clone());
++        }
++        let dir = self.media_dir.borrow();
++        let session = Media::new_session(dir.as_deref()?, account)?;
++        *owner = Some(session.clone());
++        Some(session)
++    }
++
++    #[cfg(feature = "lives-media")]
+     pub(crate) fn set_login_surface(&self, window: &gtk::Window) {
+         self.login_surface.replace(Some(window.clone()));
+     }
+@@ -1201,13 +1215,11 @@
+         let account = self.account.get();
+         let session = self.media.borrow().as_ref().filter(|(owner, _)| *owner == account)
+             .and_then(|(_, media)| media.player.network_session())
+-            .or_else(|| self.login_session.borrow().as_ref().filter(|(owner, _)| *owner == account).map(|(_, session)| session.clone()))
+-            .or_else(|| self.media_dir.borrow().as_deref().and_then(|dir| Media::new_session(dir, account)));
++            .or_else(|| self.media_session(account));
+         let Some(session) = session else {
+             self.error.show("Não foi possível abrir o login.", "Tente novamente.");
+             return;
+         };
+-        self.login_session.replace(Some((account, session.clone())));
+         self.close_login();
+         let view = Media::new_view(&session);
+         let title = format!("Entrar na {}", platform.title());
+@@ -2164,14 +2176,9 @@
+         let replacing = changed && self.loaded_channel.borrow().is_some();
+         if surface.is_none() || replacing {
+             let session = surface.as_ref().and_then(|(_, media)| media.player.network_session())
+-                .or_else(|| self.login_session.borrow().as_ref().filter(|(owner, _)| *owner == account).map(|(_, session)| session.clone()));
+-            let media = if let Some(session) = session {
+-                Media::with_session(&session)
+-            } else {
+-                let Some(media) = self.media_dir.borrow().as_deref()
+-                    .and_then(|dir| Media::new(dir, account)) else { return false };
+-                media
+-            };
++                .or_else(|| self.media_session(account));
++            let Some(session) = session else { return false };
++            let media = Media::with_session(&session);
+             if let Some((_, previous)) = surface.take() {
+                 self.player.root.remove_overlay(&previous.player);
+                 self.chat.root.remove_overlay(&previous.chat);
+@@ -2917,7 +2924,7 @@
+         #[cfg(feature = "lives-media")]
+         media: RefCell::new(None),
+         #[cfg(feature = "lives-media")]
+-        login_session: RefCell::new(None),
++        media_sessions: RefCell::new(Default::default()),
+         #[cfg(feature = "lives-media")]
+         login_window: RefCell::new(None),
+         #[cfg(feature = "lives-media")]
+--- a/src/chrome_lives_media.rs
++++ b/src/chrome_lives_media.rs
+@@ -501,6 +501,7 @@
+ }
+ 
+ impl Media {
++    #[cfg(test)]
+     pub(crate) fn new(dir: &Path, account: u8) -> Option<Self> {
+         Some(Self::with_session(&Self::new_session(dir, account)?))
+     }
