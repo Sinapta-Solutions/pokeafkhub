@@ -262,8 +262,8 @@ fn idleterino_direct_switches_channels() {
         None,
         "no proof, no inherited points"
     );
-    assert_eq!(row(0), "—");
-    assert_eq!(row(1), "—");
+    assert!(unavailable_balance(&page.balance_rows.borrow()[0].0));
+    assert!(unavailable_balance(&page.balance_rows.borrow()[1].0));
     eprintln!("DIRECT_ACCOUNT_SWITCH stale_discarded=true no_anonymous_balance=true");
     page.fixture_clear_manual();
     // No chat is on screen. The list must handle both zero and explicit sign-out.
@@ -285,6 +285,9 @@ fn idleterino_direct_switches_channels() {
     assert!(page.points.running());
     fixture_wait("read zero on a closed channel", &|| !page.points.running());
     let zero = row(0);
+    assert_eq!(page.historical_balance(&empty), Some(0));
+    assert!(!unavailable_balance(&page.balance_rows.borrow()[0].0));
+    assert!(page.balance_rows.borrow()[0].1.coin.get_visible());
     page.profile_recheck_fixture.borrow_mut()[0] =
         Some("<header><button data-a-target='login-button'>Log In</button></header>".into());
     page.refresh_twitch_points(
@@ -302,7 +305,13 @@ fn idleterino_direct_switches_channels() {
         page.twitch_logged_out.get()[0]
     );
     assert_eq!(zero, "0", "a confirmed zero supersedes a saved balance");
-    assert_eq!(row(0), "—", "signed-out rows must be cleared");
+    assert_eq!(page.historical_balance(&empty), None, "signed-out rows must be cleared");
+    assert!(unavailable_balance(&page.balance_rows.borrow()[0].0));
+    let rows = page.balance_rows.borrow();
+    assert_eq!(rows[0].1.value.text(), "0 pts");
+    assert_eq!(rows[0].1.value.tooltip_text().as_deref(), Some("Saldo indisponível"));
+    assert!(!rows[0].1.coin.get_visible());
+    drop(rows);
     assert!(page.twitch_logged_out.get()[0]);
     assert!(page.direct_points_session().is_none());
     assert!(page.fixture_default_views().is_none());

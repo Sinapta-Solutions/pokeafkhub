@@ -558,12 +558,13 @@ struct BalanceStrip {
 impl BalanceStrip {
     fn show(&self, points: Option<u64>) {
         self.coin.set_visible(points.is_some());
+        self.value.set_tooltip_text(points.is_none().then_some("Saldo indisponível"));
         if let Some(points) = points {
             self.value.set_css_classes(&["lives-balance-value"]);
             self.value.set_label(&format!("{} pts", grouped_digits(points)));
         } else {
             self.value.set_css_classes(&["lives-balance-caption"]);
-            self.value.set_label("Indisponível");
+            self.value.set_label("0 pts");
         }
     }
 }
@@ -3451,11 +3452,11 @@ impl LivesPage {
         let Some(index) = buttons.iter().position(|(row, _)| row == channel) else { return };
         let rows = self.balance_rows.borrow();
         let Some((inline, compact)) = rows.get(index) else { return };
-        let text = points.map(grouped_digits).unwrap_or_else(|| "—".to_owned());
+        let text = grouped_digits(points.unwrap_or_default());
         let description = points.map(|p| if historical { format!("Último saldo observado: {} pontos; pode ter mudado", grouped_digits(p)) } else { format!("Saldo: {} pontos", grouped_digits(p)) })
             .unwrap_or_else(|| "Saldo indisponível".to_owned());
         inline.set_text(&text);
-        if let Some(coin) = inline.prev_sibling() { coin.set_visible(inline.is_visible() && points.is_some()); }
+        if let Some(coin) = inline.prev_sibling() { coin.set_visible(points.is_some()); }
         inline.set_tooltip_text(Some(&description));
         inline.update_property(&[gtk::accessible::Property::Label(&description)]);
         buttons[index].1.update_property(&[gtk::accessible::Property::Description(&description)]);
@@ -4810,13 +4811,13 @@ impl LivesPage {
         let historical = false;
         #[cfg(feature = "lives-media")]
         let points = points.or_else(|| self.historical_balance(channel));
-        let inline_balance = label(&points.map(grouped_digits).unwrap_or_else(|| "—".to_owned()), "lives-balance-inline");
+        let inline_balance = label(&grouped_digits(points.unwrap_or_default()), "lives-balance-inline");
         let inline_group = gtk::CenterBox::new();
         inline_group.set_width_request(74);
         inline_group.set_valign(gtk::Align::Center);
         let reading = gtk::Box::new(gtk::Orientation::Horizontal, 3);
         let coin = balance_coin();
-        coin.set_visible(self.balance_inline.get() && points.is_some());
+        coin.set_visible(points.is_some());
         reading.append(&coin);
         reading.append(&inline_balance);
         inline_group.set_center_widget(Some(&reading));
@@ -5509,7 +5510,6 @@ pub(crate) fn build(
                     for (inline, compact) in page.balance_rows.borrow().iter() {
                         inline.set_visible(wide);
                         if let Some(group) = inline.parent().and_then(|reading| reading.parent()) { group.set_visible(wide); }
-                        if let Some(coin) = inline.prev_sibling() { coin.set_visible(wide && inline.text() != "—"); }
                         compact.root.set_visible(!wide);
                     }
                 }
@@ -5682,6 +5682,10 @@ pub(crate) fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unavailable_balance(label: &gtk::Label) -> bool {
+        label.text() == "0" && label.tooltip_text().as_deref() == Some("Saldo indisponível")
+    }
 
     #[cfg(feature = "lives-media")]
     struct DrainWebKit;
@@ -8099,8 +8103,8 @@ mod tests {
         assert_eq!((player_starts.get(), chat_starts.get()), (0, 0), "profile confirmation keeps the current player and chat document");
 
         delayed();
-        assert_eq!(page.balance_rows.borrow()[1].0.text(), "—", "delayed 777 from the old user is discarded");
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "—", "old Twitch history is unavailable");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[1].0), "delayed 777 from the old user is discarded");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[0].0), "old Twitch history is unavailable");
         assert_eq!(page.balance_rows.borrow()[2].0.text(), "42", "Kick history survives Twitch login");
         assert!(page.balance_history.borrow().iter().all(|(channel, _, _)| channel.platform != Platform::Twitch));
         assert!(page.balance_history.borrow().iter().any(|(channel, value, _)| channel == &kappa && *value == 42));
@@ -8108,15 +8112,15 @@ mod tests {
         fixture_quiet(1300);
         assert!(page.chat_balance_test_hold.get(), "no Twitch points read runs against the old chat document");
         assert!(page.chat_balance_test_delivery.borrow().is_none());
-        assert_eq!(page.balance_rows.borrow()[1].0.text(), "—");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[1].0));
 
         chat.load_html("<title>revalidated beta</title><div class='community-points-summary'><span data-test-selector='copo-balance-string'>650</span></div>", Some("https://www.twitch.tv/popout/beta/chat"));
         fixture_wait("fresh chat result held", &|| page.fixture_held_chat_balance() == Some(650));
-        assert_eq!(page.balance_rows.borrow()[1].0.text(), "—", "fresh evidence is held before display");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[1].0), "fresh evidence is held before display");
         page.fixture_deliver_chat_balance();
         assert_eq!(page.balance_rows.borrow()[1].0.text(), "650", "confirmed session plus a fresh selected chat resumes points");
         assert!(page.balance_history.borrow().iter().any(|(channel, value, _)| channel == &beta && *value == 650));
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "—", "history from the old Twitch identity does not return");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[0].0), "history from the old Twitch identity does not return");
         assert_eq!(player_starts.get(), 0, "login does not restart playback");
         eprintln!("LOGIN_BALANCE old_777_rejected=true profile_no_reload=true same_document_read=blocked fresh_chat=650 old_twitch_history=cleared kick_history=preserved playback=preserved");
         main.close(); drop(page); let _ = std::fs::remove_dir_all(dir);
@@ -8162,7 +8166,7 @@ mod tests {
         assert!(page.login_window.borrow().is_none());
         assert_eq!(page.balance_rows.borrow()[0].0.text(), "300", "cancelled Kick login preserves valid Twitch A history");
         assert_eq!(page.balance_rows.borrow()[1].0.text(), "700", "Twitch B remains available during Kick login");
-        assert_eq!(page.balance_rows.borrow()[2].0.text(), "—");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[2].0));
         assert_eq!((player_starts.get(), chat_starts.get()), (0, 0), "Kick login open and cancel do not reload Twitch media");
 
         chat.load_html("<title>beta next read</title><div class='community-points-summary'><span data-test-selector='copo-balance-string'>800</span></div>", Some("https://www.twitch.tv/popout/beta/chat"));
@@ -8213,7 +8217,7 @@ mod tests {
         fixture_wait("second Twitch login", &|| login_view.is_mapped() && !login_view.is_loading());
         page.close_login();
         assert!(page.balance_login_suspended.get()[Platform::Twitch.index()]);
-        assert_eq!(page.balance_rows.borrow()[1].0.text(), "—");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[1].0));
 
         page.profile_recheck_fixture.borrow_mut()[0] = Some(
             "<title>fresh profile</title><h1>Profile Settings</h1><label id='label' for='field'>Username</label><input id='field' aria-labelledby='label' value='viewer_one' disabled>".into(),
@@ -8224,7 +8228,7 @@ mod tests {
         page.fixture_hold_chat_balance();
         fixture_quiet(1300);
         assert!(page.chat_balance_test_hold.get(), "profile recheck alone cannot reuse the old chat document");
-        assert_eq!(page.balance_rows.borrow()[1].0.text(), "—");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[1].0));
 
         chat.load_html("<title>fresh beta after profile check</title><div class='community-points-summary'><span data-test-selector='copo-balance-string'>650</span></div>", Some("https://www.twitch.tv/popout/beta/chat"));
         fixture_wait("fresh balance read held", &|| page.fixture_held_chat_balance() == Some(650));
@@ -8273,7 +8277,7 @@ mod tests {
         chat.load_html("<title>fresh beta during Kick login</title><div class='community-points-summary'><span data-test-selector='copo-balance-string'>650</span></div>", Some("https://www.twitch.tv/popout/beta/chat"));
         fixture_wait("fresh balance read held during unrelated login", &|| page.fixture_held_chat_balance() == Some(650));
         assert!(page.login_window.borrow().is_some(), "Kick login remains open while Twitch chat revalidates");
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "—", "held fresh response is not displayed early");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[0].0), "held fresh response is not displayed early");
 
         page.close_login();
         page.fixture_deliver_chat_balance();
@@ -8486,9 +8490,9 @@ mod tests {
         chat.load_html("<title>nested</title><button data-testid='channel-points-button'><span data-testid='channel-points-value'><span style='display:none'>999</span><span>301</span></span></button>", Some("https://kick.com/popout/alpha/chat"));
         wait("Kick nested 301", &|| chat.title().as_deref() == Some("nested") && page.balance_rows.borrow()[0].0.text() == "301");
 
-        assert_eq!(page.balance_rows.borrow()[1].0.text(), "—");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[1].0));
         chat.load_html("<title>zero</title><button data-testid='channel-points-button'><span data-testid='channel-points-value'>0</span></button><button>500</button>", Some("https://kick.com/popout/alpha/chat"));
-        wait("Kick zero", &|| page.balance_rows.borrow()[0].0.text() == "0");
+        wait("Kick zero", &|| page.balance_rows.borrow()[0].0.tooltip_text().as_deref() == Some("Saldo: 0 pontos"));
         chat.load_html("<title>old</title><button data-testid='channel-points-button'><span data-testid='channel-points-value'>777</span></button>", Some("https://kick.com/popout/alpha/chat"));
         wait("old document", &|| chat.title().as_deref() == Some("old") && !chat.is_loading());
         page.chat_balance_test_hold.set(true);
@@ -8499,12 +8503,12 @@ mod tests {
         page.selection_buttons.borrow()[1].1.emit_clicked();
         assert_eq!(page.media.borrow().as_ref().unwrap().1.chat, chat);
         page.chat_balance_test_delivery.borrow_mut().take().unwrap()();
-        assert!(page.balance_rows.borrow().iter().all(|(inline, _)| inline.text() == "—"), "stale Kick response must not reach beta");
+        assert!(page.balance_rows.borrow().iter().all(|(inline, _)| unavailable_balance(inline)), "stale Kick response must not reach beta");
         chat.load_html("<title>beta</title><button data-testid='channel-points-button'><span data-testid='channel-points-value'>55</span></button>", Some("https://kick.com/popout/beta/chat"));
         wait("Kick beta 55", &|| page.balance_rows.borrow()[1].0.text() == "55");
         chat.terminate_web_process();
         wait("chat hidden after renderer exit", &|| !chat.is_visible());
-        assert_eq!(page.balance_rows.borrow()[1].0.text(), "—", "a failed chat cannot supply a current balance");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[1].0), "a failed chat cannot supply a current balance");
         chat.set_visible(true);
         chat.load_html("<title>missing</title><button data-testid='channel-points-button'>500</button>", Some("https://kick.com/popout/beta/chat"));
         wait("missing document", &|| chat.title().as_deref() == Some("missing") && !chat.is_loading());
@@ -8514,7 +8518,7 @@ mod tests {
             gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(ms), move || quit.quit()); loop_.run();
         };
         quiet(1300);
-        assert_eq!(page.balance_rows.borrow()[1].0.text(), "—", "cost alone is not balance");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[1].0), "cost alone is not balance");
         for (title, value) in [
             ("abbreviation", "<span title='1200'>1.2K</span>"),
             ("conflict", "<span title='500'>300</span>"),
@@ -8527,17 +8531,17 @@ mod tests {
             chat.load_html(&body, Some("https://kick.com/popout/beta/chat"));
             wait(title, &|| chat.title().as_deref() == Some(title) && !chat.is_loading());
             quiet(1250);
-            assert_eq!(page.balance_rows.borrow()[1].0.text(), "—", "{title} must not supply a balance");
+            assert!(unavailable_balance(&page.balance_rows.borrow()[1].0), "{title} must not supply a balance");
         }
 
         chat.load_html("<title>ambiguous</title><button data-testid='channel-points-button'><span data-testid='channel-points-value'>1</span></button><button data-testid='channel-points-button'><span data-testid='channel-points-value'>2</span></button>", Some("https://kick.com/popout/beta/chat"));
         wait("ambiguous document", &|| chat.title().as_deref() == Some("ambiguous") && !chat.is_loading());
         quiet(1300);
-        assert_eq!(page.balance_rows.borrow()[1].0.text(), "—", "multiple buttons are ambiguous");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[1].0), "multiple buttons are ambiguous");
         chat.load_html("<title>foreign</title><button data-testid='channel-points-button'><span data-testid='channel-points-value'>888</span></button>", Some("https://kick.com/popout/alpha/chat"));
         wait("foreign document", &|| chat.title().as_deref() == Some("foreign") && !chat.is_loading());
         quiet(1300);
-        assert_eq!(page.balance_rows.borrow()[1].0.text(), "—", "another channel URL must not supply beta");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[1].0), "another channel URL must not supply beta");
         chat.load_html("<title>old account</title><button data-testid='channel-points-button'><span data-testid='channel-points-value'>444</span></button>", Some("https://kick.com/popout/beta/chat"));
         wait("old account document", &|| chat.title().as_deref() == Some("old account") && !chat.is_loading());
         page.chat_balance_test_hold.set(true);
@@ -8582,7 +8586,7 @@ mod tests {
         assert_eq!(page.balance_rows.borrow()[0].0.text(), "300", "normal transition preserves previous sample");
         let beta = page.media.borrow().as_ref().unwrap().1.chat.clone();
         beta.load_html("<title>beta</title><div class='community-points-summary'><span data-test-selector='copo-balance-string'>0</span></div>", Some("https://www.twitch.tv/popout/beta/chat"));
-        wait("beta 0", &|| page.balance_rows.borrow()[1].0.text() == "0");
+        wait("beta 0", &|| page.balance_rows.borrow()[1].0.tooltip_text().as_deref() == Some("Saldo: 0 pontos"));
         assert_eq!(page.balance_rows.borrow()[0].0.text(), "300", "healthy B retains A");
         {
             use gtk::glib::translate::ToGlibPtr;
@@ -8615,8 +8619,8 @@ mod tests {
         assert_eq!(page.chat_balance_test_value.get(), None, "real WebKit result is inconclusive");
         assert_eq!(page.balance_rows.borrow()[0].0.text(), "300", "pending result does not revoke early");
         page.chat_balance_test_delivery.borrow_mut().take().unwrap()();
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "—", "uncertain Twitch session must revoke A history");
-        assert_eq!(page.balance_rows.borrow()[1].0.text(), "—", "B is unavailable");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[0].0), "uncertain Twitch session must revoke A history");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[1].0), "B is unavailable");
         assert_eq!(page.balance_rows.borrow()[0].0.tooltip_text().as_deref(), Some("Saldo indisponível"));
         assert!(page.balance_history.borrow().iter().all(|(channel, _, _)| channel.platform != Platform::Twitch));
         assert!(page.balance_history.borrow().iter().any(|(channel, value, _)| channel.platform == Platform::Kick && *value == 42), "other provider is preserved");
@@ -8636,11 +8640,11 @@ mod tests {
         page.selection_buttons.borrow()[1].1.emit_clicked();
         let beta_again = page.media.borrow().as_ref().unwrap().1.chat.clone();
         beta_again.load_html("<title>beta-again</title><div class='community-points-summary'><span data-test-selector='copo-balance-string'>0</span></div>", Some("https://www.twitch.tv/popout/beta/chat"));
-        wait("beta again", &|| page.balance_rows.borrow()[1].0.text() == "0");
+        wait("beta again", &|| page.balance_rows.borrow()[1].0.tooltip_text().as_deref() == Some("Saldo: 0 pontos"));
         assert_eq!(page.balance_rows.borrow()[0].0.text(), "300");
         beta_again.terminate_web_process();
         wait("failed chat hidden", &|| !beta_again.is_visible());
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "—", "failed current chat revokes platform history");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[0].0), "failed current chat revokes platform history");
         assert!(page.balance_history.borrow().iter().any(|(channel, value, _)| channel.platform == Platform::Kick && *value == 42));
         eprintln!("HISTORY_REVOKE healthy_A=300 B=0 navigation=preserved pending=preserved uncertain=revoked A_and_B=unavailable other_provider=preserved gtk_a11y=checked process_failure=revoked");
         window.close();
@@ -8690,7 +8694,7 @@ mod tests {
         page.apply_chat_balance(1, &alpha, &old, old_rev, "https://www.twitch.tv/popout/alpha/chat", Some(999));
         assert_eq!(page.balance_rows.borrow()[0].0.text(), "300", "late old callback cannot change history");
         chat.load_html("<div class='community-points-summary'><span data-test-selector='copo-balance-string'>0</span></div>", Some("https://www.twitch.tv/popout/beta/chat"));
-        wait("beta zero", &|| page.balance_rows.borrow()[1].0.text() == "0");
+        wait("beta zero", &|| page.balance_rows.borrow()[1].0.tooltip_text().as_deref() == Some("Saldo: 0 pontos"));
         if let Ok(path) = std::env::var("BALANCE_HISTORY_SCREENSHOT") {
             let quiet = gtk::glib::MainLoop::new(None, false);
             let quit = quiet.clone();
@@ -8699,15 +8703,15 @@ mod tests {
             assert!(std::process::Command::new("/usr/bin/grim").arg(path).status().unwrap().success());
         }
         page.balance_history.borrow_mut().iter_mut().find(|(ch, _, _)| ch.name == "alpha").unwrap().2 = std::time::Instant::now() - std::time::Duration::from_secs(61);
-        wait("expiry timer", &|| page.balance_rows.borrow()[0].0.text() == "—");
+        wait("expiry timer", &|| unavailable_balance(&page.balance_rows.borrow()[0].0));
         page.selection_buttons.borrow()[0].1.emit_clicked();
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "—", "selected channel waits for a current reading");
-        assert_eq!(page.balance_rows.borrow()[1].0.text(), "0");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[0].0), "selected channel waits for a current reading");
+        assert_eq!(page.balance_rows.borrow()[1].0.tooltip_text().as_deref(), Some("Último saldo observado: 0 pontos; pode ter mudado"));
         page.set_auto_scope(1, Some(("fixture-a", "session-b")));
-        assert_eq!(page.balance_rows.borrow()[1].0.text(), "—", "game session change clears history");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[1].0), "game session change clears history");
         page.select_account(2);
         page.set_catalog(&channels, &[], true);
-        assert!(page.balance_rows.borrow().iter().all(|(row, _)| row.text() == "—"), "history cannot cross accounts");
+        assert!(page.balance_rows.borrow().iter().all(|(row, _)| unavailable_balance(row)), "history cannot cross accounts");
         eprintln!("BALANCE_HISTORY A=300 B=0 previous_marked expiry=timer late=rejected session_and_account=cleared");
         window.close();
         drop(page);
@@ -8748,9 +8752,9 @@ mod tests {
         page.auto_twitch_scopes.borrow_mut()[0].as_mut().unwrap().token = "doc-b".into();
         assert_eq!(page.historical_balance(&channel), None);
         page.paint_auto_balance(1, &url, None);
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "—");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[0].0));
         page.paint_auto_balance(1, &url, Some(999));
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "—");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[0].0));
     }
 
     #[cfg(feature = "lives-media")]
@@ -8784,7 +8788,7 @@ mod tests {
         chat.load_html("<title>beta</title><div class='community-points-summary'><span data-test-selector='copo-balance-string'>700</span></div>", Some("https://www.twitch.tv/popout/beta/chat"));
         wait("beta document", &|| chat.title().as_deref() == Some("beta") && !chat.is_loading());
         wait("beta 700", &|| page.balance_rows.borrow()[1].0.text() == "700");
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "—");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[0].0));
         let compact = page.balance_rows.borrow()[1].1.root.clone();
         let quiet = gtk::glib::MainLoop::new(None, false);
         let quit = quiet.clone();
@@ -8802,7 +8806,7 @@ mod tests {
         page.selection_buttons.borrow()[0].1.emit_clicked();
         let delayed = page.chat_balance_test_delivery.borrow_mut().take().unwrap();
         delayed();
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "—", "old JS callback must not paint Kick");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[0].0), "old JS callback must not paint Kick");
         eprintln!("fixture old WebKit result 777 rejected after switching to Kick");
         assert_eq!(page.media.borrow().as_ref().unwrap().1.chat, chat, "Twitch to Kick must reuse the chat");
         chat.load_html("<title>kick</title><div class='community-points-summary'><span data-test-selector='copo-balance-string'>999</span></div>", Some("https://kick.com/popout/kappa/chat"));
@@ -8810,7 +8814,7 @@ mod tests {
         let quiet = gtk::glib::MainLoop::new(None, false);
         let quit = quiet.clone();
         gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(1300), move || quit.quit()); quiet.run();
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "—");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[0].0));
         page.selected.borrow_mut().take();
         page.update_media(None, false);
         page.tabs[1].emit_clicked();
@@ -8879,7 +8883,7 @@ mod tests {
         popout.load_html(&balance_html(0), Some(POPOUT));
         fixture_wait("anonymous popout loaded", &|| popout.uri().as_deref() == Some(POPOUT) && !popout.is_loading());
         fixture_quiet(1200);
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "—");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[0].0));
         page.fixture_auto_mark_confirmed(1);
         popout.load_html(&balance_html(300), Some(POPOUT));
         fixture_wait("popout balance", &|| page.balance_rows.borrow()[0].0.text() == "300");
@@ -8905,7 +8909,7 @@ mod tests {
         popout.set_visible(false);
         page.observe_chat_balance(&native, 1);
         page.fixture_deliver_chat_balance();
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "—", "old popout reading cannot win");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[0].0), "old popout reading cannot win");
         fixture_wait("visible native balance", &|| page.balance_rows.borrow()[0].0.text() == "650");
         popout.load_html(&balance_html(999), Some(POPOUT));
         fixture_wait("hidden popout updated", &|| !popout.is_loading());
@@ -8920,7 +8924,7 @@ mod tests {
         page.fixture_deliver_chat_balance();
         assert_eq!(page.balance_rows.borrow()[0].0.text(), "650", "stale delivery cannot replace current value");
         page.cancel_channel_pilot();
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "—");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[0].0));
         assert!(player.is_visible() && popout.is_visible());
         fixture_wait("fallback takes over", &|| page.balance_rows.borrow()[0].0.text() == "999");
         eprintln!("VISIBLE_BALANCE anonymous=unknown popout=300 channel=650 hidden_ignored=true fallback=999");
@@ -8990,7 +8994,7 @@ mod tests {
         let anonymous = Media::new_view(&session);
         publish(&anonymous);
         fixture_quiet(1250);
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "—", "unconfirmed native session must not publish balance");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[0].0), "unconfirmed native session must not publish balance");
 
         page.open_login(Platform::Kick);
         let login = page.login_window.borrow().as_ref().unwrap().clone();
@@ -9008,7 +9012,7 @@ mod tests {
         let native = Media::new_view(&session);
         let navigation = publish(&native);
         fixture_quiet(1250);
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "—", "a closed menu does not prove the owner or expose channel points");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[0].0), "a closed menu does not prove the owner or expose channel points");
         assert!(page.confirmed_kick_sessions.borrow()[0].as_ref().is_some_and(|(_, name)| name == "fixture_kick"),
             "missing menu evidence must preserve the confirmed login");
         assert!(page.login_window.borrow().is_none(), "checking the current chat must not reopen login");
@@ -9016,7 +9020,7 @@ mod tests {
             None, None, gtk::gio::Cancellable::NONE, |_| {});
         fixture_wait("confirmed visible Kick balance", &|| page.balance_rows.borrow()[0].0.text() == "650");
         page.chat_balance_test_error.set(true);
-        fixture_wait("Kick identity script failed", &|| page.balance_rows.borrow()[0].0.text() == "—");
+        fixture_wait("Kick identity script failed", &|| unavailable_balance(&page.balance_rows.borrow()[0].0));
         assert_eq!(diagnostic_count("Controle sem indicação de menu aberto."), 1);
         assert_eq!(diagnostic_count("A leitura do documento não retornou texto."), 1);
         assert!(page.confirmed_kick_sessions.borrow()[0].as_ref().is_some_and(|(_, name)| name == "fixture_kick"),
@@ -9029,11 +9033,11 @@ mod tests {
         fixture_wait("native read held", &|| page.fixture_held_chat_balance() == Some(650));
         native.evaluate_javascript("document.querySelector('button[data-testid=dropdown-trigger]').setAttribute('aria-expanded', 'false'); document.querySelector('#kick-menu').hidden = true; true",
             None, None, gtk::gio::Cancellable::NONE, |_| {});
-        fixture_wait("Kick identity became inconclusive", &|| page.balance_rows.borrow()[0].0.text() == "—");
+        fixture_wait("Kick identity became inconclusive", &|| unavailable_balance(&page.balance_rows.borrow()[0].0));
         assert!(page.confirmed_kick_sessions.borrow()[0].as_ref().is_some_and(|(_, name)| name == "fixture_kick"),
             "a collapsed menu clears the current balance without dropping login confirmation");
         page.fixture_deliver_chat_balance();
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "—", "a held reading cannot survive inconclusive identity");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[0].0), "a held reading cannot survive inconclusive identity");
         native.evaluate_javascript("document.querySelector('button[data-testid=dropdown-trigger]').setAttribute('aria-expanded', 'true'); document.querySelector('#kick-menu').hidden = false; true",
             None, None, gtk::gio::Cancellable::NONE, |_| {});
         fixture_wait("same owner restores Kick balance", &|| page.balance_rows.borrow()[0].0.text() == "650");
@@ -9041,15 +9045,15 @@ mod tests {
         fixture_wait("same-owner response retained", &|| page.fixture_held_chat_balance() == Some(650));
         native.evaluate_javascript("document.querySelector('#kick-menu a[href]').setAttribute('href', '/other_kick'); true",
             None, None, gtk::gio::Cancellable::NONE, |_| {});
-        fixture_wait("different Kick owner revokes confirmation", &|| page.balance_rows.borrow()[0].0.text() == "—"
+        fixture_wait("different Kick owner revokes confirmation", &|| unavailable_balance(&page.balance_rows.borrow()[0].0)
             && page.confirmed_kick_sessions.borrow()[0].is_none());
         assert_eq!(diagnostic_count("A sessão Kick pertence a outro titular."), 1);
         page.fixture_deliver_chat_balance();
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "—", "a held reading cannot publish after owner mismatch");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[0].0), "a held reading cannot publish after owner mismatch");
         native.evaluate_javascript("document.querySelector('#kick-menu a[href]').setAttribute('href', '/fixture_kick'); true",
             None, None, gtk::gio::Cancellable::NONE, |_| {});
         fixture_quiet(1250);
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "—", "a matching identity cannot restore a revoked login without reauthorization");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[0].0), "a matching identity cannot restore a revoked login without reauthorization");
         page.open_login(Platform::Kick);
         let reauth_login = page.login_window.borrow().as_ref().unwrap().clone();
         let reauth_view = reauth_login.child().unwrap().downcast::<webkit6::WebView>().unwrap();
@@ -9063,7 +9067,7 @@ mod tests {
         let reauthorized = Media::new_view(&session);
         let reauth_navigation = publish(&reauthorized);
         fixture_quiet(1250);
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "—", "reauthorization still requires a fresh same-owner proof in the current view");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[0].0), "reauthorization still requires a fresh same-owner proof in the current view");
         reauthorized.evaluate_javascript("document.querySelector('button[data-testid=dropdown-trigger]').setAttribute('aria-expanded', 'true'); document.querySelector('#kick-menu').hidden = false; true",
             None, None, gtk::gio::Cancellable::NONE, |_| {});
         fixture_wait("reauthorized Kick balance", &|| page.balance_rows.borrow()[0].0.text() == "650");
@@ -9217,7 +9221,7 @@ mod tests {
         page.chat_balance_test_hold.set(true);
         wait(&||page.chat_balance_test_delivery.borrow().is_some());
         assert_eq!(page.chat_balance_test_value.get(),Some(300));
-        assert_eq!(page.balance_rows.borrow()[1].0.text(), "—");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[1].0));
         let (inline, compact) = page.balance_rows.borrow()[0].clone();
         assert_eq!(inline.is_visible(), width == 1440);
         assert_eq!(compact.root.is_visible(), width == 1024);
@@ -9258,7 +9262,7 @@ mod tests {
         assert_eq!(compact_text(&compact.root), "300 pts");
         chat.load_html("<title>zero</title><div class='community-points-summary'><span data-test-selector='bits-balance-string'>300</span><span data-test-selector='copo-balance-string'>0</span></div>", Some("https://www.twitch.tv/popout/alpha/chat?darkpopout"));
         wait(&|| chat.title().as_deref() == Some("zero") && !chat.is_loading());
-        wait(&|| page.balance_rows.borrow()[0].0.text() == "0");
+        wait(&|| page.balance_rows.borrow()[0].0.tooltip_text().as_deref() == Some("Saldo: 0 pontos"));
         assert_eq!(compact_text(&page.balance_rows.borrow()[0].1.root), "0 pts");
         assert_eq!(compact_text(&original_strip), "0 pts");
         assert_eq!(coin.is_visible(), width == 1440, "zero is a known balance");
@@ -9273,14 +9277,14 @@ mod tests {
         let alpha = Channel::named(Platform::Twitch, "alpha").unwrap();
         chat.load_html("<title>abbreviated</title><div class='community-points-summary'><span data-test-selector='bits-balance-string'>0</span><span data-test-selector='copo-balance-string'>1.2k</span></div><button>500</button>", Some("https://www.twitch.tv/popout/alpha/chat?darkpopout"));
         wait(&|| chat.title().as_deref() == Some("abbreviated") && !chat.is_loading());
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "—");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[0].0));
         page.apply_chat_balance(1, &alpha, &chat, old_revision, &old_uri, Some(300));
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "—", "old document callback must be rejected");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[0].0), "old document callback must be rejected");
         let quiet = gtk::glib::MainLoop::new(None, false);
         let quit = quiet.clone();
         gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(1300), move || quit.quit()); quiet.run();
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "—", "abbreviated value is unknown");
-        assert_eq!(compact_text(&original_strip), "Indisponível");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[0].0), "abbreviated value is unknown");
+        assert_eq!(compact_text(&original_strip), "0 pts");
         #[cfg(feature = "dev-logs")]
         wait(&|| crate::chrome_activity::recent(&dir.join("automacao")).unwrap_or_default()
             .iter().any(|entry| entry.message == "A Twitch abreviou o saldo neste canal."));
@@ -9289,23 +9293,23 @@ mod tests {
         let quiet = gtk::glib::MainLoop::new(None, false);
         let quit = quiet.clone();
         gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(1300), move || quit.quit()); quiet.run();
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "—", "bits and reward costs are not balance");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[0].0), "bits and reward costs are not balance");
         chat.load_html("<title>ambiguous</title><div class='community-points-summary'><span data-test-selector='copo-balance-string'>300</span><span data-test-selector='copo-balance-string'>0</span></div>", Some("https://www.twitch.tv/popout/alpha/chat?darkpopout"));
         wait(&|| chat.title().as_deref() == Some("ambiguous") && !chat.is_loading());
         let quiet = gtk::glib::MainLoop::new(None, false);
         let quit = quiet.clone();
         gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(1300), move || quit.quit()); quiet.run();
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "—", "ambiguous counters are unknown");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[0].0), "ambiguous counters are unknown");
         chat.load_html("<title>foreign</title><div class='community-points-summary'><span data-test-selector='copo-balance-string'>300</span></div>", Some("https://www.twitch.tv/popout/beta/chat"));
         wait(&|| chat.title().as_deref() == Some("foreign") && !chat.is_loading());
         let quiet = gtk::glib::MainLoop::new(None, false);
         let quit = quiet.clone();
         gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(1300), move || quit.quit()); quiet.run();
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "—", "other channel URL cannot supply selected balance");
+        assert!(unavailable_balance(&page.balance_rows.borrow()[0].0), "other channel URL cannot supply selected balance");
         page.selection_buttons.borrow()[1].1.emit_clicked();
         assert_eq!(page.selected.borrow().as_ref().unwrap().name, "beta");
         page.apply_chat_balance(1, &alpha, &chat, old_revision, &old_uri, Some(300));
-        assert!(page.balance_rows.borrow().iter().all(|(inline, _)| inline.text() == "—"));
+        assert!(page.balance_rows.borrow().iter().all(|(inline, _)| unavailable_balance(inline)));
         page.select_account(2);
         page.apply_chat_balance(1, &alpha, &chat, old_revision, &old_uri, Some(300));
         assert!(page.chat_balance.borrow().is_none(), "late result from another account must be discarded");
@@ -9316,9 +9320,13 @@ mod tests {
         let current=page.media.borrow().as_ref().unwrap().1.chat.clone();assert_ne!(current,chat);
         current.load_html("<title>returned zero</title><div class='community-points-summary'><span data-test-selector='copo-balance-string'>0</span></div>",Some("https://www.twitch.tv/popout/alpha/chat?darkpopout"));
         wait(&||current.title().as_deref()==Some("returned zero")&&!current.is_loading());
-        wait(&||page.balance_rows.borrow()[0].0.text()=="0");
+        let confirmed_zero = || page.balance_rows.borrow()[0].0.tooltip_text().as_deref() == Some("Saldo: 0 pontos");
+        wait(&confirmed_zero);
+        assert_eq!(page.fixture_balance(), Some(0));
         page.chat_balance_test_delivery.borrow_mut().take().unwrap()();
-        assert_eq!(page.balance_rows.borrow()[0].0.text(),"0","old delayed 300 must not replace zero after A-B-A");
+        assert_eq!(page.fixture_balance(), Some(0), "old delayed 300 must not replace zero after A-B-A");
+        assert!(confirmed_zero());
+        assert_eq!(page.balance_rows.borrow()[0].0.text(), "0");
         eprintln!("BALANCE_DEFAULT 300_then_zero=true old_document_rejected=true channel_and_account_changed=true delayed_300_after_A_B_A_rejected=true");
         window.close(); drop(page);
         let _ = std::fs::remove_dir_all(dir);
@@ -11193,7 +11201,7 @@ mod tests {
             strip.last_child().unwrap().last_child().unwrap().last_child().unwrap()
                 .downcast::<gtk::Label>().unwrap().text()
         };
-        assert_eq!(reading(strip.clone()), "Indisponível");
+        assert_eq!(reading(strip.clone()), "0 pts");
         assert_eq!(reading(balance_strip(Some(0)).upcast()), "0 pts");
         assert_eq!(reading(balance_strip(Some(1240)).upcast()), "1.240 pts");
         let row = item.first_child().unwrap();
