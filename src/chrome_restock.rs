@@ -1555,6 +1555,18 @@ pub(crate) struct LiveCatalogTimes {
     pub(crate) twitch: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) kick: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) feed: Option<u64>,
+}
+
+impl LiveCatalogTimes {
+    fn valid_feed(&self, scan_id: &str, captured_at: u64) -> bool {
+        self.feed.is_none_or(|at| {
+            scan_id.starts_with("feedv1-") && at > 0
+                && self.twitch.zip(self.kick).is_some_and(|(a, b)| a.min(b) == at)
+                && captured_at.checked_sub(at).is_some_and(|age| age < 180_000)
+        })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -1578,16 +1590,15 @@ pub(crate) struct LiveDiscoveryResult {
 
 #[cfg(feature = "toolbar")]
 impl LiveDiscoveryResult {
-    // Valid only for the currently connected document until this request's deadline.
-    pub(crate) fn confirmed_until(&self, account: u8, status: &Status, now: u64) -> Option<u64> {
-        (self.expires > now
-            && self.account == account
+    // poll_live_discovery checks the request deadline once. Each platform dates its own catalog.
+    pub(crate) fn matches_live_scope(&self, account: u8, status: &Status) -> bool {
+        self.account == account
             && status.connected
             && status.session.as_deref() == Some(self.session.as_str())
             && status.document_href.as_deref() == Some(self.document_href.as_str())
             && status.document_token.as_deref() == Some(self.document_token.as_str())
             && self.status != LiveDiscoveryStatus::Failed
-            && self.restored).then_some(self.expires)
+            && self.restored
     }
 }
 
@@ -1803,7 +1814,7 @@ pub(crate) fn request_live_discovery(
     }
     let ticket = LiveDiscoveryTicket {
         id: format!(
-            "{:x}-{:x}-{account}",
+            "feedv1-{:x}-{:x}-{account}",
             std::process::id(),
             UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos()
         ),
@@ -1916,6 +1927,7 @@ pub(crate) fn poll_live_discovery(
         && connected_session_matches
         && document_matches
         && result.viewers.len() <= 128
+        && result.platform_captured_at.valid_feed(&ticket.id, UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as u64)
         && [result.platform_captured_at.twitch, result.platform_captured_at.kick].into_iter().flatten()
             .all(|at| at > 0 && at <= epoch_seconds().saturating_mul(1000).saturating_add(5_000))
         && result.viewers.keys().all(|url| result.twitch.contains(url) || result.kick.contains(url))
@@ -2819,6 +2831,7 @@ fn send_live_catalog(
             LiveDiscoveryPlatform::Kick => !kick.is_empty(),
         })
         || !valid_live_catalog_times(platform_captured_at.as_ref(), unknown_platforms, *captured_at, epoch_seconds().saturating_mul(1000))
+        || platform_captured_at.as_ref().is_some_and(|times| !times.valid_feed(scan_id, *captured_at))
     {
         return Err("live_discovery.result.invalid_catalog".into());
     }
@@ -5953,13 +5966,23 @@ mod tests {
     #[test]
     fn live_catalog_timestamp_contract_fails_closed_for_legacy_and_invalid_results() {
         use super::*;
-        let both = LiveCatalogTimes { twitch: Some(8_000), kick: Some(9_000) };
+        let both = LiveCatalogTimes { twitch: Some(8_000), kick: Some(9_000), ..Default::default() };
         assert!(valid_live_catalog_times(Some(&both), &[], 10_000, 10_000));
+        assert!(both.valid_feed("legacy", 10_000));
+        let mut mixed = LiveCatalogTimes { feed: Some(8_000), ..both.clone() };
+        assert!(mixed.valid_feed("feedv1-current", 187_999));
+        assert!(!mixed.valid_feed("legacy", 10_000));
+        assert!(!mixed.valid_feed("feedv1-current", 188_000));
+        assert!(!mixed.valid_feed("feedv1-current", 7_999));
+        mixed.feed = Some(9_000);
+        assert!(!mixed.valid_feed("feedv1-current", 10_000));
+        mixed.twitch = None;
+        assert!(!mixed.valid_feed("feedv1-current", 10_000));
         assert!(!valid_live_catalog_times(None, &[], 10_000, 10_000), "legacy extension has no evidence timestamps");
         assert!(!valid_live_catalog_times(Some(&both), &[LiveDiscoveryPlatform::Kick], 10_000, 10_000));
-        assert!(!valid_live_catalog_times(Some(&LiveCatalogTimes { twitch: Some(10_001), kick: None }), &[LiveDiscoveryPlatform::Kick], 10_000, 10_000));
-        assert!(!valid_live_catalog_times(Some(&LiveCatalogTimes { twitch: Some(0), kick: None }), &[LiveDiscoveryPlatform::Kick], 10_000, 10_000));
-        assert!(valid_live_catalog_times(Some(&LiveCatalogTimes { twitch: Some(8_000), kick: None }), &[LiveDiscoveryPlatform::Kick], 10_000, 10_000));
+        assert!(!valid_live_catalog_times(Some(&LiveCatalogTimes { twitch: Some(10_001), kick: None, ..Default::default() }), &[LiveDiscoveryPlatform::Kick], 10_000, 10_000));
+        assert!(!valid_live_catalog_times(Some(&LiveCatalogTimes { twitch: Some(0), kick: None, ..Default::default() }), &[LiveDiscoveryPlatform::Kick], 10_000, 10_000));
+        assert!(valid_live_catalog_times(Some(&LiveCatalogTimes { twitch: Some(8_000), kick: None, ..Default::default() }), &[LiveDiscoveryPlatform::Kick], 10_000, 10_000));
     }
     use super::*;
 

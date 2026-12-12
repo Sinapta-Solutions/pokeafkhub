@@ -368,7 +368,7 @@ test("drawer saves Buying and Selling in an existing profile after an update", {
         assert.ok(!source.includes("private-fixture"), "linked account data must never enter the catalog");
         assert.equal(await evaluate("document.querySelector('[data-win=liveBonus]') === null"), true);
         const status = await readJson(statusFile);
-        const ticket = {id: "catalog-fixture-1", account: 1, session: status.session,
+        const ticket = {id: "feedv1-catalog-fixture-1", account: 1, session: status.session,
             document_href: status.document_href, document_token: status.document_token,
             expires: Math.floor(Date.now() / 1000) + 40};
         catalogFixture("request", ticket);
@@ -379,7 +379,8 @@ test("drawer saves Buying and Selling in an existing profile after an update", {
         assert.deepEqual(catalog.kick, Array.from({length:6}, (_, i) => `https://kick.com/fixture${i + 1}`));
         assert.equal(catalog.viewers["https://www.twitch.tv/fixture1"], 1200);
         assert.equal(catalog.viewers["https://kick.com/fixture6"], 1205);
-        assert.deepEqual(catalog.platform_captured_at, {twitch:JSON.parse(source).at, kick:JSON.parse(source).at});
+        const feedAt = JSON.parse(source).at;
+        assert.deepEqual(catalog.platform_captured_at, {twitch: feedAt, kick: feedAt, feed: feedAt});
         catalogFixture("consume", ticket);
         const target = await browser.connection.send("Target.getTargets");
         const entry = (await readJson(path.join(extension, "manifest.json"))).background.service_worker;

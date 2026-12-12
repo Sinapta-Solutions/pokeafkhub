@@ -59,7 +59,6 @@ fn snapshot(account: u8) -> Snapshot {
         current: scope.clone(),
         catalog_scope: scope.clone(),
         preference_enabled: true,
-        bridge_valid_until: 100,
         twitch_catalog_valid_until: Some(100),
         kick_catalog_valid_until: Some(100),
         twitch_session: Some(SessionConfirmation {
@@ -272,7 +271,8 @@ fn unknown_invalid_and_mismatched_catalogs_fail_closed() {
     a.channels[0].url = "https://twitch.tv.evil/a".into();
     auto.reconcile(1, Some(&a), 1).unwrap();
     a.channels[0].url = "https://www.twitch.tv/a".into();
-    a.bridge_valid_until = 1;
+    a.twitch_catalog_valid_until = Some(1);
+    a.kick_catalog_valid_until = Some(1);
     auto.reconcile(1, Some(&a), 1).unwrap();
     assert!(auto.player.starts.is_empty());
 }

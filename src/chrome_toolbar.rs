@@ -693,7 +693,7 @@ fn auto_snapshot(dir: &Path, account: u8, catalog: &LiveCatalogAccount, lives: &
     let current = LiveListScope::current(account, &status)?;
     if catalog.scope.as_ref() != Some(&current) { return None; }
     let (_, result) = catalog.cached.as_ref()?;
-    let expires = result.confirmed_until(account, &status, now / 1_000)?.checked_mul(1_000)?;
+    if !result.matches_live_scope(account, &status) { return None; }
     let instant = Instant::now();
     let deadline = |index: usize| now.checked_add(u64::try_from(catalog.fresh_until[index]?.checked_duration_since(instant)?.as_millis()).ok()?);
     let scope = Scope { account, character: current.character, session: current.session, document_href: current.href, document_token: current.token };
@@ -707,7 +707,7 @@ fn auto_snapshot(dir: &Path, account: u8, catalog: &LiveCatalogAccount, lives: &
         Some(Channel { platform, url })
     });
     let kick_session = auto_session_confirmation(&scope, Platform::Kick, auto_kick_admission(&scope), instant, now);
-    Some(Snapshot { preference_enabled: crate::chrome_restock::live_playback_preference(dir, account, &scope.character), current: scope.clone(), catalog_scope: scope, bridge_valid_until: expires, twitch_catalog_valid_until: deadline(0), kick_catalog_valid_until: deadline(1), twitch_session, kick_session, channels, manual })
+    Some(Snapshot { preference_enabled: crate::chrome_restock::live_playback_preference(dir, account, &scope.character), current: scope.clone(), catalog_scope: scope, twitch_catalog_valid_until: deadline(0), kick_catalog_valid_until: deadline(1), twitch_session, kick_session, channels, manual })
 }
 
 struct LiveCatalogWork {
@@ -881,7 +881,13 @@ impl LiveCatalogAccount {
             (incoming.platform_captured_at.kick, &incoming.kick, &mut aggregate.kick, &mut aggregate.platform_captured_at.kick),
         ].into_iter().enumerate() {
             let Some(at) = at else { continue };
-            if at > now_wall || now_wall - at >= LIVE_CATALOG_CACHE_AGE.as_millis() as u64
+            // Match live-discovery.js. A panel can supersede just one side of a game feed.
+            let lifetime = if incoming.platform_captured_at.feed == Some(at) {
+                LIVE_FEED_CACHE_AGE
+            } else {
+                LIVE_CATALOG_CACHE_AGE
+            };
+            if at > now_wall || now_wall - at >= lifetime.as_millis() as u64
                 || self.last_observed[index].is_some_and(|previous| at <= previous) { continue }
             for url in old_urls.iter() { aggregate.viewers.remove(url); }
             *old_urls = new_urls.clone();
@@ -895,7 +901,7 @@ impl LiveCatalogAccount {
             }
             *old_at = Some(at);
             self.last_observed[index] = Some(at);
-            self.fresh_until[index] = Some(now + LIVE_CATALOG_CACHE_AGE - Duration::from_millis(now_wall - at));
+            self.fresh_until[index] = Some(now + lifetime - Duration::from_millis(now_wall - at));
             changed = true;
         }
         if changed {
@@ -1086,6 +1092,7 @@ fn live_catalog_retry_delay(failures: u8) -> Duration {
 
 const LIVE_CATALOG_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 const LIVE_CATALOG_CACHE_AGE: Duration = Duration::from_secs(120);
+const LIVE_FEED_CACHE_AGE: Duration = Duration::from_secs(180);
 
 fn lives_profile_path(dir: &Path, account: u8) -> PathBuf {
     dir.with_file_name("chrome-lives")
@@ -3258,7 +3265,7 @@ mod tests {
             document_href:"https://pokeafk.io/".into(), document_token:"doc-old".into(),
             status:LiveDiscoveryStatus::Complete, restored:true,
             twitch:vec!["https://www.twitch.tv/fixturealpha".into()], kick:vec![], viewers:std::collections::BTreeMap::new(),
-            platform_captured_at:crate::chrome_restock::LiveCatalogTimes { twitch:Some(now), kick:Some(now) } };
+            platform_captured_at:crate::chrome_restock::LiveCatalogTimes { twitch:Some(now), kick:Some(now), ..Default::default() } };
         let mut catalog = LiveCatalogAccount::default();
         catalog.sync_scope(&dir, LiveListScope::current(1, &status));
         assert!(catalog.merge(incoming));
@@ -3342,7 +3349,7 @@ mod tests {
             document_href:"https://pokeafk.io/".into(), document_token:"doc-1".into(),
             status:LiveDiscoveryStatus::Complete, restored:true,
             twitch:vec!["https://www.twitch.tv/fixturealpha".into()], kick:vec![], viewers:Default::default(),
-            platform_captured_at:crate::chrome_restock::LiveCatalogTimes { twitch:Some(now), kick:Some(now) } }));
+            platform_captured_at:crate::chrome_restock::LiveCatalogTimes { twitch:Some(now), kick:Some(now), ..Default::default() } }));
         catalog
     }
 
@@ -3517,6 +3524,36 @@ mod tests {
     }
 
     #[test]
+    fn feed_survives_the_game_refresh_but_neither_source_can_renew_an_old_capture() {
+        let now = UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+        let incoming: LiveDiscoveryResult = serde_json::from_value(serde_json::json!({
+            "id":"feedv1-test", "account":1, "session":"1:1", "expires":now / 1000 + 45,
+            "document_href":"https://pokeafk.io/", "document_token":"doc",
+            "status":"complete", "restored":true,
+            "twitch":["https://www.twitch.tv/alpha"], "kick":["https://kick.com/beta"],
+            "platform_captured_at":{"twitch":now-121_000, "kick":now-100_000, "feed":now-121_000}
+        })).unwrap();
+        let mut catalog = LiveCatalogAccount::default();
+        assert!(catalog.merge(incoming.clone()));
+        let [Some(twitch), Some(kick)] = catalog.fresh_until else { panic!("both platforms must be fresh") };
+        assert_eq!(twitch.duration_since(kick), Duration::from_secs(39));
+        assert!(!catalog.merge(incoming.clone()));
+        assert_eq!(catalog.fresh_until, [Some(twitch), Some(kick)]);
+        assert!(catalog.expire_at(kick));
+        let result = catalog.cached_at(kick).unwrap();
+        assert_eq!(result.twitch.len(), 1);
+        assert!(result.kick.is_empty());
+        assert!(catalog.expire_at(twitch));
+        assert!(catalog.cached_at(twitch).unwrap().twitch.is_empty());
+        assert!(!catalog.merge(incoming.clone()));
+        let mut legacy = incoming;
+        legacy.platform_captured_at.feed = None;
+        let mut old = LiveCatalogAccount::default();
+        assert!(old.merge(legacy));
+        assert_eq!(old.fresh_until[0], None, "legacy panel proof expired after 120 seconds");
+    }
+
+    #[test]
     fn presentation_expires_only_one_platform_before_snapshot() {
         let now = UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
         let mut catalog = LiveCatalogAccount::default();
@@ -3527,7 +3564,7 @@ mod tests {
             twitch: vec!["https://www.twitch.tv/fixturealpha".into()],
             kick: vec!["https://kick.com/fixturebeta".into()],
             viewers: std::collections::BTreeMap::new(),
-            platform_captured_at: crate::chrome_restock::LiveCatalogTimes { twitch: Some(now), kick: Some(now) },
+            platform_captured_at: crate::chrome_restock::LiveCatalogTimes { twitch: Some(now), kick: Some(now), ..Default::default() },
         };
         assert!(catalog.merge(incoming));
         let boundary = Instant::now();
@@ -3885,7 +3922,7 @@ mod tests {
             status:LiveDiscoveryStatus::Complete, restored:true,
             twitch:vec!["https://www.twitch.tv/alpha".into()], kick:vec!["https://kick.com/beta".into()],
             viewers:std::collections::BTreeMap::from([("https://www.twitch.tv/alpha".to_string(), 300), ("https://kick.com/beta".to_string(), 13)]),
-            platform_captured_at:crate::chrome_restock::LiveCatalogTimes { twitch:Some(now), kick:Some(now) } };
+            platform_captured_at:crate::chrome_restock::LiveCatalogTimes { twitch:Some(now), kick:Some(now), ..Default::default() } };
         let page = chrome_lives::build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), None);
         let window = gtk::Window::builder().default_width(1024).default_height(760).child(&page.root).build();
         window.present();
@@ -3956,7 +3993,7 @@ mod tests {
             status:LiveDiscoveryStatus::Complete, restored:true,
             twitch:vec!["https://www.twitch.tv/alpha".into()], kick:vec!["https://kick.com/beta".into()],
             viewers:std::collections::BTreeMap::from([("https://www.twitch.tv/alpha".into(), 7)]),
-            platform_captured_at:crate::chrome_restock::LiveCatalogTimes { twitch:Some(now), kick:Some(now) } };
+            platform_captured_at:crate::chrome_restock::LiveCatalogTimes { twitch:Some(now), kick:Some(now), ..Default::default() } };
         assert!(catalog.merge(item.clone()));
         catalog.fresh_until[0] = Some(Instant::now() - Duration::from_secs(1));
         assert!(matches!(catalog.tick(&dir, &status, false), Some(LiveCatalogEvent::Updated)));
@@ -4526,7 +4563,7 @@ mod tests {
             let current = LiveListScope::current(account, &status)?;
             if catalog.scope.as_ref() != Some(&current) { return None; }
             let (_, result) = catalog.cached.as_ref()?;
-            let expires = result.confirmed_until(account, &status, now / 1_000)?.checked_mul(1_000)?;
+            if !result.matches_live_scope(account, &status) { return None; }
             let instant = Instant::now();
             let valid_until = |index: usize| {
                 let remaining = catalog.fresh_until[index]?.checked_duration_since(instant)?;
@@ -4537,10 +4574,10 @@ mod tests {
             let channels = [(Platform::Twitch, &result.twitch), (Platform::Kick, &result.kick)]
                 .into_iter().flat_map(|(platform, urls)| urls.iter().map(move |url| Channel { platform, url: url.clone() })).collect();
             let confirmation = |platform| Some(SessionConfirmation {
-                scope: scope.clone(), platform, valid_until: expires,
+                scope: scope.clone(), platform, valid_until: now + 60_000,
             });
             Some(Snapshot { preference_enabled: live_playback_preference(dir, account, &scope.character),
-                current: scope.clone(), catalog_scope: scope.clone(), bridge_valid_until: expires,
+                current: scope.clone(), catalog_scope: scope.clone(),
                 twitch_catalog_valid_until: valid_until(0), kick_catalog_valid_until: valid_until(1),
                 twitch_session: confirmation(Platform::Twitch), kick_session: confirmation(Platform::Kick), channels, manual: None })
         }
@@ -4594,9 +4631,13 @@ mod tests {
         fetch_fixture(&dir, 1, &replaced, &mut catalogs[0])?;
         auto.reconcile(1, snapshot(&dir, 1, &catalogs[0], now).as_ref(), now)?;
         assert_eq!(auto.player.starts.len(), 12);
-        let deadline = snapshot(&dir, 1, &catalogs[0], now).unwrap().bridge_valid_until;
-        assert!(snapshot(&dir, 1, &catalogs[0], deadline).is_none());
-        auto.reconcile(1, snapshot(&dir, 1, &catalogs[0], deadline).as_ref(), deadline)?;
+        catalogs[0].cached.as_mut().unwrap().1.expires = now / 1_000;
+        assert!(catalogs[0].work.is_none());
+        auto.reconcile(1, snapshot(&dir, 1, &catalogs[0], now).as_ref(), now)?;
+        assert_eq!(auto.player.closes.len(), 4, "an expired request must not close fresh channels");
+        assert_eq!(auto.player.starts.len(), 12);
+        catalogs[0].fresh_until = [Some(Instant::now()); 2];
+        auto.reconcile(1, snapshot(&dir, 1, &catalogs[0], now).as_ref(), now)?;
         assert_eq!(auto.player.closes.len(), 8);
         let mut disconnected = second.clone(); disconnected.connected = false;
         fs::write(dir.join("conta-2-status.json"), serde_json::to_vec(&disconnected)?)?;
@@ -4619,7 +4660,8 @@ mod tests {
         crate::chrome_restock::save_live_playback_preference(&dir, 2, "Boreal", "200:2", true)?;
         restarted.reconcile(2, snapshot(&dir, 2, &fresh, now).as_ref(), now)?;
         assert_eq!(restarted.player.starts.len(), 8);
-        restarted.reconcile(2, snapshot(&dir, 2, &fresh, now + 60_000).as_ref(), now + 60_000)?;
+        let previous = snapshot(&dir, 2, &fresh, now).unwrap();
+        restarted.reconcile(2, Some(&previous), now + 60_000)?;
         assert_eq!(restarted.player.closes.len(), 8);
 
         // Expire just Twitch without waiting for the presentation tick to clear it.

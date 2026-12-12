@@ -121,7 +121,6 @@ pub(crate) struct Snapshot {
     pub current: Scope,
     pub catalog_scope: Scope,
     pub preference_enabled: bool,
-    pub bridge_valid_until: u64,
     pub twitch_catalog_valid_until: Option<u64>,
     pub kick_catalog_valid_until: Option<u64>,
     pub twitch_session: Option<SessionConfirmation>,
@@ -233,7 +232,6 @@ impl<P: Player> Auto<P> {
                 && valid_scope(&s.current)
                 && s.current == s.catalog_scope
                 && s.preference_enabled
-                && s.bridge_valid_until > now
                 && s.channels.len() <= 128
                 && s.channels.iter().all(valid_channel)
                 && s.manual.as_ref().is_none_or(valid_channel)

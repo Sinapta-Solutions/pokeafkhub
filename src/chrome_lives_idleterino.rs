@@ -255,6 +255,7 @@ impl LivesPage {
             let (width, height) = if view == &media.player {
                 (480, 270)
             } else {
+                view.set_zoom_level(1.0);
                 (360, 400)
             };
             view.set_size_request(width, height);

@@ -444,9 +444,17 @@ async function run() {
         f.scope.now = () => now;
         const feed = JSON.stringify({owner: "Atlas", at: 50_000, channels: [["twitch", "alpha", 5]]});
         f.document.documentElement = { getAttribute: () => feed };
+        const request = { ...f.request(), scan_id: "feedv1-123-456" };
+        assert.deepEqual(plain(f.scanner.scanCatalog(request, f.scope).platform_captured_at), {
+            twitch: 50_000, kick: 50_000, feed: 50_000,
+        });
         assert.deepEqual(plain(f.scanner.scanCatalog(f.request(), f.scope).platform_captured_at ?? null), { twitch: 50_000, kick: 50_000 });
         now += 20_000;
         assert.deepEqual(plain(f.scanner.scanCatalog(f.request(), f.scope).platform_captured_at ?? null), { twitch: 50_000, kick: 50_000 }, "re-reading must not renew the feed");
+        now = 229_999;
+        assert.equal(f.scanner.scanCatalog(request, f.scope).platform_captured_at.feed, 50_000);
+        now += 1;
+        assert.deepEqual(plain(f.scanner.scanCatalog(request, f.scope).platform_captured_at), {});
     }
     {
         const f = fixture();
@@ -477,6 +485,8 @@ async function run() {
         assert.deepEqual(plain(result.twitch), ["https://www.twitch.tv/new"]);
         assert.deepEqual(plain(result.kick), ["https://kick.com/kept"]);
         assert.deepEqual(plain(result.platform_captured_at), {twitch:100_000, kick:50_000});
+        const mixed = f.scanner.scanCatalog({ ...f.request(), scan_id: "feedv1-123-456" }, f.scope);
+        assert.deepEqual(plain(mixed.platform_captured_at), {twitch:100_000, kick:50_000, feed:50_000});
         now += 10_000;
         result = f.scanner.scanCatalog(f.request(), f.scope);
         assert.deepEqual(plain(result.platform_captured_at), {twitch:100_000, kick:50_000}, "same panel and feed retain their own ages");

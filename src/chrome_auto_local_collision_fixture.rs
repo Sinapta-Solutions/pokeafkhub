@@ -297,7 +297,7 @@ fn runtime_auto_manual_collision_matrix_is_local() {
     ].into_iter().map(|(platform, url)| Channel { platform, url: url.into() }).collect();
     let mut snapshot = Snapshot {
         current: scope.clone(), catalog_scope: scope.clone(), preference_enabled: true,
-        bridge_valid_until: deadline, twitch_catalog_valid_until: Some(deadline), kick_catalog_valid_until: Some(deadline),
+        twitch_catalog_valid_until: Some(deadline), kick_catalog_valid_until: Some(deadline),
         twitch_session: Some(SessionConfirmation { scope: scope.clone(), platform: Platform::Twitch, valid_until: deadline }),
         kick_session: Some(SessionConfirmation { scope: scope.clone(), platform: Platform::Kick, valid_until: deadline }),
         channels,
@@ -312,7 +312,7 @@ fn runtime_auto_manual_collision_matrix_is_local() {
         expires: deadline / 1_000, document_href: scope.document_href.clone(),
         document_token: scope.document_token.clone(), status: LiveDiscoveryStatus::Complete,
         restored: true, twitch: urls(Platform::Twitch), kick: urls(Platform::Kick), viewers: Default::default(),
-        platform_captured_at: crate::chrome_restock::LiveCatalogTimes { twitch: Some(now), kick: Some(now) },
+        platform_captured_at: crate::chrome_restock::LiveCatalogTimes { twitch: Some(now), kick: Some(now), ..Default::default() },
     }));
     let snapshot_manual = |provider: &str, name: &str| {
         let current = auto_snapshot(&dir, 1, &catalog, &h.lives, now).expect("current native scope and catalog");

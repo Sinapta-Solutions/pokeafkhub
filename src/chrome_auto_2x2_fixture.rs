@@ -132,6 +132,19 @@ fn runtime_auto_two_platforms_same_account() {
     let after_kick_confirmation = request_log();
     assert!(after_kick_confirmation.contains("DOCUMENT kick/alpha -> kick/alpha"));
     assert!(after_kick_confirmation.contains("DOCUMENT kick/beta -> kick/beta"));
+    let consumed = Rc::new(Cell::new(false));
+    let expired = consumed.clone();
+    TEST_AFTER_FOCUSED_TICK.with(|hook| {
+        hook.replace(Some(Box::new(move |catalog| {
+            assert!(catalog.fresh_until.iter().all(|at| at.is_some_and(|v| v > Instant::now())));
+            catalog.cached.as_mut().unwrap().1.expires = UNIX_EPOCH.elapsed().unwrap().as_secs();
+            expired.set(true);
+        })));
+    });
+    wait("expired request with fresh channels", &|| consumed.get());
+    assert_eq!(count(false, false) + count(false, true), 0, "a consumed discovery request cannot stop fresh players");
+    assert_eq!(count(true, false) + count(true, true), 4);
+    eprintln!("AUTO_CONSUMED_REQUEST players=4 stops=0 reloads=0");
     let views = TEST_RUNTIME_MEDIA.with(|events| {
         events
             .borrow()

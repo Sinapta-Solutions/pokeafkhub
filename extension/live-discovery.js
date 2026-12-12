@@ -238,6 +238,7 @@
                 // An unreadable visible panel must not erase an otherwise verified feed.
                 try { observeCatalog(scope); } catch { /* retain feed */ }
             }
+            const feedAt = platform_captured_at.twitch;
             for (const [platform, snapshot] of snapshots) {
                 const unknown = unknownPlatforms.indexOf(platform);
                 if (unknown >= 0 || snapshot.captured_at > platform_captured_at[platform]) {
@@ -247,6 +248,11 @@
                     Object.assign(viewers, snapshot.viewers);
                     if (unknown >= 0) unknownPlatforms.splice(unknown, 1);
                 }
+            }
+            // Older native hosts reject new fields. They issue unprefixed scan IDs.
+            if (request.scan_id.startsWith("feedv1-") && feedAt !== undefined
+                && (platform_captured_at.twitch === feedAt || platform_captured_at.kick === feedAt)) {
+                platform_captured_at.feed = feedAt;
             }
             checkScope(scope);
             return {

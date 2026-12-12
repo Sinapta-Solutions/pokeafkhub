@@ -52,6 +52,10 @@ fn idleterino_direct_switches_channels() {
         });
         assert!(player.is_muted() && player.is_mapped() && chat.is_mapped());
         assert!(player.can_target() && chat.can_target());
+        fixture_wait("Twitch balance panel fits after allocation", &|| {
+            f64::from(chat.width()) / chat.zoom_level() >= 310.0
+        });
+        assert_eq!(player.zoom_level(), 1.0);
         player.evaluate_javascript(r#"{
             const v = document.querySelector('video');
             const before = v.getVideoPlaybackQuality().totalVideoFrames;
