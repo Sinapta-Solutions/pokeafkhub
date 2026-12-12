@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# != 3 ]]; then
+  printf 'Uso: %s FONTE SAÍDA_NOVA public|dev\n' "$0" >&2
+  exit 2
+fi
+features=()
+case "$3" in
+  public) ;;
+  dev) features=(--features dev-logs) ;;
+  *) printf 'Edição inválida: %s\n' "$3" >&2; exit 2 ;;
+esac
+
+source_dir=$(realpath -- "$1")
+output=$(realpath -m -- "$2")
+build=${XDG_DATA_HOME:-$HOME/.local/share}/pokeafk-hub-build
+webkit=$(realpath -- "${POKEHUB_BENCH_WEBKIT_LIB:-$build/webkit/usr/lib}")
+cache=$(realpath -m -- "${XDG_CACHE_HOME:-$HOME/.cache}/pokeafk-hub-test")
+target="$cache/target"
+if [[ ! -f "$source_dir/Cargo.lock" || ! -f "$source_dir/Cargo.toml" ]]; then
+  printf 'Fonte sem Cargo.toml ou Cargo.lock: %s\n' "$source_dir" >&2
+  exit 2
+fi
+if [[ "$output/" == "$source_dir/"* || "$output/" == "$cache/"* ||
+      "$cache/" == "$source_dir/"* || "$source_dir/" == "$cache/"* ||
+      "$cache/" == "$output/"* ]]; then
+  printf 'Use caminhos separados para fonte, saída e cache.\n' >&2
+  exit 2
+fi
+
+library_path="$webkit"
+compat_bind=()
+if [[ -n ${POKEHUB_BENCH_COMPAT_LIB:-} ]]; then
+  compat=$(realpath -- "$POKEHUB_BENCH_COMPAT_LIB")
+  [[ -d "$compat" ]]
+  compat_bind=(--ro-bind "$compat" "$compat")
+  library_path="$webkit:$compat"
+fi
+
+mkdir -m 700 -- "$output"
+install -d -m 700 -- "$target"
+exec 9>"$cache/build.lock"
+flock 9
+
+# Cargo can reuse the binary across checkouts of the same package version.
+bwrap --unshare-net --unshare-pid --die-with-parent --new-session --clearenv \
+  --ro-bind / / --tmpfs "$HOME" --tmpfs /tmp --tmpfs "/run/user/$(id -u)" --dev /dev --proc /proc \
+  --ro-bind "$build/cargo/bin" "$build/cargo/bin" \
+  --ro-bind "$build/cargo/registry" "$build/cargo/registry" \
+  --ro-bind "$build/rustup" "$build/rustup" --ro-bind "$webkit" "$webkit" "${compat_bind[@]}" \
+  --ro-bind "$source_dir" "$source_dir" --bind "$target" "$target" --chdir "$source_dir" \
+  --setenv HOME /tmp --setenv PATH "$build/cargo/bin:/usr/bin:/bin" \
+  --setenv CARGO_HOME "$build/cargo" --setenv RUSTUP_HOME "$build/rustup" \
+  --setenv CARGO_TARGET_DIR "$target" --setenv CARGO_INCREMENTAL 0 \
+  --setenv CARGO_BUILD_JOBS 2 --setenv PKG_CONFIG_PATH "$webkit/pkgconfig" \
+  --setenv LIBRARY_PATH "$library_path" --setenv LD_LIBRARY_PATH "$library_path" \
+  -- nice -n 12 bash -ec '
+    cargo clean --offline -p pokeafk-hub
+    exec cargo test --locked --offline --bin pokeafk-hub --no-run \
+      --message-format=json-render-diagnostics "$@"
+  ' bash "${features[@]}" > "$output/cargo.jsonl" 2> "$output/build.log"
+
+executable=$(jq -ers --arg manifest "$source_dir/Cargo.toml" '
+  map(select(.reason == "compiler-artifact" and .target.name == "pokeafk-hub"
+    and .profile.test and .manifest_path == $manifest and .fresh == false
+    and .executable != null))
+  | if length == 1 then .[0].executable else error("Artefato de teste inesperado") end
+' "$output/cargo.jsonl")
+executable=$(realpath -- "$executable")
+[[ "$executable" == "$target/"* && -x "$executable" ]]
+cp -- "$executable" "$output/test-bin"
+(cd -- "$output" && sha256sum test-bin > test-bin.sha256)
+printf '%s\n' "$output/test-bin"
