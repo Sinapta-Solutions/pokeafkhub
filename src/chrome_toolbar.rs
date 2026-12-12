@@ -7,7 +7,9 @@ use crate::chrome_restock::{
     valid_avatar,
 };
 use crate::chrome_update::{self, DOWNLOAD, DownloadProgress, MAX_NOTES, ReleaseNotes};
-use gtk::{cairo, prelude::*};
+use gtk::cairo;
+#[cfg(not(feature = "lives-media"))]
+use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 #[cfg(feature = "lives-media")]
@@ -331,12 +333,12 @@ impl LiveListScope {
     }
 }
 
-// shortcut: no approved Auto surface, enable only after its lifecycle is verified.
 #[cfg(feature = "lives-media")]
 fn auto_surface_supported() -> bool {
     #[cfg(test)]
-    if std::env::var_os("FIXTURE_AUTO_LOCAL").is_some() { return true; }
-    false
+    return std::env::var_os("FIXTURE_AUTO_LOCAL").is_some();
+    #[cfg(not(test))]
+    true
 }
 
 #[cfg(all(test, feature = "lives-media"))]
@@ -379,21 +381,35 @@ struct AutoRuntimePlayer {
     lives: std::rc::Weak<chrome_lives::LivesPage>,
     dir: PathBuf,
     stage_available: bool,
+    retry_after: std::collections::BTreeMap<(u8, String), Instant>,
     #[cfg(test)] fail_close: Rc<Cell<bool>>,
 }
 #[cfg(feature = "lives-media")]
 struct AutoRuntimeHandle {
+    scope: crate::chrome_lives_auto::Scope,
+    channel: crate::chrome_lives_auto::Channel,
     #[cfg(test)] account: u8,
     #[cfg(test)] url: String,
     view: webkit6::WebView,
     stage: gtk::Overlay,
+    balance: Option<webkit6::WebView>,
+    failed: Rc<Cell<bool>>,
+}
+
+#[cfg(all(test, feature = "lives-media"))]
+fn auto_media_uri() -> Option<&'static str> {
+    if auto_surface_supported() { return Some("http://127.0.0.1:18765/player.html"); }
+    None
 }
 
 #[cfg(feature = "lives-media")]
-fn auto_media_uri() -> Option<&'static str> {
-    #[cfg(test)]
-    if auto_surface_supported() { return Some("http://127.0.0.1:18765/player.html"); }
-    None
+fn auto_scope_is_current(dir: &Path, scope: &crate::chrome_lives_auto::Scope) -> bool {
+    let status = load_lives_status(dir, scope.account);
+    LiveListScope::current(scope.account, &status).is_some_and(|current| {
+        current.character == scope.character && current.session == scope.session
+            && current.href == scope.document_href && current.token == scope.document_token
+            && crate::chrome_restock::live_playback_preference(dir, scope.account, &scope.character)
+    })
 }
 
 #[cfg(feature = "lives-media")]
@@ -404,39 +420,136 @@ impl crate::chrome_lives_auto::Player for AutoRuntimePlayer {
         use crate::chrome_lives_auto::StartError::Unavailable;
         if !auto_surface_supported() || !self.stage_available { return Err(Unavailable(())); }
         let page = self.lives.upgrade().ok_or(Unavailable(()))?;
-        let status = load_lives_status(&self.dir, scope.account);
-        let current = LiveListScope::current(scope.account, &status).ok_or(Unavailable(()))?;
-        if current.character != scope.character || current.session != scope.session || current.href != scope.document_href || current.token != scope.document_token
-            || !crate::chrome_restock::live_playback_preference(&self.dir, scope.account, &scope.character) { return Err(Unavailable(())); }
-        use crate::chrome_lives_auto::Platform;
+        use crate::chrome_lives_auto::{Destination, Platform};
         match channel.platform {
             Platform::Twitch if page.auto_twitch_confirmation(&self.dir, scope.account).is_some() => {}
-            #[cfg(test)]
-            Platform::Kick if fixture_kick_confirmation(scope, UNIX_EPOCH.elapsed().map_err(|_| Unavailable(()))?.as_millis() as u64).is_some() => {}
+            Platform::Kick if auto_kick_admission(scope).is_some() => {}
             _ => return Err(Unavailable(())),
         }
         let destination = channel.destination().ok_or(Unavailable(()))?;
-        let official = destination.url();
-        let target = auto_media_uri().unwrap_or(&official);
+        let now = Instant::now();
+        self.retry_after.retain(|_, until| *until > now);
+        if self.retry_after.contains_key(&(scope.account, channel.url.clone())) {
+            return Err(crate::chrome_lives_auto::StartError::LocalNoEffect(()));
+        }
+        let failed = Rc::new(Cell::new(false));
         #[cfg(test)]
-        let fixture_target = std::env::var_os("FIXTURE_AUTO_STREAM_ID")
-            .map(|_| format!("{target}?stream={}", destination.fixture_stream_id()));
+        let fixture_target = auto_media_uri().map(|target| {
+            if std::env::var_os("FIXTURE_AUTO_STREAM_ID").is_some() {
+                format!("{target}?stream={}", destination.fixture_stream_id())
+            } else {
+                target.to_owned()
+            }
+        });
+        let start = || {
+            if !auto_scope_is_current(&self.dir, scope) { return Err(Unavailable(())); }
+            let (view, stage) = page.mount_auto_video(scope.account, &channel.url)
+                .ok_or(crate::chrome_lives_auto::StartError::LocalNoEffect(()))?;
+            view.set_halign(gtk::Align::Start);
+            view.set_valign(gtk::Align::Start);
+            view.set_size_request(480, 270);
+            if !view.is_mapped() {
+                stage.remove_overlay(&view);
+                return Err(crate::chrome_lives_auto::StartError::LocalNoEffect(()));
+            }
+            view.connect_create(|_, _| None);
+            view.connect_permission_request(|_, request| { request.deny(); true });
+            view.connect_authenticate(|_, request| { request.cancel(); true });
+            view.connect_script_dialog(|_, _| true);
+            let expected = match destination {
+                Destination::Twitch(_) => crate::chrome_lives_media::EMBED_ORIGIN.to_owned(),
+                Destination::Kick(_) => destination.url(),
+            };
+            #[cfg(test)]
+            let expected = fixture_target.clone().unwrap_or(expected);
+            let committed = Rc::new(Cell::new(false));
+            view.connect_load_changed({
+                let failed = failed.clone();
+                let expected = expected.clone();
+                let committed = committed.clone();
+                move |view, event| {
+                    if event == webkit6::LoadEvent::Committed {
+                        committed.set(true);
+                        if view.uri().as_deref() != Some(expected.as_str()) {
+                            failed.set(true);
+                        }
+                    }
+                }
+            });
+            view.connect_uri_notify({
+                let failed = failed.clone();
+                move |view| {
+                    if committed.get() && view.uri().as_deref() != Some(expected.as_str()) {
+                        failed.set(true);
+                    }
+                }
+            });
+            view.connect_web_process_terminated({
+                let failed = failed.clone();
+                move |_, _| failed.set(true)
+            });
+            view.connect_load_failed({
+                let failed = failed.clone();
+                move |_, _, _, error| {
+                    if !error.matches(webkit6::NetworkError::Cancelled) {
+                        failed.set(true);
+                    }
+                    true
+                }
+            });
+            #[cfg(test)]
+            if let Some(target) = fixture_target.as_deref() {
+                view.load_uri(target);
+            } else {
+                load_auto_destination(&view, destination);
+            }
+            #[cfg(not(test))]
+            load_auto_destination(&view, destination);
+            Ok((view, stage))
+        };
+        let (view, stage) = crate::chrome_restock::with_live_document(&self.dir, scope, start)
+            .ok_or(Unavailable(()))??;
         #[cfg(test)]
-        let target = fixture_target.as_deref().unwrap_or(target);
-        let (view, stage) = page.mount_auto_video(scope.account, &channel.url)
-            .ok_or(crate::chrome_lives_auto::StartError::LocalNoEffect(()))?;
-        view.load_uri(target);
+        let balance = if fixture_target.is_some() {
+            None
+        } else {
+            observe_auto_balance(&page, &self.dir, scope, channel, destination, &view, &stage)
+        };
+        #[cfg(not(test))]
+        let balance = observe_auto_balance(&page, &self.dir, scope, channel, destination, &view, &stage);
         #[cfg(test)]
         TEST_RUNTIME_MEDIA.with(|events| events.borrow_mut().push((true, scope.account, channel.url.clone(), view.downgrade())));
-        Ok(AutoRuntimeHandle { #[cfg(test)] account: scope.account, #[cfg(test)] url: channel.url.clone(), view, stage })
+        Ok(AutoRuntimeHandle {
+            scope: scope.clone(), channel: channel.clone(),
+            #[cfg(test)] account: scope.account,
+            #[cfg(test)] url: channel.url.clone(),
+            view, stage, balance, failed,
+        })
+    }
+    fn failed(&self, handle: &Self::Handle) -> bool {
+        handle.failed.get()
     }
     fn close(&mut self, handle: &mut Self::Handle) -> Result<(), ()> {
         #[cfg(test)]
         if self.fail_close.get() { return Err(()); }
         if handle.view.parent().as_ref().is_some_and(|parent| parent != handle.stage.upcast_ref::<gtk::Widget>()) { return Err(()); }
+        if handle.failed.get() {
+            self.retry_after.insert((handle.scope.account, handle.channel.url.clone()),
+                Instant::now() + std::time::Duration::from_secs(20));
+        }
         if handle.view.parent().is_some() { handle.stage.remove_overlay(&handle.view); }
         handle.view.stop_loading();
         handle.view.load_uri("about:blank");
+        if let Some(balance) = handle.balance.take() {
+            if balance.parent().as_ref() == Some(handle.stage.upcast_ref::<gtk::Widget>()) {
+                handle.stage.remove_overlay(&balance);
+            }
+            balance.stop_loading();
+            balance.load_uri("about:blank");
+        }
+        if let Some(page) = self.lives.upgrade() {
+            page.paint_auto_balance(handle.scope.account, &handle.channel.url, None);
+        }
         #[cfg(test)]
         TEST_RUNTIME_MEDIA.with(|events| events.borrow_mut().push((false, handle.account, handle.url.clone(), handle.view.downgrade())));
         Ok(())
@@ -444,8 +557,125 @@ impl crate::chrome_lives_auto::Player for AutoRuntimePlayer {
 }
 
 #[cfg(feature = "lives-media")]
+fn load_auto_destination(view: &webkit6::WebView, destination: crate::chrome_lives_auto::Destination<'_>) {
+    use crate::chrome_lives_auto::Destination;
+    match destination {
+        Destination::Twitch(slug) => {
+            view.load_html(&crate::chrome_lives_media::twitch_embed(slug), Some(crate::chrome_lives_media::EMBED_ORIGIN));
+        }
+        Destination::Kick(_) => view.load_uri(&destination.url()),
+    }
+}
+
+#[cfg(feature = "lives-media")]
+fn observe_auto_balance(
+    page: &Rc<chrome_lives::LivesPage>,
+    dir: &Path,
+    scope: &crate::chrome_lives_auto::Scope,
+    channel: &crate::chrome_lives_auto::Channel,
+    destination: crate::chrome_lives_auto::Destination<'_>,
+    player: &webkit6::WebView,
+    stage: &gtk::Overlay,
+) -> Option<webkit6::WebView> {
+    let crate::chrome_lives_auto::Destination::Twitch(slug) = destination else { return None };
+    let expected = format!("https://www.twitch.tv/popout/{slug}/chat?darkpopout");
+    let session = player.network_session()?;
+    let chat = crate::chrome_lives_media::Media::new_view(&session);
+    chat.set_can_target(false);
+    chat.set_can_focus(false);
+    chat.set_halign(gtk::Align::Start);
+    chat.set_valign(gtk::Align::Start);
+    chat.set_size_request(360, 290);
+    chat.connect_create(|_, _| None);
+    chat.connect_permission_request(|_, request| { request.deny(); true });
+    chat.connect_authenticate(|_, request| { request.cancel(); true });
+    chat.connect_script_dialog(|_, _| true);
+    crate::chrome_restock::with_live_document(dir, scope, || {
+        if !auto_scope_is_current(dir, scope) { return None; }
+        stage.add_overlay(&chat);
+        stage.set_measure_overlay(&chat, false);
+        chat.load_uri(&expected);
+        Some(())
+    })??;
+    let pending = Rc::new(Cell::new(false));
+    let revision = Rc::new(Cell::new(0u64));
+    chat.connect_load_changed({
+        let revision = revision.clone();
+        move |_, event| if event == webkit6::LoadEvent::Started { revision.set(revision.get().wrapping_add(1)); }
+    });
+    gtk::glib::timeout_add_seconds_local(5, {
+        let (page, chat) = (Rc::downgrade(page), chat.downgrade());
+        let (dir, scope, channel) = (dir.to_owned(), scope.clone(), channel.clone());
+        move || {
+            use gtk::glib::ControlFlow;
+            let (Some(page), Some(chat)) = (page.upgrade(), chat.upgrade()) else { return ControlFlow::Break };
+            if chat.parent().is_none() { return ControlFlow::Break }
+            if chat.uri().as_deref() != Some(expected.as_str()) {
+                page.paint_auto_balance(scope.account, &channel.url, None);
+                return ControlFlow::Continue;
+            }
+            if chat.is_loading() || pending.get() { return ControlFlow::Continue; }
+            let Some(script) = page.auto_balance_script(scope.account, &expected) else {
+                page.paint_auto_balance(scope.account, &channel.url, None);
+                return ControlFlow::Continue;
+            };
+            pending.set(true);
+            let current = revision.get();
+            let pending = pending.clone();
+            let revision = revision.clone();
+            let (page, owner) = (Rc::downgrade(&page), chat.downgrade());
+            let (dir, scope, channel, expected, session) =
+                (dir.clone(), scope.clone(), channel.clone(), expected.clone(), session.clone());
+            chat.evaluate_javascript(&script, Some("pokehub-chat-balance"), None, gtk::gio::Cancellable::NONE, move |result| {
+                pending.set(false);
+                let (Some(page), Some(chat)) = (page.upgrade(), owner.upgrade()) else { return };
+                if revision.get() != current || chat.parent().is_none() || chat.is_loading()
+                    || chat.network_session().as_ref() != Some(&session) || chat.uri().as_deref() != Some(expected.as_str())
+                { return }
+                let _ = crate::chrome_restock::with_live_document(&dir, &scope, || {
+                    if !auto_scope_is_current(&dir, &scope) { return }
+                    if page.auto_twitch_confirmation(&dir, scope.account).is_some() {
+                        let points = result.ok().filter(|value| value.is_string())
+                            .and_then(|value| chrome_lives::parse_chat_balance(&value.to_str()));
+                        page.paint_auto_balance(scope.account, &channel.url, points);
+                    }
+                });
+            });
+            ControlFlow::Continue
+        }
+    });
+    Some(chat)
+}
+
+#[cfg(feature = "lives-media")]
+fn auto_session_confirmation(
+    scope: &crate::chrome_lives_auto::Scope,
+    platform: crate::chrome_lives_auto::Platform,
+    until: Option<Instant>,
+    instant: Instant,
+    now: u64,
+) -> Option<crate::chrome_lives_auto::SessionConfirmation> {
+    let remaining = until?.checked_duration_since(instant)?;
+    let valid_until = now.checked_add(u64::try_from(remaining.as_millis()).ok()?)?;
+    Some(crate::chrome_lives_auto::SessionConfirmation { scope: scope.clone(), platform, valid_until })
+}
+
+#[cfg(feature = "lives-media")]
+fn auto_kick_admission(_scope: &crate::chrome_lives_auto::Scope) -> Option<Instant> {
+    #[cfg(test)]
+    if auto_surface_supported() {
+        let now = u64::try_from(UNIX_EPOCH.elapsed().ok()?.as_millis()).ok()?;
+        if let Some(proof) = fixture_kick_confirmation(_scope, now) {
+            return Instant::now().checked_add(Duration::from_millis(proof.valid_until - now));
+        }
+    }
+    // shortcut: the login menu can confirm Kick only once, enable after a read-only check can renew it.
+    None
+}
+
+#[cfg(feature = "lives-media")]
 fn auto_snapshot(dir: &Path, account: u8, catalog: &LiveCatalogAccount, lives: &chrome_lives::LivesPage, now: u64) -> Option<crate::chrome_lives_auto::Snapshot> {
-    use crate::chrome_lives_auto::{Channel, Platform, Scope, SessionConfirmation, Snapshot};
+    use crate::chrome_lives_auto::{Channel, Platform, Scope, Snapshot};
     let status = load_lives_status(dir, account);
     let current = LiveListScope::current(account, &status)?;
     if catalog.scope.as_ref() != Some(&current) { return None; }
@@ -454,8 +684,8 @@ fn auto_snapshot(dir: &Path, account: u8, catalog: &LiveCatalogAccount, lives: &
     let instant = Instant::now();
     let deadline = |index: usize| now.checked_add(u64::try_from(catalog.fresh_until[index]?.checked_duration_since(instant)?.as_millis()).ok()?);
     let scope = Scope { account, character: current.character, session: current.session, document_href: current.href, document_token: current.token };
-    let valid_until = lives.auto_twitch_confirmation(dir, account).and_then(|until| now.checked_add(u64::try_from(until.checked_duration_since(instant)?.as_millis()).ok()?));
-    let twitch_session = valid_until.filter(|_| auto_surface_supported()).map(|valid_until| SessionConfirmation { scope: scope.clone(), platform: Platform::Twitch, valid_until });
+    crate::chrome_restock::with_live_document(dir, &scope, || ())?;
+    let twitch_session = auto_session_confirmation(&scope, Platform::Twitch, lives.auto_twitch_confirmation(dir, account), instant, now);
     let channels = [(Platform::Twitch, &result.twitch), (Platform::Kick, &result.kick)].into_iter().flat_map(|(platform, urls)| urls.iter().map(move |url| Channel { platform, url: url.clone() })).collect();
     let manual = lives.auto_manual_url(account).and_then(|url| {
         let platform = if url.starts_with("https://www.twitch.tv/") { Platform::Twitch }
@@ -463,10 +693,7 @@ fn auto_snapshot(dir: &Path, account: u8, catalog: &LiveCatalogAccount, lives: &
             else { return None };
         Some(Channel { platform, url })
     });
-    #[cfg(test)]
-    let kick_session = auto_surface_supported().then(|| fixture_kick_confirmation(&scope, now)).flatten();
-    #[cfg(not(test))]
-    let kick_session = None;
+    let kick_session = auto_session_confirmation(&scope, Platform::Kick, auto_kick_admission(&scope), instant, now);
     Some(Snapshot { preference_enabled: crate::chrome_restock::live_playback_preference(dir, account, &scope.character), current: scope.clone(), catalog_scope: scope, bridge_valid_until: expires, twitch_catalog_valid_until: deadline(0), kick_catalog_valid_until: deadline(1), twitch_session, kick_session, channels, manual })
 }
 
@@ -1740,6 +1967,7 @@ fn show_grid_background(app: &gtk::Application) -> Option<(gtk::Box, gtk::Overla
         auto_stage.set_hexpand(true);
         auto_stage.set_vexpand(true);
         auto_stage.set_can_target(false);
+        auto_stage.set_can_focus(false);
         auto_stage.set_child(Some(&gtk::Box::new(gtk::Orientation::Vertical, 0)));
         overlay.add_overlay(&auto_stage);
         overlay.set_measure_overlay(&auto_stage, false);
@@ -2857,6 +3085,7 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
     #[cfg(feature = "lives-media")]
     let auto = Rc::new(RefCell::new(crate::chrome_lives_auto::Auto::new(AutoRuntimePlayer {
         lives: Rc::downgrade(&lives), dir: catalog_dir.clone(), stage_available: auto_stage_available,
+        retry_after: Default::default(),
         #[cfg(test)] fail_close: Rc::new(Cell::new(false)),
     })));
     #[cfg(feature = "lives-media")]
@@ -2908,7 +3137,7 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
             && pages_tick.visible_child_name().as_deref() == Some("lives")
             && !profiles_tick.is_open() && !log_visible;
         #[cfg(feature = "lives-media")]
-        lives.tick_auto_twitch(&catalog_dir, &statuses, auto_surface_supported());
+        lives.tick_auto_twitch(&catalog_dir, &statuses, auto_stage_available && auto_surface_supported());
         let show_cached = account_changed || (lives_selected && !was_selected);
         was_selected = lives_selected;
 
@@ -4574,7 +4803,6 @@ mod tests {
 #[cfg(all(test,feature="lives-media"))]
 mod fixture_background_lives {
     use super::*;
-    use webkit6::prelude::*;
     struct Handles {
         toolbar:Rc<Toolbar>, page:gtk::ApplicationWindow, pages:gtk::Stack,
         nav:Vec<(&'static str,gtk::Button)>, lives:Rc<chrome_lives::LivesPage>, picker:Rc<AccountPicker>,
@@ -4598,7 +4826,7 @@ mod fixture_background_lives {
             s.document_href = Some("https://pokeafk.io/".into()); s.document_token = Some(token.into()); s
         };
         let mut a = status(1, "Alpha", "doc-1"); let b = status(2, "Beta", "doc-2");
-        let write_status = |slot: u8, status: &Status| std::fs::write(dir.join(format!("conta-{slot}-status.json")), serde_json::to_vec(status).unwrap()).unwrap();
+        let write_status = |slot: u8, status: &Status| crate::chrome_restock::fixture_write_live_document(&dir, slot, status).unwrap();
         write_status(1, &a); write_status(2, &b);
         crate::chrome_restock::save_live_playback_preference(&dir, 1, "Alpha", a.session.as_deref().unwrap(), true).unwrap();
         crate::chrome_restock::save_live_playback_preference(&dir, 2, "Beta", b.session.as_deref().unwrap(), false).unwrap();
@@ -4733,10 +4961,10 @@ mod fixture_background_lives {
         let mut status = Status::default(); status.connected = true; status.character = Some("Alpha".into());
         status.session = Some(format!("{}:1", std::process::id()));
         status.document_href = Some("https://pokeafk.io/".into()); status.document_token = Some("doc-1".into());
-        let status_file = dir.join("conta-1-status.json"); std::fs::write(&status_file, serde_json::to_vec(&status).unwrap()).unwrap();
+        crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
         crate::chrome_restock::save_live_playback_preference(&dir, 1, "Alpha", status.session.as_deref().unwrap(), true).unwrap();
         let mut status_b = status.clone(); status_b.character = Some("Beta".into()); status_b.session = Some(format!("{}:2", std::process::id())); status_b.document_token = Some("doc-b".into());
-        std::fs::write(dir.join("conta-2-status.json"),serde_json::to_vec(&status_b).unwrap()).unwrap();
+        crate::chrome_restock::fixture_write_live_document(&dir, 2, &status_b).unwrap();
         crate::chrome_restock::save_live_playback_preference(&dir, 2, "Beta", status_b.session.as_deref().unwrap(), false).unwrap();
         let app = gtk::Application::new(None::<&str>, gtk::gio::ApplicationFlags::NON_UNIQUE); app.register(gtk::gio::Cancellable::NONE).unwrap();
         let game = gtk::ApplicationWindow::new(&app); game.set_title(Some("neutral-auto-game")); game.set_decorated(false);
@@ -4840,7 +5068,7 @@ mod fixture_background_lives {
         crate::chrome_restock::save_live_playback_preference(&dir,1,"Alpha",status.session.as_deref().unwrap(),true).unwrap();
         wait("fresh A authorization restarts", &|| TEST_RUNTIME_MEDIA.with(|v| v.borrow().iter().filter(|e| e.0 && e.1==1).count()) == 4);
         let weak_restarted=TEST_RUNTIME_MEDIA.with(|v|v.borrow().iter().filter(|e|e.0&&e.1==1).skip(2).map(|e|e.3.clone()).collect::<Vec<_>>());
-        status.document_token = Some("doc-2".into()); std::fs::write(&status_file,serde_json::to_vec(&status).unwrap()).unwrap();
+        status.document_token = Some("doc-2".into()); crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
         wait("document rollover closes A", &|| TEST_RUNTIME_MEDIA.with(|v| v.borrow().iter().filter(|e| !e.0 && e.1==1).count()) == 4);
         wait("rollover owners released",&||weak_restarted.iter().all(|v|v.upgrade().is_none()));eprintln!("AUTO_RELEASE B=2 A=2 rollover=2");
         assert_eq!(TEST_RUNTIME_MEDIA.with(|v| v.borrow().iter().filter(|e| e.0 && e.1==1).count()),4);

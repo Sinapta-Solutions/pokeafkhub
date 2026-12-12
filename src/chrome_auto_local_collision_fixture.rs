@@ -21,8 +21,7 @@ fn runtime_auto_manual_collision_is_local() {
     status.session = Some(scope.session.clone());
     status.document_href = Some(scope.document_href.clone());
     status.document_token = Some(scope.document_token.clone());
-    let status_path = dir.join("conta-1-status.json");
-    std::fs::write(&status_path, serde_json::to_vec(&status).unwrap()).unwrap();
+    crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
     crate::chrome_restock::save_live_playback_preference(
         &dir,
         1,
@@ -77,6 +76,7 @@ fn runtime_auto_manual_collision_is_local() {
         lives: Rc::downgrade(&h.lives),
         dir: dir.clone(),
         stage_available: true,
+        retry_after: Default::default(),
         fail_close: Rc::new(Cell::new(false)),
     };
     assert!(matches!(
@@ -100,7 +100,7 @@ fn runtime_auto_manual_collision_is_local() {
     ));
     player.stage_available = true;
     status.document_token = Some("another-document".into());
-    std::fs::write(&status_path, serde_json::to_vec(&status).unwrap()).unwrap();
+    crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
     assert!(matches!(
         player.start(&scope, &channel("gamma")),
         Err(StartError::Unavailable(()))
@@ -145,7 +145,7 @@ fn runtime_auto_manual_collision_matrix_is_local() {
     status.document_href = Some(scope.document_href.clone());
     status.document_token = Some(scope.document_token.clone());
     let status_path = dir.join("conta-1-status.json");
-    std::fs::write(&status_path, serde_json::to_vec(&status).unwrap()).unwrap();
+    crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
     crate::chrome_restock::save_live_playback_preference(
         &dir, 1, &scope.character, &scope.session, true,
     ).unwrap();
@@ -330,7 +330,11 @@ fn runtime_auto_manual_collision_matrix_is_local() {
     assert!(auto_snapshot(&dir, 1, &catalog, &h.lives, now).unwrap().manual.is_none());
     let fail_close = Rc::new(Cell::new(false));
     let auto = Rc::new(RefCell::new(Auto::new(AutoRuntimePlayer {
-        lives: Rc::downgrade(&h.lives), dir: dir.clone(), stage_available: true, fail_close: fail_close.clone(),
+        lives: Rc::downgrade(&h.lives),
+        dir: dir.clone(),
+        stage_available: true,
+        retry_after: Default::default(),
+        fail_close: fail_close.clone(),
     })));
     let admission_auto = auto.clone();
     let admission_dir = dir.clone();
@@ -358,7 +362,7 @@ fn runtime_auto_manual_collision_matrix_is_local() {
     status_b.connected = true; status_b.character = Some(scope_b.character.clone());
     status_b.session = Some(scope_b.session.clone()); status_b.document_href = Some(scope_b.document_href.clone());
     status_b.document_token = Some(scope_b.document_token.clone());
-    std::fs::write(dir.join("conta-2-status.json"), serde_json::to_vec(&status_b).unwrap()).unwrap();
+    crate::chrome_restock::fixture_write_live_document(&dir, 2, &status_b).unwrap();
     crate::chrome_restock::save_live_playback_preference(&dir, 2, &scope_b.character, &scope_b.session, true).unwrap();
     h.lives.fixture_auto_html(2, "<title>synthetic</title><h1>Profile Settings</h1><label id='l' for='u'>Username</label><input id='u' aria-labelledby='l' value='fixture_beta' disabled>");
     let statuses: [_; 4] = std::array::from_fn(|index| crate::chrome_restock::load_lives_status(&dir, index as u8 + 1));
@@ -510,7 +514,7 @@ fn runtime_auto_manual_collision_matrix_is_local() {
     trace_events("document_swap_start", 1, &mut cursor_a, 0, 0);
     let starts_before_swap = event_counts(1).0;
     status.document_token = Some("new-doc".into());
-    std::fs::write(&status_path, serde_json::to_vec(&status).unwrap()).unwrap();
+    crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
     h.lives.fixture_select_stream("twitch", "alpha");
     assert!(h.lives.fixture_current_channel().is_none() && h.lives.fixture_default_views().is_none(), "stale Auto scope must not authorize manual admission");
     assert_eq!(active_auto(1).len(), 4, "scope uncertainty preserves the current safe presentation");

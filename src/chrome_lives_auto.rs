@@ -1,5 +1,4 @@
-//! Integration seam only: no real player or scheduler is connected here.
-//! The caller must re-read the existing persisted preference and current bridge status
+//! The caller must re-read the persisted preference and current bridge status
 //! for each account before each reconciliation; a catalog is scoped to that status.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -69,8 +68,8 @@ pub(crate) enum Destination<'a> {
 impl Destination<'_> {
     pub(crate) fn url(self) -> String {
         match self {
-            Self::Twitch(slug) => format!("https://www.twitch.tv/{slug}"),
-            Self::Kick(slug) => format!("https://player.kick.com/{slug}?autoplay=true&muted=true"),
+            Self::Twitch(slug) => format!("https://player.twitch.tv/?channel={slug}&parent=localhost&autoplay=true&muted=true"),
+            Self::Kick(slug) => format!("https://kick.com/{slug}"),
         }
     }
 
@@ -136,6 +135,7 @@ pub(crate) trait Player {
     type Error;
     // Start errors guarantee that no player remains alive; only LocalNoEffect may be skipped.
     fn start(&mut self, scope: &Scope, channel: &Channel) -> Result<Self::Handle, StartError<Self::Error>>;
+    fn failed(&self, _: &Self::Handle) -> bool { false }
     // An error means the handle may still be alive; it must remain tracked and retried.
     fn close(&mut self, handle: &mut Self::Handle) -> Result<(), Self::Error>;
 }
@@ -270,6 +270,7 @@ impl<P: Player> Auto<P> {
         let mut i = 0;
         while i < running.len() {
             let keep = !running[i].closing
+                && !self.player.failed(&running[i].handle)
                 && desired.is_some_and(|s| {
                     s.current == running[i].scope && chosen.contains(&running[i].channel)
                 });

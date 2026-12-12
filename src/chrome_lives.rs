@@ -93,7 +93,7 @@ impl Platform {
     fn login_url(self) -> &'static str {
         match self {
             Self::Twitch => "https://www.twitch.tv/login",
-            Self::Kick => "https://kick.com/",
+            Self::Kick => "https://kick.com/login",
         }
     }
 
@@ -306,7 +306,7 @@ fn grouped_digits(value: u64) -> String {
 }
 
 #[cfg(feature = "lives-media")]
-fn parse_chat_balance(value: &str) -> Option<u64> {
+pub(crate) fn parse_chat_balance(value: &str) -> Option<u64> {
     let value = value.trim();
     if value.is_empty() || value.len() > 26 { return None; }
     if value.bytes().all(|b| b.is_ascii_digit()) { return value.parse().ok(); }
@@ -1003,6 +1003,14 @@ struct AutoTwitchScope { account: u8, character: String, session: String, href: 
 struct AutoTwitchProof { scope: AutoTwitchScope, session: webkit6::NetworkSession, until: std::time::Instant }
 
 #[cfg(feature = "lives-media")]
+struct AutoBalanceHistory {
+    scope: AutoTwitchScope,
+    channel: Channel,
+    points: u64,
+    at: std::time::Instant,
+}
+
+#[cfg(feature = "lives-media")]
 struct AutoTwitchWork { scope: AutoTwitchScope, generation: u64, session: webkit6::NetworkSession, view: webkit6::WebView }
 
 #[cfg(feature = "lives-media")]
@@ -1014,6 +1022,14 @@ fn auto_twitch_scope(dir: &Path, account: u8, status: &crate::chrome_restock::St
     let token = status.document_token.clone().filter(|s| !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))?;
     if !crate::chrome_restock::live_playback_preference(dir, account, &character) { return None }
     Some(AutoTwitchScope { account, character, session, href, token })
+}
+
+#[cfg(feature = "lives-media")]
+fn auto_balance_channel(uri: &str) -> Option<Channel> {
+    let path = uri.strip_prefix("https://www.twitch.tv/popout/")?;
+    let name = path.strip_suffix("?darkpopout").unwrap_or(path).strip_suffix("/chat")?;
+    let channel = Channel::named(Platform::Twitch, name)?;
+    (channel.name == name).then_some(channel)
 }
 
 #[cfg(feature = "lives-media")]
@@ -1067,6 +1083,8 @@ pub(crate) struct LivesPage {
     chat_balance: RefCell<Option<(u8, Channel, u64)>>,
     #[cfg(feature = "lives-media")]
     balance_history: RefCell<Vec<(Channel, u64, std::time::Instant)>>,
+    #[cfg(feature = "lives-media")]
+    auto_balance_history: RefCell<Vec<AutoBalanceHistory>>,
     #[cfg(feature = "lives-media")]
     balance_login_suspended: Cell<[bool; 2]>,
     #[cfg(feature = "lives-media")]
@@ -2210,6 +2228,12 @@ impl LivesPage {
         let scope = scope.filter(|(character, session)| !character.is_empty() && !session.is_empty());
         if self.auto_scope.borrow().as_ref().map(|(c, s)| (c.as_str(), s.as_str())) != scope {
             #[cfg(feature = "lives-media")]
+            {
+                if self.auto_scope.borrow().is_some() {
+                    self.clear_auto_balance_history(account, Platform::Twitch);
+                }
+            }
+            #[cfg(feature = "lives-media")]
             self.clear_balance_history();
             self.auto_scope.replace(scope.map(|(c, s)| (c.to_owned(), s.to_owned())));
             let enabled = scope.zip(self.auto_dir.as_deref()).is_some_and(|((character, _), dir)| {
@@ -2226,7 +2250,11 @@ impl LivesPage {
         self.updating_auto.set(false);
         self.auto_state.set_text(if enabled { "Ligado" } else { "Desligado" });
         let label = if enabled {
-            "Auto configurado. Reprodução automática indisponível."
+            if cfg!(feature = "lives-media") {
+                "Auto ligado. Twitch depende de uma sessão válida. Kick disponível na seleção manual."
+            } else {
+                "Auto configurado. Reprodução automática indisponível."
+            }
         } else {
             "Configurar reprodução automática"
         };
@@ -2780,6 +2808,74 @@ impl LivesPage {
     }
 
     #[cfg(feature = "lives-media")]
+    pub(crate) fn auto_balance_script(&self, account: u8, expected: &str) -> Option<String> {
+        auto_balance_channel(expected)?;
+        self.current_auto_balance_scope(account)?;
+        Some(format!(
+            "(()=>{{if(location.href!=={})return '#scope';return ({TWITCH_CHAT_BALANCE});}})()",
+            serde_json::to_string(expected).ok()?
+        ))
+    }
+
+    #[cfg(feature = "lives-media")]
+    fn current_auto_balance_scope(&self, account: u8) -> Option<AutoTwitchScope> {
+        let index = usize::from(account.checked_sub(1)?);
+        if self.twitch_logged_out.get().get(index) == Some(&true) { return None }
+        let proofs = self.auto_twitch_proofs.borrow();
+        let proof = proofs.get(index)?.as_ref()?;
+        if proof.until <= std::time::Instant::now()
+            || self.auto_twitch_scopes.borrow().get(index).and_then(Option::as_ref) != Some(&proof.scope)
+            || self.media_sessions.borrow().get(index).and_then(Option::as_ref) != Some(&proof.session) {
+            return None;
+        }
+        Some(proof.scope.clone())
+    }
+
+    #[cfg(feature = "lives-media")]
+    pub(crate) fn paint_auto_balance(&self, account: u8, url: &str, points: Option<u64>) {
+        if !(1..=4).contains(&account) { return }
+        let Some(channel) = Channel::link(url)
+            .filter(|channel| channel.platform == Platform::Twitch && channel.url() == url) else { return };
+        let now = std::time::Instant::now();
+        let scope = if points.is_some() {
+            match self.current_auto_balance_scope(account) { Some(scope) => Some(scope), None => return }
+        } else { None };
+        let mut history = self.auto_balance_history.borrow_mut();
+        history.retain(|entry| entry.scope.account != account || entry.channel != channel);
+        if let (Some(points), Some(scope)) = (points, scope) {
+            history.push(AutoBalanceHistory { scope, channel: channel.clone(), points, at: now });
+        }
+        drop(history);
+        if self.shown_account.get() == account && self.selected.borrow().as_ref() != Some(&channel) {
+            if let Some(points) = self.historical_balance(&channel) {
+                self.paint_chat_balance(&channel, Some(points), true);
+            } else {
+                self.paint_chat_balance(&channel, None, false);
+            }
+        }
+    }
+
+    #[cfg(feature = "lives-media")]
+    fn clear_auto_balance_history(&self, account: u8, platform: Platform) {
+        let mut removed = Vec::new();
+        self.auto_balance_history.borrow_mut().retain(|entry| {
+            if entry.scope.account == account && entry.channel.platform == platform {
+                removed.push(entry.channel.clone());
+                false
+            } else { true }
+        });
+        if self.shown_account.get() != account { return }
+        for channel in removed {
+            if self.chat_balance.borrow().as_ref().is_some_and(|(owner, current, _)| *owner == account && current == &channel) { continue }
+            if let Some(points) = self.historical_balance(&channel) {
+                self.paint_chat_balance(&channel, Some(points), true);
+            } else {
+                self.paint_chat_balance(&channel, None, false);
+            }
+        }
+    }
+
+    #[cfg(feature = "lives-media")]
     fn cancel_auto_twitch_work(&self) {
         self.auto_twitch_generation.set(self.auto_twitch_generation.get().wrapping_add(1));
         let old = self.auto_twitch_work.borrow_mut().take();
@@ -3273,15 +3369,33 @@ impl LivesPage {
 
     #[cfg(feature = "lives-media")]
     fn historical_balance(&self, channel: &Channel) -> Option<u64> {
-        if self.account.get() != self.shown_account.get() || self.auto_scope.borrow().is_none() || self.selected.borrow().as_ref() == Some(channel) { return None }
-        self.balance_history.borrow().iter().find(|(row, _, at)| row == channel && at.elapsed() < std::time::Duration::from_secs(60)).map(|(_, value, _)| *value)
+        let account = self.account.get();
+        if self.shown_account.get() != account || self.auto_scope.borrow().is_none()
+            || self.selected.borrow().as_ref() == Some(channel) { return None }
+        let auto_scope = self.current_auto_balance_scope(account);
+        let auto = self.auto_balance_history.borrow().iter()
+            .filter(|entry| entry.scope.account == account && entry.channel == *channel
+                && entry.at.elapsed() < std::time::Duration::from_secs(60)
+                && auto_scope.as_ref() == Some(&entry.scope))
+            .map(|entry| (entry.points, entry.at)).max_by_key(|(_, at)| *at);
+        let manual = self.balance_history.borrow().iter()
+            .filter(|(row, _, at)| row == channel && at.elapsed() < std::time::Duration::from_secs(60))
+            .map(|(_, value, at)| (*value, *at)).max_by_key(|(_, at)| *at);
+        auto.into_iter().chain(manual).max_by_key(|(_, at)| *at).map(|(points, _)| points)
     }
 
     #[cfg(feature = "lives-media")]
     fn clear_balance_history(&self) {
-        let previous = std::mem::take(&mut *self.balance_history.borrow_mut());
-        for (channel, _, _) in previous {
-            if self.selected.borrow().as_ref() != Some(&channel) { self.paint_chat_balance(&channel, None, false); }
+        let previous: Vec<Channel> = std::mem::take(&mut *self.balance_history.borrow_mut())
+            .into_iter().map(|(channel, _, _)| channel).collect();
+        for channel in previous {
+            if self.selected.borrow().as_ref() != Some(&channel) {
+                if let Some(points) = self.historical_balance(&channel) {
+                    self.paint_chat_balance(&channel, Some(points), true);
+                } else {
+                    self.paint_chat_balance(&channel, None, false);
+                }
+            }
         }
     }
 
@@ -3290,6 +3404,13 @@ impl LivesPage {
         let mut removed = Vec::new();
         self.balance_history.borrow_mut().retain(|(row, _, _)| {
             if row.platform == platform { removed.push(row.clone()); false } else { true }
+        });
+        let account = self.account.get();
+        self.auto_balance_history.borrow_mut().retain(|entry| {
+            if entry.scope.account == account && entry.channel.platform == platform {
+                removed.push(entry.channel.clone());
+                false
+            } else { true }
         });
         let selected = self.selected.borrow().clone();
         for row in removed {
@@ -3303,8 +3424,15 @@ impl LivesPage {
         self.balance_history.borrow_mut().retain(|(channel, _, at)| {
             if at.elapsed() < std::time::Duration::from_secs(60) { true } else { expired.push(channel.clone()); false }
         });
+        self.auto_balance_history.borrow_mut().retain(|entry| {
+            if entry.at.elapsed() < std::time::Duration::from_secs(60) { true }
+            else { expired.push(entry.channel.clone()); false }
+        });
         for channel in expired {
-            if self.selected.borrow().as_ref() != Some(&channel) { self.paint_chat_balance(&channel, None, false); }
+            if self.selected.borrow().as_ref() != Some(&channel) {
+                let points = self.historical_balance(&channel);
+                self.paint_chat_balance(&channel, points, points.is_some());
+            }
         }
     }
 
@@ -3458,6 +3586,10 @@ impl LivesPage {
         let view = chat.downgrade();
         let pending = Rc::new(Cell::new(false));
         #[cfg(feature = "dev-logs")]
+        let chest = Rc::new(RefCell::new(crate::chrome_lives_chest::Observer::default()));
+        #[cfg(feature = "dev-logs")]
+        let chest_pending = Rc::new(Cell::new(false));
+        #[cfg(feature = "dev-logs")]
         let seen = Rc::new(RefCell::new(std::collections::BTreeSet::new()));
         gtk::glib::timeout_add_local(std::time::Duration::from_secs(1), move || {
             let (Some(page), Some(view)) = (page.upgrade(), view.upgrade()) else { return gtk::glib::ControlFlow::Break };
@@ -3477,6 +3609,37 @@ impl LivesPage {
             }
             pending.set(true);
             let revision = page.chat_balance_revision.get();
+            #[cfg(feature = "dev-logs")]
+            if !chest_pending.get() && channel.platform == Platform::Twitch
+                && page.confirmed_twitch_chat_session(account, &view)
+                && let Some(script) = crate::chrome_lives_chest::observe_script(&channel.name, &uri)
+            {
+                chest_pending.set(true);
+                let weak_page = Rc::downgrade(&page);
+                let weak_view = view.downgrade();
+                let (chest, chest_pending, channel, uri) = (chest.clone(), chest_pending.clone(), channel.clone(), uri.clone());
+                view.evaluate_javascript(&script, Some("pokehub-free-bonus"), None,
+                    gtk::gio::Cancellable::NONE, move |result| {
+                        chest_pending.set(false);
+                        let (Some(page), Some(view)) = (weak_page.upgrade(), weak_view.upgrade()) else { return };
+                        if page.chat_balance_revision.get() != revision || !check_owner(&page, &view)
+                            || page.selected.borrow().as_ref() != Some(&channel)
+                            || page.loaded_channel.borrow().as_ref() != Some(&channel)
+                            || view.is_loading() || view.uri().as_deref() != Some(uri.as_str())
+                            || !view.is_mapped() || !page.root.is_mapped()
+                            || !page.confirmed_twitch_chat_session(account, &view)
+                            || !page.accepts_visible_chat_uri(account, &channel, &view, &uri)
+                        { return }
+                        let Some(result) = result.ok().filter(|value| value.is_string()) else { return };
+                        if matches!(chest.borrow_mut().observe(account, &channel.name, &uri, revision, &result.to_str()),
+                            crate::chrome_lives_chest::Observation::Found(_))
+                            && let Some(dir) = page.media_dir.borrow().as_deref()
+                        {
+                            crate::chrome_activity::emit(dir, None, "info", "lives.bau.oferta",
+                                "Oferta gratuita observada no chat oficial.");
+                        }
+                    });
+            }
             let weak_page = Rc::downgrade(&page);
             let weak_view = view.downgrade();
             let channel = channel.clone();
@@ -4986,6 +5149,8 @@ pub(crate) fn build(
         chat_balance: RefCell::new(None),
         #[cfg(feature = "lives-media")]
         balance_history: RefCell::new(Vec::new()),
+        #[cfg(feature = "lives-media")]
+        auto_balance_history: RefCell::new(Vec::new()),
         #[cfg(feature = "lives-media")]
         balance_login_suspended: Cell::new([false; 2]),
         #[cfg(feature = "lives-media")]
@@ -8151,6 +8316,41 @@ mod tests {
         window.close();
         drop(page);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "lives-media")]
+    #[test]
+    #[ignore = "requires isolated GTK and WebKit"]
+    fn auto_balance_is_rendered_only_for_the_current_account_and_document() {
+        use std::time::{Duration, Instant};
+        gtk::init().unwrap();
+        let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), None);
+        page.set_auto_scope(1, Some(("alpha", "session-a")));
+        page.set_catalog(&["https://www.twitch.tv/alpha".into()], &[], true);
+        let channel = Channel::named(Platform::Twitch, "alpha").unwrap();
+        let url = channel.url();
+        let session = webkit6::NetworkSession::new_ephemeral();
+        let scope = AutoTwitchScope {
+            account: 1, character: "alpha".into(), session: "session-a".into(),
+            href: "https://pokeafk.io/".into(), token: "doc-a".into(),
+        };
+        page.media_sessions.borrow_mut()[0] = Some(session.clone());
+        page.auto_twitch_scopes.borrow_mut()[0] = Some(scope.clone());
+        page.auto_twitch_proofs.borrow_mut()[0] = Some(AutoTwitchProof {
+            scope: scope.clone(), session, until: Instant::now() + Duration::from_secs(30),
+        });
+        assert!(page.auto_balance_script(1, "https://www.twitch.tv/popout/alpha/chat?darkpopout").is_some());
+        assert!(page.auto_balance_script(1, "https://www.twitch.tv/popout/alpha/chat?redirect=bad").is_none());
+        page.paint_auto_balance(1, &url, Some(300));
+        assert_eq!(page.balance_rows.borrow()[0].0.text(), "Últ. 300");
+        page.paint_auto_balance(2, &url, Some(900));
+        assert_eq!(page.balance_rows.borrow()[0].0.text(), "Últ. 300");
+        page.auto_twitch_scopes.borrow_mut()[0].as_mut().unwrap().token = "doc-b".into();
+        assert_eq!(page.historical_balance(&channel), None);
+        page.paint_auto_balance(1, &url, None);
+        assert_eq!(page.balance_rows.borrow()[0].0.text(), "—");
+        page.paint_auto_balance(1, &url, Some(999));
+        assert_eq!(page.balance_rows.borrow()[0].0.text(), "—");
     }
 
     #[cfg(feature = "lives-media")]

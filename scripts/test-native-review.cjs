@@ -20,6 +20,56 @@ async function until(probe, label) {
     throw new Error(label);
 }
 
+test("native host updates Lives document on the same account and clears it on exit", {timeout:20000}, async () => {
+    assert.ok(host, "provide the candidate native executable");
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pk-live-authority-"));
+    const authorityPath = path.join(dir, "conta-1-autoridade-lives.json");
+    const child = spawn(host, [origin], {
+        env: {...process.env, POKEAFK_HUB_ACCOUNT:"1", POKEAFK_HUB_AUTOMATION_DIR:dir},
+        stdio:["pipe","ignore","ignore"]
+    });
+    const exited = new Promise(resolve => {
+        child.once("exit", (code, signal) => resolve({code, signal}));
+        child.once("error", error => resolve({error}));
+    });
+    child.stdin.on("error", () => {});
+    const href = "https://pokeafk.io/";
+    const publish = (character, token) => {
+        const payload = Buffer.from(JSON.stringify({
+            type:"pokeafk.hub.account.identity", character, email:null, href, token
+        }));
+        const header = Buffer.alloc(4);
+        header.writeUInt32LE(payload.length);
+        child.stdin.write(Buffer.concat([header, payload]));
+    };
+    const read = () => fs.readFile(authorityPath, "utf8").then(JSON.parse);
+    try {
+        publish("fixture", "document-a");
+        const a = await until(async () => {
+            const current = await read();
+            return current?.token === "document-a" && current;
+        }, "native host did not publish document A");
+        assert.deepEqual(a, {character:"fixture", session:`${child.pid}:1`, href, token:"document-a"});
+        publish("fixture", "document-b");
+        const b = await until(async () => {
+            const current = await read();
+            return current?.token === "document-b" && current;
+        }, "native host did not publish document B");
+        assert.deepEqual(b, {...a, token:"document-b"});
+        publish(null, "document-b");
+        await until(async () => await read() === null, "identity loss left document authorized");
+        publish("fixture", "document-c");
+        await until(async () => (await read())?.token === "document-c", "native host did not publish document C");
+        child.stdin.end();
+        assert.deepEqual(await Promise.race([exited, wait(3000, "timeout", {ref:false})]), {code:0, signal:null});
+        await assert.rejects(fs.access(authorityPath), {code:"ENOENT"});
+    } finally {
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+        await exited;
+        await fs.rm(dir, {recursive:true, force:true});
+    }
+});
+
 test("native review remains blocked until a successful read-only verification", {timeout:60000}, async () => {
     assert.ok(host, "provide the candidate native executable");
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "pk-review-"));

@@ -20,8 +20,9 @@ if [[ ${1:-} != --inside ]]; then
   printf 'hosts: files\n' > "$scratch/nsswitch.conf"
   printf '<busconfig><type>session</type><listen>unix:tmpdir=%s</listen><policy context="default"><allow send_destination="*"/><allow receive_sender="*"/><allow own="*"/></policy></busconfig>\n' "$scratch" > "$scratch/dbus.conf"
   # Keep the source and Cargo target accessible while giving WebKit a private profile.
-  timeout --kill-after=5s 45s bwrap --unshare-net --unshare-pid --die-with-parent --new-session \
-    --ro-bind / / --bind "$scratch" "$scratch" --ro-bind "$scratch/hosts" /etc/hosts \
+  set +e
+  timeout --kill-after=5s 75s bwrap --unshare-net --unshare-pid --die-with-parent --new-session \
+    --ro-bind / / --tmpfs /tmp --bind "$scratch" "$scratch" --ro-bind "$scratch/hosts" /etc/hosts \
     --ro-bind "$scratch/nsswitch.conf" /etc/nsswitch.conf --dev /dev --proc /proc \
     --unsetenv DBUS_SESSION_BUS_ADDRESS --unsetenv WAYLAND_DISPLAY --unsetenv WAYLAND_SOCKET \
     --unsetenv DISPLAY --unsetenv SWAYSOCK --unsetenv HYPRLAND_INSTANCE_SIGNATURE \
@@ -29,8 +30,14 @@ if [[ ${1:-} != --inside ]]; then
     --unsetenv http_proxy --unsetenv https_proxy --unsetenv all_proxy \
     -- dbus-run-session --config-file="$scratch/dbus.conf" -- bash "$PWD/scripts/test-kick-login" --inside "$test_bin" "$sway" "$scratch" "$features" \
     | tee "$scratch/test.log"
+  result=${PIPESTATUS[0]}
+  set -e
+  if (( result != 0 )); then
+    [[ ! -f "$scratch/keyboard.log" ]] || cat "$scratch/keyboard.log" >&2
+    exit "$result"
+  fi
   expected=1
-  if [[ ",$features," == *,dev-logs,* ]]; then expected=3; fi
+  if [[ ",$features," == *,dev-logs,* ]]; then expected=5; fi
   [[ $(grep -Ec '^test result: ok\. 1 passed; 0 failed;' "$scratch/test.log") == "$expected" ]]
   exit
 fi
@@ -39,6 +46,9 @@ test_bin=$2
 sway=$3
 scratch=$4
 features=$5
+if [[ ",$features," == *,dev-logs,* ]]; then
+  cp tests/fixtures/lives-video.webm "$scratch/sample.webm"
+fi
 cd -- "$scratch"
 export HOME="$scratch/home" XDG_RUNTIME_DIR="$scratch/wayland" TMPDIR="$scratch" GDK_BACKEND=wayland GTK_A11Y=none
 export XDG_CACHE_HOME="$HOME/.cache" XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share"
@@ -46,13 +56,14 @@ export NO_PROXY=kick.com,127.0.0.1 GSETTINGS_BACKEND=memory FIXTURE_TLS_CERT="$s
 export WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=pixman GSK_RENDERER=cairo
 export WEBKIT_DISABLE_DMABUF_RENDERER=1
 install -d -m 700 "$HOME" "$XDG_RUNTIME_DIR"
-printf 'xwayland disable\nswaybg_command -\noutput * resolution 1440x900\nfor_window [app_id=".*"] floating enable\n' > sway.conf
+printf 'xwayland disable\nswaybg_command -\noutput * resolution 1024x900\nfor_window [app_id=".*"] floating enable, border none\n' > sway.conf
 "$sway" -c sway.conf > sway.log 2>&1 &
 compositor=$!
 server=
+keyboard=
 cleanup() {
-  kill "$compositor" ${server:+"$server"} 2>/dev/null || true
-  wait "$compositor" ${server:+"$server"} 2>/dev/null || true
+  kill "$compositor" ${server:+"$server"} ${keyboard:+"$keyboard"} 2>/dev/null || true
+  wait "$compositor" ${server:+"$server"} ${keyboard:+"$keyboard"} 2>/dev/null || true
 }
 trap cleanup EXIT
 for ((i=0; i<100; i++)); do
@@ -64,12 +75,13 @@ done
 [[ -S "$display" ]]
 export WAYLAND_DISPLAY="$display"
 
-python3 - <<'PY' &
+python3 - > "$scratch/server-a.log" <<'PY' &
 import ssl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import re
 from pathlib import Path
 from threading import Thread
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 
 class Document(BaseHTTPRequestHandler):
@@ -78,22 +90,50 @@ class Document(BaseHTTPRequestHandler):
 
     def do_GET(self):
         body = b"<title>fixture</title>"
-        path = urlsplit(self.path).path
-        if path == "/blank-parent":
+        uri = urlsplit(self.path)
+        path = uri.path
+        content_type = "text/html"
+        if path == "/sample.webm" and Path("sample.webm").is_file():
+            body = Path("sample.webm").read_bytes()
+            content_type = "video/webm"
+        elif path == "/blank-parent":
             body = b"<title>blank-parent</title><iframe id='frame' src='/login'></iframe>"
         elif path == "/player.html":
-            body = b"<title>Player fixture</title>"
+            stream = parse_qs(uri.query).get("stream", [""])[0]
+            if stream:
+                if not re.fullmatch(r"(twitch|kick)/(alpha|beta|gamma)", stream):
+                    self.send_error(404)
+                    return
+                body = (f'<!doctype html><title>video-neutral</title><body data-stream="{stream}">'
+                        '<video autoplay muted playsinline loop src="/sample.webm"></video>').encode()
+                print(f"DOCUMENT {stream} -> {stream}", flush=True)
+            else:
+                body = b"<title>Player fixture</title>"
         elif path == "/chat.html":
             body = b"<title>Chat fixture</title>"
         elif path == "/alpha":
             body = b"""<!doctype html><meta charset="utf-8"><title>Alpha</title>
 <div><main class="twilight-main"><div class="persistent-player"><video></video></div></main>
 <aside class="right-column"><div class="chat-shell"></div></aside></div>"""
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html")
-        self.send_header("Content-Length", str(len(body)))
+        first, last = 0, len(body) - 1
+        requested = self.headers.get("Range")
+        if requested:
+            match = re.fullmatch(r"bytes=(\d+)-(\d*)", requested)
+            if not match or int(match[1]) > min(last, int(match[2] or last)):
+                self.send_error(416)
+                return
+            first, last = int(match[1]), min(last, int(match[2] or last))
+        self.send_response(206 if requested else 200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(last - first + 1))
+        self.send_header("Accept-Ranges", "bytes")
+        if requested:
+            self.send_header("Content-Range", f"bytes {first}-{last}/{len(body)}")
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body[first:last+1])
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
 
 server = ThreadingHTTPServer(("127.0.0.1", 18443), Document)
@@ -121,5 +161,20 @@ if [[ ",$features," == *,dev-logs,* ]]; then
     --exact --ignored --nocapture --test-threads=1
   env -u POKEHUB_DEV_TWITCH_PAGE -u FIXTURE_TWITCH_READY FIXTURE_TWITCH_PILOT=1 FIXTURE_LOCAL_LOADS=1 \
     "$test_bin" chrome_lives::tests::manual_twitch_waits_for_allocated_panels_before_loading \
+    --exact --ignored --nocapture --test-threads=1
+  "$test_bin" chrome_lives::tests::auto_balance_is_rendered_only_for_the_current_account_and_document \
+    --exact --ignored --nocapture --test-threads=1
+  install -d -m 700 "$scratch/auto"
+  # Headless Sway needs a keyboard seat to report activation.
+  wtype -s 45000 > "$scratch/keyboard.log" 2>&1 &
+  keyboard=$!
+  sleep .1
+  if ! kill -0 "$keyboard" 2>/dev/null; then cat "$scratch/keyboard.log" >&2; exit 1; fi
+  export SWAYSOCK
+  SWAYSOCK=$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -type s -name 'sway-ipc.*.sock' -print -quit)
+  [[ -S "$SWAYSOCK" ]]
+  FIXTURE_FOCUS_GAME="$(command -v swaymsg)" FIXTURE_CAPTURE_DIR="$scratch/auto" FIXTURE_TOOLBAR_LIVES=1 FIXTURE_ALLOW_CATALOG_TICK=1 \
+    FIXTURE_LOCAL_LOADS=1 FIXTURE_AUTO_LOCAL=1 FIXTURE_AUTO_STREAM_ID=1 \
+    "$test_bin" chrome_toolbar::fixture_background_lives::runtime_auto_two_platforms_same_account \
     --exact --ignored --nocapture --test-threads=1
 fi

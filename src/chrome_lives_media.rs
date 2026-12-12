@@ -463,7 +463,7 @@ pub(super) const TWITCH_MONITOR: &str = r##"(() => {
 })();
 "##;
 
-pub(super) fn twitch_embed(channel: &str) -> String {
+pub(crate) fn twitch_embed(channel: &str) -> String {
     format!(
         r#"<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">

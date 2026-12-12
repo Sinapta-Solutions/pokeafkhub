@@ -15,8 +15,7 @@ fn runtime_auto_two_platforms_same_account() {
     status.session = Some(format!("{}:1", std::process::id()));
     status.document_href = Some("https://pokeafk.io/".into());
     status.document_token = Some("doc-1".into());
-    let status_path = dir.join("conta-1-status.json");
-    fs::write(&status_path, serde_json::to_vec(&status).unwrap()).unwrap();
+    crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
     let set_enabled = |enabled| {
         crate::chrome_restock::save_live_playback_preference(
             &dir,
@@ -188,6 +187,11 @@ fn runtime_auto_two_platforms_same_account() {
             .1
             .emit_clicked()
     };
+    if let Some(swaymsg) = std::env::var_os("FIXTURE_FOCUS_GAME") {
+        let command = Command::new(swaymsg).args(["-r", "[title=neutral-auto-game] focus"]).output().unwrap();
+        assert!(command.status.success(), "could not focus the synthetic game");
+    }
+    wait("game initially focused", &|| game.is_active());
     for name in ["lives", "alertas", "ajustes", "resumo", "jogo"] {
         nav(name);
         if name == "jogo" {
@@ -306,7 +310,7 @@ fn runtime_auto_two_platforms_same_account() {
     );
 
     status.document_token = Some("doc-2".into());
-    fs::write(&status_path, serde_json::to_vec(&status).unwrap()).unwrap();
+    crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
     TEST_KICK_CONFIRMATION.with(|entry| entry.replace(Some(proof)));
     wait("old Twitch scope retired", &|| count(false, false) == 2);
     let until = Instant::now() + Duration::from_millis(2300);
@@ -320,7 +324,13 @@ fn runtime_auto_two_platforms_same_account() {
     );
     assert_eq!(count(true, false), 2, "old catalog cannot restart Twitch");
     eprintln!("AUTO_SAME_ACCOUNT_REVOCATION kick_only=true old_document_revoked=true new_starts=0");
+    super::fixture_stop_auto_tick();
+    wait("fixture timer stopped", &super::fixture_auto_tick_stopped);
+    TEST_KICK_CONFIRMATION.with(|entry| entry.replace(None));
+    drop(views);
     for window in app.windows() {
+        window.set_child(gtk::Widget::NONE);
+        app.remove_window(&window);
         window.close();
     }
     host.unlock().unwrap();

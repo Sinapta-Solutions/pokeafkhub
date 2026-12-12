@@ -6,6 +6,7 @@ struct Fake {
     attempts: Vec<(u8, String, String)>,
     closes: Vec<(u8, String)>,
     fail_close: bool,
+    failed: Option<(u8, String)>,
     fail_start: Option<(u8, String, StartError<&'static str>)>,
 }
 impl Player for Fake {
@@ -20,11 +21,15 @@ impl Player for Fake {
             .push((scope.account, scope.session.clone(), channel.url.clone()));
         Ok((scope.account, channel.url.clone()))
     }
+    fn failed(&self, handle: &Self::Handle) -> bool {
+        self.failed.as_ref() == Some(handle)
+    }
     fn close(&mut self, handle: &mut Self::Handle) -> Result<(), Self::Error> {
         if self.fail_close {
             return Err("close");
         }
         self.closes.push(handle.clone());
+        if self.failed.as_ref() == Some(handle) { self.failed = None; }
         Ok(())
     }
 }
@@ -89,6 +94,26 @@ fn accounts_are_independent_and_capped_without_duplicates() {
     assert_eq!(auto.running[&1].len(), 0);
     assert_eq!(auto.running[&2].len(), 4);
     assert!(auto.player.closes.iter().all(|(account, _)| *account == 1));
+}
+
+#[test]
+fn recovery_replaces_only_the_failed_player_after_close() {
+    let mut auto = Auto::new(Fake::default());
+    let a = snapshot(1);
+    let b = snapshot(2);
+    auto.reconcile(1, Some(&a), 1).unwrap();
+    auto.reconcile(2, Some(&b), 1).unwrap();
+    let failed = (1, "https://kick.com/a".into());
+    auto.player.failed = Some(failed.clone());
+    auto.player.fail_close = true;
+    assert_eq!(auto.reconcile(1, Some(&a), 2), Err(AutoError::Close("close")));
+    assert_eq!(auto.player.starts.len(), 8);
+    auto.player.fail_close = false;
+    auto.reconcile(1, Some(&a), 3).unwrap();
+    auto.reconcile(2, Some(&b), 3).unwrap();
+    assert_eq!(auto.player.closes, [failed]);
+    assert_eq!(auto.player.starts.len(), 9);
+    assert_eq!(auto.player.starts[8], (1, "session-1".into(), "https://kick.com/a".into()));
 }
 
 #[test]
@@ -401,10 +426,10 @@ fn manual_admission_fails_closed_on_uncertain_scope_or_close() {
 #[test]
 fn destinations_use_provider_and_validated_channel() {
     let expected = [
-        (Platform::Twitch, "https://www.twitch.tv/alpha", "https://www.twitch.tv/alpha", "twitch/alpha"),
-        (Platform::Kick, "https://kick.com/alpha", "https://player.kick.com/alpha?autoplay=true&muted=true", "kick/alpha"),
-        (Platform::Twitch, "https://www.twitch.tv/beta", "https://www.twitch.tv/beta", "twitch/beta"),
-        (Platform::Kick, "https://kick.com/beta", "https://player.kick.com/beta?autoplay=true&muted=true", "kick/beta"),
+        (Platform::Twitch, "https://www.twitch.tv/alpha", "https://player.twitch.tv/?channel=alpha&parent=localhost&autoplay=true&muted=true", "twitch/alpha"),
+        (Platform::Kick, "https://kick.com/alpha", "https://kick.com/alpha", "kick/alpha"),
+        (Platform::Twitch, "https://www.twitch.tv/beta", "https://player.twitch.tv/?channel=beta&parent=localhost&autoplay=true&muted=true", "twitch/beta"),
+        (Platform::Kick, "https://kick.com/beta", "https://kick.com/beta", "kick/beta"),
     ];
     let mut destinations = std::collections::BTreeSet::new();
     for (platform, url, official, fixture_id) in expected {

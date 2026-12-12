@@ -10,6 +10,8 @@ mod chrome_pages;
 mod chrome_lives;
 #[cfg(feature = "lives-media")]
 mod chrome_lives_media;
+#[cfg(all(feature = "lives-media", any(test, feature = "dev-logs")))]
+mod chrome_lives_chest;
 mod chrome_restock;
 mod chrome_telemetry;
 #[cfg(feature = "toolbar")]

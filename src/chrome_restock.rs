@@ -1072,6 +1072,99 @@ fn status_file(dir: &Path, account: u8) -> PathBuf {
     dir.join(format!("conta-{account}-status.json"))
 }
 
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+struct LiveDocumentAuthority {
+    character: String,
+    session: String,
+    href: String,
+    token: String,
+}
+
+fn live_document_path(dir: &Path, account: u8) -> PathBuf {
+    dir.join(format!("conta-{account}-autoridade-lives.json"))
+}
+
+fn live_document_lock(dir: &Path, account: u8) -> io::Result<fs::File> {
+    fs::File::options().write(true).create(true).truncate(false).mode(0o600)
+        .open(dir.join(format!("conta-{account}-autoridade-lives.lock")))
+}
+
+fn invalidate_live_document(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+#[cfg(all(feature = "toolbar", feature = "lives-media"))]
+pub(crate) fn with_live_document<T>(
+    dir: &Path,
+    scope: &crate::chrome_lives_auto::Scope,
+    effect: impl FnOnce() -> T,
+) -> Option<T> {
+    let file = live_document_lock(dir, scope.account).ok()?;
+    file.try_lock_shared().ok()?;
+    let _lock = ExplicitlyUnlockedFile(file);
+    let authority: Option<LiveDocumentAuthority> = read(&live_document_path(dir, scope.account));
+    let authority = authority?;
+    let status = load_lives_status(dir, scope.account);
+    if !status.connected || status.session.as_deref() != Some(scope.session.as_str())
+        || authority.character != scope.character || authority.session != scope.session
+        || authority.href != scope.document_href || authority.token != scope.document_token
+    {
+        return None;
+    }
+    Some(effect())
+}
+
+#[cfg(all(test, feature = "toolbar", feature = "lives-media"))]
+pub(crate) fn fixture_write_live_document(dir: &Path, account: u8, status: &Status) -> io::Result<()> {
+    let file = live_document_lock(dir, account)?;
+    file.lock()?;
+    let _lock = ExplicitlyUnlockedFile(file);
+    let authority = status.character.as_ref().zip(status.session.as_ref())
+        .zip(status.document_href.as_ref().zip(status.document_token.as_ref()))
+        .filter(|_| status.connected)
+        .map(|((character, session), (href, token))| LiveDocumentAuthority {
+            character: character.clone(), session: session.clone(), href: href.clone(), token: token.clone(),
+        });
+    atomic_write(&live_document_path(dir, account), &authority)?;
+    atomic_write(&status_file(dir, account), status)
+}
+
+#[cfg(all(test, feature = "toolbar", feature = "lives-media"))]
+#[test]
+fn live_document_authority_rejects_rollover_before_mount() -> io::Result<()> {
+    use crate::chrome_lives_auto::Scope;
+    let dir = env::temp_dir().join(format!("live-document-authority-{}", std::process::id()));
+    crate::private_dir(&dir)?;
+    let host = fs::File::create(native_host_lock(&dir, 1))?;
+    host.try_lock()?;
+    let scope = Scope {
+        account: 1, character: "Alpha".into(), session: format!("{}:1", std::process::id()),
+        document_href: "https://pokeafk.io/".into(), document_token: "doc-a".into(),
+    };
+    let status = Status {
+        connected: true, character: Some(scope.character.clone()), session: Some(scope.session.clone()),
+        document_href: Some(scope.document_href.clone()), document_token: Some(scope.document_token.clone()),
+        ..Status::default()
+    };
+    fixture_write_live_document(&dir, 1, &status)?;
+    assert_eq!(with_live_document(&dir, &scope, || {
+        let writer = live_document_lock(&dir, 1).unwrap();
+        assert!(matches!(writer.try_lock(), Err(TryLockError::WouldBlock)));
+        true
+    }), Some(true));
+    atomic_write(&live_document_path(&dir, 1), &LiveDocumentAuthority {
+        character: scope.character.clone(), session: scope.session.clone(),
+        href: scope.document_href.clone(), token: "doc-b".into(),
+    })?;
+    assert_eq!(load_lives_status(&dir, 1).document_token.as_deref(), Some("doc-a"));
+    assert_eq!(with_live_document(&dir, &scope, || panic!("stale document admitted")), None::<()>);
+    host.unlock()?;
+    fs::remove_dir_all(dir)
+}
+
 fn test_file(dir: &Path, account: u8) -> PathBuf {
     dir.join(format!("conta-{account}-compra-de-teste.json"))
 }
@@ -3135,6 +3228,16 @@ impl LiveIdentity {
             self.manual = None;
         }
         self.profile = Some(profile);
+    }
+
+    fn live_document_authority(&self) -> Option<LiveDocumentAuthority> {
+        let profile = self.profile.as_ref()?;
+        Some(LiveDocumentAuthority {
+            character: profile.character.clone()?,
+            session: self.session(),
+            href: profile.href.clone()?,
+            token: profile.token.clone()?,
+        })
     }
 }
 
@@ -5633,6 +5736,10 @@ pub fn native_main(origin: &str) -> Result<(), String> {
         .map_err(|_| "A extensão desta conta já está conectada.")?;
     atomic_write(&status_file(&dir, account), &Status::default())
         .map_err(|e| e.to_string())?;
+    let live_document = live_document_path(&dir, account);
+    atomic_write(&live_document, &Option::<LiveDocumentAuthority>::None)
+        .map_err(|e| e.to_string())?;
+    let live_document_writer = live_document_lock(&dir, account).map_err(|e| e.to_string())?;
     // An older worker ignores this frame, since it has no action or request ID.
     let diagnostic_channel = json!({
         "type": ACTIVITY_TYPE, "enabled": cfg!(feature = "dev-logs")
@@ -5741,9 +5848,25 @@ pub fn native_main(origin: &str) -> Result<(), String> {
                 if let Some(update) = AccountIdentity::from_frame(frame)
                     && let Ok(mut current) = reader_identity.lock()
                 {
+                    if let Err(error) = live_document_writer.lock() {
+                        let _ = invalidate_live_document(&live_document);
+                        eprintln!("Autoridade de Lives indisponível: {error}");
+                        break;
+                    }
                     #[cfg(feature = "dev-logs")]
                     let character = update.character.clone();
+                    let previous = current.live_document_authority();
                     current.update(update);
+                    let authority = current.live_document_authority();
+                    if authority != previous
+                        && let Err(error) = atomic_write(&live_document, &authority)
+                    {
+                        let _ = invalidate_live_document(&live_document);
+                        let _ = live_document_writer.unlock();
+                        eprintln!("Autoridade de Lives indisponível: {error}");
+                        break;
+                    }
+                    let _ = live_document_writer.unlock();
                     drop(current);
                     #[cfg(feature = "dev-logs")]
                     session.observe(&reader_dir, account, character.as_deref(), false);
@@ -5781,6 +5904,10 @@ pub fn native_main(origin: &str) -> Result<(), String> {
             }
         }
         if let Ok(mut live) = reader_identity.lock() {
+            if live_document_writer.lock().is_ok() {
+                let _ = invalidate_live_document(&live_document);
+                let _ = live_document_writer.unlock();
+            }
             live.profile = None;
             live.manual = None;
             live.revision += 1;
