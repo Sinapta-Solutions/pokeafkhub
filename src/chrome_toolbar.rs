@@ -322,6 +322,14 @@ struct LiveListScope {
 }
 
 impl LiveListScope {
+    #[cfg(feature = "lives-media")]
+    fn playback(&self) -> crate::chrome_lives_auto::Scope {
+        crate::chrome_lives_auto::Scope {
+            account: self.account, character: self.character.clone(), session: self.session.clone(),
+            document_href: self.href.clone(), document_token: self.token.clone(),
+        }
+    }
+
     fn current(account: u8, status: &Status) -> Option<Self> {
         Some(Self {
             account,
@@ -688,7 +696,7 @@ fn auto_kick_admission(_scope: &crate::chrome_lives_auto::Scope) -> Option<Insta
 
 #[cfg(feature = "lives-media")]
 fn auto_snapshot(dir: &Path, account: u8, catalog: &LiveCatalogAccount, lives: &chrome_lives::LivesPage, now: u64) -> Option<crate::chrome_lives_auto::Snapshot> {
-    use crate::chrome_lives_auto::{Channel, Platform, Scope, Snapshot};
+    use crate::chrome_lives_auto::{Channel, Platform, Snapshot};
     let status = load_lives_status(dir, account);
     let current = LiveListScope::current(account, &status)?;
     if catalog.scope.as_ref() != Some(&current) { return None; }
@@ -696,7 +704,7 @@ fn auto_snapshot(dir: &Path, account: u8, catalog: &LiveCatalogAccount, lives: &
     if !result.matches_live_scope(account, &status) { return None; }
     let instant = Instant::now();
     let deadline = |index: usize| now.checked_add(u64::try_from(catalog.fresh_until[index]?.checked_duration_since(instant)?.as_millis()).ok()?);
-    let scope = Scope { account, character: current.character, session: current.session, document_href: current.href, document_token: current.token };
+    let scope = current.playback();
     crate::chrome_restock::with_live_document(dir, &scope, || ())?;
     let twitch_session = auto_session_confirmation(&scope, Platform::Twitch, lives.auto_twitch_confirmation(dir, account), instant, now);
     let channels = [(Platform::Twitch, &result.twitch), (Platform::Kick, &result.kick)].into_iter().flat_map(|(platform, urls)| urls.iter().map(move |url| Channel { platform, url: url.clone() })).collect();
@@ -3115,13 +3123,7 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
     #[cfg(feature = "lives-media")]
     lives.set_auto_manual_admission(move |account, twitch, url| {
         let status = load_lives_status(&admission_dir, account);
-        let scope = LiveListScope::current(account, &status).map(|scope| crate::chrome_lives_auto::Scope {
-            account,
-            character: scope.character,
-            session: scope.session,
-            document_href: scope.href,
-            document_token: scope.token,
-        });
+        let scope = LiveListScope::current(account, &status).map(|scope| scope.playback());
         let channel = crate::chrome_lives_auto::Channel {
             platform: if twitch { crate::chrome_lives_auto::Platform::Twitch } else { crate::chrome_lives_auto::Platform::Kick },
             url: url.to_owned(),
@@ -3235,6 +3237,13 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
                 }),
                 None => {}
             }
+        }
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        if let Some(scope) = selected_scope.as_ref()
+            && let Some(result) = catalogs[focused].cached()
+            && result.matches_live_scope(account, &statuses[focused])
+            && catalogs[focused].fresh_until[0].is_some_and(|until| until > Instant::now()) {
+            lives.refresh_twitch_points(&scope.playback(), &result.twitch, Instant::now());
         }
         gtk::glib::ControlFlow::Continue
     });

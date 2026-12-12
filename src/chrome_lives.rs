@@ -4,6 +4,9 @@ pub(crate) mod idleterino;
 #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
 #[path = "chrome_lives_bonus.rs"]
 mod bonus;
+#[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+#[path = "chrome_lives_points.rs"]
+mod points;
 
 use crate::chrome_pages::{ErrorToast, heading, note};
 use gtk::prelude::*;
@@ -542,20 +545,18 @@ fn balance_coin() -> gtk::DrawingArea {
 
 #[cfg(test)]
 fn balance_strip(points: Option<u64>) -> gtk::Overlay {
-    balance_strip_state(points, false).root
+    balance_strip_state(points).root
 }
 
 #[derive(Clone)]
 struct BalanceStrip {
     root: gtk::Overlay,
-    caption: gtk::Label,
     coin: gtk::DrawingArea,
     value: gtk::Label,
 }
 
 impl BalanceStrip {
-    fn show(&self, points: Option<u64>, historical: bool) {
-        self.caption.set_label(if historical { "Últ. saldo" } else { "Saldo" });
+    fn show(&self, points: Option<u64>) {
         self.coin.set_visible(points.is_some());
         if let Some(points) = points {
             self.value.set_css_classes(&["lives-balance-value"]);
@@ -567,7 +568,7 @@ impl BalanceStrip {
     }
 }
 
-fn balance_strip_state(points: Option<u64>, historical: bool) -> BalanceStrip {
+fn balance_strip_state(points: Option<u64>) -> BalanceStrip {
     let strip = gtk::Overlay::new();
     let plate = gtk::DrawingArea::new();
     plate.set_content_height(17);
@@ -588,7 +589,7 @@ fn balance_strip_state(points: Option<u64>, historical: bool) -> BalanceStrip {
     let caption = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     caption.set_halign(gtk::Align::Center);
     caption.set_valign(gtk::Align::Center);
-    let title = label("", "lives-balance-caption");
+    let title = label("Saldo", "lives-balance-caption");
     caption.append(&title);
     let reading = gtk::Box::new(gtk::Orientation::Horizontal, 3);
     let coin = balance_coin();
@@ -597,8 +598,8 @@ fn balance_strip_state(points: Option<u64>, historical: bool) -> BalanceStrip {
     reading.append(&value);
     caption.append(&reading);
     strip.add_overlay(&caption);
-    let row = BalanceStrip { root: strip, caption: title, coin, value };
-    row.show(points, historical);
+    let row = BalanceStrip { root: strip, coin, value };
+    row.show(points);
     row
 }
 
@@ -1113,6 +1114,8 @@ pub(crate) struct LivesPage {
     chat_balance: RefCell<Option<(u8, Channel, u64)>>,
     #[cfg(feature = "lives-media")]
     balance_history: RefCell<Vec<(Channel, u64, std::time::Instant)>>,
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    points: points::Refresh,
     #[cfg(feature = "lives-media")]
     auto_balance_history: RefCell<Vec<AutoBalanceHistory>>,
     #[cfg(feature = "lives-media")]
@@ -2157,6 +2160,8 @@ impl LivesPage {
         self.show_auto_preference(false);
         self.auto.set_sensitive(false);
         if self.shown_account.replace(account) != account {
+            #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+            self.points.viewer.take();
             self.input.set_text("");
         }
         self.catalog.borrow_mut().clear();
@@ -2310,6 +2315,8 @@ impl LivesPage {
             }
             #[cfg(feature = "lives-media")]
             self.clear_balance_history();
+            #[cfg(feature = "lives-media")]
+            if self.auto_scope.borrow().is_some() { self.invalidate_chat_balance(); }
             self.auto_scope.replace(scope.map(|(c, s)| (c.to_owned(), s.to_owned())));
             let enabled = scope.zip(self.auto_dir.as_deref()).is_some_and(|((character, _), dir)| {
                 crate::chrome_restock::live_playback_preference(dir, account, character)
@@ -2926,12 +2933,11 @@ impl LivesPage {
             history.push(AutoBalanceHistory { scope, channel: channel.clone(), points, at: now });
         }
         drop(history);
-        if self.shown_account.get() == account && self.selected.borrow().as_ref() != Some(&channel) {
-            if let Some(points) = self.historical_balance(&channel) {
-                self.paint_chat_balance(&channel, Some(points), true);
-            } else {
-                self.paint_chat_balance(&channel, None, false);
+        if self.shown_account.get() == account && self.account.get() == account {
+            if let Some(value) = points.filter(|_| self.direct_points_session().is_some()) {
+                self.remember_points(&channel, value);
             }
+            if self.selected.borrow().as_ref() != Some(&channel) { self.paint_saved_balance(&channel); }
         }
     }
 
@@ -3001,6 +3007,8 @@ impl LivesPage {
             self.auto_twitch_next.borrow_mut()[index] = Some(now + std::time::Duration::from_secs(20));
             if self.root.is_mapped() && self.account.get() == scope.account && self.shown_account.get() == scope.account
                 && self.login_owner.get().is_none() && self.confirmed_twitch_sessions.borrow()[index].as_ref() == Some(session) {
+                #[cfg(feature = "dev-logs")]
+                if let Some(name) = name { self.points_viewer(name); }
                 show_login_identity(&self.login_controls[Platform::Twitch.index()], Platform::Twitch, name);
             }
         } else {
@@ -3170,6 +3178,8 @@ impl LivesPage {
         }
         let valid = !name.is_empty() && name.len() <= 25 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
         if !valid || view.is_loading() || !view.uri().as_deref().is_some_and(is_twitch_profile_document) { return }
+        #[cfg(feature = "dev-logs")]
+        self.points_viewer(name);
         self.confirmed_twitch_sessions.borrow_mut()[usize::from(account - 1)] = Some(session.clone());
         let index = Platform::Twitch.index();
         if self.balance_login_suspended.get()[index] {
@@ -3187,6 +3197,18 @@ impl LivesPage {
     }
 
     #[cfg(feature = "lives-media")]
+    fn forget_twitch_confirmation(&self, account: u8) {
+        let index = usize::from(account - 1);
+        self.confirmed_twitch_sessions.borrow_mut()[index] = None;
+        self.auto_twitch_proofs.borrow_mut()[index] = None;
+        self.clear_platform_balance_history(Platform::Twitch);
+        if self.selected.borrow().as_ref().is_some_and(|channel| channel.platform == Platform::Twitch) {
+            self.invalidate_chat_balance();
+        }
+        show_login_identity(&self.login_controls[Platform::Twitch.index()], Platform::Twitch, None);
+    }
+
+    #[cfg(feature = "lives-media")]
     fn receive_profile_recheck(self: &Rc<Self>, account: u8, generation: u64, session: &webkit6::NetworkSession,
         view: &webkit6::WebView, name: String) {
         if name == "#anonymous" {
@@ -3199,16 +3221,10 @@ impl LivesPage {
                 && !view.is_loading() && self.is_current_profile_session(account, view, session)
             {
                 let index = usize::from(account - 1);
-                self.confirmed_twitch_sessions.borrow_mut()[index] = None;
-                self.auto_twitch_proofs.borrow_mut()[index] = None;
+                self.forget_twitch_confirmation(account);
                 let mut logged_out = self.twitch_logged_out.get();
                 logged_out[index] = true;
                 self.twitch_logged_out.set(logged_out);
-                self.clear_platform_balance_history(Platform::Twitch);
-                if self.selected.borrow().as_ref().is_some_and(|channel| channel.platform == Platform::Twitch) {
-                    self.invalidate_chat_balance();
-                }
-                show_login_identity(&self.login_controls[Platform::Twitch.index()], Platform::Twitch, None);
                 self.cancel_profile_recheck();
             }
             return;
@@ -3382,6 +3398,8 @@ impl LivesPage {
         }
         let Some(session) = view.network_session().filter(|session| self.is_current_profile_session(account, view, session)) else { return false };
         if platform == Platform::Twitch {
+            #[cfg(feature = "dev-logs")]
+            self.points_viewer(name);
             let index = usize::from(account.saturating_sub(1));
             if let Some(current) = self.confirmed_twitch_sessions.borrow_mut().get_mut(index) {
                 *current = Some(session.clone());
@@ -3433,7 +3451,7 @@ impl LivesPage {
         let Some(index) = buttons.iter().position(|(row, _)| row == channel) else { return };
         let rows = self.balance_rows.borrow();
         let Some((inline, compact)) = rows.get(index) else { return };
-        let text = points.map(|p| if historical { format!("Últ. {}", grouped_digits(p)) } else { grouped_digits(p) }).unwrap_or_else(|| "—".to_owned());
+        let text = points.map(grouped_digits).unwrap_or_else(|| "—".to_owned());
         let description = points.map(|p| if historical { format!("Último saldo observado: {} pontos; pode ter mudado", grouped_digits(p)) } else { format!("Saldo: {} pontos", grouped_digits(p)) })
             .unwrap_or_else(|| "Saldo indisponível".to_owned());
         inline.set_text(&text);
@@ -3441,49 +3459,73 @@ impl LivesPage {
         inline.set_tooltip_text(Some(&description));
         inline.update_property(&[gtk::accessible::Property::Label(&description)]);
         buttons[index].1.update_property(&[gtk::accessible::Property::Description(&description)]);
-        compact.show(points, historical);
+        compact.show(points);
     }
 
     #[cfg(feature = "lives-media")]
     fn clear_chat_balance(&self) {
         let previous = self.chat_balance.borrow_mut().take();
-        if let Some((_, channel, _)) = previous { self.paint_chat_balance(&channel, None, false); }
+        if let Some((_, channel, _)) = previous { self.paint_saved_balance(&channel); }
+    }
+
+    #[cfg(feature = "lives-media")]
+    fn remember_points(&self, channel: &Channel, value: u64) {
+        let mut history = self.balance_history.borrow_mut();
+        history.retain(|(row, _, _)| row != channel);
+        history.push((channel.clone(), value, std::time::Instant::now()));
+    }
+
+    #[cfg(feature = "lives-media")]
+    fn paint_saved_balance(&self, channel: &Channel) {
+        let points = self.historical_balance(channel);
+        self.paint_chat_balance(channel, points, points.is_some());
+    }
+
+    #[cfg(feature = "lives-media")]
+    fn direct_points_session(&self) -> Option<webkit6::NetworkSession> {
+        let account = self.account.get();
+        let i = usize::from(account.checked_sub(1)?);
+        if !idleterino::enabled() || self.shown_account.get() != account || self.auto_scope.borrow().is_none()
+            || self.balance_login_suspended.get()[Platform::Twitch.index()]
+            || self.twitch_logged_out.get().get(i) != Some(&false) { return None }
+        let session = self.confirmed_twitch_sessions.borrow()[i].clone()?;
+        (self.media_sessions.borrow()[i].as_ref() == Some(&session)).then_some(session)
     }
 
     #[cfg(feature = "lives-media")]
     fn historical_balance(&self, channel: &Channel) -> Option<u64> {
         let account = self.account.get();
+        let direct = idleterino::enabled() && channel.platform == Platform::Twitch;
         if self.shown_account.get() != account || self.auto_scope.borrow().is_none()
-            || self.selected.borrow().as_ref() == Some(channel) { return None }
+            || (self.selected.borrow().as_ref() == Some(channel) && !direct) { return None }
         let auto_scope = self.current_auto_balance_scope(account);
         let auto = self.auto_balance_history.borrow().iter()
             .filter(|entry| entry.scope.account == account && entry.channel == *channel
                 && entry.at.elapsed() < std::time::Duration::from_secs(60)
                 && auto_scope.as_ref() == Some(&entry.scope))
             .map(|entry| (entry.points, entry.at)).max_by_key(|(_, at)| *at);
+        let confirmed = direct && self.direct_points_session().is_some();
         let manual = self.balance_history.borrow().iter()
-            .filter(|(row, _, at)| row == channel && at.elapsed() < std::time::Duration::from_secs(60))
+            .filter(|(row, _, at)| row == channel && (confirmed || !direct && at.elapsed() < std::time::Duration::from_secs(60)))
             .map(|(_, value, at)| (*value, *at)).max_by_key(|(_, at)| *at);
         auto.into_iter().chain(manual).max_by_key(|(_, at)| *at).map(|(points, _)| points)
     }
 
     #[cfg(feature = "lives-media")]
     fn clear_balance_history(&self) {
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        self.points.cancel();
         let previous: Vec<Channel> = std::mem::take(&mut *self.balance_history.borrow_mut())
             .into_iter().map(|(channel, _, _)| channel).collect();
         for channel in previous {
-            if self.selected.borrow().as_ref() != Some(&channel) {
-                if let Some(points) = self.historical_balance(&channel) {
-                    self.paint_chat_balance(&channel, Some(points), true);
-                } else {
-                    self.paint_chat_balance(&channel, None, false);
-                }
-            }
+            self.paint_saved_balance(&channel);
         }
     }
 
     #[cfg(feature = "lives-media")]
     fn clear_platform_balance_history(&self, platform: Platform) {
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        if platform == Platform::Twitch { self.points.cancel(); }
         let mut removed = Vec::new();
         self.balance_history.borrow_mut().retain(|(row, _, _)| {
             if row.platform == platform { removed.push(row.clone()); false } else { true }
@@ -3495,17 +3537,21 @@ impl LivesPage {
                 false
             } else { true }
         });
-        let selected = self.selected.borrow().clone();
         for row in removed {
-            if selected.as_ref() != Some(&row) { self.paint_chat_balance(&row, None, false); }
+            self.paint_chat_balance(&row, None, false);
         }
     }
 
     #[cfg(feature = "lives-media")]
     fn expire_balance_history(&self) {
         let mut expired = Vec::new();
+        let confirmed = self.direct_points_session().is_some();
         self.balance_history.borrow_mut().retain(|(channel, _, at)| {
-            if at.elapsed() < std::time::Duration::from_secs(60) { true } else { expired.push(channel.clone()); false }
+            let keep = if channel.platform == Platform::Twitch && idleterino::enabled() {
+                confirmed
+            } else { at.elapsed() < std::time::Duration::from_secs(60) };
+            if !keep { expired.push(channel.clone()); }
+            keep
         });
         self.auto_balance_history.borrow_mut().retain(|entry| {
             if entry.at.elapsed() < std::time::Duration::from_secs(60) { true }
@@ -3513,8 +3559,7 @@ impl LivesPage {
         });
         for channel in expired {
             if self.selected.borrow().as_ref() != Some(&channel) {
-                let points = self.historical_balance(&channel);
-                self.paint_chat_balance(&channel, points, points.is_some());
+                self.paint_saved_balance(&channel);
             }
         }
     }
@@ -3631,17 +3676,22 @@ impl LivesPage {
         let points = points.filter(|&value| value != 0 || channel.platform != Platform::Twitch
             || self.confirmed_twitch_chat_session(account, view));
         if points.is_none() {
-            self.clear_platform_balance_history(channel.platform);
-        } else if channel.platform == Platform::Twitch && self.auto_scope.borrow().is_some() {
-            let mut history = self.balance_history.borrow_mut();
-            history.retain(|(row, _, _)| row != channel);
-            if let Some(value) = points { history.push((channel.clone(), value, std::time::Instant::now())); }
+            // A transiently missing points component is not a sign-out.
+            if channel.platform != Platform::Twitch || self.direct_points_session().is_none() {
+                self.clear_platform_balance_history(channel.platform);
+            }
+        } else if channel.platform == Platform::Twitch && self.auto_scope.borrow().is_some()
+            && let Some(value) = points {
+            self.remember_points(channel, value);
         }
         let next = points.map(|points| (account, channel.clone(), points));
         if *self.chat_balance.borrow() == next { return }
-        self.clear_chat_balance();
-        if let Some((_, _, points)) = next.as_ref() { self.paint_chat_balance(channel, Some(*points), false); }
-        self.chat_balance.replace(next);
+        if let Some((_, _, value)) = next.as_ref() {
+            self.paint_chat_balance(channel, Some(*value), false);
+            self.chat_balance.replace(next);
+        } else {
+            self.clear_chat_balance();
+        }
     }
 
     #[cfg(feature = "lives-media")]
@@ -3805,14 +3855,17 @@ impl LivesPage {
         let diagnostic_dir = self.media_dir.borrow().clone();
         let clear_balance_on_error = {
             let page = Rc::downgrade(self);
-            move |view: &webkit6::WebView| {
+            move |view: &webkit6::WebView, terminated: bool| {
                 if code == "chat" && let Some(page) = page.upgrade()
                     && page.account.get() == account && page.shown_account.get() == account
                     && page.owns_visible_chat(account, view)
                 {
                     let selected = page.selected.borrow().clone();
                     let platform = selected.as_ref().filter(|channel| page.loaded_channel.borrow().as_ref() == Some(*channel)).map(|channel| channel.platform);
-                    if let Some(platform) = platform { page.clear_platform_balance_history(platform); }
+                    if let Some(platform) = platform
+                        && (terminated || platform != Platform::Twitch || page.direct_points_session().is_none()) {
+                        page.clear_platform_balance_history(platform);
+                    }
                     page.invalidate_chat_balance();
                 }
             }
@@ -3850,7 +3903,7 @@ impl LivesPage {
                             toast.show(message, "Selecione o canal para tentar de novo.");
                         }
                     }
-                    clear_balance_on_error(view);
+                    clear_balance_on_error(view, false);
                 }
                 true
             }
@@ -3875,7 +3928,7 @@ impl LivesPage {
                 }
                 let was_mapped = view.is_mapped();
                 view.set_visible(false);
-                clear_balance_on_error(view);
+                clear_balance_on_error(view, true);
                 if !was_mapped {
                     return;
                 }
@@ -4712,14 +4765,14 @@ impl LivesPage {
                     }
                     page.selected.replace(Some(item.clone()));
                     #[cfg(feature = "lives-media")]
-                    page.paint_chat_balance(&item, None, false);
+                    page.paint_saved_balance(&item);
                     #[cfg(feature = "lives-media")]
                     if let Some(previous) = previous {
                         if let Some(points) = page.historical_balance(&previous) {
                             page.paint_chat_balance(&previous, Some(points), true);
                             let remaining = page.balance_history.borrow().iter().find(|(channel, _, _)| *channel == previous)
                                 .map(|(_, _, at)| std::time::Duration::from_secs(60).saturating_sub(at.elapsed()));
-                            if let Some(remaining) = remaining {
+                            if let Some(remaining) = remaining.filter(|_| !idleterino::enabled() || previous.platform != Platform::Twitch) {
                                 let weak = Rc::downgrade(&page);
                                 gtk::glib::timeout_add_local_once(remaining, move || {
                                     if let Some(page) = weak.upgrade() { page.expire_balance_history(); }
@@ -4757,7 +4810,7 @@ impl LivesPage {
         let historical = false;
         #[cfg(feature = "lives-media")]
         let points = points.or_else(|| self.historical_balance(channel));
-        let inline_balance = label(&points.map(|p| if historical { format!("Últ. {}", grouped_digits(p)) } else { grouped_digits(p) }).unwrap_or_else(|| "—".to_owned()), "lives-balance-inline");
+        let inline_balance = label(&points.map(grouped_digits).unwrap_or_else(|| "—".to_owned()), "lives-balance-inline");
         let inline_group = gtk::CenterBox::new();
         inline_group.set_width_request(74);
         inline_group.set_valign(gtk::Align::Center);
@@ -4855,7 +4908,7 @@ impl LivesPage {
         self.channel_actions_width.add_widget(&actions);
         row.append(&actions);
         item_root.append(&row);
-        let compact_balance = balance_strip_state(points, historical);
+        let compact_balance = balance_strip_state(points);
         item_root.append(&compact_balance.root);
         let wide = self.balance_inline.get();
         inline_balance.set_visible(wide);
@@ -5292,6 +5345,8 @@ pub(crate) fn build(
         chat_balance: RefCell::new(None),
         #[cfg(feature = "lives-media")]
         balance_history: RefCell::new(Vec::new()),
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        points: points::Refresh::default(),
         #[cfg(feature = "lives-media")]
         auto_balance_history: RefCell::new(Vec::new()),
         #[cfg(feature = "lives-media")]
@@ -8046,7 +8101,7 @@ mod tests {
         delayed();
         assert_eq!(page.balance_rows.borrow()[1].0.text(), "—", "delayed 777 from the old user is discarded");
         assert_eq!(page.balance_rows.borrow()[0].0.text(), "—", "old Twitch history is unavailable");
-        assert_eq!(page.balance_rows.borrow()[2].0.text(), "Últ. 42", "Kick history survives Twitch login");
+        assert_eq!(page.balance_rows.borrow()[2].0.text(), "42", "Kick history survives Twitch login");
         assert!(page.balance_history.borrow().iter().all(|(channel, _, _)| channel.platform != Platform::Twitch));
         assert!(page.balance_history.borrow().iter().any(|(channel, value, _)| channel == &kappa && *value == 42));
         assert!(page.chat_balance.borrow().is_none(), "old current balance is unavailable");
@@ -8105,14 +8160,14 @@ mod tests {
         fixture_wait("Kick login fixture", &|| view.is_mapped() && !view.is_loading());
         page.close_login();
         assert!(page.login_window.borrow().is_none());
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "Últ. 300", "cancelled Kick login preserves valid Twitch A history");
+        assert_eq!(page.balance_rows.borrow()[0].0.text(), "300", "cancelled Kick login preserves valid Twitch A history");
         assert_eq!(page.balance_rows.borrow()[1].0.text(), "700", "Twitch B remains available during Kick login");
         assert_eq!(page.balance_rows.borrow()[2].0.text(), "—");
         assert_eq!((player_starts.get(), chat_starts.get()), (0, 0), "Kick login open and cancel do not reload Twitch media");
 
         chat.load_html("<title>beta next read</title><div class='community-points-summary'><span data-test-selector='copo-balance-string'>800</span></div>", Some("https://www.twitch.tv/popout/beta/chat"));
         fixture_wait("next Twitch read", &|| page.balance_rows.borrow()[1].0.text() == "800");
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "Últ. 300", "A history survives the next Twitch read");
+        assert_eq!(page.balance_rows.borrow()[0].0.text(), "300", "A history survives the next Twitch read");
         assert!(page.balance_history.borrow().iter().any(|(channel, value, _)| channel == &alpha && *value == 300));
         assert!(page.balance_history.borrow().iter().any(|(channel, value, _)| channel == &beta && *value == 800), "future Twitch points remain eligible for history");
         assert_eq!(player_starts.get(), 0, "Twitch playback remains untouched");
@@ -8524,11 +8579,11 @@ mod tests {
         let old_revision = page.chat_balance_revision.get();
         let old_channel = page.selected.borrow().clone().unwrap();
         page.selection_buttons.borrow()[1].1.emit_clicked();
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "Últ. 300", "normal transition preserves previous sample");
+        assert_eq!(page.balance_rows.borrow()[0].0.text(), "300", "normal transition preserves previous sample");
         let beta = page.media.borrow().as_ref().unwrap().1.chat.clone();
         beta.load_html("<title>beta</title><div class='community-points-summary'><span data-test-selector='copo-balance-string'>0</span></div>", Some("https://www.twitch.tv/popout/beta/chat"));
         wait("beta 0", &|| page.balance_rows.borrow()[1].0.text() == "0");
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "Últ. 300", "healthy B retains A");
+        assert_eq!(page.balance_rows.borrow()[0].0.text(), "300", "healthy B retains A");
         {
             use gtk::glib::translate::ToGlibPtr;
             let rows = page.balance_rows.borrow();
@@ -8551,14 +8606,14 @@ mod tests {
         }
         page.balance_history.borrow_mut().push((Channel::named(Platform::Kick, "other").unwrap(), 42, std::time::Instant::now()));
         page.apply_chat_balance(1, &old_channel, &alpha, old_revision, "https://www.twitch.tv/popout/alpha/chat", None);
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "Últ. 300", "stale inconclusive result must not revoke current history");
+        assert_eq!(page.balance_rows.borrow()[0].0.text(), "300", "stale inconclusive result must not revoke current history");
         beta.load_html("<title>unknown</title><p>saldo indisponível</p>", Some("https://www.twitch.tv/popout/beta/chat"));
         wait("unknown loaded", &|| beta.title().as_deref() == Some("unknown") && !beta.is_loading());
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "Últ. 300", "navigation alone is not logout");
+        assert_eq!(page.balance_rows.borrow()[0].0.text(), "300", "navigation alone is not logout");
         page.chat_balance_test_hold.set(true);
         wait("inconclusive result", &|| page.chat_balance_test_delivery.borrow().is_some());
         assert_eq!(page.chat_balance_test_value.get(), None, "real WebKit result is inconclusive");
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "Últ. 300", "pending result does not revoke early");
+        assert_eq!(page.balance_rows.borrow()[0].0.text(), "300", "pending result does not revoke early");
         page.chat_balance_test_delivery.borrow_mut().take().unwrap()();
         assert_eq!(page.balance_rows.borrow()[0].0.text(), "—", "uncertain Twitch session must revoke A history");
         assert_eq!(page.balance_rows.borrow()[1].0.text(), "—", "B is unavailable");
@@ -8582,7 +8637,7 @@ mod tests {
         let beta_again = page.media.borrow().as_ref().unwrap().1.chat.clone();
         beta_again.load_html("<title>beta-again</title><div class='community-points-summary'><span data-test-selector='copo-balance-string'>0</span></div>", Some("https://www.twitch.tv/popout/beta/chat"));
         wait("beta again", &|| page.balance_rows.borrow()[1].0.text() == "0");
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "Últ. 300");
+        assert_eq!(page.balance_rows.borrow()[0].0.text(), "300");
         beta_again.terminate_web_process();
         wait("failed chat hidden", &|| !beta_again.is_visible());
         assert_eq!(page.balance_rows.borrow()[0].0.text(), "—", "failed current chat revokes platform history");
@@ -8628,12 +8683,12 @@ mod tests {
         let old_rev = page.chat_balance_revision.get();
         let alpha = page.selected.borrow().clone().unwrap();
         page.selection_buttons.borrow()[1].1.emit_clicked();
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "Últ. 300");
+        assert_eq!(page.balance_rows.borrow()[0].0.text(), "300");
         assert!(page.balance_rows.borrow()[0].0.tooltip_text().unwrap().contains("Último saldo observado"));
         let chat = page.media.borrow().as_ref().unwrap().1.chat.clone();
         assert_ne!(chat, old, "the normal selection disposes the old chat");
         page.apply_chat_balance(1, &alpha, &old, old_rev, "https://www.twitch.tv/popout/alpha/chat", Some(999));
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "Últ. 300", "late old callback cannot change history");
+        assert_eq!(page.balance_rows.borrow()[0].0.text(), "300", "late old callback cannot change history");
         chat.load_html("<div class='community-points-summary'><span data-test-selector='copo-balance-string'>0</span></div>", Some("https://www.twitch.tv/popout/beta/chat"));
         wait("beta zero", &|| page.balance_rows.borrow()[1].0.text() == "0");
         if let Ok(path) = std::env::var("BALANCE_HISTORY_SCREENSHOT") {
@@ -8647,7 +8702,7 @@ mod tests {
         wait("expiry timer", &|| page.balance_rows.borrow()[0].0.text() == "—");
         page.selection_buttons.borrow()[0].1.emit_clicked();
         assert_eq!(page.balance_rows.borrow()[0].0.text(), "—", "selected channel waits for a current reading");
-        assert_eq!(page.balance_rows.borrow()[1].0.text(), "Últ. 0");
+        assert_eq!(page.balance_rows.borrow()[1].0.text(), "0");
         page.set_auto_scope(1, Some(("fixture-a", "session-b")));
         assert_eq!(page.balance_rows.borrow()[1].0.text(), "—", "game session change clears history");
         page.select_account(2);
@@ -8687,9 +8742,9 @@ mod tests {
         assert!(page.auto_balance_script(1, "https://kick.com/alpha").is_none());
         assert!(page.auto_balance_script(1, "https://www.twitch.tv/popout/alpha/chat?redirect=bad").is_none());
         page.paint_auto_balance(1, &url, Some(300));
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "Últ. 300");
+        assert_eq!(page.balance_rows.borrow()[0].0.text(), "300");
         page.paint_auto_balance(2, &url, Some(900));
-        assert_eq!(page.balance_rows.borrow()[0].0.text(), "Últ. 300");
+        assert_eq!(page.balance_rows.borrow()[0].0.text(), "300");
         page.auto_twitch_scopes.borrow_mut()[0].as_mut().unwrap().token = "doc-b".into();
         assert_eq!(page.historical_balance(&channel), None);
         page.paint_auto_balance(1, &url, None);

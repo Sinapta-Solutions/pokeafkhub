@@ -17,6 +17,24 @@ fn idleterino_direct_switches_channels() {
     window.present();
     fixture_wait("allocated panels", &|| page.player.root.width() > 200);
     fixture_confirm_twitch(&page, "fixture_viewer");
+    crate::private_dir(&dir).unwrap();
+    let lock = std::fs::File::create(dir.join("conta-1.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let scope = crate::chrome_lives_auto::Scope {
+        account: 1,
+        character: "fixture-a".into(),
+        session: format!("{}:1", std::process::id()),
+        document_href: "https://pokeafk.io/".into(),
+        document_token: "doc-a".into(),
+    };
+    let mut status = crate::chrome_restock::Status::default();
+    status.connected = true;
+    status.character = Some(scope.character.clone());
+    status.session = Some(scope.session.clone());
+    status.document_href = Some(scope.document_href.clone());
+    status.document_token = Some(scope.document_token.clone());
+    crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
+    page.set_auto_scope(1, Some((&scope.character, &scope.session)));
     page.fixture_select_stream("twitch", "alpha");
     let mut previous: Option<(webkit6::WebView, webkit6::WebView)> = None;
     for (slug, balance) in [("alpha", 731), ("beta", 521), ("alpha", 731)] {
@@ -56,14 +74,22 @@ fn idleterino_direct_switches_channels() {
             f64::from(chat.width()) / chat.zoom_level() >= 310.0
         });
         assert_eq!(player.zoom_level(), 1.0);
-        player.evaluate_javascript(r#"{
+        player.evaluate_javascript(
+            r#"{
             const v = document.querySelector('video');
             const before = v.getVideoPlaybackQuality().totalVideoFrames;
             v.addEventListener('timeupdate', () => {
                 if (!v.paused && v.currentTime > 0 && v.getVideoPlaybackQuality().totalVideoFrames > before)
                     document.title = 'moving';
             });
-        }"#, None, None, gtk::gio::Cancellable::NONE, |r| { r.unwrap(); });
+        }"#,
+            None,
+            None,
+            gtk::gio::Cancellable::NONE,
+            |r| {
+                r.unwrap();
+            },
+        );
         fixture_wait("new player frames", &|| {
             player.title().as_deref() == Some("moving")
         });
@@ -79,7 +105,38 @@ fn idleterino_direct_switches_channels() {
         eprintln!("DIRECT {slug} frames=advancing popout={balance} legacy=0");
         previous = Some((player, chat));
     }
-    let (player, _) = previous.unwrap();
+    let (player, chat) = previous.unwrap();
+    let row = |i: usize| page.balance_rows.borrow()[i].0.text().to_string();
+    assert_eq!(row(0), "731");
+    assert_eq!(row(1), "521", "switching keeps the number without a prefix");
+    let selected = page.selected.borrow().clone().unwrap();
+    let uri = chat.uri().unwrap();
+    page.apply_chat_balance(
+        1,
+        &selected,
+        &chat,
+        page.chat_balance_revision.get(),
+        &uri,
+        None,
+    );
+    assert_eq!(
+        page.fixture_balance(),
+        None,
+        "cached points cannot confirm a bonus"
+    );
+    assert_eq!(
+        row(1),
+        "521",
+        "one unavailable read cannot erase another channel"
+    );
+    assert_eq!(
+        row(0),
+        "731",
+        "the row holds the verified sample during refresh"
+    );
+    fixture_wait("fresh balance after a missing sample", &|| {
+        page.fixture_balance() == Some(731)
+    });
     player.evaluate_javascript(
         "document.querySelector('video').pause(); document.title='paused'",
         None,
@@ -96,13 +153,96 @@ fn idleterino_direct_switches_channels() {
     fixture_wait("explicit resume", &|| {
         player.title().as_deref() == Some("moving")
     });
+    // The other chat is closed. A fresh row has to come from the account's reader.
+    let beta = Channel::named(Platform::Twitch, "beta").unwrap();
+    let urls = vec![
+        beta.url(),
+        "https://kick.com/beta".to_owned(),
+        selected.url(),
+    ];
+    let set_old = || {
+        let at = std::time::Instant::now() - std::time::Duration::from_secs(90);
+        let mut history = page.balance_history.borrow_mut();
+        history.retain(|(c, _, _)| c != &beta);
+        history.push((beta.clone(), 430, at));
+        drop(history);
+        page.paint_saved_balance(&beta);
+    };
+    set_old();
+    page.expire_balance_history();
+    assert_eq!(
+        row(1),
+        "430",
+        "slow refresh cannot blank the row at 60 seconds"
+    );
+    let start = std::time::Instant::now();
+    page.refresh_twitch_points(&scope, &urls, start);
+    assert!(page.points.running());
+    page.refresh_twitch_points(&scope, &urls, start + std::time::Duration::from_secs(60));
+    fixture_wait("new amount from unopened popout", &|| row(1) == "521");
+    fixture_wait("points refresh settled", &|| !page.points.running());
+    assert_eq!(
+        page.fixture_default_views(),
+        Some((player.clone(), chat.clone()))
+    );
+    assert_eq!(page.fixture_current_channel().as_deref(), Some("alpha"));
+    set_old();
+    page.refresh_twitch_points(&scope, &urls, start + std::time::Duration::from_secs(59));
+    assert!(!page.points.running(), "too early");
+    assert_eq!(row(1), "430");
+    page.refresh_twitch_points(&scope, &urls, start + std::time::Duration::from_secs(60));
+    assert!(page.points.running(), "refresh is due at 60 seconds");
+    fixture_wait("second refresh updates beta without a click", &|| {
+        row(1) == "521"
+    });
+    fixture_wait("second refresh settled", &|| !page.points.running());
+    assert_eq!(page.balance_rows.borrow()[1].1.value.text(), "521 pts");
+    assert_eq!(
+        page.fixture_balance(),
+        Some(731),
+        "background amount cannot replace current chat"
+    );
+    if let Some(dir) = std::env::var_os("FIXTURE_CAPTURE_DIR") {
+        fixture_quiet(150);
+        let file = std::path::PathBuf::from(dir).join("list-balance.png");
+        assert!(
+            std::process::Command::new("/usr/bin/grim")
+                .arg(file)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    eprintln!("ROWS first=521 t59=430 t60=521 current=731 same_media=true");
+    set_old();
+    page.refresh_twitch_points(&scope, &urls, start + std::time::Duration::from_secs(120));
+    fixture_quiet(90);
+    status.document_token = Some("doc-b".into());
+    crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
+    fixture_wait("changed document discards the late amount", &|| {
+        !page.points.running()
+    });
+    assert_eq!(row(1), "430");
+    eprintln!("ROWS stale_document=ignored");
+    status.document_token = Some(scope.document_token.clone());
+    crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
+    page.refresh_twitch_points(&scope, &urls, start + std::time::Duration::from_secs(180));
+    fixture_quiet(80);
+    page.remember_points(&beta, 1540);
+    page.paint_saved_balance(&beta);
+    fixture_wait("newer sample takes priority", &|| !page.points.running());
+    assert_eq!(row(1), "1.540");
+    eprintln!("ROWS newer_sample=preserved");
     page.fixture_hold_chat_balance();
     fixture_wait("hold a sample from account 1", &|| {
         page.fixture_held_chat_balance() == Some(731)
     });
     let second = webkit6::NetworkSession::new_ephemeral();
     page.fixture_account_session(2, second.clone());
+    page.refresh_twitch_points(&scope, &urls, start + std::time::Duration::from_secs(240));
+    assert!(page.points.running());
     assert!(page.select_account(2));
+    assert!(!page.points.running());
     page.fixture_select_stream("twitch", "beta");
     page.fixture_deliver_chat_balance();
     let (player_two, chat_two) = page.fixture_default_views().unwrap();
@@ -122,7 +262,49 @@ fn idleterino_direct_switches_channels() {
         None,
         "no proof, no inherited points"
     );
+    assert_eq!(row(0), "—");
+    assert_eq!(row(1), "—");
     eprintln!("DIRECT_ACCOUNT_SWITCH stale_discarded=true no_anonymous_balance=true");
     page.fixture_clear_manual();
+    // No chat is on screen. The list must handle both zero and explicit sign-out.
+    page.select_account(1);
+    page.set_auto_scope(1, Some((&scope.character, &scope.session)));
+    let empty = Channel::named(Platform::Twitch, "empty").unwrap();
+    let loggedout = Channel::named(Platform::Twitch, "loggedout").unwrap();
+    page.set_catalog(&[empty.url(), loggedout.url()], &[], true);
+    page.tabs[Platform::Twitch.index() + 1].emit_clicked();
+    page.fixture_clear_manual();
+    fixture_wait("original session", &|| {
+        page.direct_points_session() == Some(session.clone())
+    });
+    page.remember_points(&empty, 521);
+    page.paint_saved_balance(&empty);
+    assert_eq!(row(0), "521");
+    let now = std::time::Instant::now();
+    page.refresh_twitch_points(&scope, &[empty.url()], now);
+    assert!(page.points.running());
+    fixture_wait("read zero on a closed channel", &|| !page.points.running());
+    let zero = row(0);
+    page.profile_recheck_fixture.borrow_mut()[0] =
+        Some("<header><button data-a-target='login-button'>Log In</button></header>".into());
+    page.refresh_twitch_points(
+        &scope,
+        &[loggedout.url()],
+        now + std::time::Duration::from_secs(60),
+    );
+    fixture_wait("closed chat sign-out", &|| {
+        !page.points.running() && !page.fixture_foreground_recheck_running()
+    });
+    eprintln!(
+        "ROWS closed_chat previous=521 zero={zero} after_signout={} confirmed={} logged_out={}",
+        row(0),
+        page.direct_points_session().is_some(),
+        page.twitch_logged_out.get()[0]
+    );
+    assert_eq!(zero, "0", "a confirmed zero supersedes a saved balance");
+    assert_eq!(row(0), "—", "signed-out rows must be cleared");
+    assert!(page.twitch_logged_out.get()[0]);
+    assert!(page.direct_points_session().is_none());
+    assert!(page.fixture_default_views().is_none());
     window.close();
 }

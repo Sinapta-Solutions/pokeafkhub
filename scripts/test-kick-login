@@ -123,6 +123,10 @@ class Document(BaseHTTPRequestHandler):
             points = 731 if path == "/popout/alpha/chat.html" else 521
             body = (f'<div class="community-points-summary"><span data-test-selector="copo-balance-string">'
                     f'{points}</span></div><textarea></textarea>').encode()
+        elif path == "/popout/empty/chat.html" and self.server.server_port == 18766:
+            body = b'<div class="community-points-summary"><span data-test-selector="copo-balance-string">0</span></div>'
+        elif path == "/popout/loggedout/chat.html" and self.server.server_port == 18766:
+            body = b'<header><button data-a-target="login-button">Log In</button></header>'
         elif path == "/chat.html":
             body = b"<title>Chat fixture</title>"
         elif path == "/beta" and self.server.server_port == 18771:
