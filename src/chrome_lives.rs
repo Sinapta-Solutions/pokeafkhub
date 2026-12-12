@@ -328,6 +328,20 @@ const TWITCH_CHAT_BALANCE: &str = r#"(()=>{
 })()"#;
 
 #[cfg(feature = "lives-media")]
+fn kick_login_allows_blank(platform: Platform, uri: &str, current_uri: Option<&str>, current_login: impl FnOnce() -> bool) -> bool {
+    platform == Platform::Kick && uri == "about:blank"
+        && current_uri.and_then(|uri| gtk::glib::Uri::parse(uri, gtk::glib::UriFlags::NONE).ok())
+            .is_some_and(|uri| {
+                uri.scheme() == "https" && uri.userinfo().is_none()
+                    && uri.host().is_some_and(|host| {
+                        let host = host.to_ascii_lowercase();
+                        host == "kick.com" || host.ends_with(".kick.com")
+                    })
+            })
+        && current_login()
+}
+
+#[cfg(feature = "lives-media")]
 const KICK_CHAT_BALANCE: &str = r#"(()=>{
     const visible = e => !!e && e.getClientRects().length > 0 && getComputedStyle(e).visibility === 'visible';
     const chat = location.pathname.startsWith('/popout/') ? document : document.querySelector('#channel-chatroom');
@@ -2517,6 +2531,7 @@ impl LivesPage {
             let toast = toast.clone();
             #[cfg(feature = "dev-logs")]
             let seen = diagnostic_seen.clone();
+            let expected_session = session.clone();
             move |view, decision, kind| {
                 if kind != webkit6::PolicyDecisionType::NavigationAction { return false; }
                 if let (Some(page), Some(window)) = (page.upgrade(), owned.upgrade()) {
@@ -2527,7 +2542,18 @@ impl LivesPage {
                 let action = decision.downcast_ref::<webkit6::NavigationPolicyDecision>()
                     .and_then(|d| d.navigation_action());
                 let uri = action.and_then(|a| a.request()).and_then(|r| r.uri());
-                let allowed = uri.as_deref().and_then(|uri| gtk::glib::Uri::parse(uri, gtk::glib::UriFlags::NONE).ok())
+                let neutral = uri.as_deref().is_some_and(|uri| {
+                    kick_login_allows_blank(platform, uri, view.uri().as_deref(), || {
+                        page.upgrade().zip(owned.upgrade()).is_some_and(|(page, window)| {
+                            page.account.get() == account && page.shown_account.get() == account
+                                && page.login_owner.get() == Some((account, Platform::Kick))
+                                && page.is_current_login_view(&window, view) && page.root.is_mapped()
+                                && window.is_visible() && view.is_mapped()
+                                && page.is_current_profile_session(account, view, &expected_session)
+                        })
+                    })
+                });
+                let allowed = neutral || uri.as_deref().and_then(|uri| gtk::glib::Uri::parse(uri, gtk::glib::UriFlags::NONE).ok())
                     .is_some_and(|uri| {
                         let host = uri.host().map(|h| h.to_ascii_lowercase());
                         let domain = match platform { Platform::Twitch => "twitch.tv", Platform::Kick => "kick.com" };
@@ -6029,6 +6055,130 @@ mod tests {
         assert!(page.manual.borrow()[0].iter().any(|c| c.name == "manual"), "manual entry remains available");
         eprintln!("RETURN_MANUAL absent=no_restore entry=preserved");
         window.close();
+    }
+
+    #[cfg(feature = "lives-media")]
+    #[test]
+    fn kick_login_neutral_navigation_policy() {
+        let origin = Some("https://kick.com/login");
+        assert!(kick_login_allows_blank(Platform::Kick, "about:blank", origin, || true));
+        assert!(!kick_login_allows_blank(Platform::Kick, "about:blank", origin, || false));
+        assert!(!kick_login_allows_blank(Platform::Twitch, "about:blank", origin, || true));
+        for target in ["about:blank#x", "about:blank?x", "about:srcdoc", "ABOUT:BLANK", "data:text/html,x"] {
+            assert!(!kick_login_allows_blank(Platform::Kick, target, origin, || true), "{target}");
+        }
+        for origin in [None, Some("http://kick.com/"), Some("https://kick.com.invalid/"),
+            Some("https://user@kick.com/"), Some("about:blank")] {
+            assert!(!kick_login_allows_blank(Platform::Kick, "about:blank", origin, || true), "{origin:?}");
+        }
+    }
+
+    #[cfg(feature = "lives-media")]
+    #[test]
+    #[ignore = "requires private loopback TLS and GTK"]
+    fn kick_blank_navigation_is_limited_to_current_drawer() {
+        gtk::init().unwrap();
+        let dir = std::env::temp_dir().join(format!("pokehub-kick-blank-{}", std::process::id()));
+        let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), None);
+        page.enable_media(&dir);
+        let session = webkit6::NetworkSession::new_ephemeral();
+        let cert = gtk::gio::TlsCertificate::from_file(std::env::var("FIXTURE_TLS_CERT").unwrap()).unwrap();
+        session.allow_tls_certificate_for_host(&cert, "kick.com");
+        page.media_sessions.borrow_mut()[0] = Some(session.clone());
+        let main = gtk::Window::builder().default_width(800).default_height(600).child(&page.root).build();
+        let surface = gtk::Window::builder().default_width(540).default_height(760).build();
+        page.set_login_surface(&surface); main.present(); page.open_login(Platform::Kick);
+        let view = surface.child().unwrap().first_child().unwrap().last_child().unwrap().downcast::<webkit6::WebView>().unwrap();
+        let passed = Rc::new(Cell::new(0u32));
+        view.connect_decide_policy({ let passed=passed.clone(); move |_, decision, kind| {
+            if kind == webkit6::PolicyDecisionType::NavigationAction
+                && decision.downcast_ref::<webkit6::NavigationPolicyDecision>().and_then(|d| d.navigation_action())
+                    .and_then(|a| a.request()).and_then(|r| r.uri()).as_deref() == Some("about:blank") {
+                passed.set(passed.get()+1);
+            }
+            false
+        }});
+        let wait = |label: &str, ready: &dyn Fn() -> bool| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while !ready() && std::time::Instant::now() < end {
+                while gtk::glib::MainContext::default().pending() { gtk::glib::MainContext::default().iteration(false); }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(ready(), "blank fixture timeout: {label}");
+        };
+        let eval = |script: &str| {
+            let result=Rc::new(RefCell::new(None::<String>)); let done=result.clone();
+            view.evaluate_javascript(script, None, None, gtk::gio::Cancellable::NONE, move |r| { done.replace(Some(r.unwrap().to_str().to_string())); });
+            wait("script", &|| result.borrow().is_some());
+            let value=result.borrow().clone().unwrap(); value
+        };
+        let quiet = || { let l=gtk::glib::MainLoop::new(None,false); let q=l.clone();
+            gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(600), move || q.quit()); l.run(); };
+        view.load_uri("https://kick.com:18443/blank-parent");
+        wait("parent", &|| view.title().as_deref()==Some("blank-parent") && !view.is_loading());
+        assert_eq!(eval("document.querySelector('#frame').contentWindow.location.pathname"), "/login");
+        let _ = eval("document.querySelector('#frame').src='about:blank'; 'sent'"); quiet();
+        assert_eq!(eval("document.querySelector('#frame').contentWindow.location.href"), "about:blank", "neutral iframe navigation must be allowed");
+        assert!(passed.get()>0, "the actual WebKit action must reach the allowed policy path");
+        for near in ["about:blank#x", "about:blank?x", "about:blank/extra", "about:srcdoc", "data:text/html,x"] {
+            let _=eval("document.querySelector('#frame').src='/login'; 'sent'"); quiet();
+            assert_eq!(eval("document.querySelector('#frame').contentWindow.location.pathname"), "/login");
+            let script=format!("document.querySelector('#frame').src={}; 'sent'", serde_json::to_string(near).unwrap());
+            let _=eval(&script); quiet();
+            assert_eq!(eval("document.querySelector('#frame').contentWindow.location.pathname"), "/login", "near-case must remain blocked");
+        }
+        let _=eval("document.querySelector('#frame').src='/login'; 'sent'"); quiet();
+        page.account.set(2);
+        let _=eval("document.querySelector('#frame').src='about:blank'; 'sent'"); quiet();
+        assert_eq!(eval("document.querySelector('#frame').contentWindow.location.pathname"), "/login", "old account must not allow the neutral action");
+        page.account.set(1);
+        page.media_sessions.borrow_mut()[0] = Some(webkit6::NetworkSession::new_ephemeral());
+        let _=eval("document.querySelector('#frame').src='about:blank'; 'sent'"); quiet();
+        assert_eq!(eval("document.querySelector('#frame').contentWindow.location.pathname"), "/login", "replaced session must not allow the neutral action");
+        page.media_sessions.borrow_mut()[0] = Some(session.clone());
+        assert!(!page.login_controls[1].has_css_class("connected"));
+        assert_eq!(view.network_session(), Some(session.clone()));
+        let before_top = passed.get();
+        view.load_uri("about:blank"); quiet();
+        if passed.get() > before_top {
+            wait("top neutral", &|| view.uri().as_deref() == Some("about:blank") && !view.is_loading());
+            assert!(!page.confirm_login_identity(1, Platform::Kick, &surface, &view, page.login_generation.get(), "fixture_name"));
+            eprintln!("fixture: top neutral accepted, identity refused");
+        } else {
+            eprintln!("fixture: top neutral conservatively refused");
+        }
+        view.load_html("<title>foreign-fixture</title>", Some("https://foreign.invalid/")); quiet();
+        assert_ne!(view.title().as_deref(), Some("foreign-fixture"), "an unrelated origin cannot become the current document");
+        view.load_uri("https://kick.com:18443/blank-parent");
+        wait("restore official document", &|| view.title().as_deref() == Some("blank-parent") && !view.is_loading());
+        let before = passed.get();
+        page.close_login(); view.load_uri("about:blank"); quiet();
+        assert_eq!(passed.get(), before, "closed drawer must not allow the action");
+        page.open_login(Platform::Kick);
+        let panel = surface.child().unwrap().first_child().unwrap().downcast::<gtk::Box>().unwrap();
+        let original = panel.last_child().unwrap().downcast::<webkit6::WebView>().unwrap();
+        panel.remove(&original);
+        let blank = Media::new_view(&session);
+        panel.append(&blank);
+        blank.load_uri("about:blank");
+        wait("neutral synthetic view", &|| blank.uri().as_deref() == Some("about:blank") && !blank.is_loading() && blank.is_mapped());
+        assert!(page.is_current_login_view(&surface, &blank));
+        assert_eq!(page.login_owner.get(), Some((1, Platform::Kick)));
+        assert!(!page.confirm_login_identity(1, Platform::Kick, &surface, &blank, page.login_generation.get(), "fixture_name"), "a blank document cannot confirm identity");
+        page.close_login(); page.open_login(Platform::Twitch);
+        let twitch = surface.child().unwrap().first_child().unwrap().last_child().unwrap().downcast::<webkit6::WebView>().unwrap();
+        twitch.load_html("<title>twitch-fixture</title>", Some("https://www.twitch.tv/login"));
+        wait("twitch synthetic document", &|| twitch.title().as_deref() == Some("twitch-fixture") && !twitch.is_loading());
+        let twitch_passed = Rc::new(Cell::new(false));
+        twitch.connect_decide_policy({ let twitch_passed=twitch_passed.clone(); move |_, decision, kind| {
+            if kind == webkit6::PolicyDecisionType::NavigationAction
+                && decision.downcast_ref::<webkit6::NavigationPolicyDecision>().and_then(|d| d.navigation_action())
+                    .and_then(|a| a.request()).and_then(|r| r.uri()).as_deref() == Some("about:blank") { twitch_passed.set(true); }
+            false
+        }});
+        twitch.load_uri("about:blank"); quiet();
+        assert!(!twitch_passed.get(), "the Twitch policy must remain unchanged");
+        surface.close(); main.close(); drop(page); let _=std::fs::remove_dir_all(dir);
     }
 
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]

@@ -49,6 +49,11 @@ fi
 exe=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "pokeafk-hub"
   and .executable != null and (.profile.test | not) and (.features | index("toolbar"))) | .executable' "$report")
 if [[ -n "$exe" ]]; then
+  lives_features=$(jq -r --arg exe "$exe" 'select(.reason == "compiler-artifact"
+    and .executable == $exe and (.features | index("lives-media"))) | .features | join(",")' "$report")
+  if [[ -n "$lives_features" ]]; then
+    "$project/scripts/test-kick-login" "$lives_features"
+  fi
   "$project/scripts/test-drawer" "$exe"
   "$exe" --stage-local "$state" "$project/extension"
 fi

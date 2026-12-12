@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "$0")/.."
+
+if [[ ${1:-} != --inside ]]; then
+  features=${1:?Informe as features do pacote separadas por vírgulas.}
+  sway=$(command -v sway)
+  scratch=$(mktemp -d)
+  trap 'rm -rf -- "$scratch"' EXIT
+  cargo test --locked --bin pokeafk-hub --no-default-features --features "$features" \
+    --no-run --message-format=json-render-diagnostics > "$scratch/cargo.jsonl"
+  test_bin=$(jq -ers '
+    map(select(.reason == "compiler-artifact" and .target.name == "pokeafk-hub"
+      and .profile.test and .executable != null))
+    | if length == 1 then .[0].executable else error("Binário de teste de Lives ausente") end
+  ' "$scratch/cargo.jsonl")
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=kick.com \
+    -addext subjectAltName=DNS:kick.com -keyout "$scratch/key.pem" -out "$scratch/cert.pem" 2>/dev/null
+  printf '127.0.0.1 localhost kick.com\n' > "$scratch/hosts"
+  printf 'hosts: files\n' > "$scratch/nsswitch.conf"
+  printf '<busconfig><type>session</type><listen>unix:tmpdir=%s</listen><policy context="default"><allow send_destination="*"/><allow receive_sender="*"/><allow own="*"/></policy></busconfig>\n' "$scratch" > "$scratch/dbus.conf"
+  # Keep the source and Cargo target accessible while giving WebKit a private profile.
+  timeout --kill-after=5s 45s bwrap --unshare-net --unshare-pid --die-with-parent --new-session \
+    --ro-bind / / --bind "$scratch" "$scratch" --ro-bind "$scratch/hosts" /etc/hosts \
+    --ro-bind "$scratch/nsswitch.conf" /etc/nsswitch.conf --dev /dev --proc /proc \
+    --unsetenv DBUS_SESSION_BUS_ADDRESS --unsetenv WAYLAND_DISPLAY --unsetenv WAYLAND_SOCKET \
+    --unsetenv DISPLAY --unsetenv SWAYSOCK --unsetenv HYPRLAND_INSTANCE_SIGNATURE \
+    --unsetenv HTTP_PROXY --unsetenv HTTPS_PROXY --unsetenv ALL_PROXY \
+    --unsetenv http_proxy --unsetenv https_proxy --unsetenv all_proxy \
+    -- dbus-run-session --config-file="$scratch/dbus.conf" -- bash "$PWD/scripts/test-kick-login" --inside "$test_bin" "$sway" "$scratch" \
+    | tee "$scratch/test.log"
+  grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$scratch/test.log"
+  exit
+fi
+
+test_bin=$2
+sway=$3
+scratch=$4
+cd -- "$scratch"
+export HOME="$scratch/home" XDG_RUNTIME_DIR="$scratch/wayland" TMPDIR="$scratch" GDK_BACKEND=wayland GTK_A11Y=none
+export XDG_CACHE_HOME="$HOME/.cache" XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share"
+export NO_PROXY=kick.com,127.0.0.1 GSETTINGS_BACKEND=memory FIXTURE_TLS_CERT="$scratch/cert.pem"
+export WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=pixman GSK_RENDERER=cairo
+export WEBKIT_DISABLE_DMABUF_RENDERER=1
+install -d -m 700 "$HOME" "$XDG_RUNTIME_DIR"
+printf 'xwayland disable\nswaybg_command -\noutput * resolution 1024x900\nfor_window [app_id=".*"] floating enable\n' > sway.conf
+"$sway" -c sway.conf > sway.log 2>&1 &
+compositor=$!
+server=
+cleanup() {
+  kill "$compositor" ${server:+"$server"} 2>/dev/null || true
+  wait "$compositor" ${server:+"$server"} 2>/dev/null || true
+}
+trap cleanup EXIT
+for ((i=0; i<100; i++)); do
+  display=$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -type s -name 'wayland-*' -print -quit)
+  if [[ -n "$display" ]]; then break; fi
+  if ! kill -0 "$compositor" 2>/dev/null; then cat sway.log >&2; exit 1; fi
+  sleep .05
+done
+[[ -S "$display" ]]
+export WAYLAND_DISPLAY="$display"
+
+python3 - <<'PY' &
+import ssl
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+
+class Document(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        body = b"<title>fixture</title>"
+        if self.path == "/blank-parent":
+            body = b"<title>blank-parent</title><iframe id='frame' src='/login'></iframe>"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+server = ThreadingHTTPServer(("127.0.0.1", 18443), Document)
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+context.load_cert_chain("cert.pem", "key.pem")
+server.socket = context.wrap_socket(server.socket, server_side=True)
+Path("tls-ready").touch()
+server.serve_forever()
+PY
+server=$!
+for ((i=0; i<100; i++)); do
+  if [[ -e tls-ready ]]; then break; fi
+  kill -0 "$server"
+  sleep .05
+done
+[[ -e tls-ready ]]
+"$test_bin" chrome_lives::tests::kick_blank_navigation_is_limited_to_current_drawer \
+  --exact --ignored --nocapture --test-threads=1
