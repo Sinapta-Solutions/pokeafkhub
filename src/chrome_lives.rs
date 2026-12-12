@@ -185,12 +185,15 @@ fn channel_pilot_enabled(platform: Platform) -> bool {
 #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
 fn uses_official_first(platform: Platform) -> bool {
     #[cfg(test)]
-    return channel_page_override(platform).is_none() && std::env::var_os(match platform {
-        Platform::Kick => "FIXTURE_KICK_PILOT",
-        Platform::Twitch => "FIXTURE_TWITCH_PILOT",
-    }).is_some();
-    #[cfg(not(test))]
-    return channel_page_override(platform).unwrap_or(true);
+    {
+        if channel_page_override(platform).is_some() { return false; }
+        if std::env::var_os(match platform {
+            Platform::Kick => "FIXTURE_KICK_PILOT",
+            Platform::Twitch => "FIXTURE_TWITCH_PILOT",
+        }).is_some() { return true; }
+        if platform == Platform::Kick { return false; }
+    }
+    channel_page_override(platform).unwrap_or(platform == Platform::Kick)
 }
 
 fn manual_batch(
@@ -5356,6 +5359,35 @@ mod tests {
         view.load_html(&profile, Some("https://www.twitch.tv/settings/profile"));
         fixture_wait("manual Twitch identity", &|| page.login_window.borrow().is_none());
         assert_eq!(page.login_controls[Platform::Twitch.index()].tooltip_text().as_deref(), Some(format!("Twitch conectada como {name}").as_str()));
+    }
+
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    #[test]
+    #[ignore = "private GTK/WebKit, loopback only"]
+    fn manual_twitch_uses_player_and_chat_on_selection() {
+        use webkit6::prelude::*;
+        gtk::init().unwrap();
+        assert!(!uses_official_first(Platform::Twitch));
+        let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), None);
+        let session = webkit6::NetworkSession::new_ephemeral();
+        page.fixture_account_session(1, session.clone());
+        let window = gtk::Window::builder().default_width(1250).default_height(820).child(&page.root).build();
+        window.present();
+        fixture_wait("Lives mapped", &|| page.root.is_mapped());
+        page.fixture_select_alpha();
+        let (player, chat) = page.fixture_default_views().unwrap();
+        fixture_wait("separate player and chat loaded", &|| {
+            player.title().as_deref() == Some("Player fixture")
+                && chat.title().as_deref() == Some("Chat fixture")
+                && player.is_visible() && chat.is_visible()
+        });
+        assert_eq!(player.network_session(), Some(session.clone()));
+        assert_eq!(chat.network_session(), Some(session));
+        assert_eq!(page.fixture_media_load_count(), (1, 1));
+        assert_eq!(page.fixture_channel_pilot_load_starts.get(), 0);
+        assert!(page.channel_pilot.borrow().is_none());
+        eprintln!("LIVES_DEFAULT_PLAYER player_loads=1 chat_loads=1 channel_page_loads=0");
+        window.close();
     }
 
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]

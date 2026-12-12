@@ -30,7 +30,7 @@ if [[ ${1:-} != --inside ]]; then
     -- dbus-run-session --config-file="$scratch/dbus.conf" -- bash "$PWD/scripts/test-kick-login" --inside "$test_bin" "$sway" "$scratch" "$features" \
     | tee "$scratch/test.log"
   expected=1
-  if [[ ",$features," == *,dev-logs,* ]]; then expected=2; fi
+  if [[ ",$features," == *,dev-logs,* ]]; then expected=3; fi
   [[ $(grep -Ec '^test result: ok\. 1 passed; 0 failed;' "$scratch/test.log") == "$expected" ]]
   exit
 fi
@@ -69,6 +69,7 @@ import ssl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
+from urllib.parse import urlsplit
 
 
 class Document(BaseHTTPRequestHandler):
@@ -77,9 +78,14 @@ class Document(BaseHTTPRequestHandler):
 
     def do_GET(self):
         body = b"<title>fixture</title>"
-        if self.path == "/blank-parent":
+        path = urlsplit(self.path).path
+        if path == "/blank-parent":
             body = b"<title>blank-parent</title><iframe id='frame' src='/login'></iframe>"
-        elif self.path == "/alpha":
+        elif path == "/player.html":
+            body = b"<title>Player fixture</title>"
+        elif path == "/chat.html":
+            body = b"<title>Chat fixture</title>"
+        elif path == "/alpha":
             body = b"""<!doctype html><meta charset="utf-8"><title>Alpha</title>
 <div><main class="twilight-main"><div class="persistent-player"><video></video></div></main>
 <aside class="right-column"><div class="chat-shell"></div></aside></div>"""
@@ -94,8 +100,9 @@ server = ThreadingHTTPServer(("127.0.0.1", 18443), Document)
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 context.load_cert_chain("cert.pem", "key.pem")
 server.socket = context.wrap_socket(server.socket, server_side=True)
-twitch = ThreadingHTTPServer(("127.0.0.1", 18771), Document)
-Thread(target=twitch.serve_forever, daemon=True).start()
+for port in (18765, 18766, 18771):
+    twitch = ThreadingHTTPServer(("127.0.0.1", port), Document)
+    Thread(target=twitch.serve_forever, daemon=True).start()
 Path("tls-ready").touch()
 server.serve_forever()
 PY
@@ -109,6 +116,9 @@ done
 "$test_bin" chrome_lives::tests::kick_blank_navigation_is_limited_to_current_drawer \
   --exact --ignored --nocapture --test-threads=1
 if [[ ",$features," == *,dev-logs,* ]]; then
+  env -u POKEHUB_DEV_TWITCH_PAGE -u FIXTURE_TWITCH_PILOT FIXTURE_LOCAL_LOADS=1 \
+    "$test_bin" chrome_lives::tests::manual_twitch_uses_player_and_chat_on_selection \
+    --exact --ignored --nocapture --test-threads=1
   env -u POKEHUB_DEV_TWITCH_PAGE -u FIXTURE_TWITCH_READY FIXTURE_TWITCH_PILOT=1 FIXTURE_LOCAL_LOADS=1 \
     "$test_bin" chrome_lives::tests::manual_twitch_waits_for_allocated_panels_before_loading \
     --exact --ignored --nocapture --test-threads=1
