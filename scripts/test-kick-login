@@ -27,15 +27,18 @@ if [[ ${1:-} != --inside ]]; then
     --unsetenv DISPLAY --unsetenv SWAYSOCK --unsetenv HYPRLAND_INSTANCE_SIGNATURE \
     --unsetenv HTTP_PROXY --unsetenv HTTPS_PROXY --unsetenv ALL_PROXY \
     --unsetenv http_proxy --unsetenv https_proxy --unsetenv all_proxy \
-    -- dbus-run-session --config-file="$scratch/dbus.conf" -- bash "$PWD/scripts/test-kick-login" --inside "$test_bin" "$sway" "$scratch" \
+    -- dbus-run-session --config-file="$scratch/dbus.conf" -- bash "$PWD/scripts/test-kick-login" --inside "$test_bin" "$sway" "$scratch" "$features" \
     | tee "$scratch/test.log"
-  grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$scratch/test.log"
+  expected=1
+  if [[ ",$features," == *,dev-logs,* ]]; then expected=2; fi
+  [[ $(grep -Ec '^test result: ok\. 1 passed; 0 failed;' "$scratch/test.log") == "$expected" ]]
   exit
 fi
 
 test_bin=$2
 sway=$3
 scratch=$4
+features=$5
 cd -- "$scratch"
 export HOME="$scratch/home" XDG_RUNTIME_DIR="$scratch/wayland" TMPDIR="$scratch" GDK_BACKEND=wayland GTK_A11Y=none
 export XDG_CACHE_HOME="$HOME/.cache" XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share"
@@ -43,7 +46,7 @@ export NO_PROXY=kick.com,127.0.0.1 GSETTINGS_BACKEND=memory FIXTURE_TLS_CERT="$s
 export WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=pixman GSK_RENDERER=cairo
 export WEBKIT_DISABLE_DMABUF_RENDERER=1
 install -d -m 700 "$HOME" "$XDG_RUNTIME_DIR"
-printf 'xwayland disable\nswaybg_command -\noutput * resolution 1024x900\nfor_window [app_id=".*"] floating enable\n' > sway.conf
+printf 'xwayland disable\nswaybg_command -\noutput * resolution 1440x900\nfor_window [app_id=".*"] floating enable\n' > sway.conf
 "$sway" -c sway.conf > sway.log 2>&1 &
 compositor=$!
 server=
@@ -65,6 +68,7 @@ python3 - <<'PY' &
 import ssl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 
 
 class Document(BaseHTTPRequestHandler):
@@ -75,6 +79,10 @@ class Document(BaseHTTPRequestHandler):
         body = b"<title>fixture</title>"
         if self.path == "/blank-parent":
             body = b"<title>blank-parent</title><iframe id='frame' src='/login'></iframe>"
+        elif self.path == "/alpha":
+            body = b"""<!doctype html><meta charset="utf-8"><title>Alpha</title>
+<div><main class="twilight-main"><div class="persistent-player"><video></video></div></main>
+<aside class="right-column"><div class="chat-shell"></div></aside></div>"""
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         self.send_header("Content-Length", str(len(body)))
@@ -86,6 +94,8 @@ server = ThreadingHTTPServer(("127.0.0.1", 18443), Document)
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 context.load_cert_chain("cert.pem", "key.pem")
 server.socket = context.wrap_socket(server.socket, server_side=True)
+twitch = ThreadingHTTPServer(("127.0.0.1", 18771), Document)
+Thread(target=twitch.serve_forever, daemon=True).start()
 Path("tls-ready").touch()
 server.serve_forever()
 PY
@@ -98,3 +108,8 @@ done
 [[ -e tls-ready ]]
 "$test_bin" chrome_lives::tests::kick_blank_navigation_is_limited_to_current_drawer \
   --exact --ignored --nocapture --test-threads=1
+if [[ ",$features," == *,dev-logs,* ]]; then
+  env -u POKEHUB_DEV_TWITCH_PAGE -u FIXTURE_TWITCH_READY FIXTURE_TWITCH_PILOT=1 FIXTURE_LOCAL_LOADS=1 \
+    "$test_bin" chrome_lives::tests::manual_twitch_waits_for_allocated_panels_before_loading \
+    --exact --ignored --nocapture --test-threads=1
+fi

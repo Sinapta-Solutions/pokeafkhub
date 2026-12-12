@@ -1309,6 +1309,7 @@ impl LivesPage {
         let c = self.chat.root.compute_bounds(&self.channel_pilot_surface)?;
         let (vx, vy, vw, vh) = (v.x().round() as i32, v.y().round() as i32, v.width().round() as i32, v.height().round() as i32);
         let (cx, cy, cw, ch) = (c.x().round() as i32, c.y().round() as i32, c.width().round() as i32, c.height().round() as i32);
+        if vw <= 0 || vh <= 0 || cw <= 0 || ch <= 0 { return None }
         let (x, y) = (vx.min(cx), vy.min(cy));
         let (w, h) = ((vx + vw).max(cx + cw) - x, (vy + vh).max(cy + ch) - y);
         Some(([w, h, vx-x, vy-y, vw, vh, cx-x, cy-y, cw, ch], x, y))
@@ -1380,6 +1381,12 @@ impl LivesPage {
         if self.published_channel() && self.channel_pilot.borrow().as_ref().is_some_and(|pilot| {
             geometry == Some((pilot.rects, pilot.origin.0, pilot.origin.1))
         }) { return }
+        if geometry.is_none() {
+            self.channel_pilot_stable.set(None);
+            self.channel_pilot_stable_count.set(0);
+            if self.channel_pilot.borrow().is_some() { self.cancel_channel_pilot(); }
+            return;
+        }
         if geometry != self.channel_pilot_stable.get() {
             self.channel_pilot_stable.set(geometry);
             self.channel_pilot_stable_count.set(1);
@@ -5349,6 +5356,40 @@ mod tests {
         view.load_html(&profile, Some("https://www.twitch.tv/settings/profile"));
         fixture_wait("manual Twitch identity", &|| page.login_window.borrow().is_none());
         assert_eq!(page.login_controls[Platform::Twitch.index()].tooltip_text().as_deref(), Some(format!("Twitch conectada como {name}").as_str()));
+    }
+
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    #[test]
+    #[ignore = "private GTK/WebKit, loopback only"]
+    fn manual_twitch_waits_for_allocated_panels_before_loading() {
+        gtk::init().unwrap();
+        let css = gtk::CssProvider::new();
+        css.load_from_data(STYLE);
+        gtk::style_context_add_provider_for_display(
+            &gtk::gdk::Display::default().unwrap(), &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), None);
+        page.fixture_account_session(1, webkit6::NetworkSession::new_ephemeral());
+        let window = gtk::Window::builder().default_width(1250).default_height(820).child(&page.root).build();
+        window.present();
+        fixture_wait("real panels", &|| page.root.is_mapped() && page.player.root.width() > 200);
+        page.fixture_select_alpha();
+        page.player.root.allocate(0, 0, -1, None);
+        page.chat.root.allocate(0, 0, -1, None);
+        assert_eq!((page.player.root.width(), page.player.root.height()), (0, 0));
+        assert_eq!((page.chat.root.width(), page.chat.root.height()), (0, 0));
+        for _ in 0..5 { page.tick_channel_pilot(); }
+        assert!(page.loaded_channel.borrow().is_some(), "selection must be ready while layout is empty");
+        assert!(page.channel_pilot.borrow().is_none(), "invalid GTK panels must not start the official player");
+        assert_eq!(page.fixture_channel_pilot_load_starts.get(), 0);
+        page.player.root.queue_resize();
+        page.chat.root.queue_resize();
+        fixture_wait("official video starts after allocation", &|| page.fixture_channel_pilot_load_starts.get() == 1);
+        fixture_wait("official video publishes after allocation", &|| page.published_channel());
+        assert_eq!(page.fixture_channel_pilot_load_starts.get(), 1);
+        assert_eq!(page.fixture_media_load_count().0, 0, "no embed in parallel with official video");
+        eprintln!("LIVES_ALLOCATION zero_loads_while_empty=true official_loads_after_allocation=1");
+        window.close();
     }
 
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
