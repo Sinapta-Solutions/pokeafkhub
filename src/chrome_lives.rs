@@ -1705,7 +1705,11 @@ impl LivesPage {
                                         | "theater-not-selected" | "unusable-panels")) => reason,
                                     _ => "read-failed",
                                 };
-                                eprintln!("{log_tag} {stage}");
+                                if stage == "unsupported-geometry" {
+                                    eprintln!("{log_tag} {stage} rects={rects:?}");
+                                } else {
+                                    eprintln!("{log_tag} {stage}");
+                                }
                             }
                             if !accepted {
                                 page.cancel_channel_pilot();
