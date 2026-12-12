@@ -1,6 +1,9 @@
 #[cfg(feature = "lives-media")]
 #[path = "chrome_lives_idleterino.rs"]
 pub(crate) mod idleterino;
+#[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+#[path = "chrome_lives_bonus.rs"]
+mod bonus;
 
 use crate::chrome_pages::{ErrorToast, heading, note};
 use gtk::prelude::*;
@@ -1141,6 +1144,8 @@ pub(crate) struct LivesPage {
     channel_actions_width: gtk::SizeGroup,
     video_cover: gtk::Box,
     chest: gtk::Button,
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    bonus: bonus::Queue,
     auto: gtk::ToggleButton,
     auto_state: gtk::Label,
     auto_dir: Option<PathBuf>,
@@ -3685,9 +3690,7 @@ impl LivesPage {
         let view = chat.downgrade();
         let pending = Rc::new(Cell::new(false));
         #[cfg(feature = "dev-logs")]
-        let chest = Rc::new(RefCell::new(crate::chrome_lives_chest::Observer::default()));
-        #[cfg(feature = "dev-logs")]
-        let chest_pending = Rc::new(Cell::new(false));
+        self.watch_bonus(chat, account);
         #[cfg(feature = "dev-logs")]
         let seen = Rc::new(RefCell::new(std::collections::BTreeSet::new()));
         #[cfg(feature = "dev-logs")]
@@ -3717,37 +3720,6 @@ impl LivesPage {
             }
             pending.set(true);
             let revision = page.chat_balance_revision.get();
-            #[cfg(feature = "dev-logs")]
-            if !chest_pending.get() && channel.platform == Platform::Twitch
-                && page.confirmed_twitch_chat_session(account, &view)
-                && let Some(script) = crate::chrome_lives_chest::observe_script(&channel.name, &uri)
-            {
-                chest_pending.set(true);
-                let weak_page = Rc::downgrade(&page);
-                let weak_view = view.downgrade();
-                let (chest, chest_pending, channel, uri) = (chest.clone(), chest_pending.clone(), channel.clone(), uri.clone());
-                view.evaluate_javascript(&script, Some("pokehub-free-bonus"), None,
-                    gtk::gio::Cancellable::NONE, move |result| {
-                        chest_pending.set(false);
-                        let (Some(page), Some(view)) = (weak_page.upgrade(), weak_view.upgrade()) else { return };
-                        if page.chat_balance_revision.get() != revision || !check_owner(&page, &view)
-                            || page.selected.borrow().as_ref() != Some(&channel)
-                            || page.loaded_channel.borrow().as_ref() != Some(&channel)
-                            || view.is_loading() || view.uri().as_deref() != Some(uri.as_str())
-                            || !view.is_mapped() || !page.root.is_mapped()
-                            || !page.confirmed_twitch_chat_session(account, &view)
-                            || !page.accepts_visible_chat_uri(account, &channel, &view, &uri)
-                        { return }
-                        let Some(result) = result.ok().filter(|value| value.is_string()) else { return };
-                        if matches!(chest.borrow_mut().observe(account, &channel.name, &uri, revision, &result.to_str()),
-                            crate::chrome_lives_chest::Observation::Found(_))
-                            && let Some(dir) = page.media_dir.borrow().as_deref()
-                        {
-                            crate::chrome_activity::emit(dir, None, "info", "lives.bau.oferta",
-                                "Oferta gratuita observada no chat oficial.");
-                        }
-                    });
-            }
             let weak_page = Rc::downgrade(&page);
             let weak_view = view.downgrade();
             let channel = channel.clone();
@@ -5142,8 +5114,11 @@ pub(crate) fn build(
     let video_toggle = gtk::Button::new();
     let chest = gtk::Button::new();
     chest.add_css_class("lives-chest");
-    chest.set_tooltip_text(Some("Conferir baú na Twitch"));
-    chest.update_property(&[gtk::accessible::Property::Label("Conferir baú na Twitch")]);
+    let chest_label = if cfg!(all(feature = "lives-media", feature = "dev-logs")) {
+        "Coleta automática de baús gratuitos da Twitch"
+    } else { "Conferir baú na Twitch" };
+    chest.set_tooltip_text(Some(chest_label));
+    chest.update_property(&[gtk::accessible::Property::Label(chest_label)]);
     for (control, is_chest) in [(&video_toggle, false), (&chest, true)] {
         control.add_css_class("lives-video-action");
         control.set_cursor_from_name(Some("pointer"));
@@ -5347,6 +5322,8 @@ pub(crate) fn build(
         channel_actions_width: gtk::SizeGroup::new(gtk::SizeGroupMode::None),
         video_cover,
         chest,
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        bonus: bonus::Queue::default(),
         auto,
         auto_state,
         auto_dir: automation_dir.map(Path::to_path_buf),
@@ -5555,6 +5532,13 @@ pub(crate) fn build(
     page.chest.connect_clicked(move |_| {
         if let Some(page) = weak.upgrade().filter(|p| p.shown_account.get() == p.account.get()) {
             if page.selected.borrow().as_ref().is_some_and(|channel| channel.platform == Platform::Twitch) {
+                #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+                if page.auto.is_active() {
+                    page.error.inform("Auto ligado. Coleta de baús gratuitos da Twitch.");
+                } else {
+                    page.error.inform("Ligue o Auto para coletar baús gratuitos da Twitch.");
+                }
+                #[cfg(not(all(feature = "lives-media", feature = "dev-logs")))]
                 page.error.show("Baú indisponível no Hub.", "Confira o baú na página do canal.");
             }
         }
@@ -5719,6 +5703,8 @@ mod tests {
 
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
     include!("idleterino_fixture.rs");
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    include!("chrome_lives_chest_fixture.rs");
 
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
     #[test]

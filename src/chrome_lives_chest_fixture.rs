@@ -1,0 +1,158 @@
+#[test]
+#[ignore = "isolated GTK/WebKit, synthetic chat only"]
+fn twitch_free_bonus_is_one_click_and_needs_receipt() {
+    use webkit6::prelude::*;
+    gtk::init().unwrap();
+    let _drain = DrainWebKit;
+    let dir = std::env::temp_dir().join(format!("pokehub-chest-{}", std::process::id()));
+    crate::private_dir(&dir).unwrap();
+    let lock = std::fs::File::create(dir.join("conta-1.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let mut status = crate::chrome_restock::Status::default();
+    status.connected = true;
+    status.character = Some("Treinador A".into());
+    status.session = Some(format!("{}:1", std::process::id()));
+    status.document_href = Some("https://pokeafk.io/".into());
+    status.document_token = Some("fixture-token".into());
+    crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
+    let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), Some(&dir));
+    page.enable_media(&dir);
+    page.fixture_account_session(1, webkit6::NetworkSession::new_ephemeral());
+    page.fixture_auto_mark_confirmed(1);
+    page.set_auto_scope(1, Some(("Treinador A", status.session.as_deref().unwrap())));
+    let window = gtk::Window::builder().default_width(1024).default_height(760).child(&page.root).build();
+    window.present();
+    fixture_wait("Lives mapped", &|| page.root.is_mapped());
+    let channel = Channel::link("https://www.twitch.tv/alpha").unwrap();
+    let (_player, chat) = fixture_attach_media(&page, &channel);
+    let url = "https://www.twitch.tv/popout/alpha/chat?popout=";
+    chat.load_html(
+        r#"<title>ready</title>
+        <div class="community-points-summary"><span data-test-selector="copo-balance-string">710</span>
+        <button type="button" aria-label="Claim Bonus" onclick="
+          document.title = document.title === 'ready' ? 'clicked' : 'duplicate';
+          setTimeout(() => {
+            this.hidden = true;
+            document.querySelector('span').textContent = '760';
+            document.querySelector('[role=status]').textContent = 'You claimed 50 bonus points!';
+          }, 1200)"><span class="claimable-bonus__icon">Free</span></button>
+        <div role="status"></div></div>"#,
+        Some(url),
+    );
+    fixture_wait("official popout mounted", &|| {
+        chat.is_mapped()
+            && !chat.is_loading()
+            && chat.title().as_deref() == Some("ready")
+            && chat.uri().as_deref() == Some(url)
+    });
+    fixture_quiet(1200);
+    assert_eq!(chat.title().as_deref(), Some("ready"), "Auto off");
+    let restriction = dir.join("twitch-bonus/validation-only");
+    crate::private_dir(restriction.parent().unwrap()).unwrap();
+    std::fs::write(&restriction, "hold").unwrap();
+    page.auto.set_active(true);
+    assert!(page.auto.is_active());
+    fixture_quiet(710);
+    assert_eq!(chat.title().as_deref(), Some("ready"));
+    std::fs::write(&restriction, "1 alpha visible").unwrap();
+    fixture_wait("Auto clicks the free chest without a user gesture", &|| {
+        chat.title().as_deref() == Some("clicked")
+    });
+    assert!(page.bonus.credits.borrow().is_empty());
+    fixture_wait("same-channel receipt", &|| !page.bonus.credits.borrow().is_empty());
+    assert_eq!(*page.bonus.credits.borrow(), [(1, "alpha".to_owned(), 50)]);
+    eprintln!("CHEST_AUTO enabled=true user_gesture=false clicks=1 before=710 receipt=50 after=760");
+    assert_eq!(chat.title().as_deref(), Some("clicked"), "one click for the offer");
+    if let Some(dir) = std::env::var_os("FIXTURE_CAPTURE_DIR") {
+        fixture_quiet(160);
+        let snapshot = gtk::Snapshot::new();
+        window.snapshot_child(&page.root, &snapshot);
+        window
+            .renderer()
+            .unwrap()
+            .render_texture(&snapshot.to_node().unwrap(), None)
+            .save_to_png(std::path::PathBuf::from(dir).join("chest.png"))
+            .unwrap();
+    }
+    let trigger = |name: &str| {
+        let markup = format!(
+            r#"<title>new</title><div class="community-points-summary">
+          <span data-test-selector="copo-balance-string">810</span>
+          <button aria-label="Resgatar bônus" onclick="document.title='unexpected'">{name}</button>
+        </div>"#
+        );
+        chat.load_html(&markup, Some(url));
+        fixture_wait("new chat with same offer", &|| {
+            chat.title().as_deref() == Some("new") && !chat.is_loading()
+        });
+        fixture_quiet(780);
+        assert_eq!(chat.title().as_deref(), Some("new"));
+    };
+    std::fs::remove_file(&restriction).unwrap();
+    trigger("bônus");
+    eprintln!("CHEST_AUTO reload_duplicate=false");
+    let channel = Channel::link("https://www.twitch.tv/beta").unwrap();
+    page.selected.replace(Some(channel.clone()));
+    page.loaded_channel.replace(Some(channel));
+    let beta = "https://www.twitch.tv/popout/beta/chat?popout=";
+    chat.load_html(r#"<title>beta</title><div data-test-selector="community-points-summary">
+      <span data-test-selector="copo-balance-string">710</span><button aria-label="Resgatar bônus" data-cost="10"
+      onclick="document.title='unsafe'">Bônus</button></div>"#, Some(beta));
+    fixture_wait("paid offer", &|| chat.title().as_deref() == Some("beta") && !chat.is_loading());
+    fixture_quiet(840);
+    assert_eq!(chat.title().as_deref(), Some("beta"));
+    assert!(!dir.join("twitch-bonus/1-beta.pending").exists());
+    eprintln!("CHEST_AUTO paid_clicks=0");
+    chat.load_html(r#"<title>retry</title><div data-test-selector="community-points-summary">
+      <span data-test-selector="copo-balance-string">710</span><button aria-label="Resgatar bônus" type="button"
+      onclick="this.hidden=true;document.title='uncertain';document.querySelector('span').textContent='760'">Bônus</button>
+      <div role="status">You claimed 50 bonus points!</div></div>"#, Some(beta));
+    fixture_wait("automatic localized button", &|| chat.title().as_deref() == Some("uncertain"));
+    fixture_wait("response without fresh receipt", &|| !page.bonus.busy.get());
+    assert_eq!(page.bonus.credits.borrow().len(), 1);
+    let rows = crate::chrome_activity::recent(&dir).unwrap();
+    for (event, n) in [("lives.bau.clique", 2), ("lives.bau.confirmado", 1), ("lives.bau.incerto", 1)] {
+        assert_eq!(rows.iter().filter(|r| r.event == event).count(), n, "{event}");
+    }
+    eprintln!("CHEST_AUTO stale_receipt=false delta_alone_not_credited=true");
+    let session = chat.network_session().unwrap();
+    let stage = gtk::Overlay::new();
+    let parked = Media::with_session(&session);
+    let background = gtk::Window::builder().default_width(400).default_height(475).child(&stage).build();
+    stage.add_overlay(&parked.player);
+    stage.add_overlay(&parked.chat);
+    page.set_auto_video_parking(stage);
+    let gamma = Channel::link("https://www.twitch.tv/gamma").unwrap();
+    page.register_direct_auto(1, &gamma.url(), &parked.player, Some(&parked.chat));
+    let proof = auto_twitch_scope(&dir, 1, &status).unwrap();
+    page.auto_twitch_scopes.borrow_mut()[0] = Some(proof.clone());
+    page.auto_twitch_proofs.borrow_mut()[0] = Some(AutoTwitchProof {
+        scope: proof,
+        session,
+        until: std::time::Instant::now() + std::time::Duration::from_secs(30),
+    });
+    std::fs::write(&restriction, "1 gamma background").unwrap();
+    background.present();
+    parked.chat.load_html(
+        r#"<title>parked</title><div class="community-points-summary">
+      <span data-test-selector="copo-balance-string">710</span><button aria-label="Claim Bonus"
+      onclick="document.title='background';this.hidden=true;document.querySelector('span').textContent='760';
+      document.querySelector('[role=status]').textContent='You claimed 50 bonus points!'">
+      <span class="claimable-bonus__icon">Collect</span></button><div role="status"></div></div>"#,
+        Some("https://www.twitch.tv/popout/gamma/chat?popout="),
+    );
+    fixture_wait("Auto chat parked", &|| {
+        parked.chat.title().as_deref() == Some("parked") && !parked.chat.is_loading()
+    });
+    fixture_quiet(850);
+    assert_eq!(parked.chat.title().as_deref(), Some("parked"));
+    page.root.set_visible(false);
+    fixture_wait("Auto while Lives is unmapped", &|| parked.chat.title().as_deref() == Some("background"));
+    assert!(!page.root.is_mapped());
+    page.fixture_auto_expire(1);
+    fixture_wait("stale result after losing proof", &|| !page.bonus.busy.get());
+    assert_eq!(page.bonus.credits.borrow().len(), 1);
+    eprintln!("CHEST_AUTO background_clicks=1 wrong_page_clicks=0 expired_receipt_rejected=true");
+    background.close();
+    window.close();
+}

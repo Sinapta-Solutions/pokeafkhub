@@ -14,7 +14,8 @@ const FREE_BONUS_CONTROL: &str = r#"(expectedChannel, expectedHref, expectedDocu
     if (expectedDocument && documentToken !== expectedDocument) return '#scope';
     if (document.readyState === 'loading' || !document.documentElement) return '#loading';
     const visible = node => !!node && node.getClientRects().length > 0
-        && getComputedStyle(node).visibility === 'visible' && getComputedStyle(node).display !== 'none';
+        && getComputedStyle(node).visibility === 'visible' && getComputedStyle(node).display !== 'none'
+        && (!node.checkVisibility || node.checkVisibility({opacityProperty:true,visibilityProperty:true}));
     if ([...document.querySelectorAll('[data-a-target="login-button"]')]
         .some(node => visible(node) && node.closest('header,nav,[role="banner"]'))) return '#scope';
     const rooms = channelPage ? [...document.querySelectorAll('.right-column .chat-shell .chat-room')].filter(visible) : [document];
@@ -38,22 +39,30 @@ const FREE_BONUS_CONTROL: &str = r#"(expectedChannel, expectedHref, expectedDocu
         return sawZero ? 'free' : 'unknown-free';
     };
     const icons = [...summary.querySelectorAll('.claimable-bonus__icon')].filter(visible);
-    if (icons.length > 32) return '#ambiguous';
-    if (!icons.length) {
+    const labels = ['claim bonus', 'resgatar bonus', 'coletar bonus'];
+    const named = buttons.filter(button => labels.includes(normalize(button.getAttribute('aria-label'))));
+    if (icons.length > 1 || named.length > 1) return '#ambiguous';
+    // The fallback is restricted to the exact free-bonus label inside the points panel.
+    const button = icons[0]?.closest('button') ?? named[0];
+    if (!button && !icons.length) {
         if (buttons.some(button => cost(button) === 'paid')) return '#paid';
-        if (buttons.some(button => ['claim bonus', 'resgatar bonus'].includes(normalize(button.getAttribute('aria-label'))))) return '#unsupported';
         return '#absent';
     }
-    if (icons.length !== 1) return '#ambiguous';
-    const button = icons[0].closest('button');
-    if (!button || !summary.contains(button) || !visible(button) || button.disabled
-        || button.getAttribute('aria-disabled') === 'true') return '#ambiguous';
+    if (!button || !summary.contains(button) || !visible(button) || button.matches(':disabled')
+        || button.form || button.closest('[inert],[aria-disabled="true"],a[href]')
+        || (named.length && named[0] !== button)) return '#ambiguous';
     const label = normalize(button.getAttribute('aria-label'));
-    if (!['claim bonus', 'resgatar bonus'].includes(label)) return '#unsupported';
-    const price = cost(button);
-    if (price === 'paid') return '#paid';
-    if (price === 'ambiguous') return '#ambiguous';
-    return { button, label, cost: price === 'free' ? '0' : null, documentToken };
+    if (!labels.includes(label)) return '#unsupported';
+    if (/\d/.test(button.innerText) || button.closest('[data-reward-id],[data-test-selector="reward-card"]')) return '#ambiguous';
+    const priced = [...button.querySelectorAll('*')];
+    for (let node = button; node && summary.contains(node); node = node.parentElement) priced.push(node);
+    for (const node of priced) {
+        const price = cost(node);
+        if (price === 'paid') return '#paid';
+        if (price === 'ambiguous') return '#ambiguous';
+    }
+    const marker = icons.length ? 'claimable-bonus__icon' : 'bonus-label';
+    return { button, summary, label, marker, cost: cost(button) === 'free' ? '0' : null, documentToken };
 }"#;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -67,7 +76,6 @@ pub(crate) struct Offer {
 }
 
 impl Offer {
-    #[cfg(test)]
     pub(crate) fn matches_current(&self, account: u8, channel: &str, href: &str, revision: u64) -> bool {
         self.account == account && self.channel == channel && self.href == href && self.revision == revision
     }
@@ -119,8 +127,8 @@ impl Observer {
             return Observation::OutOfScope;
         }
         let Some(document) = document.filter(|value| valid_token(value)) else { return Observation::Invalid };
-        let Some(label) = label.filter(|value| matches!(*value, "claim bonus" | "resgatar bonus")) else { return Observation::Unsupported };
-        if kind != Some("free") || marker != Some("claimable-bonus__icon") {
+        let Some(label) = label.filter(|value| matches!(*value, "claim bonus" | "resgatar bonus" | "coletar bonus")) else { return Observation::Unsupported };
+        if kind != Some("free") || !matches!(marker, Some("claimable-bonus__icon" | "bonus-label")) {
             return Observation::Unsupported;
         }
         match cost {
@@ -154,8 +162,17 @@ pub(crate) fn observe_script(channel: &str, href: &str) -> Option<String> {
         const found=find(expectedChannel,expectedHref,null);
         if(typeof found==='string') return found;
         return JSON.stringify({{kind:'free',channel:expectedChannel,href:expectedHref,
-            document:found.documentToken,marker:'claimable-bonus__icon',label:found.label,cost:found.cost}});
+            document:found.documentToken,marker:found.marker,label:found.label,cost:found.cost}});
     }})()"#))
+}
+
+#[cfg(feature = "dev-logs")]
+pub(crate) fn claim_script(offer: &Offer, balance: &str) -> Option<String> {
+    if !valid_channel(&offer.channel) || !is_twitch_chat_uri(&offer.href, &offer.channel)
+        || !valid_token(&offer.document) || !(1..=4).contains(&offer.account) { return None }
+    let args = serde_json::to_string(&[&offer.channel, &offer.href, &offer.document, &offer.label]).ok()?;
+    let claim = include_str!("lives_twitch_bonus.js");
+    Some(format!("return await ({claim})(({FREE_BONUS_CONTROL}), () => ({balance}), ...{args});"))
 }
 
 #[cfg(test)]
@@ -163,7 +180,7 @@ pub(crate) fn focus_script(offer: &Offer, account: u8, channel: &str, href: &str
     if !offer.matches_current(account, channel, href, revision)
         || !(1..=4).contains(&offer.account) || !valid_channel(&offer.channel)
         || !is_twitch_chat_uri(&offer.href, &offer.channel) || !valid_token(&offer.document)
-        || !matches!(offer.label.as_str(), "claim bonus" | "resgatar bonus") { return None }
+        || !matches!(offer.label.as_str(), "claim bonus" | "resgatar bonus" | "coletar bonus") { return None }
     let channel = serde_json::to_string(&offer.channel).ok()?;
     let href = serde_json::to_string(&offer.href).ok()?;
     let document = serde_json::to_string(&offer.document).ok()?;
