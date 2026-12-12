@@ -329,25 +329,14 @@ pub(crate) fn parse_chat_balance(value: &str) -> Option<u64> {
 }
 
 #[cfg(feature = "lives-media")]
-const TWITCH_CHAT_BALANCE: &str = r#"(()=>{
-    const visible = e => !!e && e.getClientRects().length > 0 && getComputedStyle(e).visibility === 'visible';
-    const popout = location.pathname.startsWith('/popout/');
-    const signedOut = [...document.querySelectorAll('[data-a-target="login-button"]')]
-        .some(node => visible(node) && node.closest('header,nav,[role="banner"]'));
-    if (signedOut) return '#twitch_signin';
-    const rooms = popout ? [document] : [...document.querySelectorAll('.right-column .chat-shell .chat-room')].filter(visible);
-    if (rooms.length !== 1) return '#summary';
-    const chat = rooms[0];
-    const summaries = [...(chat?.querySelectorAll('.community-points-summary, [data-test-selector="community-points-summary"]') ?? [])].filter(visible);
-    if (summaries.length !== 1) return '#summary';
-    const nodes = [...summaries[0].querySelectorAll('[data-test-selector="copo-balance-string"]')];
-    const balances = nodes.filter(visible);
-    if (!balances.length) return nodes.length ? '#twitch_hidden' : '#value_missing';
-    if (balances.length !== 1) return '#ambiguous';
-    const value = (balances[0].innerText ?? '').trim().slice(0, 27);
-    if (/^[0-9.,]+\s*(?:k|m|mil)$/iu.test(value)) return '#twitch_compact';
-    return value.startsWith('#') ? '#invalid_number' : value;
-})()"#;
+const TWITCH_CHAT_BALANCE: &str = include_str!("lives_twitch_points.js");
+
+// Only this read-only check needs access to the Twitch page's rendered component.
+// Keep login, Kick and bonus actions in their original isolated WebKit worlds.
+#[cfg(feature = "lives-media")]
+pub(crate) fn twitch_balance_world() -> Option<&'static str> {
+    (!idleterino::enabled()).then_some("pokehub-chat-balance")
+}
 
 #[cfg(feature = "lives-media")]
 fn kick_login_allows_blank(platform: Platform, uri: &str, current_uri: Option<&str>, current_login: impl FnOnce() -> bool) -> bool {
@@ -3746,7 +3735,8 @@ impl LivesPage {
             let script = owned_script.as_deref().unwrap_or(script);
             #[cfg(test)]
             let script = if page.chat_balance_test_error.replace(false) { "throw new Error('fixture')" } else { script };
-            view.evaluate_javascript(script, Some("pokehub-chat-balance"), None, gtk::gio::Cancellable::NONE, move |result| {
+            let world = if channel.platform == Platform::Twitch { twitch_balance_world() } else { Some("pokehub-chat-balance") };
+            view.evaluate_javascript(script, world, None, gtk::gio::Cancellable::NONE, move |result| {
                 pending_done.set(false);
                 let (Some(page), Some(view)) = (weak_page.upgrade(), weak_view.upgrade()) else { return };
                 let raw = result.ok().filter(|value| value.is_string()).map(|value| value.to_str());

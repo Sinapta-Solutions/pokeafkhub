@@ -24,16 +24,30 @@ fn twitch_free_bonus_is_one_click_and_needs_receipt() {
     window.present();
     fixture_wait("Lives mapped", &|| page.root.is_mapped());
     let channel = Channel::link("https://www.twitch.tv/alpha").unwrap();
+    page.set_catalog(&[channel.url(), "https://www.twitch.tv/beta".into()], &[], true);
     let (_player, chat) = fixture_attach_media(&page, &channel);
     let url = "https://www.twitch.tv/popout/alpha/chat?popout=";
     chat.load_html(
         r#"<title>ready</title>
-        <div class="community-points-summary"><span data-test-selector="copo-balance-string">710</span>
+        <div class="community-points-summary"><span hidden data-test-selector="copo-balance-string">1.2K</span>
+        <script>
+          const panel = document.querySelector('.community-points-summary');
+          const old = {balance: 777, channelLogin:'alpha', isChannelPointsEnabled:true, channelID:'8'};
+          const current = {...old, balance:1257, bitsBalanceData:{balance:99}};
+          const root = {stateNode:{}};
+          const a = {return:root, memoizedProps:old};
+          const b = {return:root, memoizedProps:current, alternate:a};
+          a.alternate=b;
+          const first={stateNode:panel,return:a}, second={stateNode:panel,return:b,alternate:first};
+          first.alternate=second; a.child=first; b.child=second;
+          root.stateNode.current=root; root.child=b;
+          panel.__reactFiber$test=first;
+        </script>
         <button type="button" aria-label="Claim Bonus" onclick="
           document.title = document.title === 'ready' ? 'clicked' : 'duplicate';
           setTimeout(() => {
             this.hidden = true;
-            document.querySelector('span').textContent = '760';
+            current.balance=1307;
             document.querySelector('[role=status]').textContent = 'You claimed 50 bonus points!';
           }, 1200)"><span class="claimable-bonus__icon">Free</span></button>
         <div role="status"></div></div>"#,
@@ -45,7 +59,18 @@ fn twitch_free_bonus_is_one_click_and_needs_receipt() {
             && chat.title().as_deref() == Some("ready")
             && chat.uri().as_deref() == Some(url)
     });
-    fixture_quiet(1200);
+    fixture_wait("exact balance with the compact number hidden", &|| page.fixture_balance()==Some(1257));
+    assert_eq!(page.balance_rows.borrow()[0].0.text(), "1.257");
+    let change = |script: &str| {
+        chat.evaluate_javascript(script, None, None, gtk::gio::Cancellable::NONE, |r| { r.unwrap(); });
+    };
+    change("current.channelLogin='beta'");
+    fixture_wait("a different channel never populates this row", &|| page.fixture_balance().is_none());
+    change("current.channelLogin='alpha';current.balance=1261;panel.style.visibility='hidden'");
+    fixture_wait("numeric value updates while panel is hidden", &|| page.fixture_balance()==Some(1261));
+    change("current.balance=1257;panel.style.visibility='';document.querySelector('span').hidden=false");
+    fixture_wait("abbreviated text cannot override the integer", &|| page.fixture_balance()==Some(1257));
+    eprintln!("POINTS exact=1257 bits=99 stale=777 wrong_channel_rejected=true hidden_refresh=1261");
     assert_eq!(chat.title().as_deref(), Some("ready"), "Auto off");
     let restriction = dir.join("twitch-bonus/validation-only");
     crate::private_dir(restriction.parent().unwrap()).unwrap();
@@ -54,14 +79,22 @@ fn twitch_free_bonus_is_one_click_and_needs_receipt() {
     assert!(page.auto.is_active());
     fixture_quiet(710);
     assert_eq!(chat.title().as_deref(), Some("ready"));
+    change("current.balance=0");
+    fixture_wait("a zero placeholder is not a viewer balance", &|| page.fixture_balance().is_none());
     std::fs::write(&restriction, "1 alpha visible").unwrap();
+    fixture_quiet(1150);
+    assert_eq!(chat.title().as_deref(), Some("ready"));
+    assert!(!dir.join("twitch-bonus/1-alpha.pending").exists());
+    change("current.balance=1257");
     fixture_wait("Auto clicks the free chest without a user gesture", &|| {
         chat.title().as_deref() == Some("clicked")
     });
     assert!(page.bonus.credits.borrow().is_empty());
     fixture_wait("same-channel receipt", &|| !page.bonus.credits.borrow().is_empty());
     assert_eq!(*page.bonus.credits.borrow(), [(1, "alpha".to_owned(), 50)]);
-    eprintln!("CHEST_AUTO enabled=true user_gesture=false clicks=1 before=710 receipt=50 after=760");
+    fixture_wait("list follows the new exact balance", &|| page.fixture_balance()==Some(1307));
+    assert_eq!(page.balance_rows.borrow()[0].0.text(), "1.307");
+    eprintln!("CHEST_AUTO enabled=true user_gesture=false clicks=1 before=1257 receipt=50 after=1307");
     assert_eq!(chat.title().as_deref(), Some("clicked"), "one click for the offer");
     if let Some(dir) = std::env::var_os("FIXTURE_CAPTURE_DIR") {
         fixture_quiet(160);

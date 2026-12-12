@@ -40,18 +40,16 @@ fn withdraw_before_click(path: &Path, observer: &RefCell<Observer>) -> std::io::
     Ok(())
 }
 
-fn confirmed_amount(raw: &str) -> Option<u64> {
-    #[derive(serde::Deserialize)]
-    struct Receipt {
-        before: String,
-        after: String,
-        amount: String,
-    }
-    let receipt: Receipt = serde_json::from_str(raw).ok()?;
-    let before = parse_chat_balance(&receipt.before)?;
-    let after = parse_chat_balance(&receipt.after)?;
-    let amount = parse_chat_balance(&receipt.amount)?;
-    (amount > 0 && after.checked_sub(before) == Some(amount)).then_some(amount)
+fn confirmed_amount(before: Option<u64>, after: Option<u64>, receipt: Option<&str>) -> Option<u64> {
+    let amount = parse_chat_balance(receipt?)?;
+    (amount > 0 && after?.checked_sub(before?) == Some(amount)).then_some(amount)
+}
+
+async fn channel_points(view: &WebView) -> Option<u64> {
+    let read = view.evaluate_javascript_future(TWITCH_CHAT_BALANCE, twitch_balance_world(), None);
+    let value = gtk::glib::future_with_timeout(Duration::from_secs(3), read).await.ok()?.ok()?;
+    if !value.is_string() { return None; }
+    parse_chat_balance(&value.to_str())
 }
 
 #[derive(Clone, PartialEq)]
@@ -197,10 +195,21 @@ impl LivesPage {
                     }
                     absent.take();
                     if let Observation::Found(offer) = result {
-                        if !page.dispatch_bonus(&view, &target, &offer, revision, &path, observer.clone()) {
-                            // A busy queue or a temporarily unavailable authority did not send a click.
+                        // Keep the click in the isolated world. Only the separate, read-only
+                        // balance samples need the same page data as the channel list.
+                        if path.exists() { return; }
+                        if page.bonus.busy.get() || !page.allows_bonus(&view, &target) {
                             observer.replace(Observer::default());
+                            return;
                         }
+                        pending.set(true);
+                        gtk::glib::spawn_future_local(async move {
+                            let before = channel_points(&view).await;
+                            pending.set(false);
+                            if !page.dispatch_bonus(&view, &target, &offer, revision, &path, observer.clone(), before) {
+                                observer.replace(Observer::default());
+                            }
+                        });
                     }
                 },
             );
@@ -208,22 +217,9 @@ impl LivesPage {
         });
     }
 
-    fn dispatch_bonus(
-        self: &Rc<Self>,
-        view: &WebView,
-        target: &Target,
-        offer: &Offer,
-        revision: Rc<Cell<u64>>,
-        path: &Path,
-        observer: Rc<RefCell<Observer>>,
-    ) -> bool {
+    fn allows_bonus(&self, view: &WebView, target: &Target) -> bool {
         let Some(dir) = self.auto_dir.as_deref() else { return false };
         let account = target.account;
-        if self.bonus.busy.get()
-            || !offer.matches_current(account, &target.channel.name, &target.href, revision.get())
-        {
-            return false;
-        }
         // During a supervised dev run the operator may restrict which otherwise
         // eligible chat can proceed. The restriction never grants authorization.
         match std::fs::read_to_string(dir.join("twitch-bonus/validation-only")) {
@@ -241,6 +237,29 @@ impl LivesPage {
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return false,
+        }
+        true
+    }
+
+    fn dispatch_bonus(
+        self: &Rc<Self>,
+        view: &WebView,
+        target: &Target,
+        offer: &Offer,
+        revision: Rc<Cell<u64>>,
+        path: &Path,
+        observer: Rc<RefCell<Observer>>,
+        before: Option<u64>,
+    ) -> bool {
+        let Some(dir) = self.auto_dir.as_deref() else { return false };
+        let account = target.account;
+        if self.bonus.busy.get()
+            || !offer.matches_current(account, &target.channel.name, &target.href, revision.get())
+        {
+            return false;
+        }
+        if !self.allows_bonus(view, target) || before.is_none() {
+            return false;
         }
         let status = crate::chrome_restock::load_lives_status(dir, account);
         let Some(proof) = auto_twitch_scope(dir, account, &status) else { return false };
@@ -260,7 +279,7 @@ impl LivesPage {
             document_href: proof.href,
             document_token: proof.token,
         };
-        let Some(script) = chest::claim_script(offer, TWITCH_CHAT_BALANCE) else { return false };
+        let Some(script) = chest::claim_script(offer) else { return false };
         crate::chrome_restock::with_live_document(dir, &scope, || {
             if self.bonus_target(account, view, revision.get()).as_ref() != Some(target) {
                 return false;
@@ -329,56 +348,67 @@ impl LivesPage {
                             "Clique único no baú gratuito da Twitch.",
                         );
                     }
-                    let current =
-                        owner.upgrade().and_then(|view| page.bonus_target(account, &view, revision.get()));
-                    let receipt = reply.as_deref().and_then(confirmed_amount).filter(|_| {
-                        current.as_ref() == Some(&target)
-                            && crate::chrome_restock::with_live_document(dir, &scope, || {
-                                crate::chrome_restock::live_playback_preference(
+                    page.bonus.busy.set(true);
+                    gtk::glib::spawn_future_local(async move {
+                        let after = match owner.upgrade() {
+                            Some(view) if page.bonus_target(account, &view, revision.get()).as_ref() == Some(&target) => {
+                                channel_points(&view).await
+                            }
+                            _ => None,
+                        };
+                        page.bonus.busy.set(false);
+                        let Some(dir) = page.auto_dir.as_deref() else { return };
+                        let current =
+                            owner.upgrade().and_then(|view| page.bonus_target(account, &view, revision.get()));
+                        let receipt = confirmed_amount(before, after, reply.as_deref()).filter(|_| {
+                            current.as_ref() == Some(&target)
+                                && crate::chrome_restock::with_live_document(dir, &scope, || {
+                                    crate::chrome_restock::live_playback_preference(
+                                        dir,
+                                        account,
+                                        &scope.character,
+                                    )
+                                }) == Some(true)
+                        });
+                        if let Some(points) = receipt {
+                            if std::fs::write(&path, b"confirmed").is_err() {
+                                crate::chrome_activity::emit(
                                     dir,
-                                    account,
-                                    &scope.character,
-                                )
-                            }) == Some(true)
-                    });
-                    if let Some(points) = receipt {
-                        if std::fs::write(&path, b"confirmed").is_err() {
+                                    None,
+                                    "error",
+                                    "lives.bau.trava",
+                                    "Falha ao registrar a confirmação do baú.",
+                                );
+                            }
+                            #[cfg(test)]
+                            page.bonus.credits.borrow_mut().push((account, target.channel.name.clone(), points));
                             crate::chrome_activity::emit(
                                 dir,
                                 None,
-                                "error",
-                                "lives.bau.trava",
-                                "Falha ao registrar a confirmação do baú.",
+                                "info",
+                                "lives.bau.confirmado",
+                                "Crédito do baú confirmado no chat oficial.",
                             );
+                            if !target.parked {
+                                page.error
+                                    .inform(&format!("Baú confirmado. +{} pontos.", grouped_digits(points)));
+                            }
+                        } else {
+                            crate::chrome_activity::emit(
+                                dir,
+                                None,
+                                "warn",
+                                "lives.bau.incerto",
+                                "Coleta sem confirmação de crédito.",
+                            );
+                            if !target.parked
+                                && current.as_ref() == Some(&target)
+                                && crate::chrome_restock::with_live_document(dir, &scope, || ()).is_some()
+                            {
+                                page.error.show("Baú sem confirmação.", "Confira o saldo na lista de canais.");
+                            }
                         }
-                        #[cfg(test)]
-                        page.bonus.credits.borrow_mut().push((account, target.channel.name.clone(), points));
-                        crate::chrome_activity::emit(
-                            dir,
-                            None,
-                            "info",
-                            "lives.bau.confirmado",
-                            "Crédito do baú confirmado no chat oficial.",
-                        );
-                        if !target.parked {
-                            page.error
-                                .inform(&format!("Baú confirmado. +{} pontos.", grouped_digits(points)));
-                        }
-                    } else {
-                        crate::chrome_activity::emit(
-                            dir,
-                            None,
-                            "warn",
-                            "lives.bau.incerto",
-                            "Coleta sem confirmação de crédito.",
-                        );
-                        if !target.parked
-                            && current.as_ref() == Some(&target)
-                            && crate::chrome_restock::with_live_document(dir, &scope, || ()).is_some()
-                        {
-                            page.error.show("Baú sem confirmação.", "Confira os pontos no chat.");
-                        }
-                    }
+                    });
                 },
             );
             true
@@ -402,10 +432,9 @@ mod tests {
             ("710", "710", "0", None),
             ("760", "710", "50", None),
         ] {
-            let input = serde_json::json!({"before":before, "after":after, "amount":amount});
-            assert_eq!(confirmed_amount(&input.to_string()), expected);
+            assert_eq!(confirmed_amount(parse_chat_balance(before), parse_chat_balance(after), Some(amount)), expected);
         }
-        assert_eq!(confirmed_amount("#unconfirmed"), None);
+        assert_eq!(confirmed_amount(Some(710), Some(760), Some("#unconfirmed")), None);
     }
 
     #[test]

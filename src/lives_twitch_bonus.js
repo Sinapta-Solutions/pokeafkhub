@@ -1,10 +1,9 @@
 // Idleterino: FIND_CHEST in the same account's Twitch popout. Rust owns the
 // 500 ms polling, queue and retry guard. Never click from a delayed JS callback.
-async (find, readBalance, channel, href, token, label) => {
+async (find, channel, href, token, label) => {
     const offer = find(channel, href, token);
     if (typeof offer === 'string' || offer.label !== label) return '#withdrawn';
     const { button, summary } = offer;
-    const before = readBalance();
     // Only a fresh, itemized response from the points panel can confirm a bonus.
     // Chat messages, a changed total or disappearance of the button are not receipts.
     const responses = () => [...summary.querySelectorAll('[role="status"],[role="alert"],[aria-live="polite"]')]
@@ -31,7 +30,7 @@ async (find, readBalance, channel, href, token, label) => {
         inspect();
         const current = find(channel, href, token);
         if (current !== '#absent' || !summary.isConnected || conflict || !amount) return '#unconfirmed';
-        return JSON.stringify({before, after: readBalance(), amount});
+        return amount;
     } finally {
         observer.disconnect();
     }

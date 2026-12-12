@@ -639,7 +639,7 @@ fn observe_auto_balance(
             let (page, owner) = (Rc::downgrade(&page), chat.downgrade());
             let (dir, scope, channel, expected, session) =
                 (dir.clone(), scope.clone(), channel.clone(), expected.clone(), session.clone());
-            chat.evaluate_javascript(&script, Some("pokehub-chat-balance"), None, gtk::gio::Cancellable::NONE, move |result| {
+            chat.evaluate_javascript(&script, chrome_lives::twitch_balance_world(), None, gtk::gio::Cancellable::NONE, move |result| {
                 pending.set(false);
                 let (Some(page), Some(chat)) = (page.upgrade(), owner.upgrade()) else { return };
                 if revision.get() != current || chat.parent().is_none() || chat.is_loading()

@@ -167,12 +167,12 @@ pub(crate) fn observe_script(channel: &str, href: &str) -> Option<String> {
 }
 
 #[cfg(feature = "dev-logs")]
-pub(crate) fn claim_script(offer: &Offer, balance: &str) -> Option<String> {
+pub(crate) fn claim_script(offer: &Offer) -> Option<String> {
     if !valid_channel(&offer.channel) || !is_twitch_chat_uri(&offer.href, &offer.channel)
         || !valid_token(&offer.document) || !(1..=4).contains(&offer.account) { return None }
     let args = serde_json::to_string(&[&offer.channel, &offer.href, &offer.document, &offer.label]).ok()?;
     let claim = include_str!("lives_twitch_bonus.js");
-    Some(format!("return await ({claim})(({FREE_BONUS_CONTROL}), () => ({balance}), ...{args});"))
+    Some(format!("return await ({claim})(({FREE_BONUS_CONTROL}), ...{args});"))
 }
 
 #[cfg(test)]
