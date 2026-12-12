@@ -96,7 +96,7 @@ while (performance.now() < deadline) {
         const nativeChat = chat();
         if (nativeChat) {
             const before = sample(media);
-            if (fit() !== 'applied') return 'unsupported-tree';
+            if (fit() !== 'applied') return videoWithSeparateChat(media);
             let hadProgress = false;
             let hitVideo = false;
             let sameVideo = false;

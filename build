@@ -53,6 +53,7 @@ if [[ -n "$exe" ]]; then
     and .executable == $exe and (.features | index("lives-media"))) | .features | join(",")' "$report")
   if [[ -n "$lives_features" ]]; then
     "$project/scripts/test-kick-login" "$lives_features"
+    node --test "$project/scripts/test-twitch-channel-ready.cjs"
   fi
   "$project/scripts/test-drawer" "$exe"
   "$exe" --stage-local "$state" "$project/extension"

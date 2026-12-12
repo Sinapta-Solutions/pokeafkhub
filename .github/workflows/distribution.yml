@@ -49,6 +49,7 @@ jobs:
           cargo +stable test --locked
           cargo +stable test --locked --features dev-logs
           scripts/test-kick-login lives-media,dev-logs
+          node --test scripts/test-twitch-channel-ready.cjs
           node scripts/test-live-discovery.cjs
           python3 -m unittest discover -s tests
       - name: Instalar Chrome para o teste da gaveta
