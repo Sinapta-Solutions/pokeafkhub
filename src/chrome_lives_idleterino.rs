@@ -25,7 +25,7 @@ impl Routes {
         match destination {
             Destination::Twitch(slug) => Self {
                 player: format!(
-                    "https://player.twitch.tv/?channel={slug}&parent=www.twitch.tv&muted=true"
+                    "https://player.twitch.tv/?channel={slug}&muted=true&parent=www.twitch.tv"
                 ),
                 chat: format!("https://www.twitch.tv/popout/{slug}/chat?popout="),
             },
@@ -465,9 +465,10 @@ impl LivesPage {
 #[test]
 fn idleterino_routes_match_the_reference() {
     let t = Routes::new(Destination::Twitch("alpha"));
+    // The player sorts the query on startup. Its canonical URL must survive exact URI checks.
     assert_eq!(
         t.player,
-        "https://player.twitch.tv/?channel=alpha&parent=www.twitch.tv&muted=true"
+        "https://player.twitch.tv/?channel=alpha&muted=true&parent=www.twitch.tv"
     );
     assert_eq!(t.chat, "https://www.twitch.tv/popout/alpha/chat?popout=");
     let k = Routes::new(Destination::Kick("alpha"));
