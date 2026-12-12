@@ -426,9 +426,9 @@ fn manual_admission_fails_closed_on_uncertain_scope_or_close() {
 #[test]
 fn destinations_use_provider_and_validated_channel() {
     let expected = [
-        (Platform::Twitch, "https://www.twitch.tv/alpha", "https://player.twitch.tv/?channel=alpha&parent=localhost&autoplay=true&muted=true", "twitch/alpha"),
+        (Platform::Twitch, "https://www.twitch.tv/alpha", "https://www.twitch.tv/alpha", "twitch/alpha"),
         (Platform::Kick, "https://kick.com/alpha", "https://kick.com/alpha", "kick/alpha"),
-        (Platform::Twitch, "https://www.twitch.tv/beta", "https://player.twitch.tv/?channel=beta&parent=localhost&autoplay=true&muted=true", "twitch/beta"),
+        (Platform::Twitch, "https://www.twitch.tv/beta", "https://www.twitch.tv/beta", "twitch/beta"),
         (Platform::Kick, "https://kick.com/beta", "https://kick.com/beta", "kick/beta"),
     ];
     let mut destinations = std::collections::BTreeSet::new();
@@ -441,5 +441,7 @@ fn destinations_use_provider_and_validated_channel() {
     }
     assert_eq!(destinations.len(), 4);
     assert!(Channel { platform: Platform::Twitch, url: "https://kick.com/alpha".into() }.destination().is_none());
+    assert!(Channel { platform: Platform::Twitch, url: "https://www.twitch.tv/Alpha".into() }.destination().is_none());
+    assert!(Channel { platform: Platform::Twitch, url: "https://www.twitch.tv.evil/alpha".into() }.destination().is_none());
     assert!(Channel { platform: Platform::Kick, url: "https://kick.com/Alpha".into() }.destination().is_none());
 }

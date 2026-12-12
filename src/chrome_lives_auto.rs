@@ -68,7 +68,7 @@ pub(crate) enum Destination<'a> {
 impl Destination<'_> {
     pub(crate) fn url(self) -> String {
         match self {
-            Self::Twitch(slug) => format!("https://player.twitch.tv/?channel={slug}&parent=localhost&autoplay=true&muted=true"),
+            Self::Twitch(slug) => format!("https://www.twitch.tv/{slug}"),
             Self::Kick(slug) => format!("https://kick.com/{slug}"),
         }
     }

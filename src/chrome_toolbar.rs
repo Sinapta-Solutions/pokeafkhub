@@ -392,7 +392,6 @@ struct AutoRuntimeHandle {
     #[cfg(test)] url: String,
     view: webkit6::WebView,
     stage: gtk::Overlay,
-    balance: Option<webkit6::WebView>,
     failed: Rc<Cell<bool>>,
 }
 
@@ -420,7 +419,7 @@ impl crate::chrome_lives_auto::Player for AutoRuntimePlayer {
         use crate::chrome_lives_auto::StartError::Unavailable;
         if !auto_surface_supported() || !self.stage_available { return Err(Unavailable(())); }
         let page = self.lives.upgrade().ok_or(Unavailable(()))?;
-        use crate::chrome_lives_auto::{Destination, Platform};
+        use crate::chrome_lives_auto::Platform;
         match channel.platform {
             Platform::Twitch if page.auto_twitch_confirmation(&self.dir, scope.account).is_some() => {}
             Platform::Kick if auto_kick_admission(scope).is_some() => {}
@@ -441,6 +440,10 @@ impl crate::chrome_lives_auto::Player for AutoRuntimePlayer {
                 target.to_owned()
             }
         });
+        #[cfg(test)]
+        let target = fixture_target.unwrap_or_else(|| destination.url());
+        #[cfg(not(test))]
+        let target = destination.url();
         let start = || {
             if !auto_scope_is_current(&self.dir, scope) { return Err(Unavailable(())); }
             let (view, stage) = page.mount_auto_video(scope.account, &channel.url)
@@ -456,12 +459,7 @@ impl crate::chrome_lives_auto::Player for AutoRuntimePlayer {
             view.connect_permission_request(|_, request| { request.deny(); true });
             view.connect_authenticate(|_, request| { request.cancel(); true });
             view.connect_script_dialog(|_, _| true);
-            let expected = match destination {
-                Destination::Twitch(_) => crate::chrome_lives_media::EMBED_ORIGIN.to_owned(),
-                Destination::Kick(_) => destination.url(),
-            };
-            #[cfg(test)]
-            let expected = fixture_target.clone().unwrap_or(expected);
+            let expected = target.clone();
             let committed = Rc::new(Cell::new(false));
             view.connect_load_changed({
                 let failed = failed.clone();
@@ -497,33 +495,24 @@ impl crate::chrome_lives_auto::Player for AutoRuntimePlayer {
                     true
                 }
             });
-            #[cfg(test)]
-            if let Some(target) = fixture_target.as_deref() {
-                view.load_uri(target);
-            } else {
-                load_auto_destination(&view, destination);
+            if channel.platform == Platform::Twitch {
+                crate::chrome_lives_media::Media::start_twitch_channel(&view, &target);
             }
-            #[cfg(not(test))]
-            load_auto_destination(&view, destination);
+            view.load_uri(&target);
             Ok((view, stage))
         };
         let (view, stage) = crate::chrome_restock::with_live_document(&self.dir, scope, start)
             .ok_or(Unavailable(()))??;
-        #[cfg(test)]
-        let balance = if fixture_target.is_some() {
-            None
-        } else {
-            observe_auto_balance(&page, &self.dir, scope, channel, destination, &view, &stage)
-        };
-        #[cfg(not(test))]
-        let balance = observe_auto_balance(&page, &self.dir, scope, channel, destination, &view, &stage);
+        if channel.platform == Platform::Twitch {
+            observe_auto_balance(&page, &self.dir, scope, channel, &target, &view);
+        }
         #[cfg(test)]
         TEST_RUNTIME_MEDIA.with(|events| events.borrow_mut().push((true, scope.account, channel.url.clone(), view.downgrade())));
         Ok(AutoRuntimeHandle {
             scope: scope.clone(), channel: channel.clone(),
             #[cfg(test)] account: scope.account,
             #[cfg(test)] url: channel.url.clone(),
-            view, stage, balance, failed,
+            view, stage, failed,
         })
     }
     fn failed(&self, handle: &Self::Handle) -> bool {
@@ -540,13 +529,6 @@ impl crate::chrome_lives_auto::Player for AutoRuntimePlayer {
         if handle.view.parent().is_some() { handle.stage.remove_overlay(&handle.view); }
         handle.view.stop_loading();
         handle.view.load_uri("about:blank");
-        if let Some(balance) = handle.balance.take() {
-            if balance.parent().as_ref() == Some(handle.stage.upcast_ref::<gtk::Widget>()) {
-                handle.stage.remove_overlay(&balance);
-            }
-            balance.stop_loading();
-            balance.load_uri("about:blank");
-        }
         if let Some(page) = self.lives.upgrade() {
             page.paint_auto_balance(handle.scope.account, &handle.channel.url, None);
         }
@@ -557,46 +539,16 @@ impl crate::chrome_lives_auto::Player for AutoRuntimePlayer {
 }
 
 #[cfg(feature = "lives-media")]
-fn load_auto_destination(view: &webkit6::WebView, destination: crate::chrome_lives_auto::Destination<'_>) {
-    use crate::chrome_lives_auto::Destination;
-    match destination {
-        Destination::Twitch(slug) => {
-            view.load_html(&crate::chrome_lives_media::twitch_embed(slug), Some(crate::chrome_lives_media::EMBED_ORIGIN));
-        }
-        Destination::Kick(_) => view.load_uri(&destination.url()),
-    }
-}
-
-#[cfg(feature = "lives-media")]
 fn observe_auto_balance(
     page: &Rc<chrome_lives::LivesPage>,
     dir: &Path,
     scope: &crate::chrome_lives_auto::Scope,
     channel: &crate::chrome_lives_auto::Channel,
-    destination: crate::chrome_lives_auto::Destination<'_>,
-    player: &webkit6::WebView,
-    stage: &gtk::Overlay,
-) -> Option<webkit6::WebView> {
-    let crate::chrome_lives_auto::Destination::Twitch(slug) = destination else { return None };
-    let expected = format!("https://www.twitch.tv/popout/{slug}/chat?darkpopout");
-    let session = player.network_session()?;
-    let chat = crate::chrome_lives_media::Media::new_view(&session);
-    chat.set_can_target(false);
-    chat.set_can_focus(false);
-    chat.set_halign(gtk::Align::Start);
-    chat.set_valign(gtk::Align::Start);
-    chat.set_size_request(360, 290);
-    chat.connect_create(|_, _| None);
-    chat.connect_permission_request(|_, request| { request.deny(); true });
-    chat.connect_authenticate(|_, request| { request.cancel(); true });
-    chat.connect_script_dialog(|_, _| true);
-    crate::chrome_restock::with_live_document(dir, scope, || {
-        if !auto_scope_is_current(dir, scope) { return None; }
-        stage.add_overlay(&chat);
-        stage.set_measure_overlay(&chat, false);
-        chat.load_uri(&expected);
-        Some(())
-    })??;
+    target: &str,
+    chat: &webkit6::WebView,
+) {
+    let Some(session) = chat.network_session() else { return };
+    let expected = target.to_owned();
     let pending = Rc::new(Cell::new(false));
     let revision = Rc::new(Cell::new(0u64));
     chat.connect_load_changed({
@@ -615,10 +567,12 @@ fn observe_auto_balance(
                 return ControlFlow::Continue;
             }
             if chat.is_loading() || pending.get() { return ControlFlow::Continue; }
-            let Some(script) = page.auto_balance_script(scope.account, &expected) else {
+            let Some(script) = page.auto_balance_script(scope.account, &channel.url) else {
                 page.paint_auto_balance(scope.account, &channel.url, None);
                 return ControlFlow::Continue;
             };
+            #[cfg(test)]
+            let script = script.replace(&channel.url, &expected);
             pending.set(true);
             let current = revision.get();
             let pending = pending.clone();
@@ -644,7 +598,6 @@ fn observe_auto_balance(
             ControlFlow::Continue
         }
     });
-    Some(chat)
 }
 
 #[cfg(feature = "lives-media")]

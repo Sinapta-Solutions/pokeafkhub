@@ -2,21 +2,24 @@ use std::collections::BTreeSet;
 
 const FREE_BONUS_CONTROL: &str = r#"(expectedChannel, expectedHref, expectedDocument) => {
     const normalize = value => (value ?? '').trim().toLowerCase().replaceAll('ô', 'o').replace(/\s+/g, ' ');
-    const tokenKey = '__pokehubTwitchChestDocumentV1';
-    let documentToken = globalThis[tokenKey];
-    if (typeof documentToken !== 'string' || !/^[a-z0-9_-]{8,96}$/i.test(documentToken)) {
-        documentToken = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
-        Object.defineProperty(globalThis, tokenKey, { value: documentToken });
-    }
+    // A named WebKit script world can be collected between reads of the same document.
+    const start = performance.timeOrigin;
+    if (!Number.isFinite(start) || start <= 0) return '#scope';
+    const documentToken = 'page-' + String(start).replace('.', '_');
     const url = new URL(location.href);
+    const channelPage = url.pathname === '/' + expectedChannel && !url.search && !url.hash;
     if (window.top !== window || location.href !== expectedHref || url.protocol !== 'https:'
         || url.hostname !== 'www.twitch.tv' || !['', '443'].includes(url.port)
-        || url.pathname !== `/popout/${expectedChannel}/chat`) return '#scope';
+        || (!channelPage && url.pathname !== `/popout/${expectedChannel}/chat`)) return '#scope';
     if (expectedDocument && documentToken !== expectedDocument) return '#scope';
     if (document.readyState === 'loading' || !document.documentElement) return '#loading';
     const visible = node => !!node && node.getClientRects().length > 0
         && getComputedStyle(node).visibility === 'visible' && getComputedStyle(node).display !== 'none';
-    const summaries = [...new Set(document.querySelectorAll(
+    if ([...document.querySelectorAll('[data-a-target="login-button"]')]
+        .some(node => visible(node) && node.closest('header,nav,[role="banner"]'))) return '#scope';
+    const rooms = channelPage ? [...document.querySelectorAll('.right-column .chat-shell .chat-room')].filter(visible) : [document];
+    if (rooms.length !== 1) return rooms.length ? '#ambiguous' : '#summary-missing';
+    const summaries = [...new Set(rooms[0].querySelectorAll(
         '.community-points-summary, [data-test-selector="community-points-summary"]'))].filter(visible);
     if (summaries.length !== 1) return summaries.length ? '#ambiguous' : '#summary-missing';
     const summary = summaries[0];
@@ -84,7 +87,7 @@ pub(crate) enum Observation {
 
 #[derive(Default)]
 pub(crate) struct Observer {
-    seen: BTreeSet<(u8, String, String, String)>,
+    seen: BTreeSet<(u8, String, u64, String, String)>,
 }
 
 impl Observer {
@@ -94,7 +97,7 @@ impl Observer {
         }
         match raw.trim() {
             "#absent" => {
-                self.seen.retain(|(owner, seen_channel, _, _)| *owner != account || seen_channel.as_str() != channel);
+                self.seen.retain(|(owner, seen_channel, _, _, _)| *owner != account || seen_channel.as_str() != channel);
                 return Observation::Absent;
             }
             "#paid" => return Observation::Paid,
@@ -126,7 +129,7 @@ impl Observer {
             Some(value) if value.as_u64().is_some_and(|amount| amount > 0) => return Observation::Paid,
             _ => return Observation::Ambiguous,
         }
-        let key = (account, channel.to_owned(), document.to_owned(), label.to_owned());
+        let key = (account, channel.to_owned(), revision, document.to_owned(), label.to_owned());
         if self.seen.contains(&key) { return Observation::Duplicate }
         if self.seen.len() >= 512 { self.seen.clear(); }
         self.seen.insert(key);
@@ -218,7 +221,7 @@ fn is_twitch_chat_uri(uri: &str, channel: &str) -> bool {
     let suffix = &rest[authority_end..];
     let path_end = suffix.find(|character| matches!(character, '?' | '#')).unwrap_or(suffix.len());
     let expected = format!("/popout/{channel}/chat");
-    suffix.get(..path_end) == Some(expected.as_str())
+    suffix == format!("/{channel}") || suffix.get(..path_end) == Some(expected.as_str())
 }
 
 #[cfg(test)]
@@ -261,6 +264,7 @@ mod tests {
         let mut observer = Observer::default();
         assert!(matches!(observer.observe(1, "alpha", ALPHA, 1, FREE), Observation::Found(_)));
         assert_eq!(observer.observe(1, "alpha", ALPHA, 1, FREE), Observation::Duplicate);
+        assert!(matches!(observer.observe(1, "alpha", ALPHA, 2, FREE), Observation::Found(_)));
         assert_eq!(observer.observe(1, "alpha", ALPHA, 1, "#absent"), Observation::Absent);
         assert!(matches!(observer.observe(1, "alpha", ALPHA, 1, FREE), Observation::Found(_)));
     }
@@ -286,7 +290,15 @@ mod tests {
         assert!(!script.contains(".click("));
         assert!(!script.contains("fetch("));
         assert!(!script.contains("availableClaim"));
-        assert!(observe_script("alpha", "https://www.twitch.tv/alpha").is_none());
+        let official = "https://www.twitch.tv/alpha";
+        let sample = FREE.replace(ALPHA, official);
+        assert!(observe_script("alpha", official).is_some());
+        assert!(matches!(Observer::default().observe(1, "alpha", official, 12, &sample), Observation::Found(_)));
+        for other in ["https://www.twitch.tv/beta", "https://www.twitch.tv/alpha/about",
+            "https://www.twitch.tv/alpha?channel=beta", "https://www.twitch.tv/alpha#beta",
+            "https://www.twitch.tv.evil.example/alpha", "http://www.twitch.tv/alpha"] {
+            assert!(observe_script("alpha", other).is_none());
+        }
     }
 
     #[test]

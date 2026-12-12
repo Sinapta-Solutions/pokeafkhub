@@ -21,7 +21,7 @@ if [[ ${1:-} != --inside ]]; then
   printf '<busconfig><type>session</type><listen>unix:tmpdir=%s</listen><policy context="default"><allow send_destination="*"/><allow receive_sender="*"/><allow own="*"/></policy></busconfig>\n' "$scratch" > "$scratch/dbus.conf"
   # Keep the source and Cargo target accessible while giving WebKit a private profile.
   set +e
-  timeout --kill-after=5s 75s bwrap --unshare-net --unshare-pid --die-with-parent --new-session \
+  timeout --kill-after=5s 105s bwrap --unshare-net --unshare-pid --die-with-parent --new-session \
     --ro-bind / / --tmpfs /tmp --bind "$scratch" "$scratch" --ro-bind "$scratch/hosts" /etc/hosts \
     --ro-bind "$scratch/nsswitch.conf" /etc/nsswitch.conf --dev /dev --proc /proc \
     --unsetenv DBUS_SESSION_BUS_ADDRESS --unsetenv WAYLAND_DISPLAY --unsetenv WAYLAND_SOCKET \
@@ -37,7 +37,7 @@ if [[ ${1:-} != --inside ]]; then
     exit "$result"
   fi
   expected=1
-  if [[ ",$features," == *,dev-logs,* ]]; then expected=5; fi
+  if [[ ",$features," == *,dev-logs,* ]]; then expected=8; fi
   [[ $(grep -Ec '^test result: ok\. 1 passed; 0 failed;' "$scratch/test.log") == "$expected" ]]
   exit
 fi
@@ -48,13 +48,14 @@ scratch=$4
 features=$5
 if [[ ",$features," == *,dev-logs,* ]]; then
   cp tests/fixtures/lives-video.webm "$scratch/sample.webm"
+  cp src/twitch_channel_fit_fixture.html "$scratch/channel.html"
 fi
 cd -- "$scratch"
 export HOME="$scratch/home" XDG_RUNTIME_DIR="$scratch/wayland" TMPDIR="$scratch" GDK_BACKEND=wayland GTK_A11Y=none
 export XDG_CACHE_HOME="$HOME/.cache" XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share"
 export NO_PROXY=kick.com,127.0.0.1 GSETTINGS_BACKEND=memory FIXTURE_TLS_CERT="$scratch/cert.pem"
 export WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=pixman GSK_RENDERER=cairo
-export WEBKIT_DISABLE_DMABUF_RENDERER=1
+export WEBKIT_DISABLE_DMABUF_RENDERER=1 LP_NUM_THREADS=2
 install -d -m 700 "$HOME" "$XDG_RUNTIME_DIR"
 printf 'xwayland disable\nswaybg_command -\noutput * resolution 1024x900\nfor_window [app_id=".*"] floating enable, border none\n' > sway.conf
 "$sway" -c sway.conf > sway.log 2>&1 &
@@ -104,17 +105,32 @@ class Document(BaseHTTPRequestHandler):
                 if not re.fullmatch(r"(twitch|kick)/(alpha|beta|gamma)", stream):
                     self.send_error(404)
                     return
-                body = (f'<!doctype html><title>video-neutral</title><body data-stream="{stream}">'
-                        '<video autoplay muted playsinline loop src="/sample.webm"></video>').encode()
+                player = ('<main class="twilight-main"><div class="persistent-player">'
+                          '<video playsinline loop src="/sample.webm"></video></div></main>'
+                          if stream.startswith("twitch/") else
+                          '<video autoplay muted playsinline loop src="/sample.webm"></video>')
+                if stream.startswith("twitch/"):
+                    points = 710 if stream == "twitch/alpha" else 510
+                    player += ('<nav><button data-a-target="user-menu-toggle">Menu</button></nav>'
+                               '<div class="right-column"><div class="chat-shell"><div class="chat-room">'
+                               '<div class="community-points-summary"><span data-test-selector="copo-balance-string">'
+                               f'{points}</span></div></div></div></div>')
+                body = f'<!doctype html><title>video-neutral</title><body data-stream="{stream}">{player}'.encode()
                 print(f"DOCUMENT {stream} -> {stream}", flush=True)
             else:
                 body = b"<title>Player fixture</title>"
         elif path == "/chat.html":
             body = b"<title>Chat fixture</title>"
+        elif path == "/beta" and self.server.server_port == 18771:
+            body = Path("channel.html").read_bytes()
         elif path == "/alpha":
-            body = b"""<!doctype html><meta charset="utf-8"><title>Alpha</title>
-<div><main class="twilight-main"><div class="persistent-player"><video></video></div></main>
-<aside class="right-column"><div class="chat-shell"></div></aside></div>"""
+            body = (Path("channel.html").read_bytes()
+                    .replace(b"<button>Menu</button>", b'<button data-a-target="user-menu-toggle">Menu</button>')
+                    .replace(b"<video>", b'<video src="/sample.webm" playsinline loop controls>')
+                    .replace(b'<textarea aria-label="Chat"></textarea>',
+                             b'<div class="chat-room"><textarea aria-label="Chat"></textarea>'
+                             b'<div class="community-points-summary"><span data-test-selector="copo-balance-string">'
+                             b'650</span></div></div>'))
         first, last = 0, len(body) - 1
         requested = self.headers.get("Range")
         if requested:
@@ -156,8 +172,16 @@ done
 "$test_bin" chrome_lives::tests::kick_blank_navigation_is_limited_to_current_drawer \
   --exact --ignored --nocapture --test-threads=1
 if [[ ",$features," == *,dev-logs,* ]]; then
-  env -u POKEHUB_DEV_TWITCH_PAGE -u FIXTURE_TWITCH_PILOT FIXTURE_LOCAL_LOADS=1 \
-    "$test_bin" chrome_lives::tests::manual_twitch_uses_player_and_chat_on_selection \
+  env -u POKEHUB_DEV_TWITCH_PAGE -u FIXTURE_TWITCH_PILOT FIXTURE_LOCAL_LOADS=1 FIXTURE_TWITCH_READY=1 \
+    "$test_bin" chrome_lives::tests::manual_twitch_retired_channel_cannot_start_late \
+    --exact --ignored --nocapture --test-threads=1
+  env -u POKEHUB_DEV_TWITCH_PAGE -u FIXTURE_TWITCH_PILOT FIXTURE_LOCAL_LOADS=1 FIXTURE_TWITCH_READY=1 \
+    "$test_bin" chrome_lives::tests::manual_twitch_confirmed_channel_resumes_in_place \
+    --exact --ignored --nocapture --test-threads=1
+  "$test_bin" chrome_lives::tests::twitch_chest_stays_inside_the_current_official_chat \
+    --exact --ignored --nocapture --test-threads=1
+  env -u FIXTURE_TWITCH_PILOT POKEHUB_DEV_TWITCH_PAGE=0 FIXTURE_LOCAL_LOADS=1 \
+    "$test_bin" chrome_lives::tests::manual_twitch_explicit_fallback_uses_player_and_chat_on_selection \
     --exact --ignored --nocapture --test-threads=1
   env -u POKEHUB_DEV_TWITCH_PAGE -u FIXTURE_TWITCH_READY FIXTURE_TWITCH_PILOT=1 FIXTURE_LOCAL_LOADS=1 \
     "$test_bin" chrome_lives::tests::manual_twitch_waits_for_allocated_panels_before_loading \

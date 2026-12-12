@@ -148,6 +148,7 @@ fn runtime_auto_two_platforms_same_account() {
     });
     assert!(views.values().all(|view| {
         view.is_mapped()
+            && view.is_muted()
             && !view.can_target()
             && !view.can_focus()
             && h.lives.fixture_view_uses_slot_session(1, view)
@@ -223,6 +224,10 @@ fn runtime_auto_two_platforms_same_account() {
         assert!(after["frames"].as_u64().unwrap() > before["frames"].as_u64().unwrap() + 100);
     }
     assert_eq!(loads.get(), 0);
+    assert_eq!(h.lives.fixture_auto_twitch_balance(1, "alpha"), Some(710), "read alpha from its playing document");
+    assert_eq!(h.lives.fixture_auto_twitch_balance(1, "beta"), Some(510), "read beta from its playing document");
+    assert_eq!(h.lives.fixture_auto_twitch_balance(2, "alpha"), None);
+    eprintln!("AUTO_NATIVE_BALANCES same_document=true separate_channels=true account_2=none");
     assert!(game.is_active());
     eprintln!(
         "AUTO_SAME_ACCOUNT urls={:?} before={initial:?} after={after:?} reloads=0 game_focus=true",
@@ -237,7 +242,14 @@ fn runtime_auto_two_platforms_same_account() {
     ];
     for channel in channels {
         let destination = channel.destination().expect("validated fixture channel");
+        let fixture_uri = format!("http://127.0.0.1:18765/player.html?stream={}", destination.fixture_stream_id());
+        assert_eq!(views[&channel.url].uri().as_deref(), Some(fixture_uri.as_str()));
         assert_eq!(sample(&views[&channel.url])["stream"], destination.fixture_stream_id());
+    }
+    let requests = request_log();
+    for stream in ["twitch/alpha", "twitch/beta", "kick/alpha", "kick/beta"] {
+        assert_eq!(requests.matches(&format!("DOCUMENT {stream} -> {stream}")).count(), 1,
+            "each validated channel must navigate to one top-level fixture document");
     }
 
     if std::env::var_os("FIXTURE_MANUAL_MOUNT_RECOVERY").is_some() {
@@ -308,6 +320,17 @@ fn runtime_auto_two_platforms_same_account() {
             .iter()
             .all(|(url, view)| view.parent().is_some() != url.starts_with("https://kick.com/"))
     );
+
+    let failed_twitch = &views["https://www.twitch.tv/alpha"];
+    failed_twitch.load_uri("about:blank");
+    wait("changed Twitch document retires Auto view", &|| count(false, false) == 1);
+    assert!(failed_twitch.parent().is_none());
+    let starts_after_failure = count(true, false);
+    let retry_window = Instant::now() + Duration::from_millis(2300);
+    while Instant::now() < retry_window {
+        step();
+    }
+    assert_eq!(count(true, false), starts_after_failure, "failed Twitch route must not be restarted immediately");
 
     status.document_token = Some("doc-2".into());
     crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();

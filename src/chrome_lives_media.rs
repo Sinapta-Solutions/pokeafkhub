@@ -646,6 +646,28 @@ impl Media {
             .build()
     }
 
+    // Both views share this start path. A user pause after first playback is not a cold start.
+    pub(crate) fn start_twitch_channel(view: &WebView, expected: &str) {
+        let expected = expected.to_owned();
+        view.connect_load_changed(move |view, event| {
+            if event != webkit6::LoadEvent::Finished || view.parent().is_none()
+                || view.uri().as_deref() != Some(expected.as_str()) || !view.is_muted() { return; }
+            let script = include_str!("twitch_channel_start.js")
+                .replace("__PK_CHANNEL__", &serde_json::to_string(&expected).expect("channel URL"));
+            view.call_async_javascript_function(&script, None, Some("pokehub-channel-start"), None,
+                gtk4::gio::Cancellable::NONE, |result| {
+                    #[cfg(feature = "dev-logs")]
+                    match result.as_ref().ok().map(|v| v.to_str()).as_deref() {
+                        Some(stage @ ("moving" | "paused" | "waiting" | "notice" | "blocked" | "no-player")) =>
+                            eprintln!("LIVES_TWITCH_START {stage}"),
+                        _ => eprintln!("LIVES_TWITCH_START discarded"),
+                    }
+                    #[cfg(not(feature = "dev-logs"))]
+                    let _ = result;
+                });
+        });
+    }
+
     pub(crate) fn load_video(&self, twitch: bool, channel: &str) {
         #[cfg(test)]
         if std::env::var_os("FIXTURE_LOCAL_LOADS").is_some() {

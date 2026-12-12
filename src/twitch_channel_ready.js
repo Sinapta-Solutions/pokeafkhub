@@ -54,6 +54,21 @@ const playerFits = media => {
 };
 const report = stage => window.webkit.messageHandlers.pokehubChannelFit.postMessage(stage);
 
+// This isolated world belongs to this exact document. Never restart a healthy player.
+globalThis.pokehubResumeChannel = async () => {
+    const media = video();
+    if (problem() || !media || media.ended) return false;
+    const before = sample(media);
+    let blocked = false;
+    if (media.paused) media.play().catch(() => { blocked = true; });
+    for (let i = 0; i < 12; ++i) {
+        await tick();
+        if (blocked || problem() || media !== video() || media.ended) return false;
+        if (!media.paused && advancing(before, sample(media))) return true;
+    }
+    return false;
+};
+
 async function videoWithSeparateChat(media) {
     const invalid = problem();
     if (invalid) return invalid;
@@ -143,6 +158,8 @@ while (performance.now() < deadline) {
                 const next = chat();
                 if (next?.shell === nativeChat.shell && chatReady(next)) {
                     if (++stable < 3) continue;
+                    let last = sample(media);
+                    let lastCheck = performance.now();
                     const watch = setInterval(async () => {
                         const current = chat();
                         if (problem() || video() !== media) {
@@ -151,7 +168,20 @@ while (performance.now() < deadline) {
                             return;
                         }
                         if (current?.shell === next.shell
-                            && (chatReady(current) || (fit() === 'applied' && chatReady(chat())))) return;
+                            && (chatReady(current) || (fit() === 'applied' && chatReady(chat())))) {
+                            if (performance.now() - lastCheck >= 2500) {
+                                const now = sample(media);
+                                const visible = el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible'
+                                    && el.closest('header,nav,[role="banner"]');
+                                const account = [...document.querySelectorAll('button[data-a-target="user-menu-toggle"]')].filter(visible);
+                                const signin = [...document.querySelectorAll('[data-a-target="login-button"]')].some(visible);
+                                report(media.paused ? '#channel_paused' : !advancing(last, now) ? '#channel_waiting'
+                                    : !signin && account.length === 1 ? '#channel_playing' : '#channel_unknown');
+                                last = now;
+                                lastCheck = performance.now();
+                            }
+                            return;
+                        }
                         clearInterval(watch);
                         const outcome = await videoWithSeparateChat(media);
                         report(outcome === 'applied-separate-chat' ? outcome : 'revoked');

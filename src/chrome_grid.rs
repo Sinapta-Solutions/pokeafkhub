@@ -617,9 +617,14 @@ struct Restart {
     id: String,
     workspace: Workspace,
     was_focused: bool,
-    protected: bool,
     _launch: File,
     _drained: File,
+}
+
+impl Restart {
+    fn protected_workspace(&self) -> Option<&Workspace> {
+        Some(&self.workspace)
+    }
 }
 
 fn update_event(dir: &Path, level: &str, code: &str, message: &str) {
@@ -795,16 +800,11 @@ fn watch_output(
                     if let Some(drained) = chrome_update::drained(automation)?
                         && let Ok(launch) = file_lock(&dir.join("launch.lock"))
                     {
-                        let protected = env::var_os(BACKGROUND_TITLE_ENV).is_some();
-                        let candidate = if protected {
-                            installation.runtime_for(&id)
-                                .map_err(|error| error.to_string())
-                                .and_then(|bundled| Runtime::installed(data, bundled))
-                                .and_then(|next| next.supports_background_title())
-                                .and_then(|()| runtime.supports_background_title())
-                        } else {
-                            installation.verify(&id).map_err(|error| error.to_string())
-                        };
+                        let candidate = installation.runtime_for(&id)
+                            .map_err(|error| error.to_string())
+                            .and_then(|bundled| Runtime::installed(data, bundled))
+                            .and_then(|next| next.supports_background_title())
+                            .and_then(|()| runtime.supports_background_title());
                         if let Err(error) = candidate {
                             update_event(
                                 automation,
@@ -840,7 +840,6 @@ fn watch_output(
                             id,
                             workspace: host.workspace.clone(),
                             was_focused,
-                            protected,
                             _launch: launch,
                             _drained: drained,
                         }));
@@ -1582,7 +1581,7 @@ fn restart(
         "atualizador.aplicacao",
         "Aplicando o pacote confirmado.",
     );
-    let background_workspace = restart.protected.then_some(&restart.workspace);
+    let background_workspace = restart.protected_workspace();
     let applied = (|| {
         installation
             .activate(&restart.id)
@@ -1996,6 +1995,21 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_protects_its_source_workspace_independent_of_prior_focus() {
+        let workspace = Workspace { id: 3, name: "3".into() };
+        for was_focused in [false, true] {
+            let restart = Restart {
+                id: "fixture".into(),
+                workspace: workspace.clone(),
+                was_focused,
+                _launch: File::open("/dev/null").unwrap(),
+                _drained: File::open("/dev/null").unwrap(),
+            };
+            assert_eq!(restart.protected_workspace(), Some(&workspace));
+        }
+    }
 
     #[test]
     fn compositor_command_keeps_the_real_nested_route() {

@@ -193,7 +193,7 @@ fn uses_official_first(platform: Platform) -> bool {
         }).is_some() { return true; }
         if platform == Platform::Kick { return false; }
     }
-    channel_page_override(platform).unwrap_or(platform == Platform::Kick)
+    channel_page_override(platform).unwrap_or(true)
 }
 
 fn manual_batch(
@@ -322,12 +322,19 @@ pub(crate) fn parse_chat_balance(value: &str) -> Option<u64> {
 #[cfg(feature = "lives-media")]
 const TWITCH_CHAT_BALANCE: &str = r#"(()=>{
     const visible = e => !!e && e.getClientRects().length > 0 && getComputedStyle(e).visibility === 'visible';
-    const chat = location.pathname.startsWith('/popout/') ? document : document.querySelector('.right-column .chat-shell .chat-room');
+    const popout = location.pathname.startsWith('/popout/');
+    const signedOut = [...document.querySelectorAll('[data-a-target="login-button"]')]
+        .some(node => visible(node) && node.closest('header,nav,[role="banner"]'));
+    if (signedOut) return '#twitch_signin';
+    const rooms = popout ? [document] : [...document.querySelectorAll('.right-column .chat-shell .chat-room')].filter(visible);
+    if (rooms.length !== 1) return '#summary';
+    const chat = rooms[0];
     const summaries = [...(chat?.querySelectorAll('.community-points-summary, [data-test-selector="community-points-summary"]') ?? [])].filter(visible);
     if (summaries.length !== 1) return '#summary';
     const balances = [...summaries[0].querySelectorAll('[data-test-selector="copo-balance-string"]')].filter(visible);
     if (balances.length !== 1) return '#value';
-    return (balances[0].innerText ?? '').trim().slice(0, 27);
+    const value = (balances[0].innerText ?? '').trim().slice(0, 27);
+    return value.startsWith('#') ? '#invalid_number' : value;
 })()"#;
 
 #[cfg(feature = "lives-media")]
@@ -408,6 +415,11 @@ fn record_site_check(
         "#read_failed" => "A leitura do documento não retornou texto.",
         "#invalid_number" => "O indicador não retornou saldo numérico exato.",
         "#detected" => "Indicador de saldo válido no documento atual.",
+        "#twitch_signin" => "A Twitch exibe a opção de entrar.",
+        "#channel_playing" => "Perfil confirmado na sessão do vídeo e do chat. Quadros avançando e controle da conta presente.",
+        "#channel_unknown" => "Quadros avançando. Controle da conta indisponível no canal.",
+        "#channel_paused" => "O vídeo do canal está pausado.",
+        "#channel_waiting" => "Aguardando avanço dos quadros no canal.",
         _ => return,
     };
     if let Some(dir) = dir && seen.borrow_mut().insert(message) {
@@ -1025,14 +1037,6 @@ fn auto_twitch_scope(dir: &Path, account: u8, status: &crate::chrome_restock::St
 }
 
 #[cfg(feature = "lives-media")]
-fn auto_balance_channel(uri: &str) -> Option<Channel> {
-    let path = uri.strip_prefix("https://www.twitch.tv/popout/")?;
-    let name = path.strip_suffix("?darkpopout").unwrap_or(path).strip_suffix("/chat")?;
-    let channel = Channel::named(Platform::Twitch, name)?;
-    (channel.name == name).then_some(channel)
-}
-
-#[cfg(feature = "lives-media")]
 fn profile_recheck_script() -> String {
     let source = format!(r#"(()=>{{
             if (window.top !== window || location.protocol !== 'https:' || location.hostname !== 'www.twitch.tv'
@@ -1247,6 +1251,10 @@ impl LivesPage {
             if let Some(parent) = owner.view.parent().and_downcast::<gtk::Fixed>() {
                 parent.remove(&owner.view);
             }
+            // stop_loading alone leaves the old document and its pending play callbacks alive.
+            if owner.channel.platform == Platform::Twitch {
+                owner.view.load_uri("about:blank");
+            }
             if owner.separate_chat
                 && let Some((_, media)) = self.media.borrow().as_ref().filter(|(account, _)| *account == owner.account)
                 && media.chat.parent().as_ref() == Some(self.channel_pilot_surface.upcast_ref())
@@ -1443,9 +1451,15 @@ impl LivesPage {
             self.start_deferred_channel_fallback();
             return;
         };
-        // Kick needs an interactive page to let the viewer choose theater mode.
+        #[cfg(test)]
+        let direct_fit = std::env::var_os("FIXTURE_TWITCH_READY").is_none();
+        #[cfg(not(test))]
+        let direct_fit = false;
         let channel_platform = channel.platform;
         let kick_preview = !cfg!(test) && channel_platform == Platform::Kick;
+        // Keep the provider's controls reachable while waiting for real frames and chat.
+        let interactive_preview = kick_preview || (channel_platform == Platform::Twitch
+            && !direct_fit && self.channel_fallback_deferred.get());
         let log_tag = if kick_preview { "LIVES_KICK_NATIVE" } else { "LIVES_TWITCH_NATIVE" };
         if self.channel_pilot.borrow().as_ref().is_some_and(|p| p.account == account && p.channel == *channel && p.rects == rects) { return }
         self.cancel_channel_pilot();
@@ -1478,7 +1492,6 @@ impl LivesPage {
             );
             manager.add_script(&key_probe);
         }
-        // shortcut: pilot is never published until native guard-revocation has been proved.
         view.set_opacity(0.0);
         view.set_can_target(false);
         view.set_can_focus(false);
@@ -1487,7 +1500,7 @@ impl LivesPage {
             view.set_zoom_level(if rects[0] <= 720 { 0.64 } else { 0.90 });
         }
         self.channel_pilot_surface.put(&view, x.into(), y.into());
-        if kick_preview {
+        if interactive_preview {
             self.invalidate_chat_balance();
             if let Some((_, media)) = self.media.borrow().as_ref() {
                 media.player.set_visible(false);
@@ -1509,9 +1522,22 @@ impl LivesPage {
             let weak_page = Rc::downgrade(self);
             let weak_view = view.downgrade();
             let nav = nav.clone();
+            let statuses = RefCell::new(std::collections::BTreeSet::new());
             move |_, value| {
                 if !value.is_string() { return }
                 let signal = value.to_str();
+                if channel_platform == Platform::Twitch && signal.starts_with("#channel_") {
+                    if let (Some(page), Some(view)) = (weak_page.upgrade(), weak_view.upgrade())
+                        && page.channel_pilot.borrow().as_ref().is_some_and(|p| p.ticket == ticket && p.view == view
+                            && !p.separate_chat && p.accepted == Some(nav.get()))
+                        && page.published_channel() && page.confirmed_twitch_chat_session(account, &view)
+                        && !page.balance_login_suspended.get()[Platform::Twitch.index()]
+                        && page.chat_balance.borrow().as_ref().is_some_and(|(owner, _, _)| *owner == account)
+                    {
+                        record_site_check(page.media_dir.borrow().as_deref(), &statuses, "lives.twitch.canal", &signal);
+                    }
+                    return;
+                }
                 if signal.as_str() == "applied-separate-chat" && channel_platform == Platform::Twitch {
                     if let (Some(page), Some(view)) = (weak_page.upgrade(), weak_view.upgrade()) {
                         if !page.show_separate_channel_chat(ticket, &view, rects)
@@ -1567,7 +1593,7 @@ impl LivesPage {
                 nav.set(nav.get().wrapping_add(1));
                 let (Some(page), Some(view)) = (weak_page.upgrade(), weak_view.upgrade()) else { return };
                 let published = page.channel_pilot.borrow().as_ref().is_some_and(|pilot| {
-                    pilot.ticket == ticket && pilot.view == view && (kick_preview || pilot.accepted.is_some())
+                    pilot.ticket == ticket && pilot.view == view && (interactive_preview || pilot.accepted.is_some())
                 });
                 if published {
                     page.cancel_channel_pilot();
@@ -1593,7 +1619,8 @@ impl LivesPage {
         #[cfg(not(test))]
         let uri = official.clone();
         #[cfg(test)]
-        let local = std::env::var_os("FIXTURE_KICK_PILOT").is_some() || std::env::var_os("FIXTURE_TWITCH_PILOT").is_some();
+        let local = std::env::var_os("FIXTURE_KICK_PILOT").is_some() || std::env::var_os("FIXTURE_TWITCH_PILOT").is_some()
+            || (channel_platform == Platform::Twitch && std::env::var_os("FIXTURE_LOCAL_LOADS").is_some());
         #[cfg(test)]
         let uri = if local { format!("http://127.0.0.1:18771/{}", channel.name) } else { official.clone() };
         #[cfg(test)]
@@ -1630,7 +1657,7 @@ impl LivesPage {
                 }
             });
         }
-        if kick_preview {
+        if interactive_preview {
             let weak = Rc::downgrade(self);
             let expected = uri.clone();
             let reached = Cell::new(false);
@@ -1651,7 +1678,7 @@ impl LivesPage {
                 });
             });
         }
-        view.connect_decide_policy({ let expected=uri.clone(); move |_, decision, kind| {
+        view.connect_decide_policy({ let expected=uri.clone(); move |view, decision, kind| {
             if kind == webkit6::PolicyDecisionType::NewWindowAction { decision.ignore(); return true }
             if kind == webkit6::PolicyDecisionType::Response && !cfg!(test) {
                 let Some(response) = decision.downcast_ref::<webkit6::ResponsePolicyDecision>() else {
@@ -1666,12 +1693,13 @@ impl LivesPage {
             }
             if kind != webkit6::PolicyDecisionType::NavigationAction { return false }
             let dest=decision.downcast_ref::<webkit6::NavigationPolicyDecision>().and_then(|d|d.navigation_action()).and_then(|a|a.request()).and_then(|r|r.uri());
-            if dest.as_deref() == Some(expected.as_str()) { false } else { decision.ignore(); true }
+            let allowed = if view.parent().is_none() {
+                channel_platform == Platform::Twitch && dest.as_deref() == Some("about:blank")
+            } else {
+                dest.as_deref() == Some(expected.as_str())
+            };
+            if allowed { false } else { decision.ignore(); true }
         }});
-        #[cfg(test)]
-        let direct_fit = std::env::var_os("FIXTURE_TWITCH_READY").is_none();
-        #[cfg(not(test))]
-        let direct_fit = false;
         let fit = if direct_fit { script } else if kick_preview {
             include_str!("kick_hub_preview.js")
                 .replace("__PK_OFFICIAL_CHANNEL__", &serde_json::to_string(&official).expect("selected channel URL"))
@@ -1787,6 +1815,9 @@ impl LivesPage {
                 }
             }
         });
+        if channel_platform == Platform::Twitch && interactive_preview {
+            Media::start_twitch_channel(&view, &uri);
+        }
         if self.channel_pilot_current(ticket, &view, rects) { view.load_uri(&uri); }
     }
 
@@ -1834,6 +1865,12 @@ impl LivesPage {
     pub(crate) fn fixture_held_chat_balance(&self)->Option<u64> { if self.chat_balance_test_delivery.borrow().is_some() { self.chat_balance_test_value.get() } else { None } }
     #[cfg(all(test, feature = "lives-media"))]
     pub(crate) fn fixture_deliver_chat_balance(&self) { let pending=self.chat_balance_test_delivery.borrow_mut().take(); if let Some(pending)=pending {pending();} }
+    #[cfg(all(test, feature = "lives-media"))]
+    pub(crate) fn fixture_auto_twitch_balance(&self, slot: u8, slug: &str) -> Option<u64> {
+        let scope = self.current_auto_balance_scope(slot)?;
+        self.auto_balance_history.borrow().iter().find(|entry| entry.scope == scope
+            && entry.channel.platform == Platform::Twitch && entry.channel.name == slug).map(|entry| entry.points)
+    }
     #[cfg(all(test, feature = "lives-media"))]
     pub(crate) fn fixture_balance(&self)->Option<u64> {self.chat_balance.borrow().as_ref().map(|(_,_,value)|*value)}
     #[cfg(all(test, feature = "lives-media"))]
@@ -2809,7 +2846,7 @@ impl LivesPage {
 
     #[cfg(feature = "lives-media")]
     pub(crate) fn auto_balance_script(&self, account: u8, expected: &str) -> Option<String> {
-        auto_balance_channel(expected)?;
+        Channel::link(expected).filter(|channel| channel.platform == Platform::Twitch && channel.url() == expected)?;
         self.current_auto_balance_scope(account)?;
         Some(format!(
             "(()=>{{if(location.href!=={})return '#scope';return ({TWITCH_CHAT_BALANCE});}})()",
@@ -3591,6 +3628,8 @@ impl LivesPage {
         let chest_pending = Rc::new(Cell::new(false));
         #[cfg(feature = "dev-logs")]
         let seen = Rc::new(RefCell::new(std::collections::BTreeSet::new()));
+        #[cfg(feature = "dev-logs")]
+        let sign_in_visible = Rc::new(Cell::new(false));
         gtk::glib::timeout_add_local(std::time::Duration::from_secs(1), move || {
             let (Some(page), Some(view)) = (page.upgrade(), view.upgrade()) else { return gtk::glib::ControlFlow::Break };
             if view.parent().is_none() { return gtk::glib::ControlFlow::Break }
@@ -3646,6 +3685,8 @@ impl LivesPage {
             let pending_done = pending.clone();
             #[cfg(feature = "dev-logs")]
             let seen = seen.clone();
+            #[cfg(feature = "dev-logs")]
+            let sign_in_visible = sign_in_visible.clone();
             let script = match channel.platform { Platform::Twitch => TWITCH_CHAT_BALANCE, Platform::Kick => KICK_CHAT_BALANCE };
             #[cfg(feature = "dev-logs")]
             let kick_name = if channel.platform == Platform::Kick && page.channel_pilot.borrow()
@@ -3687,6 +3728,14 @@ impl LivesPage {
                         None => "#read_failed",
                     };
                     record_site_check(page.media_dir.borrow().as_deref(), &seen, "lives.saldo.sinal", code);
+                    if channel.platform == Platform::Twitch {
+                        let signed_out = code == "#twitch_signin";
+                        if !sign_in_visible.replace(signed_out) && signed_out
+                            && page.confirmed_twitch_chat_session(account, &view)
+                        {
+                            page.recheck_twitch_profile();
+                        }
+                    }
                     if let Some(expected_name) = kick_name.as_deref().filter(|_| points.is_none()) {
                         page.clear_platform_balance_history(channel.platform);
                         if code == "#kick_identity_mismatch"
@@ -4138,6 +4187,40 @@ impl LivesPage {
         if channel.platform != Platform::Twitch {
             if !automatic { self.invalidate_video_recovery(); self.reset_twitch_observation(); }
             self.retry_video(channel);
+            return;
+        }
+        #[cfg(feature = "dev-logs")]
+        if !automatic && let Some(pilot) = self.channel_pilot.borrow().as_ref()
+            .filter(|p| p.channel == *channel && p.view.can_target())
+        {
+            let view = &pilot.view;
+            let (ticket, rects, navigation) = (pilot.ticket, pilot.rects, pilot.navigation.get());
+            if self.video_cover.is_visible() || !view.is_mapped() || view.is_loading()
+                || view.uri().as_deref() != Some(&pilot.uri)
+                || !self.channel_pilot_current(ticket, view, rects) { return; }
+            let weak = Rc::downgrade(self);
+            let revision = self.video_recovery_revision.get();
+            self.manual_video_revision.set(Some(revision));
+            view.call_async_javascript_function(
+                "return await globalThis.pokehubResumeChannel?.();",
+                None, Some("pokehub-channel-fit"), None, gtk::gio::Cancellable::NONE,
+                move |result| {
+                    let Some(page) = weak.upgrade() else { return };
+                    if page.manual_video_revision.get() != Some(revision) { return; }
+                    page.manual_video_revision.set(None);
+                    let owner = page.channel_pilot.borrow();
+                    let Some(p) = owner.as_ref() else { return };
+                    if p.navigation.get() != navigation || page.video_cover.is_visible()
+                        || p.view.uri().as_deref() != Some(&p.uri)
+                        || !page.channel_pilot_current(ticket, &p.view, rects) { return; }
+                    if !result.is_ok_and(|v| v.is_boolean() && v.to_boolean()) {
+                        if let Some(dir) = page.media_dir.borrow().as_deref() {
+                            crate::chrome_activity::emit(dir, None, "erro", "lives.video.retomada", "Canal sem confirmação de reprodução.");
+                        }
+                        page.error.show("Não foi possível retomar o vídeo.", "Use o controle de reprodução da Twitch.");
+                    }
+                },
+            );
             return;
         }
         let account = self.account.get();
@@ -5475,6 +5558,18 @@ mod tests {
     use super::*;
 
     #[cfg(feature = "lives-media")]
+    struct DrainWebKit;
+
+    #[cfg(feature = "lives-media")]
+    impl Drop for DrainWebKit {
+        fn drop(&mut self) {
+            // Finish pending WebPageProxy closes before the test thread releases its GLib loop.
+            let context = gtk::glib::MainContext::default();
+            while context.pending() { context.iteration(false); }
+        }
+    }
+
+    #[cfg(feature = "lives-media")]
     fn fixture_wait(name: &str, ready: &dyn Fn() -> bool) {
         let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
         while !ready() && std::time::Instant::now() < end {
@@ -5514,7 +5609,6 @@ mod tests {
 
     #[cfg(feature = "lives-media")]
     fn fixture_confirm_twitch(page: &Rc<LivesPage>, name: &str) {
-        use gtk::prelude::*;
         use webkit6::prelude::*;
         page.login_controls[Platform::Twitch.index()].emit_clicked();
         let window = page.login_window.borrow().as_ref().unwrap().clone();
@@ -5529,9 +5623,171 @@ mod tests {
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
     #[test]
     #[ignore = "private GTK/WebKit, loopback only"]
-    fn manual_twitch_uses_player_and_chat_on_selection() {
+    fn manual_twitch_confirmed_channel_resumes_in_place() {
         use webkit6::prelude::*;
         gtk::init().unwrap();
+        let _drain = DrainWebKit;
+        let css = gtk::CssProvider::new();
+        css.load_from_data(STYLE);
+        gtk::style_context_add_provider_for_display(
+            &gtk::gdk::Display::default().unwrap(), &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), None);
+        let session = webkit6::NetworkSession::new_ephemeral();
+        let dir = std::env::temp_dir().join(format!("pk-native-twitch-{}/automacao", std::process::id()));
+        page.enable_media(&dir);
+        page.fixture_account_session(1, session.clone());
+        let window = gtk::Window::builder().default_width(1250).default_height(820).child(&page.root).build();
+        window.present();
+        fixture_wait("real panels", &|| page.root.is_mapped() && page.player.root.width() > 200);
+        fixture_confirm_twitch(&page, "fixture_viewer");
+        assert!(channel_page_override(Platform::Twitch).is_none());
+        assert!(uses_official_first(Platform::Twitch), "normal selection must use the channel page");
+        page.fixture_select_alpha();
+        fixture_wait("confirmed channel owns the visible balance", &|| page.published_channel() && page.fixture_balance() == Some(650));
+        let native = page.fixture_published_channel_view().unwrap();
+        let (player, popout) = page.fixture_default_views().unwrap();
+        assert!(page.confirmed_twitch_chat_session(1, &native));
+        assert_eq!(native.network_session(), Some(session));
+        assert!(native.is_mapped() && native.is_muted() && native.can_target() && native.can_focus());
+        assert!(!player.is_visible() && !popout.is_visible());
+        assert!(!page.confirmed_twitch_chat_session(2, &native));
+        assert_eq!(page.fixture_media_load_count().0, 0);
+        native.evaluate_javascript(r#"{
+            const v = document.querySelector('video');
+            v.pause();
+            const before = v.currentTime, frames = v.getVideoPlaybackQuality().totalVideoFrames;
+            v.addEventListener('timeupdate', () => {
+                if (!v.paused && v.currentTime > before && v.getVideoPlaybackQuality().totalVideoFrames > frames) {
+                    document.querySelector('[data-test-selector="copo-balance-string"]').textContent = '660';
+                    document.title = 'advanced';
+                }
+            });
+            document.title = 'paused';
+        }"#, None, None, gtk::gio::Cancellable::NONE, |r| { r.unwrap(); });
+        fixture_wait("paused on the channel", &|| native.title().as_deref() == Some("paused"));
+        page.video_resume.emit_clicked();
+        fixture_wait("video advances in the same document after resume", &|| native.title().as_deref() == Some("advanced"));
+        fixture_wait("same visible counter updated", &|| page.fixture_balance() == Some(660));
+        assert_eq!(page.fixture_channel_pilot_load_starts.get(), 1);
+        assert_eq!(page.fixture_media_load_count().0, 0);
+        assert_eq!(page.fixture_published_channel_view(), Some(native.clone()));
+        fixture_wait("fresh paired signal", &|| std::fs::read_to_string(dir.join("atividade/eventos.jsonl"))
+            .unwrap_or_default().contains("Quadros avançando e controle da conta presente."));
+        page.profile_recheck_fixture.borrow_mut()[0] = Some(
+            "<header><button data-a-target='login-button'>Log In</button></header>".into());
+        native.evaluate_javascript(r#"{
+            document.querySelector('nav').innerHTML = '<button data-a-target="login-button">Log In</button>';
+            document.title = 'signed-out';
+        }"#, None, None, gtk::gio::Cancellable::NONE, |r| { r.unwrap(); });
+        fixture_wait("anonymous channel still has the previous numeric counter", &|| native.title().as_deref() == Some("signed-out"));
+        fixture_wait("profile rechecked after sign-out with stale counter", &|| {
+            page.fixture_balance().is_none() && !page.confirmed_twitch_chat_session(1, &native)
+        });
+        assert!(page.twitch_logged_out.get()[0]);
+        assert_eq!(page.fixture_published_channel_view(), Some(native));
+        let events = std::fs::read_to_string(dir.join("atividade/eventos.jsonl")).unwrap();
+        assert!(events.contains("lives.twitch.canal") && events.contains("Quadros avançando e controle da conta presente."));
+        assert!(!events.contains("fixture_viewer"));
+        eprintln!("TWITCH_CHANNEL profile_session=true native_video_and_chat=true advanced=true synthetic_balance=650->660 fallback_video_loads=0");
+        window.close();
+    }
+
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    #[test]
+    #[ignore = "private GTK/WebKit, loopback only"]
+    fn manual_twitch_retired_channel_cannot_start_late() {
+        use webkit6::prelude::*;
+        gtk::init().unwrap();
+        let _drain = DrainWebKit;
+        let css = gtk::CssProvider::new();
+        css.load_from_data(STYLE);
+        gtk::style_context_add_provider_for_display(
+            &gtk::gdk::Display::default().unwrap(), &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), None);
+        page.enable_media(&std::env::temp_dir().join("retired-channel/automacao"));
+        page.fixture_account_session(1, webkit6::NetworkSession::new_ephemeral());
+        let window = gtk::Window::builder().default_width(1024).default_height(760).child(&page.root).build();
+        window.present();
+        fixture_wait("live panels", &|| page.root.is_mapped() && page.player.root.width() > 200);
+        page.fixture_select_stream("twitch", "beta");
+        fixture_wait("pending channel", &|| page.channel_pilot.borrow().as_ref().is_some_and(|p| {
+            p.view.uri().as_deref() == Some("http://127.0.0.1:18771/beta") && !p.view.is_loading()
+        }));
+        let previous = page.channel_pilot.borrow().as_ref().unwrap().view.clone();
+        previous.evaluate_javascript(r#"{
+            const video = document.querySelector('video');
+            video.addEventListener('play', () => document.title='retired-playing');
+            document.title='waiting';
+            setTimeout(() => { video.src='/sample.webm'; }, 1000);
+        }"#, None, None, gtk::gio::Cancellable::NONE, |r| { r.unwrap(); });
+        fixture_wait("old player has no media", &|| previous.title().as_deref() == Some("waiting"));
+        let played = Rc::new(Cell::new(false));
+        previous.connect_title_notify({ let played = played.clone(); move |view| {
+            if view.title().as_deref() == Some("retired-playing") { played.set(true); }
+        }});
+        page.fixture_select_stream("twitch", "alpha");
+        fixture_wait("new owner", &|| page.channel_pilot.borrow().as_ref().is_some_and(|p| {
+            p.channel.name == "alpha" && p.view != previous && p.view.parent().is_some()
+        }));
+        fixture_quiet(2300);
+        assert!(previous.parent().is_none());
+        assert!(!played.get(), "retired channel started playing after selection changed");
+        assert_eq!(previous.uri().as_deref(), Some("about:blank"));
+        assert_eq!(page.fixture_channel_pilot_load_starts.get(), 2);
+        assert!(page.channel_pilot.borrow().as_ref().is_some_and(|p| p.channel.name == "alpha"));
+        eprintln!("TWITCH_RETIRED old_plays=0 old_document=blank current=alpha selections=2");
+        window.close();
+    }
+
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    #[test]
+    #[ignore = "private GTK/WebKit, loopback only"]
+    fn twitch_chest_stays_inside_the_current_official_chat() {
+        use webkit6::prelude::*;
+        gtk::init().unwrap();
+        let _drain = DrainWebKit;
+        const URL: &str = "https://www.twitch.tv/alpha";
+        let view = Media::new_view(&webkit6::NetworkSession::new_ephemeral());
+        let window = gtk::Window::builder().default_width(900).default_height(700).child(&view).build();
+        window.present();
+        view.load_html(r#"<title>ready</title><nav></nav>
+            <main><div class="community-points-summary">Other</div></main>
+            <div class="right-column"><div class="chat-shell"><div class="chat-room">
+              <div class="community-points-summary"><button aria-label="Claim Bonus"
+                onclick="document.title='unexpected'"><span class="claimable-bonus__icon">Free</span></button></div>
+            </div></div></div>"#, Some(URL));
+        fixture_wait("official chat fixture", &|| view.title().as_deref() == Some("ready") && !view.is_loading());
+        let script = crate::chrome_lives_chest::observe_script("alpha", URL).unwrap();
+        let read = |setup: &str| {
+            let result = Rc::new(RefCell::new(None));
+            let output = result.clone();
+            view.evaluate_javascript(&format!("{setup};{script}"), Some("pokehub-free-bonus"),
+                None, gtk::gio::Cancellable::NONE, move |v| {
+                    output.replace(Some(v.unwrap().to_str().to_string()));
+                });
+            fixture_wait("read free offer", &|| result.borrow().is_some());
+            result.take().unwrap()
+        };
+        let mut observer = crate::chrome_lives_chest::Observer::default();
+        use crate::chrome_lives_chest::Observation;
+        assert!(matches!(observer.observe(1, "alpha", URL, 1, &read("")), Observation::Found(_)));
+        assert_eq!(observer.observe(1, "alpha", URL, 1, &read("")), Observation::Duplicate);
+        assert_eq!(read("document.querySelector('button').dataset.cost='1'"), "#paid");
+        assert_eq!(read("document.querySelector('nav').innerHTML='<button data-a-target=login-button>Log In</button>'"), "#scope");
+        assert_eq!(read("document.querySelector('nav').replaceChildren();document.querySelector('.chat-room').hidden=true"), "#summary-missing");
+        assert_eq!(view.title().as_deref(), Some("ready"));
+        window.close();
+    }
+
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    #[test]
+    #[ignore = "private GTK/WebKit, loopback only"]
+    fn manual_twitch_explicit_fallback_uses_player_and_chat_on_selection() {
+        use webkit6::prelude::*;
+        gtk::init().unwrap();
+        let _drain = DrainWebKit;
         assert!(!uses_official_first(Platform::Twitch));
         let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), None);
         let session = webkit6::NetworkSession::new_ephemeral();
@@ -5560,6 +5816,7 @@ mod tests {
     #[ignore = "private GTK/WebKit, loopback only"]
     fn manual_twitch_waits_for_allocated_panels_before_loading() {
         gtk::init().unwrap();
+        let _drain = DrainWebKit;
         let css = gtk::CssProvider::new();
         css.load_from_data(STYLE);
         gtk::style_context_add_provider_for_display(
@@ -6321,6 +6578,7 @@ mod tests {
     #[ignore = "requires private loopback TLS and GTK"]
     fn kick_blank_navigation_is_limited_to_current_drawer() {
         gtk::init().unwrap();
+        let _drain = DrainWebKit;
         let dir = std::env::temp_dir().join(format!("pokehub-kick-blank-{}", std::process::id()));
         let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), None);
         page.enable_media(&dir);
@@ -8324,6 +8582,7 @@ mod tests {
     fn auto_balance_is_rendered_only_for_the_current_account_and_document() {
         use std::time::{Duration, Instant};
         gtk::init().unwrap();
+        let _drain = DrainWebKit;
         let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), None);
         page.set_auto_scope(1, Some(("alpha", "session-a")));
         page.set_catalog(&["https://www.twitch.tv/alpha".into()], &[], true);
@@ -8339,7 +8598,10 @@ mod tests {
         page.auto_twitch_proofs.borrow_mut()[0] = Some(AutoTwitchProof {
             scope: scope.clone(), session, until: Instant::now() + Duration::from_secs(30),
         });
-        assert!(page.auto_balance_script(1, "https://www.twitch.tv/popout/alpha/chat?darkpopout").is_some());
+        assert!(page.auto_balance_script(1, &url).is_some());
+        assert!(page.auto_balance_script(1, "https://www.twitch.tv/popout/alpha/chat?darkpopout").is_none());
+        assert!(page.auto_balance_script(1, "https://www.twitch.tv/alpha?redirect=bad").is_none());
+        assert!(page.auto_balance_script(1, "https://kick.com/alpha").is_none());
         assert!(page.auto_balance_script(1, "https://www.twitch.tv/popout/alpha/chat?redirect=bad").is_none());
         page.paint_auto_balance(1, &url, Some(300));
         assert_eq!(page.balance_rows.borrow()[0].0.text(), "Últ. 300");
