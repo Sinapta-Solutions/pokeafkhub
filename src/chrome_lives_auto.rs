@@ -136,6 +136,7 @@ pub(crate) trait Player {
     // Start errors guarantee that no player remains alive; only LocalNoEffect may be skipped.
     fn start(&mut self, scope: &Scope, channel: &Channel) -> Result<Self::Handle, StartError<Self::Error>>;
     fn failed(&self, _: &Self::Handle) -> bool { false }
+    fn can_focus(&self, _: &Self::Handle) -> bool { false }
     // An error means the handle may still be alive; it must remain tracked and retried.
     fn close(&mut self, handle: &mut Self::Handle) -> Result<(), Self::Error>;
 }
@@ -205,6 +206,9 @@ impl<P: Player> Auto<P> {
                 .filter(|(_, r)| &r.scope == scope && r.channel.platform == channel.platform)
                 .map(|(i, _)| i).collect();
             let matching = same_platform.iter().copied().find(|&i| running[i].channel == *channel);
+            if matching.is_some_and(|i| self.player.can_focus(&running[i].handle)) {
+                return Ok(());
+            }
             let close = matching.or_else(|| (same_platform.len() > 1).then(|| *same_platform.last().unwrap()));
             let Some(index) = close else { break };
             running[index].closing = true;
@@ -251,6 +255,13 @@ impl<P: Player> Auto<P> {
                 {
                     let manual = s.manual.as_ref().filter(|c| c.platform == platform);
                     let limit = 2 - usize::from(manual.is_some());
+                    // An existing Auto player can also be the focused video. It occupies one slot.
+                    if let Some(channel) = manual.filter(|c| s.channels.contains(c))
+                        && running.iter().any(|r| r.scope == s.current && r.channel == *channel
+                            && !r.closing && !self.player.failed(&r.handle) && self.player.can_focus(&r.handle))
+                    {
+                        chosen.insert(channel.clone());
+                    }
                     let mut eligible: BTreeSet<_> = s.channels
                         .iter()
                         .filter(|c| c.platform == platform && manual != Some(*c))

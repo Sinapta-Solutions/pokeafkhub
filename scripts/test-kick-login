@@ -37,7 +37,7 @@ if [[ ${1:-} != --inside ]]; then
     exit "$result"
   fi
   expected=1
-  if [[ ",$features," == *,dev-logs,* ]]; then expected=8; fi
+  if [[ ",$features," == *,dev-logs,* ]]; then expected=9; fi
   [[ $(grep -Ec '^test result: ok\. 1 passed; 0 failed;' "$scratch/test.log") == "$expected" ]]
   exit
 fi
@@ -119,6 +119,10 @@ class Document(BaseHTTPRequestHandler):
                 print(f"DOCUMENT {stream} -> {stream}", flush=True)
             else:
                 body = b"<title>Player fixture</title>"
+        elif path in ("/popout/alpha/chat.html", "/popout/beta/chat.html") and self.server.server_port == 18766:
+            points = 731 if path == "/popout/alpha/chat.html" else 521
+            body = (f'<div class="community-points-summary"><span data-test-selector="copo-balance-string">'
+                    f'{points}</span></div><textarea></textarea>').encode()
         elif path == "/chat.html":
             body = b"<title>Chat fixture</title>"
         elif path == "/beta" and self.server.server_port == 18771:
@@ -198,7 +202,11 @@ if [[ ",$features," == *,dev-logs,* ]]; then
   SWAYSOCK=$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -type s -name 'sway-ipc.*.sock' -print -quit)
   [[ -S "$SWAYSOCK" ]]
   FIXTURE_FOCUS_GAME="$(command -v swaymsg)" FIXTURE_CAPTURE_DIR="$scratch/auto" FIXTURE_TOOLBAR_LIVES=1 FIXTURE_ALLOW_CATALOG_TICK=1 \
-    FIXTURE_LOCAL_LOADS=1 FIXTURE_AUTO_LOCAL=1 FIXTURE_AUTO_STREAM_ID=1 \
+    FIXTURE_LOCAL_LOADS=1 FIXTURE_AUTO_LOCAL=1 FIXTURE_AUTO_STREAM_ID=1 FIXTURE_IDLETERINO=1 \
     "$test_bin" chrome_toolbar::fixture_background_lives::runtime_auto_two_platforms_same_account \
+    --exact --ignored --nocapture --test-threads=1
+  # The Auto test counts every request on this server. Run manual A/B/A afterwards.
+  FIXTURE_IDLETERINO=1 FIXTURE_LOCAL_LOADS=1 \
+    "$test_bin" chrome_lives::tests::idleterino_direct_switches_channels \
     --exact --ignored --nocapture --test-threads=1
 fi

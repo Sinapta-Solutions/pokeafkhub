@@ -391,6 +391,7 @@ struct AutoRuntimeHandle {
     #[cfg(test)] account: u8,
     #[cfg(test)] url: String,
     view: webkit6::WebView,
+    direct_chat: Option<webkit6::WebView>,
     stage: gtk::Overlay,
     failed: Rc<Cell<bool>>,
 }
@@ -444,6 +445,9 @@ impl crate::chrome_lives_auto::Player for AutoRuntimePlayer {
         let target = fixture_target.unwrap_or_else(|| destination.url());
         #[cfg(not(test))]
         let target = destination.url();
+        let direct = chrome_lives::idleterino::enabled()
+            .then(|| chrome_lives::idleterino::Routes::for_view(destination));
+        let target = direct.as_ref().map_or(target, |routes| routes.player.clone());
         let start = || {
             if !auto_scope_is_current(&self.dir, scope) { return Err(Unavailable(())); }
             let (view, stage) = page.mount_auto_video(scope.account, &channel.url)
@@ -492,19 +496,46 @@ impl crate::chrome_lives_auto::Player for AutoRuntimePlayer {
                     if !error.matches(webkit6::NetworkError::Cancelled) {
                         failed.set(true);
                     }
-                    true
+                    !chrome_lives::idleterino::enabled()
                 }
             });
-            if channel.platform == Platform::Twitch {
-                crate::chrome_lives_media::Media::start_twitch_channel(&view, &target);
+            let mut direct_chat = None;
+            if let Some(routes) = direct.as_ref() {
+                if channel.platform == Platform::Twitch {
+                    let Some(session) = view.network_session() else {
+                        stage.remove_overlay(&view);
+                        return Err(Unavailable(()));
+                    };
+                    let chat = crate::chrome_lives_media::Media::new_view(&session);
+                    chat.set_can_focus(false);
+                    chat.set_can_target(false);
+                    chat.set_size_request(360, 400);
+                    chat.set_halign(gtk::Align::Start);
+                    chat.set_valign(gtk::Align::Start);
+                    chat.connect_create(|_, _| None);
+                    chat.connect_permission_request(|_, request| { request.deny(); true });
+                    chat.connect_authenticate(|_, request| { request.cancel(); true });
+                    chat.connect_script_dialog(|_, _| true);
+                    stage.add_overlay(&chat);
+                    stage.set_measure_overlay(&chat, false);
+                    chat.load_uri(&routes.chat);
+                    direct_chat = Some(chat);
+                }
+                page.register_direct_auto(scope.account, &channel.url, &view, direct_chat.as_ref());
+                chrome_lives::idleterino::start(&view, &target);
+            } else {
+                if channel.platform == Platform::Twitch {
+                    crate::chrome_lives_media::Media::start_twitch_channel(&view, &target);
+                }
+                view.load_uri(&target);
             }
-            view.load_uri(&target);
-            Ok((view, stage))
+            Ok((view, stage, direct_chat))
         };
-        let (view, stage) = crate::chrome_restock::with_live_document(&self.dir, scope, start)
+        let (view, stage, direct_chat) = crate::chrome_restock::with_live_document(&self.dir, scope, start)
             .ok_or(Unavailable(()))??;
         if channel.platform == Platform::Twitch {
-            observe_auto_balance(&page, &self.dir, scope, channel, &target, &view);
+            let balance_uri = direct.as_ref().map_or(&target, |routes| &routes.chat);
+            observe_auto_balance(&page, &self.dir, scope, channel, balance_uri, direct_chat.as_ref().unwrap_or(&view));
         }
         #[cfg(test)]
         TEST_RUNTIME_MEDIA.with(|events| events.borrow_mut().push((true, scope.account, channel.url.clone(), view.downgrade())));
@@ -512,23 +543,50 @@ impl crate::chrome_lives_auto::Player for AutoRuntimePlayer {
             scope: scope.clone(), channel: channel.clone(),
             #[cfg(test)] account: scope.account,
             #[cfg(test)] url: channel.url.clone(),
-            view, stage, failed,
+            view, direct_chat, stage, failed,
         })
     }
     fn failed(&self, handle: &Self::Handle) -> bool {
         handle.failed.get()
     }
+    fn can_focus(&self, handle: &Self::Handle) -> bool {
+        if !chrome_lives::idleterino::enabled() || handle.failed.get() || !handle.view.is_visible() { return false; }
+        let Some(page) = self.lives.upgrade() else { return false };
+        let Some(destination) = handle.channel.destination() else { return false };
+        let target = chrome_lives::idleterino::Routes::for_view(destination).player;
+        let account = handle.scope.account;
+        handle.view.uri().as_deref() == Some(target.as_str())
+            && page.direct_registered(account, &handle.channel.url, &handle.view)
+            && (handle.view.parent().as_ref() == Some(handle.stage.upcast_ref()) || page.direct_focused(account, &handle.view))
+            && match handle.channel.platform {
+                crate::chrome_lives_auto::Platform::Twitch => page.auto_twitch_confirmation(&self.dir, account).is_some(),
+                crate::chrome_lives_auto::Platform::Kick => auto_kick_admission(&handle.scope).is_some(),
+            }
+            && crate::chrome_restock::with_live_document(&self.dir, &handle.scope, ||
+                auto_scope_is_current(&self.dir, &handle.scope)) == Some(true)
+    }
     fn close(&mut self, handle: &mut Self::Handle) -> Result<(), ()> {
         #[cfg(test)]
         if self.fail_close.get() { return Err(()); }
-        if handle.view.parent().as_ref().is_some_and(|parent| parent != handle.stage.upcast_ref::<gtk::Widget>()) { return Err(()); }
+        let page = self.lives.upgrade();
+        let focused = chrome_lives::idleterino::enabled() && page.as_ref()
+            .is_some_and(|p| p.direct_focused(handle.scope.account, &handle.view));
+        let owned = || std::iter::once(&handle.view).chain(handle.direct_chat.iter()).filter(|_| !focused);
+        if owned().any(|v|
+            v.parent().as_ref().is_some_and(|parent| parent != handle.stage.upcast_ref::<gtk::Widget>()))
+        { return Err(()); }
         if handle.failed.get() {
             self.retry_after.insert((handle.scope.account, handle.channel.url.clone()),
                 Instant::now() + std::time::Duration::from_secs(20));
         }
-        if handle.view.parent().is_some() { handle.stage.remove_overlay(&handle.view); }
-        handle.view.stop_loading();
-        handle.view.load_uri("about:blank");
+        if chrome_lives::idleterino::enabled() && let Some(page) = page.as_ref() {
+            page.unregister_direct_auto(handle.scope.account, &handle.channel.url, &handle.view);
+        }
+        for view in owned() {
+            if view.parent().is_some() { handle.stage.remove_overlay(view); }
+            view.stop_loading();
+            view.load_uri("about:blank");
+        }
         if let Some(page) = self.lives.upgrade() {
             page.paint_auto_balance(handle.scope.account, &handle.channel.url, None);
         }
@@ -562,6 +620,7 @@ fn observe_auto_balance(
             use gtk::glib::ControlFlow;
             let (Some(page), Some(chat)) = (page.upgrade(), chat.upgrade()) else { return ControlFlow::Break };
             if chat.parent().is_none() { return ControlFlow::Break }
+            if chrome_lives::idleterino::enabled() && !page.direct_chat_parked(&chat) { return ControlFlow::Continue; }
             if chat.uri().as_deref() != Some(expected.as_str()) {
                 page.paint_auto_balance(scope.account, &channel.url, None);
                 return ControlFlow::Continue;
@@ -584,6 +643,7 @@ fn observe_auto_balance(
                 pending.set(false);
                 let (Some(page), Some(chat)) = (page.upgrade(), owner.upgrade()) else { return };
                 if revision.get() != current || chat.parent().is_none() || chat.is_loading()
+                    || (chrome_lives::idleterino::enabled() && !page.direct_chat_parked(&chat))
                     || chat.network_session().as_ref() != Some(&session) || chat.uri().as_deref() != Some(expected.as_str())
                 { return }
                 let _ = crate::chrome_restock::with_live_document(&dir, &scope, || {

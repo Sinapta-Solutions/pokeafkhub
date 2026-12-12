@@ -1,3 +1,7 @@
+#[cfg(feature = "lives-media")]
+#[path = "chrome_lives_idleterino.rs"]
+pub(crate) mod idleterino;
+
 use crate::chrome_pages::{ErrorToast, heading, note};
 use gtk::prelude::*;
 use gtk4 as gtk;
@@ -179,11 +183,13 @@ fn channel_page_override(platform: Platform) -> Option<bool> {
 
 #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
 fn channel_pilot_enabled(platform: Platform) -> bool {
+    if idleterino::enabled() { return false; }
     channel_page_override(platform).unwrap_or_else(|| uses_official_first(platform))
 }
 
 #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
 fn uses_official_first(platform: Platform) -> bool {
+    if idleterino::enabled() { return false; }
     #[cfg(test)]
     {
         if channel_page_override(platform).is_some() { return false; }
@@ -381,6 +387,8 @@ const KICK_CHAT_BALANCE: &str = r#"(()=>{
 
 #[cfg(feature = "lives-media")]
 fn is_selected_chat_uri(uri: &str, channel: &Channel) -> bool {
+    #[cfg(all(test, feature = "lives-media"))]
+    if idleterino::enabled() { return uri == channel.direct_routes().chat; }
     let host = match channel.platform { Platform::Twitch => "www.twitch.tv", Platform::Kick => "kick.com" };
     gtk::glib::Uri::parse(uri, gtk::glib::UriFlags::NONE).ok().is_some_and(|uri|
         uri.scheme() == "https" && uri.host().as_deref() == Some(host) && uri.userinfo().is_none()
@@ -1114,6 +1122,8 @@ pub(crate) struct LivesPage {
     updating_auto: Cell<bool>,
     #[cfg(feature = "lives-media")]
     media: RefCell<Option<(u8, Media)>>,
+    #[cfg(feature = "lives-media")]
+    direct_players: RefCell<BTreeMap<(u8, String), idleterino::Owner>>,
     #[cfg(feature = "lives-media")]
     // This owns storage only; game scope and platform login validity are checked separately.
     media_sessions: RefCell<[Option<webkit6::NetworkSession>; 4]>,
@@ -2058,7 +2068,15 @@ impl LivesPage {
         if media.chat.parent().as_ref() == Some(self.chat.root.upcast_ref()) {
             self.chat.root.remove_overlay(&media.chat);
         }
-        media.clear();
+        if idleterino::enabled() && self.park_direct_auto(&media) {
+            if self.direct_players.borrow().values().any(|owner| owner.chat.as_ref() == Some(&media.chat)) {
+                return;
+            }
+            media.chat.stop_loading();
+            media.chat.load_uri("about:blank");
+        } else {
+            media.clear();
+        }
     }
 
     pub(crate) fn select_account(self: &Rc<Self>, account: u8) -> bool {
@@ -2846,8 +2864,13 @@ impl LivesPage {
 
     #[cfg(feature = "lives-media")]
     pub(crate) fn auto_balance_script(&self, account: u8, expected: &str) -> Option<String> {
-        Channel::link(expected).filter(|channel| channel.platform == Platform::Twitch && channel.url() == expected)?;
+        let channel = Channel::link(expected).filter(|channel| channel.platform == Platform::Twitch && channel.url() == expected)?;
         self.current_auto_balance_scope(account)?;
+        let chat;
+        let expected = if idleterino::enabled() {
+            chat = channel.direct_routes().chat;
+            chat.as_str()
+        } else { expected };
         Some(format!(
             "(()=>{{if(location.href!=={})return '#scope';return ({TWITCH_CHAT_BALANCE});}})()",
             serde_json::to_string(expected).ok()?
@@ -3133,6 +3156,11 @@ impl LivesPage {
             let mut resume = self.balance_resume_revision.get();
             resume[index] = Some((account, self.chat_balance_revision.get()));
             self.balance_resume_revision.set(resume);
+            if idleterino::enabled() && let Some(channel) = self.selected.borrow().as_ref()
+                && channel.platform == Platform::Twitch && self.loaded_channel.borrow().as_ref() == Some(channel)
+                && let Some((_, media)) = self.media.borrow().as_ref().filter(|(slot, _)| *slot == account) {
+                media.chat.load_uri(&channel.direct_routes().chat);
+            }
         }
         show_login_identity(&self.login_controls[Platform::Twitch.index()], Platform::Twitch, Some(name));
         self.cancel_profile_recheck();
@@ -3367,7 +3395,9 @@ impl LivesPage {
                     media.player.load_uri("about:blank");
                     media.player.set_visible(false);
                 }
-                if !twitch_profile {
+                if idleterino::enabled() {
+                    media.chat.load_uri(&channel.direct_routes().chat);
+                } else if !twitch_profile {
                     if media.player.is_visible() { media.load_video(platform == Platform::Twitch, &channel.name); }
                     if media.chat.is_visible() { media.load_chat(platform == Platform::Twitch, &channel.name); }
                 }
@@ -3560,7 +3590,17 @@ impl LivesPage {
                     };
             }
         }
-        let _ = (account, view);
+        if idleterino::enabled() {
+            return uri == channel.direct_routes().chat && match channel.platform {
+                Platform::Twitch => self.confirmed_twitch_chat_session(account, view),
+                #[cfg(feature = "dev-logs")]
+                Platform::Kick => self.confirmed_kick_sessions.borrow()
+                    .get(usize::from(account.saturating_sub(1))).and_then(Option::as_ref)
+                    .is_some_and(|(session, _)| self.is_current_profile_session(account, view, session)),
+                #[cfg(not(feature = "dev-logs"))]
+                Platform::Kick => false,
+            };
+        }
         is_selected_chat_uri(uri, channel)
     }
 
@@ -3935,6 +3975,12 @@ impl LivesPage {
         self.player.root.add_overlay(&self.video_cover);
         player.set_can_focus(!self.video_cover.is_visible());
         player.set_can_target(!self.video_cover.is_visible());
+        if idleterino::enabled() {
+            if !self.direct_players.borrow().values().any(|owner| owner.player == *player) {
+                self.observe_media_errors(player, account, "video", "Não foi possível carregar o vídeo.");
+            }
+            return;
+        }
         player.connect_map({
             let page = Rc::downgrade(self);
             move |_| if let Some(page) = page.upgrade() { page.resume_automatic_pause(); }
@@ -4068,6 +4114,16 @@ impl LivesPage {
         if !self.root.is_mapped() || self.loaded_channel.borrow().as_ref() != Some(channel) {
             return;
         }
+        if idleterino::enabled() {
+            let current = self.media.borrow().as_ref().map(|(slot, media)| (*slot, media.player.clone()));
+            let Some((account, view)) = current.filter(|(slot, _)| *slot == self.shown_account.get() && *slot == self.account.get()) else { return };
+            if self.direct_registered(account, &channel.url(), &view) {
+                self.invalidate_video_recovery();
+                view.set_visible(true);
+                view.load_uri(&channel.direct_routes().player);
+                return;
+            }
+        }
         let mut slot = self.media.borrow_mut();
         let Some((account, media)) = slot.as_mut().filter(|(owner, _)| {
             *owner == self.shown_account.get() && *owner == self.account.get()
@@ -4084,7 +4140,11 @@ impl LivesPage {
         media.player.load_uri("about:blank");
         media.player = Media::new_view(&session);
         self.attach_video(&media.player, *account);
-        media.load_video(channel.platform == Platform::Twitch, &channel.name);
+        if idleterino::enabled() {
+            idleterino::start(&media.player, &channel.direct_routes().player);
+        } else {
+            media.load_video(channel.platform == Platform::Twitch, &channel.name);
+        }
     }
 
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
@@ -4182,6 +4242,10 @@ impl LivesPage {
     fn resume_video(self: &Rc<Self>, channel: &Channel, auto_attempt: Option<(Rc<RefCell<TwitchMonitor>>, String)>) {
         use webkit6::prelude::*;
 
+        if idleterino::enabled() {
+            if auto_attempt.is_none() { self.resume_direct(channel); }
+            return;
+        }
         let automatic = auto_attempt.is_some();
         if !automatic && self.manual_video_revision.get() == Some(self.video_recovery_revision.get()) { return; }
         if channel.platform != Platform::Twitch {
@@ -4382,6 +4446,7 @@ impl LivesPage {
 
     #[cfg(feature = "lives-media")]
     fn update_media(self: &Rc<Self>, selected: Option<&Channel>, recover: bool) -> bool {
+        if idleterino::enabled() { return self.update_direct(selected, recover); }
         let mut surface = self.media.borrow_mut();
         let account = self.shown_account.get();
         if surface.as_ref().is_some_and(|(owner, _)| *owner != account) {
@@ -4672,7 +4737,7 @@ impl LivesPage {
                         }
                     }
                     #[cfg(feature = "lives-media")]
-                    if item.platform == Platform::Twitch {
+                    if item.platform == Platform::Twitch && !idleterino::enabled() {
                         let weak = Rc::downgrade(&page);
                         let timer = gtk::glib::timeout_add_local(std::time::Duration::from_secs(30), move || {
                             let Some(page) = weak.upgrade() else { return gtk::glib::ControlFlow::Break };
@@ -5260,6 +5325,8 @@ pub(crate) fn build(
         #[cfg(feature = "lives-media")]
         media: RefCell::new(None),
         #[cfg(feature = "lives-media")]
+        direct_players: RefCell::new(BTreeMap::new()),
+        #[cfg(feature = "lives-media")]
         media_sessions: RefCell::new(Default::default()),
         #[cfg(feature = "lives-media")]
         confirmed_twitch_sessions: RefCell::new(Default::default()),
@@ -5508,7 +5575,7 @@ pub(crate) fn build(
             gtk::glib::ControlFlow::Continue
         });
         #[cfg(feature = "dev-logs")]
-        {
+        if !idleterino::enabled() {
             let weak = Rc::downgrade(&page);
             // Background workspaces can stop frame-clock ticks while the GLib main loop stays live.
             gtk::glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
@@ -5619,6 +5686,9 @@ mod tests {
         fixture_wait("manual Twitch identity", &|| page.login_window.borrow().is_none());
         assert_eq!(page.login_controls[Platform::Twitch.index()].tooltip_text().as_deref(), Some(format!("Twitch conectada como {name}").as_str()));
     }
+
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    include!("idleterino_fixture.rs");
 
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
     #[test]

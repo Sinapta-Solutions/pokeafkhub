@@ -224,10 +224,12 @@ fn runtime_auto_two_platforms_same_account() {
         assert!(after["frames"].as_u64().unwrap() > before["frames"].as_u64().unwrap() + 100);
     }
     assert_eq!(loads.get(), 0);
-    assert_eq!(h.lives.fixture_auto_twitch_balance(1, "alpha"), Some(710), "read alpha from its playing document");
-    assert_eq!(h.lives.fixture_auto_twitch_balance(1, "beta"), Some(510), "read beta from its playing document");
+    let direct = crate::chrome_lives::idleterino::enabled();
+    let (alpha, beta) = if direct { (731, 521) } else { (710, 510) };
+    assert_eq!(h.lives.fixture_auto_twitch_balance(1, "alpha"), Some(alpha));
+    assert_eq!(h.lives.fixture_auto_twitch_balance(1, "beta"), Some(beta));
     assert_eq!(h.lives.fixture_auto_twitch_balance(2, "alpha"), None);
-    eprintln!("AUTO_NATIVE_BALANCES same_document=true separate_channels=true account_2=none");
+    eprintln!("AUTO_NATIVE_BALANCES popout={direct} separate_channels=true account_2=none");
     assert!(game.is_active());
     eprintln!(
         "AUTO_SAME_ACCOUNT urls={:?} before={initial:?} after={after:?} reloads=0 game_focus=true",
@@ -250,6 +252,37 @@ fn runtime_auto_two_platforms_same_account() {
     for stream in ["twitch/alpha", "twitch/beta", "kick/alpha", "kick/beta"] {
         assert_eq!(requests.matches(&format!("DOCUMENT {stream} -> {stream}")).count(), 1,
             "each validated channel must navigate to one top-level fixture document");
+    }
+
+    if direct && std::env::var_os("FIXTURE_MANUAL_MOUNT_RECOVERY").is_none() {
+        nav("lives");
+        wait("Lives ready to focus Auto", &|| h.lives.root.is_mapped());
+        let mut first_chat = None;
+        for slug in ["alpha", "beta", "alpha"] {
+            let url = format!("https://www.twitch.tv/{slug}");
+            let old = &views[&url];
+            let origin = sample(old)["origin"].clone();
+            h.lives.fixture_select_stream("twitch", slug);
+            let (player, chat) = h.lives.fixture_default_views().expect("Auto channel in focus");
+            assert_eq!(&player, old);
+            if slug == "alpha" { assert_eq!(first_chat.get_or_insert_with(|| chat.clone()), &chat); }
+            assert!(player.can_target() && chat.can_target());
+            wait("focused chat", &|| !chat.is_loading() && chat.uri().as_deref() == Some(
+                format!("http://127.0.0.1:18766/popout/{slug}/chat.html?popout=").as_str()));
+            let end = Instant::now() + Duration::from_millis(2200);
+            while Instant::now() < end { step(); }
+            let state = sample(&player);
+            assert_eq!(state["origin"], origin);
+            assert_eq!(state["paused"], false);
+            assert_eq!(loads.get(), 0);
+            assert_eq!(count(true, false), 2);
+            assert_eq!(count(false, false), 0);
+            assert_eq!(views.values().filter(|v| v.can_target()).count(), 1);
+            assert!(views.values().all(|v| v.parent().is_some()));
+        }
+        h.lives.fixture_clear_manual();
+        assert!(views.values().all(|v| !v.can_target() && v.parent().is_some()));
+        eprintln!("DIRECT_AUTO_FOCUS same_document=true loads=0 players=4");
     }
 
     if std::env::var_os("FIXTURE_MANUAL_MOUNT_RECOVERY").is_some() {
