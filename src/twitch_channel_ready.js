@@ -57,7 +57,10 @@ const report = stage => window.webkit.messageHandlers.pokehubChannelFit.postMess
 async function videoWithSeparateChat(media) {
     const invalid = problem();
     if (invalid) return invalid;
-    if (media !== video() || media.paused || fit(true) !== 'applied') return 'unsupported-tree';
+    if (media !== video()) return 'video-replaced-before-fit';
+    if (media.paused) return 'video-paused-before-fit';
+    const videoFit = fit(true);
+    if (videoFit !== 'applied') return videoFit;
     let before = sample(media);
     let stable = 0;
     for (let attempt = 0; attempt < 8; attempt++) {

@@ -53,7 +53,8 @@ function run(target, options = {}) {
         performance: { now: () => time },
         runFit(videoOnly) {
             calls.push(videoOnly);
-            return videoOnly && !options.refuseVideo ? "applied" : "unsupported-tree";
+            if (!videoOnly) return "unsupported-tree";
+            return options.videoFit ?? "applied";
         },
     }).then((result) => ({ result, calls }));
 }
@@ -63,7 +64,9 @@ test("incompatible shared chat preserves the moving official player", async () =
     assert.deepEqual(await run(target), { result: "applied-separate-chat", calls: [false, true] });
 });
 test("video-only also refused means no publication", async () => {
-    assert.equal((await run(target, { refuseVideo: true })).result, "unsupported-tree");
+    for (const reason of ["unsupported-tree", "unsupported-geometry", "wrong-document"]) {
+        assert.equal((await run(target, { videoFit: reason })).result, reason);
+    }
 });
 test("provider notice prevents any fit", async () => {
     assert.deepEqual(await run(target, { notice: true }), { result: "provider-notice", calls: [] });

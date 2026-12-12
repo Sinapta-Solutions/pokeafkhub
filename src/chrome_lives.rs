@@ -1698,7 +1698,8 @@ impl LivesPage {
                                 let stage = match outcome.as_deref() {
                                     Some(reason @ ("applied" | "applied-separate-chat" | "no-video" | "video-not-advancing" | "chat-not-ready"
                                         | "provider-notice" | "wrong-document" | "video-blocked-after-fit"
-                                        | "chat-blocked-after-fit" | "unsupported-tree" | "video-replaced-after-fit"
+                                        | "chat-blocked-after-fit" | "unsupported-tree" | "unsupported-geometry"
+                                        | "video-replaced-before-fit" | "video-paused-before-fit" | "video-replaced-after-fit"
                                         | "no-progress-or-target-after-fit" | "no-progress-after-fit"
                                         | "no-target-after-fit" | "progress-and-target-alternated"
                                         | "theater-not-selected" | "unusable-panels")) => reason,
