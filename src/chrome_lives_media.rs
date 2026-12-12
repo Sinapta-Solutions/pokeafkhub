@@ -8,6 +8,84 @@ pub(crate) struct Media {
 
 pub(crate) const EMBED_ORIGIN: &str = "http://localhost/";
 
+#[cfg(any(test, feature = "dev-logs"))]
+pub(crate) fn twitch_channel_fit(channel: &str, rect: [i32; 10]) -> Option<String> {
+    if !(1..=25).contains(&channel.len())
+        || !channel.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+    {
+        return None;
+    }
+    let route = serde_json::json!({
+        "origin": "https://www.twitch.tv",
+        "path": format!("/{channel}"),
+    });
+    Some(include_str!("twitch_channel_fit.js")
+        .replace("__PK_TWITCH_ROUTE__", &route.to_string())
+        .replace("__PK_TWITCH_RECTS__", &serde_json::to_string(&rect).ok()?)
+        .replace("__PK_TWITCH_CSS__", &serde_json::to_string(include_str!("twitch_channel_fit.css")).ok()?))
+}
+
+#[cfg(feature = "dev-logs")]
+pub(crate) const TWITCH_PROFILE_STRUCTURE: &str = r#"(()=>{
+    if (window.top !== window || location.protocol !== 'https:' || location.hostname !== 'www.twitch.tv'
+        || !['','443'].includes(location.port) || location.pathname !== '/settings/profile')
+        return JSON.stringify({scope:'rejected'});
+    const visible = e => !!e && e.getClientRects().length > 0 && getComputedStyle(e).visibility === 'visible';
+    const count = n => Math.min(n, 2);
+    const text = e => (e.textContent || '').trim().replace(/\s+/g, ' ');
+    const headings = [...document.querySelectorAll('h1,h2,h3,h4,[role="heading"]')].filter(e => visible(e) && /^profile settings$/i.test(text(e)));
+    const labels = [...document.querySelectorAll('label')].filter(e => visible(e) && /^username$/i.test(text(e)));
+    const inputs = [...document.querySelectorAll('input')].filter(visible);
+    const signin = [...document.querySelectorAll('a,button')].filter(e => visible(e) && /^(log in|entrar)$/i.test(text(e)));
+    const ids = [...document.querySelectorAll('[id]')];
+    const explicit = new Set(), nested = new Set(), labelled = new Set(), aria = new Set(), ambiguous = new Set();
+    for (const label of labels) {
+        const target = label.getAttribute('for');
+        if (target && ids.filter(e => e.id === target).length !== 1) ambiguous.add(label);
+        if (label.control && inputs.includes(label.control))
+            (label.contains(label.control) ? nested : explicit).add(label.control);
+    }
+    for (const input of inputs) {
+        if (/^username$/i.test((input.getAttribute('aria-label') || '').trim())) aria.add(input);
+        const refs = (input.getAttribute('aria-labelledby') || '').trim().split(/\s+/).filter(Boolean);
+        if (refs.length === 1) {
+            const matches = ids.filter(e => e.id === refs[0]);
+            if (matches.length !== 1) ambiguous.add(input);
+            if (matches.length === 1 && visible(matches[0]) && /^username$/i.test(text(matches[0]))) labelled.add(input);
+        }
+    }
+    const candidates = new Set([...explicit, ...nested, ...labelled, ...aria]);
+    const one = candidates.size === 1 ? [...candidates][0] : null;
+    return JSON.stringify({scope:'profile',headings:count(headings.length),labels:count(labels.length),
+        inputs:count(inputs.length),signin:count(signin.length),explicit:count(explicit.size),nested:count(nested.size),
+        labelled:count(labelled.size),aria:count(aria.size),id_ambiguous:count(ambiguous.size),candidates:count(candidates.size),
+        disabled:one ? (one.disabled ? 2 : 1) : 0});
+})()"#;
+
+pub(crate) const TWITCH_PROFILE_IDENTITY: &str = r#"(()=>{
+    if (window.top !== window || location.protocol !== 'https:' || location.hostname !== 'www.twitch.tv'
+        || !['','443'].includes(location.port) || location.pathname !== '/settings/profile') return '#profile_field';
+    const visible = e => !!e && e.getClientRects().length > 0 && getComputedStyle(e).visibility === 'visible';
+    const text = e => (e.textContent || '').trim().replace(/\s+/g, ' ');
+    const named = e => /^username$/i.test(text(e));
+    const ids = [...document.querySelectorAll('[id]')];
+    const unique = id => !!id && ids.filter(e => e.id === id).length === 1;
+    const headings = [...document.querySelectorAll('h1,h2,h3,h4,[role="heading"]')].filter(e => visible(e) && /^profile settings$/i.test(text(e)));
+    const labels = [...document.querySelectorAll('label')].filter(e => visible(e) && named(e));
+    const signin = [...document.querySelectorAll('a,button,[role="button"]')].filter(e => visible(e) && (/^(log in|entrar)$/i.test(text(e)) || /^(log in|entrar)$/i.test((e.getAttribute('aria-label') || '').trim())));
+    if (headings.length !== 1 || labels.length !== 1 || signin.length) return '#profile_field';
+    const label = labels[0], field = label.control;
+    if (!unique(label.id) || !field || !visible(field) || field.tagName !== 'INPUT' || !field.disabled
+        || !unique(field.id) || label.getAttribute('for') !== field.id
+        || (field.getAttribute('aria-labelledby') || '').trim() !== label.id) return '#profile_field';
+    const candidates = [...document.querySelectorAll('input')].filter(e => visible(e) && (
+        [...labels].some(l => l.control === e) || /^username$/i.test((e.getAttribute('aria-label') || '').trim())
+        || (e.getAttribute('aria-labelledby') || '').trim().split(/\s+/).filter(Boolean)
+            .some(id => ids.some(node => node.id === id && visible(node) && named(node)))));
+    if (candidates.length !== 1 || candidates[0] !== field) return '#profile_field';
+    return /^[A-Za-z0-9_]{1,25}$/.test(field.value) ? field.value : '#profile_field';
+})()"#;
+
 pub(crate) fn login_identity_script(twitch: bool) -> String {
     const SCRIPT: &str = r#"(()=>{
         const visible = e => !!e && e.getClientRects().length > 0 && getComputedStyle(e).visibility === 'visible';
@@ -401,13 +479,13 @@ html,body {{ margin:0; width:100%; height:100%; overflow:hidden; background:#111
     let player;
     try {{
         player = new Twitch.Player("player", {{
-            channel, parent: ["localhost"], width: "100%", height: "100%", autoplay: true,
+            channel, parent: ["localhost"], width: "100%", height: "100%", autoplay: true, muted: true,
         }});
     }} catch {{
         const frame = document.createElement("iframe");
         frame.title = "Ao vivo na Twitch";
         frame.src = "https://player.twitch.tv/?channel=" + encodeURIComponent(channel)
-            + "&parent=localhost&autoplay=true";
+            + "&parent=localhost&autoplay=true&muted=true";
         frame.allow = "autoplay; fullscreen";
         frame.allowFullscreen = true;
         document.getElementById("player").replaceChildren(frame);
@@ -569,16 +647,26 @@ impl Media {
     }
 
     pub(crate) fn load_video(&self, twitch: bool, channel: &str) {
+        #[cfg(test)]
+        if std::env::var_os("FIXTURE_LOCAL_LOADS").is_some() {
+            self.player.load_uri(&format!("http://127.0.0.1:18765/player.html?channel={channel}"));
+            return;
+        }
         if twitch {
             self.player
                 .load_html(&twitch_embed(channel), Some(EMBED_ORIGIN));
         } else {
             self.player
-                .load_uri(&format!("https://player.kick.com/{channel}?autoplay=true"));
+                .load_uri(&format!("https://player.kick.com/{channel}?autoplay=true&muted=true"));
         }
     }
 
     pub(crate) fn load_chat(&self, twitch: bool, channel: &str) {
+        #[cfg(test)]
+        if std::env::var_os("FIXTURE_LOCAL_LOADS").is_some() {
+            self.chat.load_uri(&format!("http://127.0.0.1:18766/chat.html?channel={channel}"));
+            return;
+        }
         if twitch {
             self.chat.load_uri(&format!(
                 "https://www.twitch.tv/popout/{channel}/chat?darkpopout"
@@ -606,6 +694,68 @@ impl Media {
 #[cfg(test)]
 mod tests {
     use super::{EMBED_ORIGIN, twitch_embed};
+
+    #[test]
+    #[ignore = "requires isolated GTK and WebKit"]
+    fn native_twitch_panels_keep_provider_controls() {
+        use gtk4::prelude::*;
+        use webkit6::prelude::*;
+        use std::{cell::RefCell, rc::Rc, time::{Duration, Instant}};
+
+        gtk4::init().unwrap();
+        let session = webkit6::NetworkSession::new_ephemeral();
+        let view = super::Media::new_view(&session);
+        let window = gtk4::Window::builder()
+            .default_width(669).default_height(248).child(&view).build();
+        window.present();
+        let until = |ready: &dyn Fn() -> bool| {
+            let context = gtk4::glib::MainContext::default();
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !ready() && Instant::now() < deadline {
+                while context.pending() { context.iteration(false); }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(ready(), "fixture timed out");
+        };
+        const ORIGIN: &str = "http://127.0.0.1:18771";
+        view.load_uri(&format!("{ORIGIN}/beta"));
+        until(&|| view.uri().as_deref() == Some("http://127.0.0.1:18771/beta") && !view.is_loading());
+        let js = |source: &str| {
+            let result = Rc::new(RefCell::new(None));
+            view.evaluate_javascript(source, None, None, gtk4::gio::Cancellable::NONE, {
+                let result = result.clone();
+                move |value| {
+                    result.replace(Some(value.map(|v| v.to_str().to_string())));
+                }
+            });
+            until(&|| result.borrow().is_some());
+            let answer = result.borrow_mut().take().unwrap().unwrap();
+            answer
+        };
+        assert!(super::twitch_channel_fit("a/b", [0; 10]).is_none());
+        let rect = [669, 248, 0, 5, 432, 243, 448, 0, 221, 215];
+        let script = super::twitch_channel_fit("beta", rect).unwrap();
+        let document = js("String(performance.timeOrigin)");
+        assert_eq!(js(&script), "wrong-document");
+        let script = script.replace("https://www.twitch.tv", ORIGIN);
+        assert_eq!(js(&script), "applied");
+        assert_eq!(js("window.fitState()"), "432x243@0,5 221x215@448,0");
+        window.set_default_size(963, 355);
+        until(&|| view.width() == 963 && view.height() == 355);
+        let wide = super::twitch_channel_fit("beta", [963, 355, 0, 1, 630, 354, 652, 0, 311, 317])
+            .unwrap().replace("https://www.twitch.tv", ORIGIN);
+        assert_eq!(js(&wide), "applied");
+        assert_eq!(js("window.fitState()"), "630x354@0,1 311x317@652,0");
+        assert_eq!(js("String(performance.timeOrigin)"), document);
+        assert_eq!(js("window.notice('late')"), "true");
+        assert_eq!(js("window.notice('modal')"), "true");
+        assert_eq!(js("window.notice('replacement')"), "true");
+        assert_eq!(js("String(document.querySelectorAll('#pk-twitch-channel-fit').length)"), "1");
+        assert_eq!(js("history.pushState({}, '', '/other'); 'ok'"), "ok");
+        assert_eq!(js("String(!document.getElementById('pk-twitch-channel-fit'))"), "true");
+        assert_eq!(js("String(performance.timeOrigin)"), document);
+        window.close();
+    }
 
     #[cfg(feature = "dev-logs")]
     #[test]
@@ -945,6 +1095,8 @@ mod tests {
                 "const channel = \"{channel}\";"
             )));
             assert!(html.contains("new Twitch.Player"));
+            assert!(html.contains("autoplay: true, muted: true"));
+            assert!(html.contains("&parent=localhost&autoplay=true&muted=true"));
             assert!(html.contains("https://player.twitch.tv/js/embed/v1.js"));
             assert!(html.contains("width:100%; height:100%; border:0"));
         }

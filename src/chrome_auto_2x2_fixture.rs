@@ -1,0 +1,327 @@
+#[test]
+#[ignore = "isolated Sway and loopback video; platform confirmations are synthetic"]
+fn runtime_auto_two_platforms_same_account() {
+    use crate::chrome_lives_auto::{Channel, Platform, Scope, SessionConfirmation};
+    use serde_json::{Value, json};
+
+    gtk::init().unwrap();
+    let dir = std::env::temp_dir().join(format!("runtime-auto-2x2-{}", std::process::id()));
+    crate::private_dir(&dir).unwrap();
+    let host = fs::File::create(dir.join("conta-1.lock")).unwrap();
+    host.try_lock().unwrap();
+    let mut status = Status::default();
+    status.connected = true;
+    status.character = Some("Alpha".into());
+    status.session = Some(format!("{}:1", std::process::id()));
+    status.document_href = Some("https://pokeafk.io/".into());
+    status.document_token = Some("doc-1".into());
+    let status_path = dir.join("conta-1-status.json");
+    fs::write(&status_path, serde_json::to_vec(&status).unwrap()).unwrap();
+    let set_enabled = |enabled| {
+        crate::chrome_restock::save_live_playback_preference(
+            &dir,
+            1,
+            "Alpha",
+            status.session.as_deref().unwrap(),
+            enabled,
+        )
+        .unwrap();
+    };
+    set_enabled(true);
+
+    let app = gtk::Application::new(None::<&str>, gtk::gio::ApplicationFlags::NON_UNIQUE);
+    app.register(gtk::gio::Cancellable::NONE).unwrap();
+    let game = gtk::ApplicationWindow::new(&app);
+    game.set_title(Some("neutral-auto-game"));
+    game.set_decorated(false);
+    let game_area = gtk::DrawingArea::new();
+    game_area.set_draw_func(|_, context, width, height| {
+        context.set_source_rgb(0.0, 0.65, 0.15);
+        context.rectangle(0.0, 0.0, f64::from(width), f64::from(height));
+        context.fill().unwrap();
+    });
+    game.set_child(Some(&game_area));
+    game.set_default_size(1024, 760);
+    game.present();
+    build(&app, &dir, None);
+    let h = CURRENT.with(|value| value.borrow_mut().take().unwrap());
+    assert!(!h.lives.root.is_mapped());
+    h.lives.fixture_auto_html(1, "<title>synthetic</title><h1>Profile Settings</h1><label id='l' for='u'>Username</label><input id='u' aria-labelledby='l' value='fixture_twitch' disabled>");
+
+    let captured = status.clone();
+    TEST_AFTER_FOCUSED_TICK.with(|hook| {
+        hook.replace(Some(Box::new(move |catalog| {
+            let now = UNIX_EPOCH.elapsed().unwrap();
+            let result = serde_json::from_value(json!({
+                "id": "fixture-2+2", "account": 1, "session": captured.session,
+                "expires": now.as_secs() + 60, "document_href": captured.document_href,
+                "document_token": captured.document_token, "status": "complete", "restored": true,
+                "twitch": ["https://www.twitch.tv/alpha", "https://www.twitch.tv/beta", "https://www.twitch.tv/gamma"],
+                "kick": ["https://kick.com/alpha", "https://kick.com/beta", "https://kick.com/gamma"],
+                "viewers": {}, "platform_captured_at": {"twitch": now.as_millis() as u64, "kick": now.as_millis() as u64}
+            })).unwrap();
+            assert!(catalog.merge(result));
+            catalog.next_scan = Some(Instant::now() + Duration::from_secs(30));
+        })));
+    });
+    let step = || {
+        while gtk::glib::MainContext::default().pending() {
+            gtk::glib::MainContext::default().iteration(false);
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    let wait = |name: &str, ready: &dyn Fn() -> bool| {
+        let end = Instant::now() + Duration::from_secs(15);
+        while !ready() && Instant::now() < end {
+            step();
+        }
+        assert!(ready(), "timeout {name}");
+    };
+    let request_log = || {
+        let capture = std::env::var("FIXTURE_CAPTURE_DIR").expect("fixture capture directory");
+        let path = std::path::Path::new(&capture).parent().unwrap().join("server-a.log");
+        fs::read_to_string(path).expect("loopback request log")
+    };
+    let count = |started: bool, kick: bool| {
+        TEST_RUNTIME_MEDIA.with(|events| {
+            events
+                .borrow()
+                .iter()
+                .filter(|event| {
+                    assert_eq!(
+                        event.1, 1,
+                        "starts and stops must belong to the same Hub account"
+                    );
+                    event.0 == started && event.2.starts_with("https://kick.com/") == kick
+                })
+                .count()
+        })
+    };
+    wait("two Twitch approved", &|| count(true, false) == 2);
+    wait("Twitch documents before Kick confirmation", &|| {
+        let log = request_log();
+        log.contains("DOCUMENT twitch/alpha -> twitch/alpha")
+            && log.contains("DOCUMENT twitch/beta -> twitch/beta")
+    });
+    let until = Instant::now() + Duration::from_millis(2300);
+    while Instant::now() < until {
+        step();
+    }
+    assert_eq!(count(true, true), 0, "catalog cannot authorize Kick");
+    let before_kick_confirmation = request_log();
+    assert!(!before_kick_confirmation.contains("DOCUMENT kick/"), "Kick must not be requested before session confirmation");
+
+    let proof = SessionConfirmation {
+        scope: Scope {
+            account: 1,
+            character: "Alpha".into(),
+            session: status.session.clone().unwrap(),
+            document_href: status.document_href.clone().unwrap(),
+            document_token: status.document_token.clone().unwrap(),
+        },
+        platform: Platform::Kick,
+        valid_until: UNIX_EPOCH.elapsed().unwrap().as_millis() as u64 + 45000,
+    };
+    TEST_KICK_CONFIRMATION.with(|entry| entry.replace(Some(proof.clone())));
+    wait("Twitch and Kick simultaneously", &|| count(true, true) == 2);
+    assert_eq!(count(true, false), 2);
+    wait("Kick requests after confirmation", &|| {
+        let log = request_log();
+        log.contains("DOCUMENT kick/alpha -> kick/alpha")
+            && log.contains("DOCUMENT kick/beta -> kick/beta")
+    });
+    let after_kick_confirmation = request_log();
+    assert!(after_kick_confirmation.contains("DOCUMENT kick/alpha -> kick/alpha"));
+    assert!(after_kick_confirmation.contains("DOCUMENT kick/beta -> kick/beta"));
+    let views = TEST_RUNTIME_MEDIA.with(|events| {
+        events
+            .borrow()
+            .iter()
+            .filter(|event| event.0)
+            .map(|event| (event.2.clone(), event.3.upgrade().expect("live view")))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    });
+    assert_eq!(views.len(), 4);
+    wait("loopback video documents", &|| {
+        views
+            .values()
+            .all(|view| !view.is_loading() && view.title().as_deref() == Some("video-neutral"))
+    });
+    assert!(views.values().all(|view| {
+        view.is_mapped()
+            && !view.can_target()
+            && !view.can_focus()
+            && h.lives.fixture_view_uses_slot_session(1, view)
+    }));
+    let loads = Rc::new(Cell::new(0));
+    for view in views.values() {
+        let loads = loads.clone();
+        view.connect_load_changed(move |_, event| {
+            if event == webkit6::LoadEvent::Started {
+                loads.set(loads.get() + 1);
+            }
+        });
+    }
+    let sample = |view: &webkit6::WebView| -> Value {
+        let value = Rc::new(RefCell::new(None));
+        let pending = value.clone();
+        view.evaluate_javascript(
+            "JSON.stringify((()=>{const v=document.querySelector('video');return {time:v.currentTime,frames:v.getVideoPlaybackQuality().totalVideoFrames,origin:performance.timeOrigin,paused:v.paused,stream:document.body.dataset.stream}})())",
+            None, None, gtk::gio::Cancellable::NONE,
+            move |result| { pending.replace(Some(result.unwrap().to_str().to_string())); },
+        );
+        wait("sample media", &|| value.borrow().is_some());
+        serde_json::from_str(&value.take().unwrap()).unwrap()
+    };
+    wait("all videos have decoded frames", &|| {
+        views
+            .values()
+            .all(|view| sample(view)["frames"].as_u64().unwrap_or(0) > 5)
+    });
+    let samples = || views.values().map(sample).collect::<Vec<_>>();
+    let initial = samples();
+    let nav = |name| {
+        h.nav
+            .iter()
+            .find(|(route, _)| *route == name)
+            .unwrap()
+            .1
+            .emit_clicked()
+    };
+    for name in ["lives", "alertas", "ajustes", "resumo", "jogo"] {
+        nav(name);
+        if name == "jogo" {
+            wait("game focus", &|| !h.page.is_mapped() && game.is_active());
+        } else {
+            wait("Hub page", &|| {
+                h.page.is_mapped() && h.pages.visible_child_name().as_deref() == Some(name)
+            });
+        }
+        assert!(
+            views
+                .values()
+                .all(|view| view.is_mapped() && !view.can_target())
+        );
+    }
+    let observed = Instant::now() + Duration::from_millis(10500);
+    while Instant::now() < observed {
+        step();
+    }
+    let after = samples();
+    for (before, after) in initial.iter().zip(&after) {
+        assert_eq!(before["origin"], after["origin"]);
+        assert_eq!(
+            before["stream"], after["stream"],
+            "channel changed in-place"
+        );
+        assert_eq!(after["paused"], false);
+        assert!(after["time"].as_f64().unwrap() > before["time"].as_f64().unwrap() + 8.0);
+        assert!(after["frames"].as_u64().unwrap() > before["frames"].as_u64().unwrap() + 100);
+    }
+    assert_eq!(loads.get(), 0);
+    assert!(game.is_active());
+    eprintln!(
+        "AUTO_SAME_ACCOUNT urls={:?} before={initial:?} after={after:?} reloads=0 game_focus=true",
+        views.keys().collect::<Vec<_>>()
+    );
+
+    let channels = [
+        Channel { platform: Platform::Twitch, url: "https://www.twitch.tv/alpha".into() },
+        Channel { platform: Platform::Twitch, url: "https://www.twitch.tv/beta".into() },
+        Channel { platform: Platform::Kick, url: "https://kick.com/alpha".into() },
+        Channel { platform: Platform::Kick, url: "https://kick.com/beta".into() },
+    ];
+    for channel in channels {
+        let destination = channel.destination().expect("validated fixture channel");
+        assert_eq!(sample(&views[&channel.url])["stream"], destination.fixture_stream_id());
+    }
+
+    if std::env::var_os("FIXTURE_MANUAL_MOUNT_RECOVERY").is_some() {
+        let alpha = "https://www.twitch.tv/alpha";
+        let old_alpha = &views[alpha];
+        nav("lives");
+        wait("mapped Lives for manual selection", &|| h.lives.root.is_mapped());
+        use crate::chrome_lives::FIXTURE_REFUSE_MANUAL_MOUNT;
+        FIXTURE_REFUSE_MANUAL_MOUNT.with(|refuse| refuse.set(true));
+        h.lives.fixture_select_stream("twitch", "alpha");
+        assert_eq!(h.lives.fixture_current_channel().as_deref(), Some("alpha"));
+        assert!(h.lives.fixture_default_views().is_none(), "fixture must refuse mounting");
+        assert!(h.lives.auto_manual_url(1).is_none(), "failed selection does not own a player");
+        assert!(old_alpha.parent().is_none(), "real admission releases the duplicate first");
+        assert_eq!(count(false, false), 1);
+        assert_eq!(count(false, true), 0);
+        assert!(views.iter().filter(|(url, _)| url.as_str() != alpha).all(|(_, view)| view.parent().is_some()));
+
+        wait("ordinary Auto tick refills released slot", &|| count(true, false) == 3);
+        let alpha_replacement = TEST_RUNTIME_MEDIA.with(|events| {
+            events.borrow().iter().rev().find(|event| event.0 && event.2 == alpha)
+                .unwrap().3.upgrade().unwrap()
+        });
+        assert_ne!(&alpha_replacement, old_alpha);
+        wait("replacement Auto player decoded", &|| {
+            !alpha_replacement.is_loading() && sample(&alpha_replacement)["frames"].as_u64().unwrap_or(0) > 5
+        });
+        assert_eq!(sample(&alpha_replacement)["stream"], "twitch/alpha");
+        assert_eq!(count(true, true), 2, "no other provider start");
+        assert!(views.iter().filter(|(url, _)| url.as_str() != alpha).all(|(_, view)| view.parent().is_some()));
+        eprintln!("AUTO_MANUAL_MOUNT_FAILED recovered_by_timer=true other_players_preserved=true");
+
+        let retry = h.lives.fixture_existing_stream_button("twitch", "alpha");
+        assert!(retry.is_mapped(), "retry must use the existing visible row");
+        assert!(h.lives.fixture_default_views().is_none());
+        assert!(alpha_replacement.parent().is_some());
+        FIXTURE_REFUSE_MANUAL_MOUNT.with(|refuse| refuse.set(false));
+        retry.emit_clicked();
+        assert_eq!(h.lives.fixture_existing_stream_button("twitch", "alpha"), retry);
+        assert!(h.lives.fixture_default_views().is_some(), "direct retry must mount from the same row");
+        assert_eq!(h.lives.auto_manual_url(1).as_deref(), Some(alpha));
+        assert!(alpha_replacement.parent().is_none(), "manual retry must release Auto before mounting");
+        assert_eq!(count(false, false), 2);
+        assert_eq!(count(false, true), 0);
+        assert_eq!(count(true, false), 3);
+        assert_eq!(count(true, true), 2);
+        assert!(views.iter().filter(|(url, _)| url.as_str() != alpha).all(|(_, view)| view.parent().is_some()));
+        eprintln!("AUTO_MANUAL_MOUNT_RETRY passed=true no_duplicate=true other_players_preserved=true");
+        set_enabled(false);
+        wait("Auto disabled before fixture cleanup", &|| count(false, false) == 3 && count(false, true) == 2);
+        super::fixture_stop_auto_tick();
+        wait("fixture timer stopped", &super::fixture_auto_tick_stopped);
+        TEST_KICK_CONFIRMATION.with(|entry| entry.replace(None));
+        for window in app.windows() {
+            window.set_child(gtk::Widget::NONE);
+            app.remove_window(&window);
+            window.close();
+        }
+        host.unlock().unwrap();
+        return;
+    }
+
+    TEST_KICK_CONFIRMATION.with(|entry| entry.replace(None));
+    wait("Kick alone revoked", &|| count(false, true) == 2);
+    assert_eq!(count(false, false), 0);
+    assert!(
+        views
+            .iter()
+            .all(|(url, view)| view.parent().is_some() != url.starts_with("https://kick.com/"))
+    );
+
+    status.document_token = Some("doc-2".into());
+    fs::write(&status_path, serde_json::to_vec(&status).unwrap()).unwrap();
+    TEST_KICK_CONFIRMATION.with(|entry| entry.replace(Some(proof)));
+    wait("old Twitch scope retired", &|| count(false, false) == 2);
+    let until = Instant::now() + Duration::from_millis(2300);
+    while Instant::now() < until {
+        step();
+    }
+    assert_eq!(
+        count(true, true),
+        2,
+        "late old-document proof cannot restart Kick"
+    );
+    assert_eq!(count(true, false), 2, "old catalog cannot restart Twitch");
+    eprintln!("AUTO_SAME_ACCOUNT_REVOCATION kick_only=true old_document_revoked=true new_starts=0");
+    for window in app.windows() {
+        window.close();
+    }
+    host.unlock().unwrap();
+}

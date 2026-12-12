@@ -2,7 +2,7 @@ use super::{
     CHANNEL, CHECKSUMS, DOWNLOAD, DownloadProgress, EXECUTABLE, Installation, MAX_NOTES, METADATA,
     OFFER, REQUEST, ReleaseNotes, bundle_id, clear, hash_file, is_requested, link_id,
     notes_filename, platform, publication_lock, publish, replace_link, store_package, valid_id,
-    package_executable, sway_runtime_path, validate,
+    package_executable, sway_runtime_path, validate, webkit_runtime_path,
 };
 use flate2::read::MultiGzDecoder;
 use serde::{Deserialize, de::DeserializeOwned};
@@ -264,6 +264,7 @@ fn allowed_path(path: &Path, directory: bool) -> bool {
             directory || path != Path::new("extension")
         } else {
             sway_runtime_path(path, directory)
+                || webkit_runtime_path(path, directory)
                 || (!directory
                     && [EXECUTABLE, METADATA, CHECKSUMS]
                         .iter()

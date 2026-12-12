@@ -10,6 +10,8 @@ use crate::chrome_update::{self, DOWNLOAD, DownloadProgress, MAX_NOTES, ReleaseN
 use gtk::{cairo, prelude::*};
 use gtk4 as gtk;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+#[cfg(feature = "lives-media")]
+use webkit6::prelude::*;
 use serde::de::DeserializeOwned;
 use std::{
     cell::{Cell, RefCell},
@@ -329,6 +331,145 @@ impl LiveListScope {
     }
 }
 
+// shortcut: no approved Auto surface, enable only after its lifecycle is verified.
+#[cfg(feature = "lives-media")]
+fn auto_surface_supported() -> bool {
+    #[cfg(test)]
+    if std::env::var_os("FIXTURE_AUTO_LOCAL").is_some() { return true; }
+    false
+}
+
+#[cfg(all(test, feature = "lives-media"))]
+thread_local! {
+    static TEST_RUNTIME_MEDIA: RefCell<Vec<(bool, u8, String, gtk::glib::WeakRef<webkit6::WebView>)>> = RefCell::new(Vec::new());
+    static TEST_KICK_CONFIRMATION: RefCell<Option<crate::chrome_lives_auto::SessionConfirmation>> = const { RefCell::new(None) };
+    static TEST_STOP_AUTO_TICK: Cell<bool> = const { Cell::new(false) };
+    static TEST_AUTO_TICK_STOPPED: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(all(test, feature = "lives-media"))]
+pub(crate) fn fixture_manual_media_event(started: bool, account: u8, url: &str, view: &webkit6::WebView) {
+    TEST_RUNTIME_MEDIA.with(|events| events.borrow_mut().push((started, account, format!("manual:{url}"), view.downgrade())));
+}
+
+#[cfg(all(test, feature = "lives-media"))]
+pub(crate) fn fixture_stop_auto_tick() {
+    TEST_STOP_AUTO_TICK.with(|stop| stop.set(true));
+}
+
+#[cfg(all(test, feature = "lives-media"))]
+pub(crate) fn fixture_auto_tick_stopped() -> bool {
+    TEST_AUTO_TICK_STOPPED.with(Cell::get)
+}
+
+#[cfg(all(test, feature = "lives-media"))]
+fn fixture_kick_confirmation(
+    scope: &crate::chrome_lives_auto::Scope,
+    now: u64,
+) -> Option<crate::chrome_lives_auto::SessionConfirmation> {
+    TEST_KICK_CONFIRMATION.with(|proof| {
+        proof.borrow().clone().filter(|proof| {
+            proof.scope == *scope && proof.valid_until > now
+        })
+    })
+}
+
+#[cfg(feature = "lives-media")]
+struct AutoRuntimePlayer {
+    lives: std::rc::Weak<chrome_lives::LivesPage>,
+    dir: PathBuf,
+    stage_available: bool,
+    #[cfg(test)] fail_close: Rc<Cell<bool>>,
+}
+#[cfg(feature = "lives-media")]
+struct AutoRuntimeHandle {
+    #[cfg(test)] account: u8,
+    #[cfg(test)] url: String,
+    view: webkit6::WebView,
+    stage: gtk::Overlay,
+}
+
+#[cfg(feature = "lives-media")]
+fn auto_media_uri() -> Option<&'static str> {
+    #[cfg(test)]
+    if auto_surface_supported() { return Some("http://127.0.0.1:18765/player.html"); }
+    None
+}
+
+#[cfg(feature = "lives-media")]
+impl crate::chrome_lives_auto::Player for AutoRuntimePlayer {
+    type Handle = AutoRuntimeHandle;
+    type Error = ();
+    fn start(&mut self, scope: &crate::chrome_lives_auto::Scope, channel: &crate::chrome_lives_auto::Channel) -> Result<Self::Handle, crate::chrome_lives_auto::StartError<()>> {
+        use crate::chrome_lives_auto::StartError::Unavailable;
+        if !auto_surface_supported() || !self.stage_available { return Err(Unavailable(())); }
+        let page = self.lives.upgrade().ok_or(Unavailable(()))?;
+        let status = load_lives_status(&self.dir, scope.account);
+        let current = LiveListScope::current(scope.account, &status).ok_or(Unavailable(()))?;
+        if current.character != scope.character || current.session != scope.session || current.href != scope.document_href || current.token != scope.document_token
+            || !crate::chrome_restock::live_playback_preference(&self.dir, scope.account, &scope.character) { return Err(Unavailable(())); }
+        use crate::chrome_lives_auto::Platform;
+        match channel.platform {
+            Platform::Twitch if page.auto_twitch_confirmation(&self.dir, scope.account).is_some() => {}
+            #[cfg(test)]
+            Platform::Kick if fixture_kick_confirmation(scope, UNIX_EPOCH.elapsed().map_err(|_| Unavailable(()))?.as_millis() as u64).is_some() => {}
+            _ => return Err(Unavailable(())),
+        }
+        let destination = channel.destination().ok_or(Unavailable(()))?;
+        let official = destination.url();
+        let target = auto_media_uri().unwrap_or(&official);
+        #[cfg(test)]
+        let fixture_target = std::env::var_os("FIXTURE_AUTO_STREAM_ID")
+            .map(|_| format!("{target}?stream={}", destination.fixture_stream_id()));
+        #[cfg(test)]
+        let target = fixture_target.as_deref().unwrap_or(target);
+        let (view, stage) = page.mount_auto_video(scope.account, &channel.url)
+            .ok_or(crate::chrome_lives_auto::StartError::LocalNoEffect(()))?;
+        view.load_uri(target);
+        #[cfg(test)]
+        TEST_RUNTIME_MEDIA.with(|events| events.borrow_mut().push((true, scope.account, channel.url.clone(), view.downgrade())));
+        Ok(AutoRuntimeHandle { #[cfg(test)] account: scope.account, #[cfg(test)] url: channel.url.clone(), view, stage })
+    }
+    fn close(&mut self, handle: &mut Self::Handle) -> Result<(), ()> {
+        #[cfg(test)]
+        if self.fail_close.get() { return Err(()); }
+        if handle.view.parent().as_ref().is_some_and(|parent| parent != handle.stage.upcast_ref::<gtk::Widget>()) { return Err(()); }
+        if handle.view.parent().is_some() { handle.stage.remove_overlay(&handle.view); }
+        handle.view.stop_loading();
+        handle.view.load_uri("about:blank");
+        #[cfg(test)]
+        TEST_RUNTIME_MEDIA.with(|events| events.borrow_mut().push((false, handle.account, handle.url.clone(), handle.view.downgrade())));
+        Ok(())
+    }
+}
+
+#[cfg(feature = "lives-media")]
+fn auto_snapshot(dir: &Path, account: u8, catalog: &LiveCatalogAccount, lives: &chrome_lives::LivesPage, now: u64) -> Option<crate::chrome_lives_auto::Snapshot> {
+    use crate::chrome_lives_auto::{Channel, Platform, Scope, SessionConfirmation, Snapshot};
+    let status = load_lives_status(dir, account);
+    let current = LiveListScope::current(account, &status)?;
+    if catalog.scope.as_ref() != Some(&current) { return None; }
+    let (_, result) = catalog.cached.as_ref()?;
+    let expires = result.confirmed_until(account, &status, now / 1_000)?.checked_mul(1_000)?;
+    let instant = Instant::now();
+    let deadline = |index: usize| now.checked_add(u64::try_from(catalog.fresh_until[index]?.checked_duration_since(instant)?.as_millis()).ok()?);
+    let scope = Scope { account, character: current.character, session: current.session, document_href: current.href, document_token: current.token };
+    let valid_until = lives.auto_twitch_confirmation(dir, account).and_then(|until| now.checked_add(u64::try_from(until.checked_duration_since(instant)?.as_millis()).ok()?));
+    let twitch_session = valid_until.filter(|_| auto_surface_supported()).map(|valid_until| SessionConfirmation { scope: scope.clone(), platform: Platform::Twitch, valid_until });
+    let channels = [(Platform::Twitch, &result.twitch), (Platform::Kick, &result.kick)].into_iter().flat_map(|(platform, urls)| urls.iter().map(move |url| Channel { platform, url: url.clone() })).collect();
+    let manual = lives.auto_manual_url(account).and_then(|url| {
+        let platform = if url.starts_with("https://www.twitch.tv/") { Platform::Twitch }
+            else if url.starts_with("https://kick.com/") { Platform::Kick }
+            else { return None };
+        Some(Channel { platform, url })
+    });
+    #[cfg(test)]
+    let kick_session = auto_surface_supported().then(|| fixture_kick_confirmation(&scope, now)).flatten();
+    #[cfg(not(test))]
+    let kick_session = None;
+    Some(Snapshot { preference_enabled: crate::chrome_restock::live_playback_preference(dir, account, &scope.character), current: scope.clone(), catalog_scope: scope, bridge_valid_until: expires, twitch_catalog_valid_until: deadline(0), kick_catalog_valid_until: deadline(1), twitch_session, kick_session, channels, manual })
+}
+
 struct LiveCatalogWork {
     ticket: LiveDiscoveryTicket,
     started: Instant,
@@ -535,15 +676,20 @@ impl LiveCatalogAccount {
 
     fn prepare_presentation(&mut self, dir: &Path) -> (bool, Option<LiveCatalogPresentation>) {
         if self.cached.is_none() { return (false, None); }
-        let Some(scope) = self.scope.as_ref() else { return (false, None) };
-        let observed = load_lives_status(dir, scope.account);
-        if LiveListScope::current(scope.account, &observed).as_ref() != Some(scope) {
-            self.sync_scope(dir, None);
+        if self.scope.is_none() { return (false, None); }
+        if self.invalidate_disconnected_scope(dir) {
             return (true, None);
         }
         let now = Instant::now();
         self.expire_at(now);
         (false, self.presentation_at(now))
+    }
+
+    fn invalidate_disconnected_scope(&mut self, dir: &Path) -> bool {
+        let Some(scope) = self.scope.as_ref() else { return false; };
+        let observed = load_lives_status(dir, scope.account);
+        LiveListScope::current(scope.account, &observed).as_ref() != Some(scope)
+            && self.sync_scope(dir, None)
     }
 
     #[cfg(test)]
@@ -659,6 +805,7 @@ fn tick_catalog_queue(
     focused: usize, next_background_slot: &mut usize,
 ) -> ([bool; 4], Option<LiveCatalogEvent>) {
     let mut changed = [false; 4];
+    let mut updated = [false; 4];
     let mut event = None;
     let mut can_request = live_catalog_can_request(catalogs);
     let slots = catalogs.len();
@@ -678,7 +825,17 @@ fn tick_catalog_queue(
             });
         }
         changed[index] = had_scope && catalogs[index].scope.is_none();
+        updated[index] = matches!(update, Some(LiveCatalogEvent::Updated));
         if index == focused { event = update; }
+    }
+    // A result can outlive its host while another account is being processed.
+    for (index, catalog) in catalogs.iter_mut().enumerate() {
+        if updated[index] && catalog.invalidate_disconnected_scope(dir) {
+            changed[index] = true;
+            if index == focused {
+                event = Some(LiveCatalogEvent::Waiting);
+            }
+        }
     }
     (changed, event)
 }
@@ -1543,12 +1700,12 @@ fn grid_texture() -> Result<cairo::SurfacePattern, cairo::Error> {
     Ok(pattern)
 }
 
-fn show_grid_background(app: &gtk::Application) {
+fn show_grid_background(app: &gtk::Application) -> Option<(gtk::Box, gtk::Overlay, Option<gtk::Fixed>)> {
     let pattern = match grid_texture() {
         Ok(pattern) => pattern,
         Err(error) => {
             eprintln!("Textura da grade do Hub: {error}");
-            return;
+            return None;
         }
     };
     let canvas = gtk::DrawingArea::new();
@@ -1561,6 +1718,38 @@ fn show_grid_background(app: &gtk::Application) {
 
     let window = gtk::ApplicationWindow::new(app);
     window.set_decorated(false);
+    #[cfg(feature = "lives-media")]
+    let stage = {
+        let overlay = gtk::Overlay::new();
+        let stage = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        stage.set_size_request(480, 270);
+        stage.set_halign(gtk::Align::Start);
+        stage.set_valign(gtk::Align::Start);
+        stage.set_can_target(false);
+        overlay.set_child(Some(&stage));
+        let channel_stage = if cfg!(feature = "dev-logs") {
+            let stage = gtk::Fixed::new();
+            stage.set_can_target(false);
+            overlay.add_overlay(&stage);
+            overlay.set_measure_overlay(&stage, false);
+            Some(stage)
+        } else {
+            None
+        };
+        let auto_stage = gtk::Overlay::new();
+        auto_stage.set_hexpand(true);
+        auto_stage.set_vexpand(true);
+        auto_stage.set_can_target(false);
+        auto_stage.set_child(Some(&gtk::Box::new(gtk::Orientation::Vertical, 0)));
+        overlay.add_overlay(&auto_stage);
+        overlay.set_measure_overlay(&auto_stage, false);
+        canvas.set_hexpand(true);
+        canvas.set_vexpand(true);
+        overlay.add_overlay(&canvas);
+        window.set_child(Some(&overlay));
+        (stage, auto_stage, channel_stage)
+    };
+    #[cfg(not(feature = "lives-media"))]
     window.set_child(Some(&canvas));
     window.init_layer_shell();
     window.set_namespace(Some("pokeafk-hub-grid"));
@@ -1571,6 +1760,10 @@ fn show_grid_background(app: &gtk::Application) {
         window.set_anchor(edge, true);
     }
     window.present();
+    #[cfg(feature = "lives-media")]
+    { Some(stage) }
+    #[cfg(not(feature = "lives-media"))]
+    { None }
 }
 
 fn page_surface(
@@ -2274,7 +2467,6 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
     page_window.add_css_class("hub-page");
     let pages = gtk::Stack::new();
     page_window.set_child(Some(&pages));
-
     #[cfg(feature = "dev-logs")]
     let log = DevLog::new(app, dir);
     let alerts = chrome_pages::frame("Alertas");
@@ -2301,11 +2493,20 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
         row.append(&button);
         (route, button)
     });
+    #[cfg(feature = "lives-media")]
+    let playback_owner: Rc<RefCell<std::rc::Weak<chrome_lives::LivesPage>>> = Rc::new(RefCell::new(std::rc::Weak::new()));
     let show_page: Rc<dyn Fn(&'static str)> = {
         let page_window = page_window.clone();
         let pages = pages.clone();
         let nav = nav.clone();
+        #[cfg(feature = "lives-media")]
+        let playback_owner = playback_owner.clone();
         Rc::new(move |route| {
+            #[cfg(feature = "lives-media")]
+            if route != "lives"
+                && pages.visible_child_name().as_deref() == Some("lives") && page_window.is_visible() {
+                if let Some(page) = playback_owner.borrow().upgrade() { page.park_selected_video(); }
+            }
             for (name, button) in &nav {
                 if *name == route {
                     button.add_css_class("current-page");
@@ -2319,6 +2520,10 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
                 pages.set_hhomogeneous(route != "lives");
                 pages.set_visible_child_name(route);
                 page_window.set_visible(true);
+            }
+            #[cfg(feature = "lives-media")]
+            if route == "lives" {
+                if let Some(page) = playback_owner.borrow().upgrade() { page.restore_selected_video(); }
             }
         })
     };
@@ -2368,6 +2573,8 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
     };
     let lives = chrome_lives::build(toolbar.account.clone(), open_official, Some(dir));
     #[cfg(feature = "lives-media")]
+    playback_owner.replace(Rc::downgrade(&lives));
+    #[cfg(feature = "lives-media")]
     let login_window = {
         let login_window = lives_login_surface(app, &page_window);
         lives.enable_media(dir);
@@ -2386,6 +2593,10 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
         })
     };
     let profiles = AccountPicker::new(&toolbar, select_account.clone());
+    #[cfg(all(test, feature = "lives-media"))]
+    if std::env::var_os("FIXTURE_TOOLBAR_LIVES").is_some() {
+        fixture_background_lives::capture(&toolbar, &page_window, &pages, &nav, &lives, &profiles);
+    }
     let summary = crate::chrome_summary::build(
         dir,
         toolbar.account.clone(),
@@ -2570,7 +2781,20 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
         });
     }
 
-    show_grid_background(app);
+    let background_stage = show_grid_background(app);
+    #[cfg(feature = "lives-media")]
+    let auto_stage_available = background_stage.is_some();
+    #[cfg(feature = "lives-media")]
+    if let Some((stage, auto_stage, channel_stage)) = background_stage {
+        lives.set_video_parking(stage);
+        #[cfg(feature = "dev-logs")]
+        if let Some(stage) = channel_stage { lives.set_channel_pilot_parking(stage); }
+        #[cfg(not(feature = "dev-logs"))]
+        let _ = channel_stage;
+        lives.set_auto_video_parking(auto_stage);
+    }
+    #[cfg(not(feature = "lives-media"))]
+    let _ = background_stage;
     window.present();
     let input_windows = vec![
         page_window.clone(),
@@ -2630,7 +2854,44 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
     let mut next_background_slot = 0;
     let mut catalog_error_shown = false;
     let mut last_catalog_notice = None;
+    #[cfg(feature = "lives-media")]
+    let auto = Rc::new(RefCell::new(crate::chrome_lives_auto::Auto::new(AutoRuntimePlayer {
+        lives: Rc::downgrade(&lives), dir: catalog_dir.clone(), stage_available: auto_stage_available,
+        #[cfg(test)] fail_close: Rc::new(Cell::new(false)),
+    })));
+    #[cfg(feature = "lives-media")]
+    let admission_auto = auto.clone();
+    #[cfg(feature = "lives-media")]
+    let admission_dir = catalog_dir.clone();
+    #[cfg(feature = "lives-media")]
+    lives.set_auto_manual_admission(move |account, twitch, url| {
+        let status = load_lives_status(&admission_dir, account);
+        let scope = LiveListScope::current(account, &status).map(|scope| crate::chrome_lives_auto::Scope {
+            account,
+            character: scope.character,
+            session: scope.session,
+            document_href: scope.href,
+            document_token: scope.token,
+        });
+        let channel = crate::chrome_lives_auto::Channel {
+            platform: if twitch { crate::chrome_lives_auto::Platform::Twitch } else { crate::chrome_lives_auto::Platform::Kick },
+            url: url.to_owned(),
+        };
+        admission_auto.borrow_mut().prepare_manual(account, scope.as_ref(), &channel).map_err(|error| format!("{error:?}"))
+    });
+    #[cfg(all(test, feature = "lives-media"))]
+    {
+        TEST_STOP_AUTO_TICK.with(|stop| stop.set(false));
+        TEST_AUTO_TICK_STOPPED.with(|stopped| stopped.set(false));
+    }
     gtk::glib::timeout_add_seconds_local(2, move || {
+        #[cfg(all(test, feature = "lives-media"))]
+        if TEST_STOP_AUTO_TICK.with(Cell::get) {
+            TEST_AUTO_TICK_STOPPED.with(|stopped| stopped.set(true));
+            return gtk::glib::ControlFlow::Break;
+        }
+        #[cfg(test)]
+        if std::env::var_os("FIXTURE_TOOLBAR_LIVES").is_some() && std::env::var_os("FIXTURE_ALLOW_CATALOG_TICK").is_none() { return gtk::glib::ControlFlow::Continue; }
         profiles_tick.refresh(&catalog_toolbar);
         #[cfg(feature = "dev-logs")]
         log.refresh_if_changed(&activity_dir);
@@ -2646,6 +2907,8 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
         let lives_selected = page_window_tick.upgrade().is_some_and(|window| window.is_visible())
             && pages_tick.visible_child_name().as_deref() == Some("lives")
             && !profiles_tick.is_open() && !log_visible;
+        #[cfg(feature = "lives-media")]
+        lives.tick_auto_twitch(&catalog_dir, &statuses, auto_surface_supported());
         let show_cached = account_changed || (lives_selected && !was_selected);
         was_selected = lives_selected;
 
@@ -2664,6 +2927,17 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
             (scope_changed, selected_scope, tick_invalidated, event, no_history)
         };
 
+        #[cfg(feature = "lives-media")]
+        {
+            let now = UNIX_EPOCH.elapsed().unwrap_or_default().as_millis().min(u64::MAX as u128) as u64;
+            for (index, catalog) in catalogs.iter().enumerate() {
+                let slot = index as u8 + 1;
+                let snapshot = auto_snapshot(&catalog_dir, slot, catalog, &lives, now);
+                if auto.borrow_mut().reconcile(slot, snapshot.as_ref(), now).is_err() {
+                    eprintln!("Não foi possível reconciliar players Auto.");
+                }
+            }
+        }
         for (index, changed) in scope_changed.iter().enumerate() {
             if *changed { lives.forget_saved_selection(index as u8 + 1); }
         }
@@ -3980,15 +4254,21 @@ mod tests {
         fs::remove_dir_all(dir)
     }
 
+    #[cfg(feature = "lives-media")]
     #[test]
-    fn auto_driver_uses_real_catalog_and_persisted_account_preference() -> io::Result<()> {
-        use crate::chrome_lives_auto::{Auto, Channel, Platform, Player, Scope, Snapshot};
+    fn auto_surface_is_closed_without_fixture() {
+        assert!(!auto_surface_supported());
+    }
+
+    #[test]
+    fn auto_driver_uses_real_catalog_and_persisted_account_preference() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::chrome_lives_auto::{Auto, Channel, Platform, Player, Scope, SessionConfirmation, Snapshot, StartError};
         #[derive(Default)]
         struct Fake { starts: Vec<(u8, String)>, closes: Vec<(u8, String)> }
         impl Player for Fake {
             type Handle = (u8, String);
             type Error = io::Error;
-            fn start(&mut self, scope: &Scope, channel: &Channel) -> io::Result<Self::Handle> {
+            fn start(&mut self, scope: &Scope, channel: &Channel) -> Result<Self::Handle, StartError<Self::Error>> {
                 let handle = (scope.account, channel.url.clone());
                 self.starts.push(handle.clone());
                 Ok(handle)
@@ -4003,15 +4283,24 @@ mod tests {
             let status = load_status(dir, account);
             let current = LiveListScope::current(account, &status)?;
             if catalog.scope.as_ref() != Some(&current) { return None; }
-            let result = catalog.cached()?;
-            let expires = result.confirmed_until(account, &status, now)?;
+            let (_, result) = catalog.cached.as_ref()?;
+            let expires = result.confirmed_until(account, &status, now / 1_000)?.checked_mul(1_000)?;
+            let instant = Instant::now();
+            let valid_until = |index: usize| {
+                let remaining = catalog.fresh_until[index]?.checked_duration_since(instant)?;
+                now.checked_add(u64::try_from(remaining.as_millis()).ok()?)
+            };
             let scope = Scope { account, character: current.character, session: current.session,
                 document_href: current.href, document_token: current.token };
             let channels = [(Platform::Twitch, &result.twitch), (Platform::Kick, &result.kick)]
                 .into_iter().flat_map(|(platform, urls)| urls.iter().map(move |url| Channel { platform, url: url.clone() })).collect();
+            let confirmation = |platform| Some(SessionConfirmation {
+                scope: scope.clone(), platform, valid_until: expires,
+            });
             Some(Snapshot { preference_enabled: live_playback_preference(dir, account, &scope.character),
-                current: scope.clone(), catalog_scope: scope, bridge_valid_until: expires,
-                catalog_valid_until: expires, complete: true, twitch_supported: true, kick_supported: true, channels })
+                current: scope.clone(), catalog_scope: scope.clone(), bridge_valid_until: expires,
+                twitch_catalog_valid_until: valid_until(0), kick_catalog_valid_until: valid_until(1),
+                twitch_session: confirmation(Platform::Twitch), kick_session: confirmation(Platform::Kick), channels, manual: None })
         }
         fn status(dir: &Path, account: u8, name: &str, session: &str, document: &str) -> io::Result<Status> {
             let mut s = Status::default();
@@ -4036,7 +4325,7 @@ mod tests {
             Ok(())
         }
         let dir = env_fixture("auto-driver")?;
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let now = UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
         let first = status(&dir, 1, "Atlas", "100:1", "doc-1")?;
         let second = status(&dir, 2, "Boreal", "200:1", "doc-2")?;
         crate::chrome_restock::save_live_playback_preference(&dir, 1, "Atlas", "100:1", true)?;
@@ -4088,9 +4377,25 @@ mod tests {
         crate::chrome_restock::save_live_playback_preference(&dir, 2, "Boreal", "200:2", true)?;
         restarted.reconcile(2, snapshot(&dir, 2, &fresh, now).as_ref(), now)?;
         assert_eq!(restarted.player.starts.len(), 8);
-        restarted.reconcile(2, snapshot(&dir, 2, &fresh, now + 60).as_ref(), now + 60)?;
+        restarted.reconcile(2, snapshot(&dir, 2, &fresh, now + 60_000).as_ref(), now + 60_000)?;
         assert_eq!(restarted.player.closes.len(), 8);
-        fs::remove_dir_all(dir)
+
+        // Expire just Twitch without waiting for the presentation tick to clear it.
+        let mut partial = Auto::new(Fake::default());
+        partial.reconcile(2, snapshot(&dir, 2, &fresh, now).as_ref(), now)?;
+        assert_eq!(partial.player.starts.len(), 4);
+        fresh.fresh_until[0] = Some(Instant::now());
+        partial.reconcile(2, snapshot(&dir, 2, &fresh, now).as_ref(), now)?;
+        assert_eq!(partial.player.closes.len(), 2);
+        assert!(partial.player.closes.iter().all(|(_, url)| url.starts_with("https://www.twitch.tv/")));
+        fresh.expire();
+        partial.reconcile(2, snapshot(&dir, 2, &fresh, now).as_ref(), now)?;
+        assert_eq!(partial.player.closes.len(), 2);
+        let mut fresh_auto = Auto::new(Fake::default());
+        fresh_auto.reconcile(2, snapshot(&dir, 2, &fresh, now).as_ref(), now)?;
+        assert_eq!(fresh_auto.player.starts.len(), 2);
+        assert!(fresh_auto.player.starts.iter().all(|(_, url)| url.starts_with("https://kick.com/")));
+        Ok(fs::remove_dir_all(dir)?)
     }
 
     fn env_fixture(name: &str) -> io::Result<PathBuf> {
@@ -4262,5 +4567,424 @@ mod tests {
         .unwrap();
         assert!(!host.is_available());
         fs::remove_file(socket)
+    }
+}
+
+
+#[cfg(all(test,feature="lives-media"))]
+mod fixture_background_lives {
+    use super::*;
+    use webkit6::prelude::*;
+    struct Handles {
+        toolbar:Rc<Toolbar>, page:gtk::ApplicationWindow, pages:gtk::Stack,
+        nav:Vec<(&'static str,gtk::Button)>, lives:Rc<chrome_lives::LivesPage>, picker:Rc<AccountPicker>,
+    }
+    thread_local! {static CURRENT:RefCell<Option<Handles>>=const {RefCell::new(None)};}
+    pub(super) fn capture(toolbar:&Rc<Toolbar>,page:&gtk::ApplicationWindow,pages:&gtk::Stack,
+        nav:&[(&'static str,gtk::Button)],lives:&Rc<chrome_lives::LivesPage>,
+        picker:&Rc<AccountPicker>) {
+        CURRENT.with(|v|*v.borrow_mut()=Some(Handles{toolbar:toolbar.clone(),page:page.clone(),pages:pages.clone(),nav:nav.to_vec(),lives:lives.clone(),picker:picker.clone()}));
+    }
+    #[test]
+    #[ignore="private real toolbar; synthetic local sessions"]
+    fn auto_twitch_real_toolbar_scope_and_cadence() {
+        gtk::init().unwrap();
+        let dir = std::env::temp_dir().join(format!("auto-profile-{}", std::process::id()));
+        crate::private_dir(&dir).unwrap();
+        let locks: Vec<_> = (1..=2).map(|slot| { let f = std::fs::File::create(dir.join(format!("conta-{slot}.lock"))).unwrap(); f.try_lock().unwrap(); f }).collect();
+        let status = |slot: u8, name: &str, token: &str| {
+            let mut s = Status::default(); s.connected = true; s.character = Some(name.into());
+            s.session = Some(format!("{}:{slot}", std::process::id()));
+            s.document_href = Some("https://pokeafk.io/".into()); s.document_token = Some(token.into()); s
+        };
+        let mut a = status(1, "Alpha", "doc-1"); let b = status(2, "Beta", "doc-2");
+        let write_status = |slot: u8, status: &Status| std::fs::write(dir.join(format!("conta-{slot}-status.json")), serde_json::to_vec(status).unwrap()).unwrap();
+        write_status(1, &a); write_status(2, &b);
+        crate::chrome_restock::save_live_playback_preference(&dir, 1, "Alpha", a.session.as_deref().unwrap(), true).unwrap();
+        crate::chrome_restock::save_live_playback_preference(&dir, 2, "Beta", b.session.as_deref().unwrap(), false).unwrap();
+        let app = gtk::Application::new(None::<&str>, gtk::gio::ApplicationFlags::NON_UNIQUE);
+        app.register(gtk::gio::Cancellable::NONE).unwrap();
+        let game = gtk::ApplicationWindow::new(&app); game.set_default_size(1024, 760); game.present();
+        build(&app, &dir, None);
+        let wait = |name: &str, ready: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(16);
+            while !ready() && Instant::now() < end {
+                while gtk::glib::MainContext::default().pending() { gtk::glib::MainContext::default().iteration(false); }
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(ready(), "timeout {name}");
+        };
+        let pump = |ms: u64| { let end=Instant::now()+Duration::from_millis(ms); while Instant::now()<end { while gtk::glib::MainContext::default().pending() { gtk::glib::MainContext::default().iteration(false); } thread::sleep(Duration::from_millis(10)); } };
+        let h = CURRENT.with(|v| v.borrow_mut().take().unwrap());
+        let nav = |name: &str| h.nav.iter().find(|(route,_)| *route == name).unwrap().1.emit_clicked();
+        let choose = |slot: u8| {
+            let popover = h.picker.button.popover().unwrap();
+            let revealer = popover.child().unwrap().downcast::<gtk::Revealer>().unwrap();
+            let scroll = revealer.child().unwrap().downcast::<gtk::ScrolledWindow>().unwrap();
+            let viewport = scroll.child().unwrap().downcast::<gtk::Viewport>().unwrap();
+            let list = viewport.child().unwrap().downcast::<gtk::ListBox>().unwrap();
+            revealer.set_reveal_child(true); // Synthetic activation of the real selector callback.
+            let row = list.row_at_index(i32::from(slot)-1).unwrap(); list.emit_by_name::<()>("row-activated", &[&row]);
+            wait("account selected", &|| h.toolbar.account.get() == slot);
+        };
+        let html = "<title>synthetic</title><h1>Profile Settings</h1><label id='l' for='u'>Username</label><input id='u' aria-labelledby='l' value='fixture_twitch' disabled>";
+        h.lives.fixture_auto_html(1, html); h.lives.fixture_auto_html(2, html); h.lives.fixture_auto_hold();
+        wait("toolbar mapped", &|| h.picker.button.is_mapped()); choose(2);
+        assert!(!h.lives.root.is_mapped(), "Auto eligibility must remain active outside Lives");
+        assert!(h.lives.fixture_current_channel().is_none(), "fixture has no manual channel selection");
+        wait("cold A response held", &|| h.lives.fixture_auto_held());
+        assert_eq!(h.lives.fixture_auto_work(), Some(1));
+        assert!(h.lives.fixture_auto_work_session_matches(), "saved NetworkSession owns this view");
+        assert!(!h.lives.fixture_auto_session_present(2), "disabled slot must not create a session");
+        assert_eq!(h.lives.fixture_auto_starts(), 1);
+        h.lives.fixture_auto_deliver();
+        assert!(h.lives.auto_twitch_confirmation(&dir, 1).is_some());
+        assert!(h.lives.auto_twitch_confirmation(&dir, 2).is_none());
+        pump(2500); assert_eq!(h.lives.fixture_auto_starts(), 1, "not every tick starts a request");
+        h.lives.fixture_account_session(2, webkit6::NetworkSession::new_ephemeral());
+        nav("lives"); wait("Lives B", &|| h.lives.root.is_mapped());
+        h.lives.fixture_select_alpha();
+        let (player, chat) = h.lives.fixture_default_views().unwrap();
+        wait("neutral B views", &|| player.title().as_deref() == Some("video-neutral") && chat.title().as_deref() == Some("chat-neutral") && !player.is_loading() && !chat.is_loading());
+        let starts = Rc::new(Cell::new(0));
+        for view in [&player, &chat] { let starts = starts.clone(); view.connect_load_changed(move |_, e| if e == webkit6::LoadEvent::Started { starts.set(starts.get()+1); }); }
+        let load_count = h.lives.fixture_media_load_count();
+        nav("resumo"); wait("back to summary", &|| !h.lives.root.is_mapped());
+        h.lives.fixture_auto_expire(1); assert!(h.lives.auto_twitch_confirmation(&dir, 1).is_none(), "expired proof cannot authorize");
+        h.lives.fixture_auto_hold();
+        wait("renewal held", &|| h.lives.fixture_auto_held());
+        crate::chrome_restock::save_live_playback_preference(&dir, 1, "Alpha", a.session.as_deref().unwrap(), false).unwrap();
+        h.lives.fixture_auto_deliver();
+        assert!(h.lives.auto_twitch_confirmation(&dir, 1).is_none(), "turning off during response revokes");
+        let stopped = h.lives.fixture_auto_starts(); pump(2500); assert_eq!(h.lives.fixture_auto_starts(), stopped, "off must not start requests");
+        crate::chrome_restock::save_live_playback_preference(&dir, 1, "Alpha", a.session.as_deref().unwrap(), true).unwrap();
+        a.document_token = Some("doc-new".into()); write_status(1, &a); h.lives.fixture_auto_hold();
+        wait("new scope response held", &|| h.lives.fixture_auto_held());
+        a.document_token = Some("doc-newer".into()); write_status(1, &a);
+        h.lives.fixture_auto_deliver();
+        assert!(h.lives.auto_twitch_confirmation(&dir, 1).is_none(), "old document response rejected");
+        wait("new document confirmed", &|| h.lives.auto_twitch_confirmation(&dir, 1).is_some());
+        h.lives.fixture_auto_hold(); h.lives.fixture_auto_due(1);
+        wait("session replacement response held", &|| h.lives.fixture_auto_held());
+        h.lives.fixture_account_session(1, webkit6::NetworkSession::new_ephemeral()); h.lives.fixture_auto_deliver();
+        assert!(h.lives.auto_twitch_confirmation(&dir, 1).is_none(), "replacement session rejects old response");
+        h.lives.fixture_auto_html(1, "<title>pending</title><main>pending</main>"); h.lives.fixture_auto_due(1);
+        wait("pending request", &|| h.lives.fixture_auto_work() == Some(1));
+        let pending = h.lives.fixture_auto_starts(); pump(2500); assert_eq!(h.lives.fixture_auto_starts(), pending, "pending work cannot repeat");
+        wait("timeout cleanup", &|| h.lives.fixture_auto_work().is_none());
+        assert!(h.lives.auto_twitch_confirmation(&dir, 1).is_none());
+        pump(2500); assert_eq!(h.lives.fixture_auto_starts(), pending, "timeout respects retry cadence");
+        assert_eq!(starts.get(), 0, "background checks do not reload focused media");
+        assert_eq!(h.lives.fixture_media_load_count(), load_count);
+        h.lives.fixture_auto_html(1, html); h.lives.fixture_auto_hold(); h.lives.fixture_auto_due(1);
+        wait("shared request held", &|| h.lives.fixture_auto_held());
+        h.lives.fixture_auto_mark_confirmed(1);
+        nav("lives"); wait("Lives before shared selection", &|| h.lives.root.is_mapped());
+        let checks = h.lives.fixture_auto_starts(); choose(1);
+        assert_eq!(h.lives.fixture_auto_starts(), checks);
+        assert!(!h.lives.fixture_foreground_recheck_running(), "foreground must share the in-flight account check");
+        h.lives.fixture_auto_deliver();
+        wait("shared identity", &|| h.lives.fixture_twitch_button().tooltip_text().as_deref() == Some("Twitch conectada como fixture_twitch"));
+        assert!(h.lives.auto_twitch_confirmation(&dir, 1).is_some());
+        eprintln!("STAGE begin_focus_change");
+        nav("resumo"); wait("summary before focus change", &|| !h.lives.root.is_mapped());
+        h.lives.fixture_auto_hold(); h.lives.fixture_auto_due(1);
+        wait("A pending before selecting B", &|| h.lives.fixture_auto_held());
+        h.lives.fixture_auto_mark_confirmed(2); nav("lives"); wait("Lives before B", &|| h.lives.root.is_mapped());
+        eprintln!("STAGE selecting_B");
+        choose(2);
+        eprintln!("STAGE selected_B");
+        assert_eq!(h.lives.fixture_auto_work(), Some(1), "focus change must not cancel A");
+        assert!(!h.lives.fixture_foreground_recheck_running());
+        eprintln!("STAGE delivering_A"); h.lives.fixture_auto_deliver();
+        eprintln!("STAGE delivered_A");
+        wait("deferred B identity", &|| h.lives.fixture_twitch_button().tooltip_text().as_deref() == Some("Twitch conectada como fixture_twitch"));
+        assert!(h.lives.auto_twitch_confirmation(&dir, 1).is_some());
+        eprintln!("STAGE before_anonymous");
+        nav("resumo"); wait("summary before anonymous", &|| !h.lives.root.is_mapped());
+        h.lives.fixture_auto_html(1, "<title>anonymous</title><button>Log In</button>");
+        let before_anonymous = h.lives.fixture_auto_starts(); h.lives.fixture_auto_due(1);
+        wait("anonymous started", &|| h.lives.fixture_auto_starts() > before_anonymous);
+        wait("anonymous revoked", &|| h.lives.fixture_auto_work().is_none() && h.lives.auto_twitch_confirmation(&dir, 1).is_none());
+        eprintln!("STAGE before_dialog");
+        h.lives.fixture_auto_html(1, "<script>alert('neutral');</script><title>challenge</title>");
+        let before_dialog = h.lives.fixture_auto_starts(); h.lives.fixture_auto_due(1);
+        wait("challenge started", &|| h.lives.fixture_auto_starts() > before_dialog);
+        wait("challenge refused", &|| h.lives.fixture_auto_work().is_none());
+        assert!(h.lives.auto_twitch_confirmation(&dir, 1).is_none());
+        eprintln!("AUTO_PROFILE_TOOLBAR off_lives=true cold=enabled_only focus=B expiry=revoked off_inflight=rejected document_rollover=rejected replacement=rejected timeout=clean cadence=bounded foreground=shared focus_change=preserved anonymous=revoked dialog=refused media_reloads=0");
+        for window in app.windows() { window.close(); }
+        for lock in locks { lock.unlock().unwrap(); }
+    }
+
+    #[cfg(feature = "lives-media")]
+    include!("chrome_auto_2x2_fixture.rs");
+
+    include!("chrome_auto_local_collision_fixture.rs");
+
+    #[test]
+    #[ignore="private real toolbar and local Auto media"]
+    fn runtime_auto_uses_scoped_catalog_and_native_session() {
+        gtk::init().unwrap();
+        let dir = std::env::temp_dir().join(format!("runtime-auto-{}", std::process::id()));
+        crate::private_dir(&dir).unwrap();
+        let host = std::fs::File::create(dir.join("conta-1.lock")).unwrap(); host.try_lock().unwrap();
+        let host_b = std::fs::File::create(dir.join("conta-2.lock")).unwrap(); host_b.try_lock().unwrap();
+        let mut status = Status::default(); status.connected = true; status.character = Some("Alpha".into());
+        status.session = Some(format!("{}:1", std::process::id()));
+        status.document_href = Some("https://pokeafk.io/".into()); status.document_token = Some("doc-1".into());
+        let status_file = dir.join("conta-1-status.json"); std::fs::write(&status_file, serde_json::to_vec(&status).unwrap()).unwrap();
+        crate::chrome_restock::save_live_playback_preference(&dir, 1, "Alpha", status.session.as_deref().unwrap(), true).unwrap();
+        let mut status_b = status.clone(); status_b.character = Some("Beta".into()); status_b.session = Some(format!("{}:2", std::process::id())); status_b.document_token = Some("doc-b".into());
+        std::fs::write(dir.join("conta-2-status.json"),serde_json::to_vec(&status_b).unwrap()).unwrap();
+        crate::chrome_restock::save_live_playback_preference(&dir, 2, "Beta", status_b.session.as_deref().unwrap(), false).unwrap();
+        let app = gtk::Application::new(None::<&str>, gtk::gio::ApplicationFlags::NON_UNIQUE); app.register(gtk::gio::Cancellable::NONE).unwrap();
+        let game = gtk::ApplicationWindow::new(&app); game.set_title(Some("neutral-auto-game")); game.set_decorated(false);
+        let game_area = gtk::DrawingArea::new(); game_area.set_draw_func(|_,c,w,h| { c.set_source_rgb(0.0,0.65,0.15); c.rectangle(0.0,0.0,w as f64,h as f64); c.fill().unwrap(); });
+        game.set_child(Some(&game_area)); game.set_default_size(1024,760); game.present(); build(&app, &dir, None);
+        let h = CURRENT.with(|v| v.borrow_mut().take().unwrap());
+        h.lives.fixture_auto_html(1, "<title>synthetic</title><h1>Profile Settings</h1><label id='l' for='u'>Username</label><input id='u' aria-labelledby='l' value='fixture_twitch' disabled>");
+        let captured = status.clone();
+        TEST_AFTER_FOCUSED_TICK.with(|hook| hook.replace(Some(Box::new(move |catalog| {
+            let now = UNIX_EPOCH.elapsed().unwrap();
+            let result: LiveDiscoveryResult = serde_json::from_value(serde_json::json!({"id":"fixture", "account":1, "session":captured.session,
+                "expires":now.as_secs()+60,"document_href":captured.document_href,"document_token":captured.document_token,"status":"complete","restored":true,
+                "twitch":["https://www.twitch.tv/alpha", "https://www.twitch.tv/beta", "https://www.twitch.tv/gamma"],"kick":["https://kick.com/alpha"],"viewers":{},
+                "platform_captured_at":{"twitch":now.as_millis() as u64,"kick":now.as_millis() as u64}})).unwrap();
+            assert!(catalog.merge(result)); catalog.next_scan = Some(Instant::now()+Duration::from_secs(30));
+        }))));
+        let wait = |name: &str, ready: &dyn Fn() -> bool| { let end=Instant::now()+Duration::from_secs(18); while !ready() && Instant::now()<end { while gtk::glib::MainContext::default().pending() { gtk::glib::MainContext::default().iteration(false); } thread::sleep(Duration::from_millis(10)); } assert!(ready(),"timeout {name}"); };
+        assert!(!h.lives.root.is_mapped(), "Auto profile checks must run while Lives is hidden");
+        wait("two Twitch local owners", &|| TEST_RUNTIME_MEDIA.with(|v| v.borrow().iter().filter(|event| event.0).count()) == 2);
+        let views = TEST_RUNTIME_MEDIA.with(|v| v.borrow().iter().filter(|e| e.0).map(|e| (e.1,e.2.clone(),e.3.upgrade().unwrap())).collect::<Vec<_>>());
+        assert!(views.iter().all(|(slot,url,view)| *slot==1 && url.starts_with("https://www.twitch.tv/") && h.lives.fixture_view_uses_slot_session(1,view)));
+        wait("local pages loaded", &|| views.iter().all(|(_,_,v)| !v.is_loading() && v.title().as_deref() == Some("video-neutral")));
+        h.lives.fixture_auto_html(2, "<title>synthetic</title><h1>Profile Settings</h1><label id='l' for='u'>Username</label><input id='u' aria-labelledby='l' value='fixture_beta' disabled>");
+        crate::chrome_restock::save_live_playback_preference(&dir,2,"Beta",status_b.session.as_deref().unwrap(),true).unwrap();
+        let captured_b = status_b.clone();
+        TEST_AFTER_FOCUSED_TICK.with(|hook| hook.replace(Some(Box::new(move |catalog| {
+            let now = UNIX_EPOCH.elapsed().unwrap();
+            let result: LiveDiscoveryResult = serde_json::from_value(serde_json::json!({"id":"fixture-b", "account":2, "session":captured_b.session,
+                "expires":now.as_secs()+60,"document_href":captured_b.document_href,"document_token":captured_b.document_token,"status":"complete","restored":true,
+                "twitch":["https://www.twitch.tv/alpha", "https://www.twitch.tv/beta", "https://www.twitch.tv/gamma"],"kick":["https://kick.com/alpha"],"viewers":{},
+                "platform_captured_at":{"twitch":now.as_millis() as u64,"kick":now.as_millis() as u64}})).unwrap();
+            assert!(catalog.merge(result)); catalog.next_scan = Some(Instant::now()+Duration::from_secs(30));
+        }))));
+        let popover = h.picker.button.popover().unwrap(); let revealer = popover.child().unwrap().downcast::<gtk::Revealer>().unwrap();
+        let scroll = revealer.child().unwrap().downcast::<gtk::ScrolledWindow>().unwrap(); let viewport = scroll.child().unwrap().downcast::<gtk::Viewport>().unwrap();
+        let list = viewport.child().unwrap().downcast::<gtk::ListBox>().unwrap(); revealer.set_reveal_child(true);
+        let row = list.row_at_index(1).unwrap(); list.emit_by_name::<()>("row-activated", &[&row]);
+        wait("slot B selected", &|| h.toolbar.account.get() == 2);
+        wait("slot B owns two", &|| TEST_RUNTIME_MEDIA.with(|v| v.borrow().iter().filter(|e| e.0 && e.1==2).count()) == 2);
+        assert_eq!(TEST_RUNTIME_MEDIA.with(|v| v.borrow().iter().filter(|e| !e.0 && e.1==1).count()),0);
+        let b_views = TEST_RUNTIME_MEDIA.with(|v| v.borrow().iter().filter(|e| e.0 && e.1==2).map(|e|e.3.upgrade().unwrap()).collect::<Vec<_>>());
+        assert!(b_views.iter().all(|v| h.lives.fixture_view_uses_slot_session(2,v) && !h.lives.fixture_view_uses_slot_session(1,v)));
+        let all = views.iter().map(|(_,_,v)| v.clone()).chain(b_views.iter().cloned()).collect::<Vec<_>>();
+        eprintln!("AUTO_MOUNT parented={:?} mapped={:?}", all.iter().map(|v|v.parent().is_some()).collect::<Vec<_>>(), all.iter().map(|v|v.is_mapped()).collect::<Vec<_>>());
+        assert!(all.iter().all(|v| v.parent().is_some() && v.is_mapped()), "Auto views must use the mounted background host");
+        wait("all documents loaded", &|| all.iter().all(|v| !v.is_loading() && v.title().as_deref() == Some("video-neutral")));
+        assert!(all.iter().all(|v| !v.can_focus() && !v.can_target()), "background must not take input");
+        let loads=Rc::new(Cell::new(0u32)); for v in &all { let loads=loads.clone(); v.connect_load_changed(move |_,e| if e==webkit6::LoadEvent::Started { loads.set(loads.get()+1); }); }
+        h.nav.iter().find(|(route,_)| *route=="lives").unwrap().1.emit_clicked();wait("four views while Lives",&||h.lives.root.is_mapped()&&all.iter().all(|v|v.is_mapped()));
+        h.nav.iter().find(|(route,_)| *route=="resumo").unwrap().1.emit_clicked();wait("summary after Lives",&||!h.lives.root.is_mapped()&&h.page.is_mapped());assert_eq!(loads.get(),0);
+        let eval = |view:&webkit6::WebView| -> serde_json::Value {
+            let result=Rc::new(RefCell::new(None)); let slot=result.clone();
+            view.evaluate_javascript("JSON.stringify((()=>{let v=document.querySelector('video');return {time:v.currentTime,frames:v.getVideoPlaybackQuality().totalVideoFrames,paused:v.paused,origin:performance.timeOrigin}})())",None,None,gtk::gio::Cancellable::NONE,move |r| { slot.replace(Some(r.map(|value| value.to_str().to_string()))); });
+            wait("sample",&||result.borrow().is_some()); let out=result.borrow_mut().take().unwrap().expect("sample JS"); serde_json::from_str(&out).unwrap()
+        };
+        let sample = || all.iter().map(&eval).collect::<Vec<_>>();
+        let pump = |ms:u64| { let until=Instant::now()+Duration::from_millis(ms); while Instant::now()<until { while gtk::glib::MainContext::default().pending() { gtk::glib::MainContext::default().iteration(false); } thread::sleep(Duration::from_millis(10)); } };
+        let a=sample(); pump(4000); let b=sample(); eprintln!("AUTO_RESUMO before={a:?} after={b:?}");
+        for (old,new) in a.iter().zip(&b) { assert_eq!(old["origin"],new["origin"]); assert_eq!(new["paused"],false); assert!(new["time"].as_f64().unwrap()>old["time"].as_f64().unwrap()+2.0 && new["frames"].as_u64().unwrap()>old["frames"].as_u64().unwrap(), "video did not advance in Resumo"); }
+        h.nav.iter().find(|(route,_)| *route=="jogo").unwrap().1.emit_clicked(); wait("game focus", &|| !h.page.is_mapped() && game.is_active());
+        let game_start=Instant::now(); let mut prior=sample(); let origins=prior.iter().map(|v|v["origin"].clone()).collect::<Vec<_>>();
+        for interval in 1..=3 {
+            pump(3500); let next=sample(); eprintln!("AUTO_JOGO interval={interval} before={prior:?} after={next:?}");
+            for (i,(old,new)) in prior.iter().zip(&next).enumerate() { assert_eq!(origins[i],new["origin"]); assert_eq!(new["paused"],false); assert!(new["time"].as_f64().unwrap()>old["time"].as_f64().unwrap()+1.5 && new["frames"].as_u64().unwrap()>old["frames"].as_u64().unwrap(), "video did not advance in Jogo"); }
+            assert!(game.is_active(),"game lost focus"); prior=next;
+        }
+        assert!(game_start.elapsed()>=Duration::from_secs(10));
+        assert_eq!(loads.get(),0,"route must not reload documents");
+        h.nav.iter().find(|(route,_)| *route=="lives").unwrap().1.emit_clicked();wait("four views return to Lives",&||h.lives.root.is_mapped()&&all.iter().all(|v|v.is_mapped()));
+        let returned=sample();for (i,v) in returned.iter().enumerate(){assert_eq!(v["origin"],origins[i]);}assert_eq!(loads.get(),0);
+        h.nav.iter().find(|(route,_)| *route=="jogo").unwrap().1.emit_clicked();wait("game focus restored",&||!h.page.is_mapped()&&game.is_active());
+        eprintln!("AUTO_ROUTE lives_to_jogo_to_lives=true same_documents=true reloads=0 focus_restored=true");
+        fn find(node:&serde_json::Value)->Option<String>{if node["name"]=="neutral-auto-game" {return node["foreign_toplevel_identifier"].as_str().map(str::to_owned)}for key in ["nodes","floating_nodes"] {if let Some(xs)=node[key].as_array(){for x in xs {if let Some(v)=find(x){return Some(v)}}}}None}
+        let tree=std::process::Command::new(std::env::var("FIXTURE_SWAYMSG").unwrap()).args(["-s",&std::env::var("SWAYSOCK").unwrap(),"-r","-t","get_tree"]).output().unwrap();
+        let id=find(&serde_json::from_slice(&tree.stdout).unwrap()).expect("synthetic game missing"); let shot=format!("{}/auto-game.png",std::env::var("FIXTURE_CAPTURE_DIR").unwrap());
+        assert!(std::process::Command::new("/usr/bin/grim").args(["-s","1","-T",&id,&shot]).status().unwrap().success());
+        let pixel=std::process::Command::new("/usr/bin/magick").args(["identify","-format","%wx%h %k %[pixel:p{0,0}]",&shot]).output().unwrap(); let pixels=String::from_utf8(pixel.stdout).unwrap(); eprintln!("AUTO_GAME_CAPTURE {pixels}"); assert_eq!(pixels,"1024x760 1 srgb(0,166,38)");
+        game.set_visible(false); wait("synthetic game hidden",&||!game.is_mapped()); pump(1500);
+        let image=|name:&str|{let path=format!("{}/{}.png",std::env::var("FIXTURE_CAPTURE_DIR").unwrap(),name); assert!(std::process::Command::new("/usr/bin/grim").arg(&path).status().unwrap().success()); let out=std::process::Command::new("/usr/bin/magick").args([&path,"-crop","1024x804+0+96","+repage","-format","%#","info:"]).output().unwrap();assert!(out.status.success());String::from_utf8(out.stdout).unwrap()};
+        let uncovered_a=sample();let before_image=image("uncovered-before");pump(2200);let uncovered_b=sample();let after_image=image("uncovered-after");
+        eprintln!("AUTO_BACKGROUND same_pixels={} before={uncovered_a:?} after={uncovered_b:?}",before_image==after_image);
+        for (a,b) in uncovered_a.iter().zip(&uncovered_b) {assert!(b["frames"].as_u64().unwrap()>a["frames"].as_u64().unwrap());assert_eq!(a["origin"],b["origin"]);}
+        assert_eq!(before_image,after_image,"background contains changing video pixels");assert_eq!(loads.get(),0);
+        let weak_b=b_views.iter().map(|v|v.downgrade()).collect::<Vec<_>>();
+        drop(all);
+        h.nav.iter().find(|(route,_)| *route=="resumo").unwrap().1.emit_clicked(); wait("summary return", &|| h.page.is_mapped());
+        crate::chrome_restock::save_live_playback_preference(&dir,2,"Beta",status_b.session.as_deref().unwrap(),false).unwrap();
+        wait("B off closes only B", &|| TEST_RUNTIME_MEDIA.with(|v| v.borrow().iter().filter(|e| !e.0 && e.1==2).count()) == 2);
+        assert_eq!(TEST_RUNTIME_MEDIA.with(|v| v.borrow().iter().filter(|e| !e.0 && e.1==1).count()),0);
+        assert!(b_views.iter().all(|v| v.parent().is_none()), "B must be detached on disable");
+        wait("B blank", &|| b_views.iter().all(|v| v.uri().as_deref()==Some("about:blank") && !v.is_loading()));
+        drop(b_views);wait("B owner released",&||weak_b.iter().all(|v|v.upgrade().is_none()));
+        assert!(views.iter().all(|(_,_,v)| v.parent().is_some()), "A must stay mounted");
+        let a_before=views.iter().map(|(_,_,v)|eval(v)).collect::<Vec<_>>();pump(2200);let a_after=views.iter().map(|(_,_,v)|eval(v)).collect::<Vec<_>>();
+        for (before,after) in a_before.iter().zip(&a_after) {assert_eq!(before["origin"],after["origin"]);assert_eq!(after["paused"],false);assert!(after["frames"].as_u64().unwrap()>before["frames"].as_u64().unwrap());}
+        eprintln!("AUTO_ISOLATION B_off=true A_before={a_before:?} A_after={a_after:?}");
+        crate::chrome_restock::save_live_playback_preference(&dir,1,"Alpha",status.session.as_deref().unwrap(),false).unwrap();
+        wait("A off closes A", &|| TEST_RUNTIME_MEDIA.with(|v| v.borrow().iter().filter(|e| !e.0 && e.1==1).count()) == 2);
+        wait("A blank",&||views.iter().all(|(_,_,v)|v.parent().is_none()&&v.uri().as_deref()==Some("about:blank")&&!v.is_loading()));
+        let weak_a=views.iter().map(|(_,_,v)|v.downgrade()).collect::<Vec<_>>();drop(views);wait("A owner released",&||weak_a.iter().all(|v|v.upgrade().is_none()));
+        crate::chrome_restock::save_live_playback_preference(&dir,1,"Alpha",status.session.as_deref().unwrap(),true).unwrap();
+        wait("fresh A authorization restarts", &|| TEST_RUNTIME_MEDIA.with(|v| v.borrow().iter().filter(|e| e.0 && e.1==1).count()) == 4);
+        let weak_restarted=TEST_RUNTIME_MEDIA.with(|v|v.borrow().iter().filter(|e|e.0&&e.1==1).skip(2).map(|e|e.3.clone()).collect::<Vec<_>>());
+        status.document_token = Some("doc-2".into()); std::fs::write(&status_file,serde_json::to_vec(&status).unwrap()).unwrap();
+        wait("document rollover closes A", &|| TEST_RUNTIME_MEDIA.with(|v| v.borrow().iter().filter(|e| !e.0 && e.1==1).count()) == 4);
+        wait("rollover owners released",&||weak_restarted.iter().all(|v|v.upgrade().is_none()));eprintln!("AUTO_RELEASE B=2 A=2 rollover=2");
+        assert_eq!(TEST_RUNTIME_MEDIA.with(|v| v.borrow().iter().filter(|e| e.0 && e.1==1).count()),4);
+        eprintln!("AUTO_RUNTIME toolbar=tick off_lives=eligibility_and_revocation catalog=scoped sessions=separate local_twitch_per_account=2 kick=0 B_off=A_preserved A_rollover=closed unsupported_prod=closed");
+        for w in app.windows(){w.close();} host.unlock().unwrap(); host_b.unlock().unwrap();
+    }
+
+    #[test]
+    #[ignore="private manual player with Auto overlay"]
+    fn manual_player_unchanged_with_auto_overlay() {
+        gtk::init().unwrap(); let dir=std::env::temp_dir().join(format!("manual-overlay-{}",std::process::id())); crate::private_dir(&dir).unwrap();
+        let app=gtk::Application::new(None::<&str>,gtk::gio::ApplicationFlags::NON_UNIQUE); app.register(gtk::gio::Cancellable::NONE).unwrap();
+        let game=gtk::ApplicationWindow::new(&app);game.set_default_size(1024,760);game.present();build(&app,&dir,None);
+        let wait=|name:&str,ready:&dyn Fn()->bool|{let end=Instant::now()+Duration::from_secs(16);while !ready()&&Instant::now()<end{while gtk::glib::MainContext::default().pending(){gtk::glib::MainContext::default().iteration(false);}thread::sleep(Duration::from_millis(10));}assert!(ready(),"timeout {name}");};
+        let pump=|ms:u64|{let end=Instant::now()+Duration::from_millis(ms);while Instant::now()<end{while gtk::glib::MainContext::default().pending(){gtk::glib::MainContext::default().iteration(false);}thread::sleep(Duration::from_millis(10));}};
+        let h=CURRENT.with(|v|v.borrow_mut().take().unwrap());let nav=|name:&str|h.nav.iter().find(|(route,_)|*route==name).unwrap().1.emit_clicked();
+        h.lives.fixture_account_session(1,webkit6::NetworkSession::new_ephemeral());wait("summary",&||h.page.is_mapped());nav("lives");wait("lives",&||h.lives.root.is_mapped());h.lives.fixture_select_alpha();
+        let (player,chat)=h.lives.fixture_default_views().unwrap();wait("manual documents",&||!player.is_loading()&&!chat.is_loading()&&player.title().as_deref()==Some("video-neutral")&&chat.title().as_deref()==Some("chat-neutral"));
+        let loads=Rc::new(Cell::new(0u32));let c=loads.clone();player.connect_load_changed(move|_,e|if e==webkit6::LoadEvent::Started{c.set(c.get()+1)});
+        let eval=|script:&str|->serde_json::Value{let result=Rc::new(RefCell::new(None));let slot=result.clone();player.evaluate_javascript(script,None,None,gtk::gio::Cancellable::NONE,move|r|{slot.replace(Some(r.map(|v|v.to_str().to_string())));});wait("manual JS",&||result.borrow().is_some());let raw=result.borrow_mut().take().unwrap().unwrap();serde_json::from_str(&raw).unwrap()};
+        let sample=||eval("JSON.stringify((()=>{let v=document.querySelector('video');return {time:v.currentTime,frames:v.getVideoPlaybackQuality().totalVideoFrames,paused:v.paused,origin:performance.timeOrigin}})())");
+        wait("initial playback",&||sample()["frames"].as_u64().unwrap_or(0)>5);let before=sample();
+        nav("resumo");wait("parked",&||!h.lives.root.is_mapped()&&player.is_mapped());assert!(!player.can_focus()&&!player.can_target()&&!chat.is_mapped());
+        nav("jogo");wait("game",&||!h.page.is_mapped()&&game.is_active());pump(2500);let during=sample();assert!(during["frames"].as_u64().unwrap()>before["frames"].as_u64().unwrap());assert_eq!(before["origin"],during["origin"]);assert_eq!(loads.get(),0);
+        nav("lives");wait("return",&||h.lives.root.is_mapped()&&player.is_mapped()&&chat.is_mapped());assert_eq!(h.lives.fixture_default_views().unwrap(),(player.clone(),chat.clone()));assert_eq!(loads.get(),0);
+        eval("(()=>{document.querySelector('video').pause();return JSON.stringify(true)})()");let paused=sample();assert_eq!(paused["paused"],true);
+        nav("resumo");pump(1800);let after=sample();assert_eq!(after["paused"],true);assert_eq!(after["time"],paused["time"]);assert_eq!(after["origin"],paused["origin"]);assert_eq!(loads.get(),0);
+        eprintln!("MANUAL_OVERLAY same_document=true chat_returned=true focus_game=true frames={}->{} pause_preserved=true reloads=0",before["frames"],during["frames"]);for w in app.windows(){w.close();}
+    }
+
+    #[test]
+    #[ignore="private 30-second local playback"]
+    fn long_neutral_playback_and_controls() {
+        gtk::init().unwrap();let dir=std::env::temp_dir().join(format!("long-playback-{}",std::process::id()));crate::private_dir(&dir).unwrap();
+        let app=gtk::Application::new(None::<&str>,gtk::gio::ApplicationFlags::NON_UNIQUE);app.register(gtk::gio::Cancellable::NONE).unwrap();
+        let game=gtk::ApplicationWindow::new(&app);game.set_decorated(false);let area=gtk::DrawingArea::new();area.set_draw_func(|_,c,w,h|{c.set_source_rgb(0.0,0.65,0.15);c.rectangle(0.0,0.0,w as f64,h as f64);c.fill().unwrap();});game.set_child(Some(&area));
+        let width:i32=std::env::var("FIXTURE_INITIAL_WIDTH").unwrap().parse().unwrap();let height:i32=std::env::var("FIXTURE_INITIAL_HEIGHT").unwrap().parse().unwrap();game.set_default_size(width,height);game.present();
+        let hits=Rc::new(Cell::new(0u32));let n=hits.clone();let tap=gtk::GestureClick::new();tap.set_propagation_phase(gtk::PropagationPhase::Capture);tap.connect_pressed(move|_,_,_,_|n.set(n.get()+1));game.add_controller(tap);
+        build(&app,&dir,None);
+        let wait=|name:&str,ready:&dyn Fn()->bool|{let end=Instant::now()+Duration::from_secs(15);while !ready()&&Instant::now()<end {while gtk::glib::MainContext::default().pending(){gtk::glib::MainContext::default().iteration(false);}thread::sleep(Duration::from_millis(5));}assert!(ready(),"timeout {name}");};
+        let pump=|ms:u64|{let end=Instant::now()+Duration::from_millis(ms);while Instant::now()<end {while gtk::glib::MainContext::default().pending(){gtk::glib::MainContext::default().iteration(false);}thread::sleep(Duration::from_millis(10));}};
+        let h=CURRENT.with(|v|v.borrow_mut().take().unwrap());let nav=|name:&str|h.nav.iter().find(|(route,_)|*route==name).unwrap().1.emit_clicked();
+        let sa=webkit6::NetworkSession::new_ephemeral();h.lives.fixture_account_session(1,sa.clone());h.lives.fixture_account_session(2,webkit6::NetworkSession::new_ephemeral());
+        wait("summary",&||h.page.is_mapped());nav("lives");wait("lives",&||h.lives.root.is_mapped());h.lives.fixture_select_alpha();
+        let (player,chat)=h.lives.fixture_default_views().unwrap();assert_eq!(player.network_session(),Some(sa));wait("player",&||!player.is_loading()&&player.title().as_deref()==Some("Vídeo neutro"));wait("chat",&||!chat.is_loading()&&chat.title().as_deref()==Some("Chat neutro"));
+        let starts=Rc::new(Cell::new(0u32));let n=starts.clone();player.connect_load_changed(move|_,e|if e==webkit6::LoadEvent::Started{n.set(n.get()+1)});
+        let eval=|view:&webkit6::WebView,js:&str|->String{let cell=Rc::new(RefCell::new(None));let save=cell.clone();view.evaluate_javascript(js,None,None,gtk::gio::Cancellable::NONE,move|r|{save.replace(Some(r.unwrap().to_str().to_string()));});wait("JS",&||cell.borrow().is_some());let out=cell.borrow_mut().take().unwrap();out};
+        let sample=||->serde_json::Value{serde_json::from_str(&eval(&player,"JSON.stringify((()=>{let v=document.querySelector('video');return {time:v.currentTime,frames:v.getVideoPlaybackQuality().totalVideoFrames,decoded:v.webkitDecodedFrameCount??null,paused:v.paused,origin:performance.timeOrigin,controls:v.controls,duration:v.duration}})())")).unwrap()};
+        wait("initial playback",&||sample()["frames"].as_u64().unwrap_or(0)>5);let initial=sample();assert_eq!(initial["controls"],true);assert!(initial["duration"].as_f64().unwrap()>60.0);
+        let take=|label:&str|{let cell=Rc::new(RefCell::new(None));let save=cell.clone();player.snapshot(webkit6::SnapshotRegion::Visible,webkit6::SnapshotOptions::empty(),gtk::gio::Cancellable::NONE,move|r|{save.replace(Some(r));});wait("snapshot",&||cell.borrow().is_some());let tex=cell.borrow_mut().take().unwrap().unwrap();assert!(tex.width()>0&&tex.height()>0);let bytes=tex.save_to_png_bytes();std::fs::write(format!("{}/{}.png",std::env::var("FIXTURE_CAPTURE_DIR").unwrap(),label),bytes.as_ref()).unwrap();bytes};
+        assert!(h.pages.child_by_name("integral").is_none());
+        let initial_image=take("video-initial");nav("resumo");wait("resumo",&||h.pages.visible_child_name().as_deref()==Some("resumo"));
+        assert!(!player.can_target() && !player.can_focus());assert!(!chat.is_mapped());
+        let save=std::env::var("FIXTURE_CAPTURE_DIR").unwrap();assert!(Command::new("/usr/bin/grim").arg(format!("{save}/long-resumo.png")).status().unwrap().success());
+        let mut previous=sample();let began=Instant::now();eprintln!("LONG_START {previous}");
+        for i in 1..=6 {
+            if i==4 {nav("jogo");wait("game",&||!h.page.is_mapped()&&game.is_active());assert!(!chat.is_mapped());
+                let lock=crate::chrome_dashboard::overlay_access(&dir).unwrap();wait("input released",&||match lock.try_lock(){Ok(())=>{lock.unlock().unwrap();true},Err(std::fs::TryLockError::WouldBlock)=>false,Err(e)=>panic!("lock {e}")});
+                assert!(Command::new("/usr/bin/grim").arg(format!("{save}/long-game.png")).status().unwrap().success());
+                let crop=format!("{}x{}+0+{}",width,height-96,96);let out=Command::new("/usr/bin/magick").args([&format!("{save}/long-game.png"),"-crop",&crop,"+repage","-format","%k","info:"]).output().unwrap();assert!(out.status.success());assert_eq!(String::from_utf8(out.stdout).unwrap(),"1","game region contains unexpected pixels");
+                let child=RefCell::new(Command::new(std::env::var("FIXTURE_CLICK").unwrap()).args([(width/2).to_string(),(height/2).to_string(),width.to_string(),height.to_string()]).spawn().unwrap());wait("click helper",&||child.borrow_mut().try_wait().unwrap().is_some());wait("game click",&||hits.get()==1);eprintln!("GAME_INTACT pixels=single_color pageinput_released=true click=1");
+            }
+            pump(5000);let now=sample();eprintln!("LONG_SAMPLE interval={i} elapsed={:.3} route={} data={now}",began.elapsed().as_secs_f64(),if i<4{"resumo"}else{"jogo"});
+            assert_eq!(now["origin"],initial["origin"]);assert_eq!(starts.get(),0);assert_eq!(now["paused"],false);assert!(now["time"].as_f64().unwrap()>previous["time"].as_f64().unwrap()+4.0);assert!(now["frames"].as_u64().unwrap()>previous["frames"].as_u64().unwrap());assert!(!chat.is_mapped());previous=now;
+        }
+        assert!(began.elapsed()>=Duration::from_secs(30));nav("lives");wait("return lives",&||h.lives.root.is_mapped()&&player.is_mapped()&&chat.is_mapped());pump(800);
+        assert_eq!(h.lives.fixture_default_views().unwrap(),(player.clone(),chat.clone()));let back=sample();assert_eq!(back["origin"],initial["origin"]);assert_eq!(starts.get(),0);let image=take("video-returned");pump(1300);let image_later=take("video-returned-later");assert_ne!(initial_image.as_ref(),image.as_ref());assert_ne!(image.as_ref(),image_later.as_ref());assert_eq!(sample()["controls"],true);
+        assert!(Command::new("/usr/bin/grim").arg(format!("{save}/long-lives-return.png")).status().unwrap().success());
+        let toggle=h.lives.fixture_video_toggle();toggle.emit_clicked();assert!(toggle.has_css_class("video-hidden"));assert!(!player.can_target());assert!(chat.is_mapped());toggle.emit_clicked();assert!(!toggle.has_css_class("video-hidden"));assert!(player.can_target());assert_eq!(starts.get(),0);
+        eval(&chat,"document.querySelector('#chat-button').onclick=()=>window.fixtureChatHits=(window.fixtureChatHits||0)+1; 'installed'");
+        let dims:Vec<f64>=serde_json::from_str(&eval(&chat,"JSON.stringify((()=>{let r=document.querySelector('#chat-button').getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2,innerWidth,innerHeight]})())")).unwrap();
+        let rect=chat.compute_bounds(&h.page).unwrap();let x=(rect.x() as f64+dims[0]*f64::from(chat.width())/dims[2]).round() as i32;let y=height-h.page.height()+(rect.y() as f64+dims[1]*f64::from(chat.height())/dims[3]).round() as i32;
+        let child=RefCell::new(Command::new(std::env::var("FIXTURE_CLICK").unwrap()).args([x.to_string(),y.to_string(),width.to_string(),height.to_string()]).spawn().unwrap());wait("chat click helper",&||child.borrow_mut().try_wait().unwrap().is_some());wait("chat hit",&||eval(&chat,"String(window.fixtureChatHits||0)")=="1");eprintln!("RETURN same_document=true current_video_snapshots_differ=true native_video_toggle=true chat_click=1 no_reload=true");
+        eval(&player,"(()=>{document.querySelector('video').pause();return 'paused'})()");wait("explicit pause",&||sample()["paused"]==true);let paused=sample();nav("resumo");pump(2500);let parked=sample();assert_eq!(parked["paused"],true);assert_eq!(parked["time"],paused["time"]);nav("jogo");pump(1200);assert_eq!(sample()["paused"],true);nav("lives");wait("paused back",&||player.is_mapped());let after_pause=sample();assert_eq!(after_pause["paused"],true);assert_eq!(after_pause["time"],paused["time"]);eprintln!("PAUSE preserved=true time={}",after_pause["time"]);
+        nav("resumo");let pop=h.picker.button.popover().unwrap();h.picker.button.popup();let rev=pop.child().unwrap().downcast::<gtk::Revealer>().unwrap();wait("picker",&||rev.reveals_child());let scroll=rev.child().unwrap().downcast::<gtk::ScrolledWindow>().unwrap();let vp=scroll.child().unwrap().downcast::<gtk::Viewport>().unwrap();let list=vp.child().unwrap().downcast::<gtk::ListBox>().unwrap();let b=list.row_at_index(1).unwrap();list.emit_by_name::<()>("row-activated",&[&b]);wait("account 2",&||h.toolbar.account.get()==2);assert!(player.parent().is_none());assert!(!player.is_mapped());eprintln!("ACCOUNT_CHANGE old_view_released=true account=2");
+        for w in app.windows(){w.close();}
+    }
+    #[test]
+    #[ignore="private synthetic channel change while parked"]
+    fn synthetic_hidden_channel_change_revokes_old_player() {
+        gtk::init().unwrap();let dir=std::env::temp_dir().join(format!("channel-change-{}",std::process::id()));crate::private_dir(&dir).unwrap();
+        let app=gtk::Application::new(None::<&str>,gtk::gio::ApplicationFlags::NON_UNIQUE);app.register(gtk::gio::Cancellable::NONE).unwrap();let game=gtk::ApplicationWindow::new(&app);game.set_default_size(1024,760);game.present();build(&app,&dir,None);
+        let wait=|name:&str,ready:&dyn Fn()->bool|{let end=Instant::now()+Duration::from_secs(15);while !ready()&&Instant::now()<end {while gtk::glib::MainContext::default().pending(){gtk::glib::MainContext::default().iteration(false);}thread::sleep(Duration::from_millis(5));}assert!(ready(),"timeout {name}");};
+        let h=CURRENT.with(|v|v.borrow_mut().take().unwrap());let nav=|name:&str|h.nav.iter().find(|(route,_)|*route==name).unwrap().1.emit_clicked();h.lives.fixture_account_session(1,webkit6::NetworkSession::new_ephemeral());wait("summary",&||h.page.is_mapped());nav("lives");wait("lives",&||h.lives.root.is_mapped());h.lives.fixture_select_alpha();let (old,_)=h.lives.fixture_default_views().unwrap();wait("player",&||!old.is_loading()&&old.title().as_deref()==Some("Vídeo neutro"));nav("resumo");wait("parked",&||!h.lives.root.is_mapped()&&old.is_mapped());let uri=old.uri().unwrap();
+        let toggle=h.lives.fixture_video_toggle();toggle.emit_clicked();toggle.emit_clicked();assert!(!old.can_focus()&&!old.can_target(),"parked player cannot regain input");
+        h.lives.fixture_select_kick();let selected=h.lives.fixture_current_channel();let same_uri=old.uri().as_ref()==Some(&uri);eprintln!("SYNTHETIC_HIDDEN_CHANNEL selected={selected:?} old_same_uri={same_uri} old_parent={} old_mapped={}",old.parent().is_some(),old.is_mapped());assert_eq!(selected.as_deref(),Some("beta"));assert!(!same_uri||!old.is_mapped()||old.parent().is_none(),"old channel view remains active after synthetic hidden selection");
+        for w in app.windows(){w.close();}
+    }
+    #[test]
+    #[ignore="private direct game-window capture"]
+    fn parked_player_does_not_pollute_game_window_capture() {
+        gtk::init().unwrap();let dir=std::env::temp_dir().join(format!("capture-isolation-{}",std::process::id()));crate::private_dir(&dir).unwrap();let app=gtk::Application::new(None::<&str>,gtk::gio::ApplicationFlags::NON_UNIQUE);app.register(gtk::gio::Cancellable::NONE).unwrap();
+        let game=gtk::ApplicationWindow::new(&app);game.set_title(Some("neutral-game-capture"));game.set_decorated(false);game.set_default_size(1024,760);let area=gtk::DrawingArea::new();area.set_draw_func(|_,c,w,h|{c.set_source_rgb(0.0,0.65,0.15);c.rectangle(0.0,0.0,w as f64,h as f64);c.fill().unwrap();});game.set_child(Some(&area));game.present();build(&app,&dir,None);
+        let wait=|name:&str,ready:&dyn Fn()->bool|{let end=Instant::now()+Duration::from_secs(15);while !ready()&&Instant::now()<end {while gtk::glib::MainContext::default().pending(){gtk::glib::MainContext::default().iteration(false);}thread::sleep(Duration::from_millis(5));}assert!(ready(),"timeout {name}");};
+        let h=CURRENT.with(|v|v.borrow_mut().take().unwrap());let nav=|name:&str|h.nav.iter().find(|(route,_)|*route==name).unwrap().1.emit_clicked();h.lives.fixture_account_session(1,webkit6::NetworkSession::new_ephemeral());wait("summary",&||h.page.is_mapped());nav("lives");wait("lives",&||h.lives.root.is_mapped());h.lives.fixture_select_alpha();let (old,_)=h.lives.fixture_default_views().unwrap();wait("player",&||!old.is_loading()&&old.title().as_deref()==Some("Vídeo neutro"));nav("jogo");wait("game",&||!h.page.is_mapped()&&game.is_mapped()&&old.is_mapped());
+        fn find(node:&serde_json::Value)->Option<String>{if node["name"]=="neutral-game-capture" {return node["foreign_toplevel_identifier"].as_str().map(str::to_owned)}for key in ["nodes","floating_nodes"] {if let Some(xs)=node[key].as_array(){for x in xs {if let Some(v)=find(x){return Some(v)}}}}None}
+        let json=Command::new(std::env::var("FIXTURE_SWAYMSG").unwrap()).args(["-s",&std::env::var("SWAYSOCK").unwrap(),"-r","-t","get_tree"]).output().unwrap();assert!(json.status.success());let tree:serde_json::Value=serde_json::from_slice(&json.stdout).unwrap();let id=find(&tree).expect("synthetic game lacks foreign-toplevel identifier");let path=format!("{}/direct-game-capture.png",std::env::var("FIXTURE_CAPTURE_DIR").unwrap());assert!(Command::new("/usr/bin/grim").args(["-s","1","-T",&id,&path]).status().unwrap().success());
+        let out=Command::new("/usr/bin/magick").args(["identify","-format","%wx%h %k %[pixel:p{0,0}]",&path]).output().unwrap();assert!(out.status.success());let pixel=String::from_utf8(out.stdout).unwrap();eprintln!("DIRECT_GAME_CAPTURE {pixel} player_parked={}",old.is_mapped());assert_eq!(pixel,"1024x760 1 srgb(0,166,38)");for w in app.windows(){w.close();}
+    }
+    #[test]
+    #[ignore="private summary page render and input"]
+    fn parked_video_does_not_block_summary_input() {
+        gtk::init().unwrap();let dir=std::env::temp_dir().join(format!("summary-isolation-{}",std::process::id()));crate::private_dir(&dir).unwrap();let app=gtk::Application::new(None::<&str>,gtk::gio::ApplicationFlags::NON_UNIQUE);app.register(gtk::gio::Cancellable::NONE).unwrap();
+        let game=gtk::ApplicationWindow::new(&app);game.set_default_size(1024,760);game.present();build(&app,&dir,None);
+        let wait=|name:&str,ready:&dyn Fn()->bool|{let end=Instant::now()+Duration::from_secs(15);while !ready()&&Instant::now()<end {while gtk::glib::MainContext::default().pending(){gtk::glib::MainContext::default().iteration(false);}thread::sleep(Duration::from_millis(5));}assert!(ready(),"timeout {name}");};
+        let pump=|ms:u64|{let end=Instant::now()+Duration::from_millis(ms);while Instant::now()<end {while gtk::glib::MainContext::default().pending(){gtk::glib::MainContext::default().iteration(false);}thread::sleep(Duration::from_millis(5));}};
+        let h=CURRENT.with(|v|v.borrow_mut().take().unwrap());let nav=|name:&str|h.nav.iter().find(|(route,_)|*route==name).unwrap().1.emit_clicked();h.lives.fixture_account_session(1,webkit6::NetworkSession::new_ephemeral());wait("summary",&||h.page.is_mapped());nav("lives");wait("lives",&||h.lives.root.is_mapped());h.lives.fixture_select_alpha();let (player,chat)=h.lives.fixture_default_views().unwrap();wait("player",&||!player.is_loading()&&player.title().as_deref()==Some("Vídeo neutro"));nav("resumo");wait("summary",&||h.pages.visible_child_name().as_deref()==Some("resumo")&&!h.lives.root.is_mapped());pump(1800);
+        fn find(w:&gtk::Widget)->Option<gtk::ToggleButton>{if let Ok(b)=w.clone().downcast::<gtk::ToggleButton>() {if b.label().as_deref()==Some("1h") {return Some(b)}}let mut child=w.first_child();while let Some(c)=child {child=c.next_sibling();if let Some(b)=find(&c){return Some(b)}}None}
+        let btn=find(h.pages.upcast_ref()).expect("summary 1h filter missing");assert!(btn.is_mapped()&&!btn.is_active());let path=format!("{}/summary-settled.png",std::env::var("FIXTURE_CAPTURE_DIR").unwrap());assert!(Command::new("/usr/bin/grim").arg(&path).status().unwrap().success());let rect=btn.compute_bounds(&h.page).unwrap();let x=(rect.x()+rect.width()/2.0).round() as i32;let y=760-h.page.height()+(rect.y()+rect.height()/2.0).round() as i32;let child=RefCell::new(Command::new(std::env::var("FIXTURE_CLICK").unwrap()).args([x.to_string(),y.to_string(),"1024".to_string(),"760".to_string()]).spawn().unwrap());wait("click helper",&||child.borrow_mut().try_wait().unwrap().is_some());wait("summary filter clicked",&||btn.is_active());assert!(player.is_mapped()&&!chat.is_mapped());eprintln!("SUMMARY_INPUT filter_1h_active=true player_parked=true chat_hidden=true screenshot={path}");for w in app.windows(){w.close();}
+    }
+    #[test]
+    #[ignore="private real catalog timer scope reset"]
+    fn real_scope_change_resets_parked_media() {
+        gtk::init().unwrap();let dir=std::env::temp_dir().join(format!("real-scope-reset-{}",std::process::id()));crate::private_dir(&dir).unwrap();
+        let lock=std::fs::File::create(dir.join("conta-1.lock")).unwrap();lock.try_lock().unwrap();
+        let mut status=Status::default();status.connected=true;status.character=Some("Fixture".into());status.session=Some(format!("{}:1",std::process::id()));status.document_href=Some("https://pokeafk.io/".into());status.document_token=Some("old-document".into());
+        let file=dir.join("conta-1-status.json");std::fs::write(&file,serde_json::to_vec(&status).unwrap()).unwrap();
+        let app=gtk::Application::new(None::<&str>,gtk::gio::ApplicationFlags::NON_UNIQUE);app.register(gtk::gio::Cancellable::NONE).unwrap();let game=gtk::ApplicationWindow::new(&app);game.set_default_size(1024,760);game.present();build(&app,&dir,None);
+        let wait=|name:&str,ready:&dyn Fn()->bool|{let end=Instant::now()+Duration::from_secs(15);while !ready()&&Instant::now()<end {while gtk::glib::MainContext::default().pending(){gtk::glib::MainContext::default().iteration(false);}thread::sleep(Duration::from_millis(5));}assert!(ready(),"timeout {name}");};
+        let pump=|ms:u64|{let end=Instant::now()+Duration::from_millis(ms);while Instant::now()<end {while gtk::glib::MainContext::default().pending(){gtk::glib::MainContext::default().iteration(false);}thread::sleep(Duration::from_millis(10));}};
+        let h=CURRENT.with(|v|v.borrow_mut().take().unwrap());let nav=|name:&str|h.nav.iter().find(|(route,_)|*route==name).unwrap().1.emit_clicked();h.lives.fixture_account_session(1,webkit6::NetworkSession::new_ephemeral());wait("summary",&||h.page.is_mapped());assert_eq!(load_lives_status(&dir,1).document_token.as_deref(),Some("old-document"));pump(2500);
+        nav("lives");wait("lives",&||h.lives.root.is_mapped());h.lives.fixture_select_alpha();let (player,chat)=h.lives.fixture_default_views().unwrap();wait("player",&||!player.is_loading()&&player.title().as_deref()==Some("Vídeo neutro"));h.lives.fixture_hold_chat_balance();chat.load_html("<title>old-balance</title><div class='community-points-summary'><span data-test-selector='copo-balance-string'>777</span></div>",Some("https://www.twitch.tv/popout/alpha/chat?darkpopout"));
+        wait("old balance result held",&||h.lives.fixture_held_chat_balance()==Some(777));
+        nav("resumo");wait("parked",&||!h.lives.root.is_mapped()&&player.is_mapped());
+        status.document_token=Some("new-document".into());std::fs::write(&file,serde_json::to_vec(&status).unwrap()).unwrap();assert_eq!(load_lives_status(&dir,1).document_token.as_deref(),Some("new-document"));
+        wait("timer discards old media",&||h.lives.fixture_default_views().is_none()&&player.parent().is_none()&&chat.parent().is_none());assert_eq!(h.lives.fixture_current_channel(),None);h.lives.fixture_deliver_chat_balance();assert_eq!(h.lives.fixture_balance(),None);eprintln!("REAL_TIMER_SCOPE_RESET old_player_detached=true old_chat_detached=true selection_cleared=true new_document_observed=true delayed_balance_rejected=true");
+        for w in app.windows(){w.close();}lock.unlock().unwrap();
+    }
+    #[test]
+    #[ignore="private background uncovered pixel control"]
+    fn parked_video_is_covered_when_game_is_absent() {
+        gtk::init().unwrap();let dir=std::env::temp_dir().join(format!("empty-game-{}",std::process::id()));crate::private_dir(&dir).unwrap();let app=gtk::Application::new(None::<&str>,gtk::gio::ApplicationFlags::NON_UNIQUE);app.register(gtk::gio::Cancellable::NONE).unwrap();let game=gtk::ApplicationWindow::new(&app);game.set_default_size(1024,760);game.present();build(&app,&dir,None);
+        let wait=|name:&str,ready:&dyn Fn()->bool|{let end=Instant::now()+Duration::from_secs(15);while !ready()&&Instant::now()<end {while gtk::glib::MainContext::default().pending(){gtk::glib::MainContext::default().iteration(false);}thread::sleep(Duration::from_millis(5));}assert!(ready(),"timeout {name}");};let pump=|ms:u64|{let end=Instant::now()+Duration::from_millis(ms);while Instant::now()<end {while gtk::glib::MainContext::default().pending(){gtk::glib::MainContext::default().iteration(false);}thread::sleep(Duration::from_millis(10));}};
+        let h=CURRENT.with(|v|v.borrow_mut().take().unwrap());let nav=|name:&str|h.nav.iter().find(|(route,_)|*route==name).unwrap().1.emit_clicked();h.lives.fixture_account_session(1,webkit6::NetworkSession::new_ephemeral());wait("summary",&||h.page.is_mapped());nav("lives");wait("lives",&||h.lives.root.is_mapped());h.lives.fixture_select_alpha();let (player,_)=h.lives.fixture_default_views().unwrap();
+        #[cfg(feature = "dev-logs")]
+        let player = if std::env::var_os("FIXTURE_PARK_NATIVE_VIEW").is_some() {
+            wait("official player published", &|| h.lives.fixture_published_channel_view().is_some());
+            h.lives.fixture_published_channel_view().unwrap()
+        } else {
+            player
+        };
+        wait("player",&||!player.is_loading() && (std::env::var_os("FIXTURE_PARK_NATIVE_VIEW").is_some() || player.title().as_deref()==Some("Vídeo neutro")));nav("jogo");wait("parked",&||!h.page.is_mapped()&&player.is_mapped());assert!(!player.can_target() && !player.can_focus());game.set_visible(false);wait("empty game",&||!game.is_mapped());pump(1500);
+        let eval=||->u64{let cell=Rc::new(RefCell::new(None));let save=cell.clone();player.evaluate_javascript("String(document.querySelector('video').getVideoPlaybackQuality().totalVideoFrames)",None,None,gtk::gio::Cancellable::NONE,move|r|{save.replace(Some(r.unwrap().to_str().parse::<u64>().unwrap()));});wait("video frames",&||cell.borrow().is_some());let value=cell.borrow_mut().take().unwrap();value};
+        let image=|name:&str|{let p=format!("{}/{}.png",std::env::var("FIXTURE_CAPTURE_DIR").unwrap(),name);assert!(Command::new("/usr/bin/grim").arg(&p).status().unwrap().success());let o=Command::new("/usr/bin/magick").args([&p,"-crop","1024x664+0+96","+repage","-format","%#","info:"]).output().unwrap();assert!(o.status.success());String::from_utf8(o.stdout).unwrap()};
+        let a=eval();let before=image("empty-game-before");pump(2200);let b=eval();let after=image("empty-game-after");eprintln!("EMPTY_GAME frames={a}->{b} same_visible_background={} player_mapped={}",before==after,player.is_mapped());assert!(b>a);assert_eq!(before,after,"parked video changed visible grid pixels");for w in app.windows(){w.close();}
     }
 }

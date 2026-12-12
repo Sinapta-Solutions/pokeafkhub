@@ -1,0 +1,59 @@
+--- a/sway/desktop/output.c
++++ b/sway/desktop/output.c
+@@ -5,6 +5,7 @@
+ #include <wayland-server-core.h>
+ #include <wlr/config.h>
+ #include <wlr/backend/headless.h>
++#include <wlr/backend/wayland.h>
+ #include <wlr/render/swapchain.h>
+ #include <wlr/render/wlr_renderer.h>
+ #include <wlr/types/wlr_buffer.h>
+@@ -554,6 +555,11 @@
+ 		return;
+ 	}
+ 
++	const char *title = getenv("POKEHUB_WAYLAND_TITLE");
++	if (title && *title && wlr_output_is_wl(wlr_output)) {
++		wlr_wl_output_set_title(wlr_output, title);
++	}
++
+ 	if (!wlr_output_init_render(wlr_output, server->allocator,
+ 			server->renderer)) {
+ 		sway_log(SWAY_ERROR, "Failed to init output render");
+--- a/sway/main.c
++++ b/sway/main.c
+@@ -1,4 +1,5 @@
+ #include <errno.h>
++#include <limits.h>
+ #include <fcntl.h>
+ #include <sys/socket.h>
+ #include <sys/un.h>
+@@ -311,6 +312,18 @@
+ }
+ 
+ int main(int argc, char **argv) {
++	const char *background_lock = getenv("POKEHUB_BACKGROUND_LOCK_FD");
++	if (background_lock) {
++		char *end = NULL;
++		errno = 0;
++		long fd = strtol(background_lock, &end, 10);
++		if (errno || end == background_lock || *end || fd < 3 || fd > INT_MAX ||
++				fcntl((int)fd, F_SETFD, FD_CLOEXEC) == -1) {
++			return EXIT_FAILURE;
++		}
++		unsetenv("POKEHUB_BACKGROUND_LOCK_FD");
++	}
++
+ 	hub_status_prepare();
+ 	bool verbose = false, debug = false, validate = false, allow_unsupported_gpu = false;
+ 
+@@ -347,6 +360,9 @@
+ 		case 'v': // version
+ 			hub_status_version_probe();
+ 			printf("sway version " SWAY_VERSION "\n");
++			if (getenv("POKEHUB_WAYLAND_TITLE_PROBE") != NULL) {
++				printf("POKEHUB_WAYLAND_TITLE_V2\n");
++			}
+ 			exit(EXIT_SUCCESS);
+ 			break;
+ 		case 'V': // verbose

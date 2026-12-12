@@ -211,7 +211,7 @@ fn sway_runtime_is_verified_with_the_release_and_rolled_back_with_it() -> io::Re
     let initial = &fixture.installation;
     let profiles = fixture.root.join("chrome-app");
     super::super::install_extension(&initial.root, &initial.id)?;
-    assert!(initial.verified_runtime(&profiles)?.is_none());
+    assert_eq!(initial.verified_runtime(&profiles)?, (None, None));
     use std::os::unix::fs::PermissionsExt;
     for name in ["sway", "swaymsg"] {
         fs::set_permissions(versioned_runtime.join(name), fs::Permissions::from_mode(0o700))?;
@@ -261,11 +261,45 @@ fn sway_runtime_is_verified_with_the_release_and_rolled_back_with_it() -> io::Re
     fs::remove_dir(sidecar.join("unlisted"))?;
     initial.activate(&id)?;
     let active = Installation { root: initial.root.clone(), id };
-    assert_eq!(active.verified_runtime(&profiles)?, Some(sidecar));
+    assert_eq!(active.verified_runtime(&profiles)?, (Some(sidecar), None));
     assert_eq!(initial.recover()?.as_deref(), Some(initial.id.as_str()));
-    assert!(initial.verified_runtime(&profiles)?.is_none());
+    assert_eq!(initial.verified_runtime(&profiles)?, (None, None));
     assert!(!initial.root.join("active/sway-runtime").exists());
     assert!(initial.candidate().is_none());
+    Ok(())
+}
+
+#[test]
+fn extracts_only_known_webkit_files_and_marks_helpers_executable() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let dest = fixture.root.join("extract-webkit");
+    fs::create_dir(&dest)?;
+    let path = Path::new("webkit-runtime/libexec/webkitgtk-6.0/WebKitWebProcess");
+    assert!(!allowed_path(&path.with_file_name("UnexpectedProcess"), false));
+    assert!(!allowed_path(Path::new("webkit-runtime/libexec/unexpected"), true));
+    assert!(!allowed_path(path, true));
+    let archive = fixture.root.join("webkit.tar.gz");
+    let write_archive = |kind: tar::EntryType| -> io::Result<()> {
+        let encoder = flate2::write::GzEncoder::new(File::create(&archive)?, flate2::Compression::fast());
+        let mut tar = tar::Builder::new(encoder);
+        let mut header = tar::Header::new_ustar();
+        header.set_mode(0o600);
+        header.set_entry_type(kind);
+        header.set_size(0);
+        if kind.is_symlink() {
+            header.set_link_name("/dev/null")?;
+        }
+        tar.append_data(&mut header, path, io::empty())?;
+        tar.into_inner()?.finish()?;
+        Ok(())
+    };
+    write_archive(tar::EntryType::Symlink)?;
+    assert!(extract(File::open(&archive)?, &dest).is_err());
+    assert!(!dest.join(path).exists());
+    write_archive(tar::EntryType::Regular)?;
+    extract(File::open(&archive)?, &dest)?;
+    use std::os::unix::fs::PermissionsExt;
+    assert_ne!(dest.join(path).metadata()?.permissions().mode() & 0o100, 0);
     Ok(())
 }
 

@@ -1021,27 +1021,36 @@ fn control_file(dir: &Path, account: u8) -> PathBuf {
     dir.join(format!("conta-{account}.json"))
 }
 
-fn lock_control(dir: &Path) -> io::Result<fs::File> {
+struct ExplicitlyUnlockedFile(fs::File);
+
+impl Drop for ExplicitlyUnlockedFile {
+    fn drop(&mut self) {
+        // An inherited descriptor can outlive this File between fork and exec.
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock_control(dir: &Path) -> io::Result<ExplicitlyUnlockedFile> {
     let lock = fs::File::options()
         .write(true)
         .create(true)
         .truncate(false)
         .open(dir.join("identidades-controle.lock"))?;
     lock.lock()?;
-    Ok(lock)
+    Ok(ExplicitlyUnlockedFile(lock))
 }
 
-fn try_lock_control(dir: &Path) -> io::Result<fs::File> {
+fn try_lock_control(dir: &Path) -> io::Result<ExplicitlyUnlockedFile> {
     let lock = fs::File::options().write(true).create(true).truncate(false)
         .open(dir.join("identidades-controle.lock"))?;
     match lock.try_lock() {
-        Ok(()) => Ok(lock),
+        Ok(()) => Ok(ExplicitlyUnlockedFile(lock)),
         Err(TryLockError::WouldBlock) => Err(io::ErrorKind::WouldBlock.into()),
         Err(TryLockError::Error(error)) => Err(error),
     }
 }
 
-fn try_seat_job(dir: &Path) -> io::Result<Option<fs::File>> {
+fn try_seat_job(dir: &Path) -> io::Result<Option<ExplicitlyUnlockedFile>> {
     let lock = fs::File::options()
         .write(true)
         .create(true)
@@ -1049,7 +1058,7 @@ fn try_seat_job(dir: &Path) -> io::Result<Option<fs::File>> {
         .mode(0o600)
         .open(dir.join("seat-job.lock"))?;
     match lock.try_lock() {
-        Ok(()) => Ok(Some(lock)),
+        Ok(()) => Ok(Some(ExplicitlyUnlockedFile(lock))),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(error)) => Err(error),
     }
@@ -1474,7 +1483,7 @@ pub(crate) struct LiveDiscoveryResult {
     pub(crate) platform_captured_at: LiveCatalogTimes,
 }
 
-#[cfg(all(test, feature = "toolbar"))]
+#[cfg(feature = "toolbar")]
 impl LiveDiscoveryResult {
     // Valid only for the currently connected document until this request's deadline.
     pub(crate) fn confirmed_until(&self, account: u8, status: &Status, now: u64) -> Option<u64> {
@@ -1484,7 +1493,7 @@ impl LiveDiscoveryResult {
             && status.session.as_deref() == Some(self.session.as_str())
             && status.document_href.as_deref() == Some(self.document_href.as_str())
             && status.document_token.as_deref() == Some(self.document_token.as_str())
-            && self.status == LiveDiscoveryStatus::Complete
+            && self.status != LiveDiscoveryStatus::Failed
             && self.restored).then_some(self.expires)
     }
 }
@@ -1519,18 +1528,18 @@ fn live_discovery_owner_file(dir: &Path, account: u8) -> PathBuf {
 }
 
 #[cfg(test)]
-fn lock_live_discovery(dir: &Path, account: u8) -> io::Result<fs::File> {
+fn lock_live_discovery(dir: &Path, account: u8) -> io::Result<ExplicitlyUnlockedFile> {
     let lock = fs::File::options().write(true).create(true).truncate(false).mode(0o600)
         .open(dir.join(format!("conta-{account}-buscar-lives.lock")))?;
     lock.lock()?;
-    Ok(lock)
+    Ok(ExplicitlyUnlockedFile(lock))
 }
 
-fn try_lock_live_discovery(dir: &Path, account: u8) -> io::Result<fs::File> {
+fn try_lock_live_discovery(dir: &Path, account: u8) -> io::Result<ExplicitlyUnlockedFile> {
     let lock = fs::File::options().write(true).create(true).truncate(false).mode(0o600)
         .open(dir.join(format!("conta-{account}-buscar-lives.lock")))?;
     match lock.try_lock() {
-        Ok(()) => Ok(lock),
+        Ok(()) => Ok(ExplicitlyUnlockedFile(lock)),
         Err(TryLockError::WouldBlock) => Err(io::ErrorKind::WouldBlock.into()),
         Err(TryLockError::Error(error)) => Err(error),
     }
@@ -4676,16 +4685,16 @@ fn automation_failure(message: &str) -> Option<&'static str> {
 }
 
 #[cfg(test)]
-static LIVE_PUBLISH_TEST_EVENTS: std::sync::Mutex<Option<(PathBuf, std::sync::mpsc::Sender<u8>)>> = std::sync::Mutex::new(None);
+static LIVE_PUBLISH_TEST_EVENTS: Mutex<BTreeMap<PathBuf, std::sync::mpsc::Sender<u8>>> = Mutex::new(BTreeMap::new());
 
 #[cfg(test)]
-static LIVE_SAVE_GATE: std::sync::Mutex<Option<(PathBuf, std::sync::mpsc::Sender<u8>, std::sync::mpsc::Receiver<()>)>> = std::sync::Mutex::new(None);
+static LIVE_SAVE_GATE: Mutex<BTreeMap<PathBuf, (std::sync::mpsc::Sender<u8>, std::sync::mpsc::Receiver<()>)>> = Mutex::new(BTreeMap::new());
 
 #[cfg(test)]
-static LIVE_CLAIM_STARTED: std::sync::Mutex<Option<(PathBuf, std::sync::mpsc::Sender<()>)>> = std::sync::Mutex::new(None);
+static LIVE_CLAIM_STARTED: Mutex<BTreeMap<PathBuf, std::sync::mpsc::Sender<()>>> = Mutex::new(BTreeMap::new());
 
 #[cfg(test)]
-static LIVE_CLAIM_TEST_EVENTS: std::sync::Mutex<Option<(PathBuf, std::sync::mpsc::Sender<u8>)>> = std::sync::Mutex::new(None);
+static LIVE_CLAIM_TEST_EVENTS: Mutex<BTreeMap<PathBuf, std::sync::mpsc::Sender<u8>>> = Mutex::new(BTreeMap::new());
 
 fn serve_bridge(
     dir: &Path,
@@ -4767,10 +4776,10 @@ fn serve_bridge(
                     let has_test = test_file(dir, account).exists();
                     let has_vote = vote_file(dir, account).exists();
                     #[cfg(test)]
-                    if let Some((_, sender)) = LIVE_CLAIM_STARTED.lock().unwrap().as_ref().filter(|(path, _)| path == dir) { let _ = sender.send(()); }
+                    if let Some(sender) = LIVE_CLAIM_STARTED.lock().unwrap().get(dir) { let _ = sender.send(()); }
                     let claim = if pending_discovery.is_none() { claim_live_discovery(dir, account, &session) } else { Ok(None) };
                     #[cfg(test)]
-                    if let Some((_, sender)) = LIVE_CLAIM_TEST_EVENTS.lock().unwrap().as_ref().filter(|(path, _)| path == dir) {
+                    if let Some(sender) = LIVE_CLAIM_TEST_EVENTS.lock().unwrap().get(dir) {
                         let _ = sender.send(match &claim { Err(_) => 0, Ok(None) => 1, Ok(Some(_)) => 2 });
                     }
                     let claimed = match claim {
@@ -4797,9 +4806,8 @@ fn serve_bridge(
                             || has_vote;
                         if blocked {
                             #[cfg(test)]
-                            if let Some((_, ready, resume)) = {
-                                let mut gate = LIVE_SAVE_GATE.lock().unwrap();
-                                if gate.as_ref().is_some_and(|(path, _, _)| path == dir) { gate.take() } else { None }
+                            if let Some((ready, resume)) = {
+                                LIVE_SAVE_GATE.lock().unwrap().remove(dir)
                             } { let _ = ready.send(1); let _ = resume.recv_timeout(Duration::from_secs(3)); }
                             pending_discovery = Some((ticket, None));
                             return Ok((None, None, None));
@@ -4807,9 +4815,8 @@ fn serve_bridge(
                         seat_job_guard = try_seat_job(dir).map_err(|error| error.to_string())?;
                         if seat_job_guard.is_none() {
                             #[cfg(test)]
-                            if let Some((_, ready, resume)) = {
-                                let mut gate = LIVE_SAVE_GATE.lock().unwrap();
-                                if gate.as_ref().is_some_and(|(path, _, _)| path == dir) { gate.take() } else { None }
+                            if let Some((ready, resume)) = {
+                                LIVE_SAVE_GATE.lock().unwrap().remove(dir)
                             } { let _ = ready.send(2); let _ = resume.recv_timeout(Duration::from_secs(3)); }
                             pending_discovery = Some((ticket, None));
                             return Ok((None, None, None));
@@ -4949,7 +4956,7 @@ fn serve_bridge(
                 result.as_ref().map_or_else(LiveCatalogTimes::default, |r| r.platform_captured_at.clone()),
             );
             #[cfg(test)]
-            if let Some((_, sender)) = LIVE_PUBLISH_TEST_EVENTS.lock().unwrap().as_ref().filter(|(path, _)| path == dir) {
+            if let Some(sender) = LIVE_PUBLISH_TEST_EVENTS.lock().unwrap().get(dir) {
                 let _ = sender.send(match &saved { Ok(()) => 2, Err(error) if error.kind() == io::ErrorKind::WouldBlock => 1, Err(_) => 0 });
             }
             match saved {
@@ -7331,9 +7338,9 @@ mod tests {
         let update = fs::File::options().read(true).write(true).create(true).truncate(false).open(dir.join("update-work.lock")).unwrap(); update.lock().unwrap();
         let mailbox = lock_live_discovery(&dir, 1).unwrap();
         let (started_tx, started_rx) = std::sync::mpsc::channel();
-        *LIVE_CLAIM_STARTED.lock().unwrap() = Some((dir.clone(), started_tx));
+        LIVE_CLAIM_STARTED.lock().unwrap().insert(dir.clone(), started_tx);
         let (events_tx, events_rx) = std::sync::mpsc::channel();
-        *LIVE_CLAIM_TEST_EVENTS.lock().unwrap() = Some((dir.clone(), events_tx));
+        LIVE_CLAIM_TEST_EVENTS.lock().unwrap().insert(dir.clone(), events_tx);
         let (reply_tx, replies) = std::sync::mpsc::channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
@@ -7361,8 +7368,8 @@ mod tests {
             assert!(recovered, "the bridge must claim the ticket after the mailbox is released");
             assert!(matches!(finished, Ok(Ok(()))), "bridge must remain usable after contention");
         });
-        *LIVE_CLAIM_STARTED.lock().unwrap() = None;
-        *LIVE_CLAIM_TEST_EVENTS.lock().unwrap() = None;
+        LIVE_CLAIM_STARTED.lock().unwrap().remove(&dir);
+        LIVE_CLAIM_TEST_EVENTS.lock().unwrap().remove(&dir);
         drop(update); fs::remove_dir_all(dir).unwrap();
     }
 
@@ -7374,7 +7381,7 @@ mod tests {
         atomic_write(&live_discovery_request_file(&dir,1), &ticket).unwrap();
         let update=fs::File::options().read(true).write(true).create(true).truncate(false).open(dir.join(if seat_busy { "seat-job.lock" } else { "update-work.lock" })).unwrap(); update.lock().unwrap();
         let (ready_tx,ready_rx)=std::sync::mpsc::channel(); let (resume_tx,resume_rx)=std::sync::mpsc::channel();
-        *LIVE_SAVE_GATE.lock().unwrap()=Some((dir.clone(),ready_tx,resume_rx));
+        LIVE_SAVE_GATE.lock().unwrap().insert(dir.clone(), (ready_tx,resume_rx));
         let (reply_tx,replies)=std::sync::mpsc::channel(); let (done_tx,done_rx)=std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             let dir_ref=&dir; let identity_ref=&identity;
@@ -7408,8 +7415,8 @@ mod tests {
         let ticket=LiveDiscoveryTicket {id:"scan-a".into(),account:1,session:format!("{}:1",std::process::id()),document_href:Some("https://pokeafk.io/".into()),document_token:Some("doc-1".into()),expires:epoch_seconds()+30};
         atomic_write(&live_discovery_request_file(&dir,1),&ticket).unwrap();
         let update=fs::File::options().read(true).write(true).create(true).truncate(false).open(dir.join("update-work.lock")).unwrap(); update.lock().unwrap();
-        let (ready_tx,ready_rx)=std::sync::mpsc::channel(); let (resume_tx,resume_rx)=std::sync::mpsc::channel(); *LIVE_SAVE_GATE.lock().unwrap()=Some((dir.clone(),ready_tx,resume_rx));
-        let (event_tx,event_rx)=std::sync::mpsc::channel(); *LIVE_PUBLISH_TEST_EVENTS.lock().unwrap()=Some((dir.clone(),event_tx));
+        let (ready_tx,ready_rx)=std::sync::mpsc::channel(); let (resume_tx,resume_rx)=std::sync::mpsc::channel(); LIVE_SAVE_GATE.lock().unwrap().insert(dir.clone(), (ready_tx,resume_rx));
+        let (event_tx,event_rx)=std::sync::mpsc::channel(); LIVE_PUBLISH_TEST_EVENTS.lock().unwrap().insert(dir.clone(), event_tx);
         let (reply_tx,replies)=std::sync::mpsc::channel(); let (done_tx,done_rx)=std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             let dir_ref=&dir; let identity_ref=&identity;
@@ -7426,7 +7433,7 @@ mod tests {
             assert!(live_discovery_result_file(&dir,1).exists()); drop(reply_tx);
             assert!(matches!(done_rx.recv_timeout(Duration::from_secs(3)),Ok(Ok(())))); bridge.join().unwrap();
         });
-        *LIVE_PUBLISH_TEST_EVENTS.lock().unwrap()=None; drop(update); fs::remove_dir_all(dir).unwrap();
+        LIVE_PUBLISH_TEST_EVENTS.lock().unwrap().remove(&dir); drop(update); fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(feature = "toolbar")]
@@ -7451,7 +7458,7 @@ mod tests {
         else { fs::write(live_discovery_owner_file(&dir, 1), b"invalid").unwrap(); }
         let update = fs::File::options().read(true).write(true).create(true).truncate(false).open(dir.join("update-work.lock")).unwrap(); update.lock().unwrap();
         let (events_tx, events_rx) = std::sync::mpsc::channel();
-        *LIVE_CLAIM_TEST_EVENTS.lock().unwrap() = Some((dir.clone(), events_tx));
+        LIVE_CLAIM_TEST_EVENTS.lock().unwrap().insert(dir.clone(), events_tx);
         let (reply_tx, replies) = std::sync::mpsc::channel();
         let (finished_tx, finished_rx) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
@@ -7479,7 +7486,7 @@ mod tests {
             assert_eq!(recovered.ok(), Some(2), "claim must recover after owner repair");
             assert!(matches!(finish, Ok(Ok(()))));
         });
-        *LIVE_CLAIM_TEST_EVENTS.lock().unwrap() = None;
+        LIVE_CLAIM_TEST_EVENTS.lock().unwrap().remove(&dir);
         drop(update); fs::remove_dir_all(dir).unwrap();
     }
 

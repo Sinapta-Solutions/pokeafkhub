@@ -1,0 +1,63 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    #root { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+    nav { height: 40px; }
+    .layout { display: flex; }
+    main { position: relative; width: 60vw; }
+    .root-scrollable { display: flex; width: 100%; }
+    .root-scrollable__wrapper { position: relative; }
+    .persistent-player { position: absolute; background: #315e59; }
+    .video-player__container, video { display: block; width: 100%; }
+    .right-column { background: #363d62; }
+    aside, .chat-shell { margin: 0; }
+    #current-notice { position: absolute; top: 12px; left: 12px; }
+    dialog { max-width: calc(100vw - 30px); max-height: calc(100vh - 30px); }
+</style>
+<div id="root">
+    <nav data-a-target="top-nav-container"><button>Menu</button></nav>
+    <div class="layout">
+        <div class="sidebar">Canais</div>
+        <main class="twilight-main">
+          <div class="root-scrollable" data-a-target="root-scroller">
+            <div class="root-scrollable__wrapper">
+                <div class="persistent-player">
+                    <div class="tw-aspect"><div class="video-player__container"><video></video></div></div>
+                </div>
+                <div class="channel-root">Sobre o canal</div>
+            </div>
+          </div>
+        </main>
+        <div><div class="right-column"><div><aside class="skip-to-target">
+            <div class="channel-root__right-column"><div class="chat-shell"><textarea aria-label="Chat"></textarea></div></div>
+        </aside></div></div></div>
+    </div>
+</div>
+<script>
+    const player = document.querySelector('.persistent-player');
+    const chat = document.querySelector('.chat-shell');
+    const rect = e => {
+        const {width, height, x, y} = e.getBoundingClientRect();
+        return `${Math.round(width)}x${Math.round(height)}@${Math.round(x)},${Math.round(y)}`;
+    };
+    window.fitState = () => `${rect(player)} ${rect(chat)}`;
+    window.notice = kind => {
+        document.getElementById('current-notice')?.remove();
+        const button = Object.assign(document.createElement('button'), {textContent: 'Confirmar'});
+        let container = button;
+        if (kind === 'modal') {
+            container = document.createElement('dialog');
+            container.append(button);
+        }
+        container.id = 'current-notice';
+        if (kind === 'late') player.after(container);
+        else if (kind === 'modal') {
+            document.body.append(container);
+            container.showModal();
+        } else player.replaceChildren(container);
+        const {x, y, width, height} = button.getBoundingClientRect();
+        return String(button === document.elementFromPoint(x + width / 2, y + height / 2));
+    };
+</script>

@@ -1,4 +1,4 @@
-#[cfg(all(test, feature = "toolbar"))]
+#[cfg(all(feature = "toolbar", any(test, feature = "lives-media")))]
 mod chrome_lives_auto;
 mod chrome_activity;
 mod chrome_dashboard;
@@ -25,8 +25,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::env;
 use std::fs::{self, DirBuilder, File};
-use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
@@ -65,6 +66,8 @@ struct HostWindow {
     pid: u32,
     class: String,
     mapped: bool,
+    #[serde(rename = "initialTitle")]
+    initial_title: Option<String>,
     at: [i32; 2],
     size: [i32; 2],
     monitor: i32,
@@ -193,10 +196,23 @@ impl Runtime {
 
     fn command(&self, path: &Path) -> Command {
         let mut command = Command::new(path);
+        command.env_remove(BACKGROUND_LOCK_ENV);
         if let Some(libs) = &self.libs {
             command.env("LD_LIBRARY_PATH", libs);
         }
         command
+    }
+
+    fn supports_background_title(&self) -> Result<(), String> {
+        let mut command = self.command(Path::new("/usr/bin/timeout"));
+        command.arg("2s").arg(&self.sway).arg("--version")
+            .env("POKEHUB_WAYLAND_TITLE_PROBE", "1")
+            .env_remove("POKEHUB_STATUS_FD_V1");
+        if output(&mut command, None)?.lines().any(|line| line == "POKEHUB_WAYLAND_TITLE_V2") {
+            Ok(())
+        } else {
+            Err("O Sway selecionado pelo Hub não oferece abertura protegida em segundo plano.".into())
+        }
     }
 
     fn sway_command(&self, config: &Path, session: &Path, parent_display: &Path, log: File) -> Command {
@@ -375,14 +391,141 @@ fn active_workspace() -> Result<Workspace, String> {
         .map_err(|e| format!("Não foi possível identificar a área de trabalho atual: {e}"))
 }
 
-fn show_host_on(target: &HostWindow, workspace: &Workspace) -> Result<(), String> {
-    for action in show_host_actions(target, workspace)? {
+const BACKGROUND_TITLE_ENV: &str = "POKEHUB_WAYLAND_TITLE";
+const BACKGROUND_LOCK_ENV: &str = "POKEHUB_BACKGROUND_LOCK_FD";
+
+fn inherit_background_lock(command: &mut Command, lock: &File, parent: Option<u32>) {
+    let fd = lock.as_raw_fd();
+    command.env(BACKGROUND_LOCK_ENV, fd.to_string());
+    unsafe {
+        command.pre_exec(move || {
+            // The lock must survive exec but must not leak to browser children.
+            if fcntl(fd, 2, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            if let Some(parent) = parent {
+                // PR_SET_PDEATHSIG. Check the parent again after installing the guard.
+                if prctl(1, 9usize, 0usize, 0usize, 0usize) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                if getppid() as u32 != parent {
+                    return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+fn background_lock_from_launcher(dir: &Path) -> io::Result<File> {
+    let fd = env::var(BACKGROUND_LOCK_ENV).ok().and_then(|value| value.parse::<i32>().ok())
+        .filter(|fd| *fd >= 3)
+        .ok_or_else(|| io::Error::other("A abertura protegida chegou sem a trava."))?;
+    if unsafe { fcntl(fd, 2, 1) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    let expected = fs::metadata(dir.join("background-launch.lock"))?;
+    let actual = file.metadata()?;
+    if (expected.dev(), expected.ino()) != (actual.dev(), actual.ino()) {
+        return Err(io::Error::other("A trava da abertura protegida não corresponde à sessão."));
+    }
+    Ok(file)
+}
+
+fn protected_launch_rule(dir: &Path, workspace: &Workspace) -> Result<String, String> {
+    let workspace = serde_json::to_string(&format!("{} silent", workspace.selector()?))
+        .map_err(|error| error.to_string())?;
+    let mut random = [0u8; 12];
+    File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut random))
+        .map_err(|error| error.to_string())?;
+    let mut title = String::from("PokeHUB-");
+    for byte in random {
+        use std::fmt::Write as _;
+        write!(title, "{byte:02x}").unwrap();
+    }
+    let generation_path = dir.join("background-launch.generation");
+    let saved = match fs::read_to_string(&generation_path) {
+        Ok(value) => value.parse::<u64>().map_err(|error| error.to_string())?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+        Err(error) => return Err(error.to_string()),
+    };
+    // The Lua number representation is exact only up to this bound.
+    let generation = saved.checked_add(1).filter(|value| *value < (1 << 53))
+        .ok_or("A geração de abertura protegida excedeu o limite.")?;
+    chrome_update::publish(dir, "background-launch.generation", &generation.to_string())
+        .map_err(|error| error.to_string())?;
+    let command = format!(r#"
+        if (pokehub_background_generation or 0) >= {generation} then return end
+        pokehub_background_generation = {generation}
+        if pokehub_background_launch_v2 then
+            pokehub_background_launch_v2.finish()
+        end
+        local rule = hl.window_rule({{
+            name = "pokehub-background-launch-v2",
+            match = {{class = "^wlroots$", initial_title = "^{title}$"}},
+            workspace = {workspace}, no_initial_focus = true,
+            suppress_event = "activate activatefocus",
+        }})
+        local current = {{title = "{title}"}}
+        local subscription
+        function current.finish()
+            if pokehub_background_launch_v2 ~= current then return end
+            rule:set_enabled(false)
+            if subscription then subscription:remove() end
+            pokehub_background_launch_v2 = nil
+        end
+        pokehub_background_launch_v2 = current
+        subscription = hl.on("window.open", function(window)
+            if window.initial_class == "wlroots" and window.initial_title == "{title}" then
+                hl.timer(current.finish, {{timeout = 1, type = "oneshot"}})
+            end
+        end)
+    "#);
+    if let Err(error) = hypr(&["eval", &command]) {
+        release_launch_rule(&title);
+        return Err(error);
+    }
+    let observed = hypr(&["repl", "pokehub_background_launch_v2 and pokehub_background_launch_v2.title"]);
+    if !observed.is_ok_and(|value| value.trim().trim_matches('"') == title) {
+        release_launch_rule(&title);
+        return Err("Não foi possível confirmar a regra temporária de abertura do Hub.".into());
+    }
+    Ok(title)
+}
+
+fn release_launch_rule(title: &str) {
+    let command = format!(
+        "local current = pokehub_background_launch_v2; if current and current.title == '{title}' then current.finish() end"
+    );
+    if let Err(error) = hypr(&["eval", &command]) {
+        eprintln!("Proteção temporária de abertura do Hub: {error}");
+    }
+}
+
+fn active_window_address() -> Result<Option<String>, String> {
+    #[derive(Deserialize)]
+    struct ActiveWindow {
+        address: Option<String>,
+    }
+
+    serde_json::from_str::<ActiveWindow>(&hypr(&["-j", "activewindow"])?)
+        .map(|window| window.address)
+        .map_err(|error| format!("Não foi possível identificar a janela em foco: {error}"))
+}
+
+fn place_host_on(target: &HostWindow, workspace: &Workspace, focus: bool) -> Result<(), String> {
+    for action in host_placement_actions(target, workspace, focus)? {
         host_dispatch(&action)?;
     }
     Ok(())
 }
 
-fn show_host_actions(target: &HostWindow, workspace: &Workspace) -> Result<Vec<String>, String> {
+fn host_placement_actions(
+    target: &HostWindow,
+    workspace: &Workspace,
+    focus: bool,
+) -> Result<Vec<String>, String> {
     let address = &target.address;
     let mut actions = Vec::with_capacity(2);
     if target.workspace != *workspace {
@@ -391,7 +534,9 @@ fn show_host_actions(target: &HostWindow, workspace: &Workspace) -> Result<Vec<S
             "hl.dsp.window.move({{window='address:{address}', workspace={workspace}, follow=false}})"
         ));
     }
-    actions.push(format!("hl.dsp.focus({{window='address:{address}'}})"));
+    if focus {
+        actions.push(format!("hl.dsp.focus({{window='address:{address}'}})"));
+    }
     Ok(actions)
 }
 
@@ -469,6 +614,8 @@ fn sync_output(runtime: &Runtime, socket: &Path, host: &HostWindow) -> Result<()
 struct Restart {
     id: String,
     workspace: Workspace,
+    was_focused: bool,
+    protected: bool,
     _launch: File,
     _drained: File,
 }
@@ -545,6 +692,7 @@ fn watch_output(
     installation: Option<&Installation>,
     sway: &mut Child,
     runtime_status: &mut Option<RuntimeStatus>,
+    data: &Path,
     start: Instant,
 ) -> Result<Option<Restart>, String> {
     let mut watch_diagnostics = WatchDiagnostics::default();
@@ -645,7 +793,17 @@ fn watch_output(
                     if let Some(drained) = chrome_update::drained(automation)?
                         && let Ok(launch) = file_lock(&dir.join("launch.lock"))
                     {
-                        if let Err(error) = installation.verify(&id) {
+                        let protected = env::var_os(BACKGROUND_TITLE_ENV).is_some();
+                        let candidate = if protected {
+                            installation.runtime_for(&id)
+                                .map_err(|error| error.to_string())
+                                .and_then(|bundled| Runtime::installed(data, bundled))
+                                .and_then(|next| next.supports_background_title())
+                                .and_then(|()| runtime.supports_background_title())
+                        } else {
+                            installation.verify(&id).map_err(|error| error.to_string())
+                        };
+                        if let Err(error) = candidate {
                             update_event(
                                 automation,
                                 "erro",
@@ -658,10 +816,16 @@ fn watch_output(
                             publish(
                                 automation,
                                 ERROR,
-                                &format!("Pacote de atualização inválido: {error}"),
+                                &format!("A atualização foi recusada: {error}"),
                             )?;
                             return Ok(None);
                         }
+                        let was_focused = active_window_address()
+                            .inspect_err(|error| eprintln!("Foco do Hub antes de atualizar: {error}"))
+                            .ok()
+                            .flatten()
+                            .as_deref()
+                            == Some(host.address.as_str());
                         publish(automation, RESTARTING, "")?;
                         update_event(
                             automation,
@@ -673,6 +837,8 @@ fn watch_output(
                         return Ok(Some(Restart {
                             id,
                             workspace: host.workspace.clone(),
+                            was_focused,
+                            protected,
                             _launch: launch,
                             _drained: drained,
                         }));
@@ -956,6 +1122,8 @@ struct RuntimeStatus {
 unsafe extern "C" {
     fn socketpair(domain: i32, kind: i32, protocol: i32, sockets: *mut i32) -> i32;
     fn fcntl(fd: i32, command: i32, ...) -> i32;
+    fn prctl(option: i32, ...) -> i32;
+    fn getppid() -> i32;
     fn recv(fd: i32, buffer: *mut std::ffi::c_void, len: usize, flags: i32) -> isize;
 }
 
@@ -1070,13 +1238,21 @@ fn serve(
             ));
         }
     }
-    let bundled = if let Some(installation) = installation {
+    let (bundled, bundled_webkit) = if let Some(installation) = installation {
         installation.verified_runtime(profiles).map_err(|error| error.to_string())?
+    } else {
+        (None, None)
+    };
+    let verified_bundle = bundled.is_some();
+    #[cfg(not(feature = "toolbar"))]
+    let _ = bundled_webkit;
+    let runtime = Runtime::installed(data, bundled)?;
+    let background_lock = if env::var_os(BACKGROUND_TITLE_ENV).is_some() {
+        runtime.supports_background_title()?;
+        Some(background_lock_from_launcher(dir).map_err(|error| error.to_string())?)
     } else {
         None
     };
-    let verified_bundle = bundled.is_some();
-    let runtime = Runtime::installed(data, bundled)?;
     let automation = profiles.with_file_name("automacao");
     chrome_restock::prepare(&automation).map_err(|e| e.to_string())?;
     for marker in [
@@ -1105,13 +1281,16 @@ fn serve(
     });
     let fallback_log = if supported { log.try_clone().ok() } else { None };
     let supported = supported && fallback_log.is_some();
-    let launch = spawn_supervised(
-        runtime.sway_command(&config, &session, parent_display, log), supported,
-    );
+    let sway_command = |log| {
+        let mut command = runtime.sway_command(&config, &session, parent_display, log);
+        if let Some(lock) = &background_lock {
+            inherit_background_lock(&mut command, lock, Some(std::process::id()));
+        }
+        command
+    };
+    let launch = spawn_supervised(sway_command(log), supported);
     let (mut sway, mut runtime_status) = match launch {
-        Err(_) if supported => spawn_supervised(
-            runtime.sway_command(&config, &session, parent_display, fallback_log.unwrap()), false,
-        ),
+        Err(_) if supported => spawn_supervised(sway_command(fallback_log.unwrap()), false),
         result => result,
     }.map_err(|e| format!("Falha ao iniciar o Sway: {e}"))?;
     if verified_bundle {
@@ -1169,25 +1348,33 @@ fn serve(
         {
             let log = File::create(dir.join("barra.log")).map_err(|e| e.to_string())?;
             let executable = env::current_exe().map_err(|e| e.to_string())?;
-            let webkit = data.join("pokeafk-hub-build/webkit/usr/lib");
-            let mut command = if !Path::new("/usr/lib/webkitgtk-6.0").is_dir()
-                && webkit.join("webkitgtk-6.0").is_dir()
-            {
-                let mut wrapped = Command::new("bwrap");
+            let local = data.join("pokeafk-hub-build/webkit/usr/lib");
+            let mount = bundled_webkit.as_deref().map(|runtime| {
+                (runtime.to_owned(), "/usr/lib/pokehub-webkit", PathBuf::from("/usr/lib/pokehub-webkit/lib"))
+            }).or_else(|| {
+                let helpers = local.join("webkitgtk-6.0");
+                (!Path::new("/usr/lib/webkitgtk-6.0").is_dir() && helpers.is_dir())
+                    .then_some((helpers, "/usr/lib/webkitgtk-6.0", local))
+            });
+            let mut command = if let Some((source, target, webkit)) = mount {
+                let mut wrapped = Command::new("/usr/bin/bwrap");
                 wrapped.args(["--ro-bind", "/", "/", "--bind", "/proc", "/proc", "--dev-bind", "/dev", "/dev",
                     "--overlay-src", "/usr/lib", "--tmp-overlay", "/usr/lib", "--ro-bind"])
-                    .arg(webkit.join("webkitgtk-6.0")).arg("/usr/lib/webkitgtk-6.0")
+                    .arg(&source).arg(target)
+                    .args(["--tmpfs", "/tmp"])
                     .arg("--bind").arg(&session).arg(&session)
                     .arg("--bind").arg(automation.parent().unwrap_or(&automation)).arg(automation.parent().unwrap_or(&automation))
-                    .args(["--tmpfs", "/tmp"])
                     .arg("--setenv").arg("LD_LIBRARY_PATH").arg(&webkit);
                 wrapped.args(["--setenv", "GSK_RENDERER", "cairo",
                     "--setenv", "WEBKIT_DISABLE_DMABUF_RENDERER", "1",
                     "--setenv", "GSETTINGS_BACKEND", "memory"]);
                 let plugins = webkit.join("gstreamer-1.0");
-                if plugins.is_dir() {
+                if bundled_webkit.is_some() || plugins.is_dir() {
                     wrapped.arg("--setenv").arg("GST_PLUGIN_PATH").arg(plugins)
                         .args(["--setenv", "GST_PLUGIN_FEATURE_RANK", "nvh264dec:NONE,vulkanh264dec:NONE,avdec_h264:MAX"]);
+                }
+                if bundled_webkit.is_some() {
+                    wrapped.args(["--unsetenv", "WEBKIT_EXEC_PATH", "--unsetenv", "WEBKIT_INJECTED_BUNDLE_PATH"]);
                 }
                 wrapped.arg("--").arg(&executable);
                 wrapped
@@ -1255,7 +1442,7 @@ fn serve(
                 build: installation.map(|installation| installation.id.clone()),
             }),
         )?;
-        watch_output(&runtime, &socket, pid, dir, &automation, installation, &mut sway, &mut runtime_status, start)
+        watch_output(&runtime, &socket, pid, dir, &automation, installation, &mut sway, &mut runtime_status, data, start)
     })();
     diagnostic(start, "cleanup_begin", Diagnostic::category(if result.is_err() { "error" } else { "normal_or_restart" }));
     stop_sway(&runtime, &socket, &mut sway, &mut browsers);
@@ -1307,6 +1494,7 @@ fn launch(
     profiles: &Path,
     executable: &Path,
     build: Option<&str>,
+    background_workspace: Option<&Workspace>,
 ) -> Result<Ready, String> {
     drop(file_lock(&dir.join("compositor.lock"))?);
     chrome_update::clear(dir, "status.json").map_err(|e| e.to_string())?;
@@ -1315,7 +1503,17 @@ fn launch(
         .append(true)
         .open(dir.join("hub.log"))
         .map_err(|e| e.to_string())?;
-    let mut child = Command::new(executable)
+    let mut command = Command::new(executable);
+    command.env_remove(BACKGROUND_TITLE_ENV).env_remove(BACKGROUND_LOCK_ENV);
+    let opening_lock = background_workspace.map(|_| file_lock(&dir.join("background-launch.lock"))).transpose()?;
+    if let Some(lock) = &opening_lock {
+        inherit_background_lock(&mut command, lock, None);
+    }
+    let title = background_workspace.map(|workspace| protected_launch_rule(dir, workspace)).transpose()?;
+    if let Some(title) = &title {
+        command.env(BACKGROUND_TITLE_ENV, title);
+    }
+    let mut child = command
         .arg("--serve")
         .arg(profiles)
         .process_group(0)
@@ -1323,11 +1521,21 @@ fn launch(
         .stdout(Stdio::null())
         .stderr(Stdio::from(log))
         .spawn()
-        .map_err(|e| e.to_string())?;
+        .map_err(|error| {
+            if let Some(title) = &title {
+                release_launch_rule(title);
+            }
+            error.to_string()
+        })?;
     let result = wait_for("a versão do Hub iniciar", 100, || {
         match read_status(dir)? {
             Some(Ok(ready)) if ready.server == child.id() && ready.build.as_deref() == build => {
-                if host_window(ready.pid)?.is_some() {
+                if let Some(host) = host_window(ready.pid)? {
+                    if let Some(workspace) = background_workspace
+                        && (host.workspace.id != workspace.id || host.initial_title.as_ref() != title.as_ref())
+                    {
+                        return Err("O compositor não confirmou a abertura protegida do Hub.".into());
+                    }
                     return Ok(Some(ready));
                 }
             }
@@ -1347,6 +1555,15 @@ fn launch(
         })?;
         chrome_update::clear(dir, &cancel).map_err(|e| e.to_string())?;
     }
+    // A reaped supervisor can leave a compositor waiting to exit.
+    drop(opening_lock);
+    if let Some(title) = &title {
+        if result.is_ok() {
+            release_launch_rule(title);
+        } else if let Ok(_reclaimed) = file_lock(&dir.join("background-launch.lock")) {
+            release_launch_rule(title);
+        }
+    }
     result
 }
 
@@ -1363,6 +1580,7 @@ fn restart(
         "atualizador.aplicacao",
         "Aplicando o pacote confirmado.",
     );
+    let background_workspace = restart.protected.then_some(&restart.workspace);
     let applied = (|| {
         installation
             .activate(&restart.id)
@@ -1373,7 +1591,7 @@ fn restart(
             "atualizador.reinicio",
             "Abrindo a versão aplicada.",
         );
-        launch(dir, profiles, &installation.executable(), Some(&restart.id))
+        launch(dir, profiles, &installation.executable(), Some(&restart.id), background_workspace)
     })();
     let ready = match applied {
         Ok(ready) => {
@@ -1434,6 +1652,7 @@ fn restart(
                 profiles,
                 &installation.executable(),
                 Some(previous.as_deref().unwrap_or(&installation.id)),
+                background_workspace,
             )
             .inspect_err(|_| {
                 update_event(
@@ -1446,12 +1665,28 @@ fn restart(
         }
     };
     if let Some(target) = host_window(ready.pid)? {
-        show_host_on(&target, &restart.workspace)?;
+        place_host_on(&target, &restart.workspace, false)?;
+        if restart.was_focused {
+            // Check and restore within one compositor command.
+            let command = format!(
+                "local ws = hl.get_active_special_workspace() or hl.get_active_workspace();                  if ws and ws.id == {} and not hl.get_active_window() then                  hl.dispatch(hl.dsp.focus({{window='address:{}'}})) end",
+                restart.workspace.id, target.address
+            );
+            if let Err(error) = hypr(&["eval", &command]) {
+                eprintln!("Foco do Hub após atualizar: {error}");
+            }
+        }
     }
     Ok(())
 }
 
-fn open(dir: &Path, profiles: &Path, background: bool) -> Result<(), String> {
+fn open(
+    dir: &Path,
+    data: &Path,
+    profiles: &Path,
+    background: bool,
+    background_workspace: Option<Workspace>,
+) -> Result<(), String> {
     let workspace = if background { None } else { Some(active_workspace()?) };
     let _launch = file_lock(&dir.join("launch.lock"))?;
     let existing = match read_status(dir)? {
@@ -1480,18 +1715,22 @@ fn open(dir: &Path, profiles: &Path, background: bool) -> Result<(), String> {
                         "Uma atualização interrompida foi revertida.",
                     );
                 }
-                launch(
-                    dir,
-                    profiles,
-                    &installation.executable(),
-                    Some(recovered.as_deref().unwrap_or(&installation.id)),
-                )?
+                let id = recovered.as_deref().unwrap_or(&installation.id);
+                if background_workspace.is_some() {
+                    let bundled = installation.runtime_for(id).map_err(|error| error.to_string())?;
+                    Runtime::installed(data, bundled)?.supports_background_title()?;
+                }
+                launch(dir, profiles, &installation.executable(), Some(id), background_workspace.as_ref())?
             } else {
+                if background_workspace.is_some() {
+                    Runtime::installed(data, None)?.supports_background_title()?;
+                }
                 launch(
                     dir,
                     profiles,
                     &env::current_exe().map_err(|e| e.to_string())?,
                     None,
+                    background_workspace.as_ref(),
                 )?
             }
         }
@@ -1502,10 +1741,98 @@ fn open(dir: &Path, profiles: &Path, background: bool) -> Result<(), String> {
     let target =
         host_window(ready.pid)?.ok_or("A janela do Hub foi fechada durante a abertura.")?;
     if let Some(workspace) = workspace {
-        show_host_on(&target, &workspace)?;
+        place_host_on(&target, &workspace, true)?;
+    }
+    if let Some(workspace) = background_workspace
+        && target.workspace.id != workspace.id
+    {
+        return Err("O Hub está aberto em outra área de trabalho.".into());
     }
     println!("PokéHUB · uma janela com quatro perfis.");
     Ok(())
+}
+
+fn migrate_closed_installation(
+    dir: &Path,
+    data: &Path,
+    profiles: &Path,
+    legacy: &str,
+    candidate: &str,
+    recover: bool,
+) -> Result<(), String> {
+    let automation = profiles.with_file_name("automacao");
+    private_dir(&automation).map_err(|error| error.to_string())?;
+    let _work = chrome_update::drained(&automation)
+        .map_err(|error| error.to_string())?
+        .ok_or("Ainda há uma operação do Hub em andamento.")?;
+    let _launch = file_lock(&dir.join("launch.lock"))?;
+    let compositor = file_lock(&dir.join("compositor.lock"))?;
+    let opening = file_lock(&dir.join("background-launch.lock"))?;
+    for entry in fs::read_dir(dir).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        if entry.file_name().to_str().is_some_and(|name| {
+            name.strip_prefix("sway-").is_some_and(|pid| pid.parse::<u32>().is_ok())
+        }) {
+            return Err("Há uma sessão Sway do Hub sem confirmação de encerramento.".into());
+        }
+    }
+    for slot in 1..=4 {
+        let profile = profiles.join(format!("conta-{slot}"));
+        if let Some(pid) = profile_pid(&profile)?
+            && Path::new("/proc").join(pid.to_string()).try_exists().map_err(|e| e.to_string())?
+        {
+            return Err(format!("O perfil da Conta {slot} está em uso."));
+        }
+    }
+    let installation = Installation {
+        root: profiles.with_file_name("hub-update"),
+        id: legacy.into(),
+    };
+    if installation.runtime_for(legacy).map_err(|error| error.to_string())?.is_some() {
+        return Err("A migração exige um pacote anterior sem Sway empacotado.".into());
+    }
+    let pending = installation.cold_migration_pending(candidate).map_err(|error| error.to_string())?;
+    if recover {
+        if pending {
+            installation.recover().map_err(|error| error.to_string())?;
+        }
+        installation.verified_runtime(profiles).map_err(|error| error.to_string())?;
+        return Ok(());
+    }
+    if pending {
+        return Err("Há uma migração pendente. Use --recover-local-migration com os mesmos pacotes.".into());
+    }
+    installation.verified_runtime(profiles).map_err(|error| error.to_string())?;
+    if installation.candidate().as_deref() != Some(candidate) {
+        return Err("O pacote candidato não é a oferta local disponível.".into());
+    }
+    let runtime = installation.runtime_for(candidate).map_err(|error| error.to_string())?
+        .ok_or("O pacote candidato precisa incluir o Sway protegido.")?;
+    Runtime::installed(data, Some(runtime))?.supports_background_title()?;
+    let workspace = Workspace { id: 3, name: "3".into() };
+    let activated = installation.activate(candidate).map_err(|error| error.to_string());
+    drop(opening);
+    drop(compositor);
+    match activated.and_then(|()| {
+        launch(dir, profiles, &installation.executable(), Some(candidate), Some(&workspace))
+    }) {
+        Ok(_) => installation.commit().map_err(|error| {
+            format!("A confirmação da migração falhou: {error}. Encerre o Hub antes de recuperar.")
+        }),
+        Err(error) => {
+            let rollback = (|| {
+                let _compositor = file_lock(&dir.join("compositor.lock"))?;
+                let _opening = file_lock(&dir.join("background-launch.lock"))?;
+                installation.recover().map_err(|error| error.to_string())?;
+                installation.verified_runtime(profiles).map_err(|error| error.to_string())?;
+                Ok::<_, String>(())
+            })();
+            match rollback {
+                Ok(()) => Err(format!("A migração falhou: {error}. O pacote anterior foi restaurado.")),
+                Err(rollback) => Err(format!("A migração falhou: {error}. Recuperação pendente: {rollback}")),
+            }
+        }
+    }
 }
 
 fn run() -> Result<(), String> {
@@ -1517,12 +1844,13 @@ fn run() -> Result<(), String> {
     }
     if let [mode, state, extension, runtime @ ..] = args.as_slice()
         && mode == "--stage-local"
-        && runtime.len() <= 1
+        && runtime.len() <= 2
     {
         return chrome_update::stage(
             Path::new(state),
             Path::new(extension),
             runtime.first().map(Path::new),
+            runtime.get(1).map(Path::new),
         );
     }
     #[cfg(feature = "toolbar")]
@@ -1598,6 +1926,16 @@ fn run() -> Result<(), String> {
     }
     let profiles = state.join("chrome-app");
     let profiles = std::path::absolute(profiles).map_err(|e| e.to_string())?;
+    if let [mode, legacy, candidate] = args.as_slice()
+        && (mode == "--migrate-local" || mode == "--recover-local-migration")
+    {
+        let (Some(legacy), Some(candidate)) = (legacy.to_str(), candidate.to_str()) else {
+            return Err("Identificadores de pacote inválidos.".into());
+        };
+        return migrate_closed_installation(
+            &dir, &data, &profiles, legacy, candidate, mode == "--recover-local-migration",
+        );
+    }
     let test_item = match args.first().and_then(|mode| mode.to_str()) {
         Some("--testar-bola") => Some(chrome_restock::TestItem::Ball),
         Some("--testar-pocao") => Some(chrome_restock::TestItem::Potion),
@@ -1627,14 +1965,20 @@ fn run() -> Result<(), String> {
             total,
         );
     }
-    let background = match args.as_slice() {
-        [] => false,
-        [arg] if arg == "--background" => true,
+    let (background, background_workspace) = match args.as_slice() {
+        [] => (false, None),
+        [arg] if arg == "--background" => (true, None),
+        [arg, workspace] if arg == "--background" => {
+            let id = workspace.to_str().and_then(|value| value.parse::<i32>().ok())
+                .filter(|id| *id > 0)
+                .ok_or("Informe um número de área de trabalho válido.")?;
+            (true, Some(Workspace { id, name: id.to_string() }))
+        }
         _ => {
-            return Err("Uso: pokeafk-hub [--background | --telemetria {ativar,desativar,status} | --testar-{bola,pocao,reviver} CONTA ESTOQUE TETO]".into());
+            return Err("Uso: pokeafk-hub [--background [ÁREA] | --migrate-local ANTERIOR CANDIDATO | --recover-local-migration ANTERIOR CANDIDATO | --telemetria {ativar,desativar,status} | --testar-{bola,pocao,reviver} CONTA ESTOQUE TETO]".into());
         }
     };
-    open(&dir, &profiles, background)
+    open(&dir, &data, &profiles, background, background_workspace)
 }
 
 fn main() -> ExitCode {
@@ -1678,14 +2022,16 @@ mod tests {
             "workspace": {"id": 4, "name": "4"}
         })).unwrap();
         let current = Workspace { id: 2, name: "2".into() };
-        let actions = show_host_actions(&target, &current).unwrap();
+        let actions = host_placement_actions(&target, &current, true).unwrap();
         assert_eq!(actions, [
             "hl.dsp.window.move({window='address:0xabcd', workspace=\"2\", follow=false})",
             "hl.dsp.focus({window='address:0xabcd'})",
         ]);
-        assert_eq!(show_host_actions(&target, &target.workspace).unwrap(), &actions[1..]);
+        assert_eq!(host_placement_actions(&target, &target.workspace, true).unwrap(), &actions[1..]);
+        assert_eq!(host_placement_actions(&target, &current, false).unwrap(), &actions[..1]);
+        assert!(host_placement_actions(&target, &target.workspace, false).unwrap().is_empty());
         let named = Workspace { id: -1337, name: "Estudos \"PK\"".into() };
-        assert!(show_host_actions(&target, &named).unwrap()[0].contains(r#"workspace="name:Estudos \"PK\"""#));
+        assert!(host_placement_actions(&target, &named, true).unwrap()[0].contains(r#"workspace="name:Estudos \"PK\"""#));
     }
 
     #[test]
@@ -1804,10 +2150,10 @@ mod status_protocol_tests {
         fs::write(&config, "output * enable\nxwayland disable\n").unwrap();
         let libs = PathBuf::from(env::var_os("TEST_SWAY_LIBS").unwrap());
         let installed = Installation { root: PathBuf::from(env::var_os("TEST_PACKAGE_ROOT").unwrap()), id: env::var("TEST_PACKAGE_ID").unwrap() };
-        let verified = installed.verified_runtime(&root.join("empty-profiles")).unwrap().expect("verified format-2 runtime");
+        let verified = installed.verified_runtime(&root.join("empty-profiles")).unwrap().0.expect("verified format-2 runtime");
         let actual = verified.join("sway").into_os_string();
         let legacy_installation = Installation { root: PathBuf::from(env::var_os("TEST_LEGACY_ROOT").unwrap()), id: env::var("TEST_LEGACY_ID").unwrap() };
-        let legacy = legacy_installation.verified_runtime(&root.join("empty-profiles")).unwrap().expect("verified legacy format-2 runtime");
+        let legacy = legacy_installation.verified_runtime(&root.join("empty-profiles")).unwrap().0.expect("verified legacy format-2 runtime");
         let paths = [actual.clone(), legacy.join("sway").into_os_string(), env::var_os("TEST_SWAY_STOCK").unwrap(), actual];
         for (index, executable) in paths.into_iter().enumerate() {
             let dir = root.join(format!("s{index}")); fs::create_dir(&dir).unwrap();
