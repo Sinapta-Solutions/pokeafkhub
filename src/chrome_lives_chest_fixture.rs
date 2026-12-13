@@ -1,6 +1,6 @@
 #[test]
 #[ignore = "isolated GTK/WebKit, synthetic chat only"]
-fn twitch_free_bonus_is_one_click_and_needs_receipt() {
+fn twitch_free_bonus_follows_the_per_channel_cooldown() {
     use webkit6::prelude::*;
     gtk::init().unwrap();
     let _drain = DrainWebKit;
@@ -50,7 +50,6 @@ fn twitch_free_bonus_is_one_click_and_needs_receipt() {
           setTimeout(() => {
             this.hidden = true;
             current.balance=1307;
-            document.querySelector('[role=status]').textContent = 'You claimed 50 bonus points!';
           }, 1200)"><span class="claimable-bonus__icon">Free</span></button>
         <div role="status"></div></div>"#,
         Some(url),
@@ -97,14 +96,14 @@ fn twitch_free_bonus_is_one_click_and_needs_receipt() {
     fixture_quiet(620);
     assert_eq!(page.program.borrow()[0].notices.len(),2);
     eprintln!("TWITCH_ACTIVITY mention=1 giveaway=1 other_account=0 own_mention=0");
-    change("current.balance=0");
+    change("current.balance=0;document.querySelector('button').disabled=true");
     fixture_wait("a zero placeholder is not a viewer balance", &|| page.fixture_balance().is_none());
     std::fs::write(&restriction, "1 alpha visible").unwrap();
     fixture_quiet(1150);
     assert_eq!(chat.title().as_deref(), Some("ready"));
     assert!(!dir.join("twitch-bonus/1-alpha.pending").exists());
     assert!(page.set_twitch_option(&profile,|p|p.auto_chest=false));
-    change("current.balance=1257");
+    change("document.querySelector('button').disabled=false;current.balance=1257");
     fixture_wait("free offer, muted automatic collection", &||page.fixture_balance()==Some(1257));
     fixture_quiet(1300);
     assert_eq!(chat.title().as_deref(), Some("ready"),"disabled must not click");
@@ -118,14 +117,14 @@ fn twitch_free_bonus_is_one_click_and_needs_receipt() {
     fixture_wait("Auto clicks the free chest without a user gesture", &|| {
         chat.title().as_deref() == Some("clicked")
     });
-    assert!(page.bonus.credits.borrow().is_empty());
-    fixture_wait("same-channel receipt", &|| !page.bonus.credits.borrow().is_empty());
-    assert_eq!(*page.bonus.credits.borrow(), [(1, "alpha".to_owned(), 50)]);
+    assert!(page.bonus.clicks.borrow().is_empty());
+    fixture_wait("same-channel click", &|| !page.bonus.clicks.borrow().is_empty());
+    assert_eq!(*page.bonus.clicks.borrow(), [(1, "alpha".to_owned())]);
     assert_eq!(page.program.borrow()[0].today("alpha").unwrap().chests,1);
     assert!(!page.program.borrow()[0].channels["alpha"].chest);
     fixture_wait("list follows the new exact balance", &|| page.fixture_balance()==Some(1307));
     assert_eq!(page.balance_rows.borrow()[0].0.text(), "1.307");
-    eprintln!("CHEST_AUTO enabled=true user_gesture=false clicks=1 before=1257 receipt=50 after=1307");
+    eprintln!("CHEST_AUTO enabled=true user_gesture=false clicks=1 before=1257 receipt=none after=1307");
     assert_eq!(chat.title().as_deref(), Some("clicked"), "one click for the offer");
     if let Some(dir) = std::env::var_os("FIXTURE_CAPTURE_DIR") {
         fixture_quiet(160);
@@ -172,17 +171,15 @@ fn twitch_free_bonus_is_one_click_and_needs_receipt() {
       onclick="this.hidden=true;document.title='uncertain';setTimeout(()=>document.querySelector('span').textContent='747',3350)">Bônus</button>
       <div role="status">You claimed 50 bonus points!</div></div>"#, Some(beta));
     fixture_wait("automatic localized button", &|| chat.title().as_deref() == Some("uncertain"));
-    fixture_wait("response without fresh receipt", &|| !page.bonus.busy.get());
-    assert!(page.program.borrow()[0].notices.front().is_some_and(|n|
-        n.text.contains("710 para 747 pts (+37). Baú sem recibo.")));
+    fixture_wait("finish click without a receipt", &|| !page.bonus.busy.get());
     assert!(dir.join("twitch-bonus/1-beta.pending").exists());
-    eprintln!("CHEST_AUTO delayed_balance=+37 receipt=false retry=false");
-    assert_eq!(page.bonus.credits.borrow().len(), 1);
+    assert_eq!(page.bonus.clicks.borrow().len(), 2);
+    assert_eq!(page.program.borrow()[0].today("beta").unwrap().chests, 1);
+    fixture_wait("balance changes independently", &|| page.fixture_balance()==Some(747));
     let rows = crate::chrome_activity::recent(&dir).unwrap();
-    for (event, n) in [("lives.bau.clique", 2), ("lives.bau.confirmado", 1), ("lives.bau.incerto", 1)] {
-        assert_eq!(rows.iter().filter(|r| r.event == event).count(), n, "{event}");
-    }
-    eprintln!("CHEST_AUTO stale_receipt=false delta_alone_not_credited=true");
+    assert_eq!(rows.iter().filter(|r| r.event == "lives.bau.clique").count(), 2);
+    assert!(!rows.iter().any(|r| r.event == "lives.bau.confirmado"));
+    eprintln!("CHEST_AUTO before=710 after=747 delayed_balance=+37 receipt=false counted_clicks=2");
     let session = chat.network_session().unwrap();
     let stage = gtk::Overlay::new();
     let parked = Media::with_session(&session);
@@ -220,8 +217,8 @@ fn twitch_free_bonus_is_one_click_and_needs_receipt() {
     assert!(!page.root.is_mapped());
     page.fixture_auto_expire(1);
     fixture_wait("stale result after losing proof", &|| !page.bonus.busy.get());
-    assert_eq!(page.bonus.credits.borrow().len(), 1);
-    eprintln!("CHEST_AUTO background_clicks=1 wrong_page_clicks=0 expired_receipt_rejected=true");
+    assert_eq!(page.bonus.clicks.borrow().len(), 2);
+    eprintln!("CHEST_AUTO background_clicks=1 wrong_page_clicks=0 expired_reply_rejected=true");
     // No video or mounted chat for the fourth partner. The reader used by
     // the account refresh must be sufficient, even while Lives is hidden.
     let scope = crate::chrome_lives_auto::Scope {
@@ -254,12 +251,24 @@ fn twitch_free_bonus_is_one_click_and_needs_receipt() {
     assert_eq!(gtk::glib::MainContext::default().block_on(points::read(&reader.view, &uri)), Some(points::Reading::Amount(460, 0)));
     sweep(&scope);
     assert_eq!(reader.view.title().as_deref(), Some("collected"));
-    assert_eq!(page.bonus.credits.borrow().last(), Some(&(1,"delta".to_owned(),50)));
-    assert_eq!(page.bonus.credits.borrow().len(), 2);
-    assert_eq!(std::fs::read(dir.join("twitch-bonus/1-delta.pending")).unwrap(), b"confirmed");
+    assert_eq!(page.bonus.clicks.borrow().last(), Some(&(1,"delta".to_owned())));
+    assert_eq!(page.bonus.clicks.borrow().len(), 3);
+    let path = dir.join("twitch-bonus/1-delta.pending");
+    assert!(path.exists());
     assert_eq!(chat.title().as_deref(), Some("uncertain"));
     assert!(page.open_points_chat(1, &closed).is_none());
-    eprintln!("CHEST_LIST account=1 hidden=true video=false stale_clicks=0 clicks=1 before=460 after=510 receipt=50 other_chat_unchanged=true");
+    assert_eq!(gtk::glib::MainContext::default().block_on(points::read(&reader.view, &uri)), Some(points::Reading::Amount(510, 0)));
+    let reoffer = reader.view.evaluate_javascript_future("document.querySelector('button').hidden=false;document.title='closed'", None, None);
+    gtk::glib::MainContext::default().block_on(reoffer).unwrap();
+    sweep(&scope);
+    assert_eq!(reader.view.title().as_deref(), Some("closed"));
+    std::fs::File::options().write(true).open(&path).unwrap()
+        .set_modified(std::time::SystemTime::now()-std::time::Duration::from_secs(91)).unwrap();
+    sweep(&scope);
+    assert_eq!(reader.view.title().as_deref(), Some("collected"));
+    assert_eq!(page.bonus.clicks.borrow().len(), 4);
+    assert_eq!(page.program.borrow()[0].today("delta").unwrap().chests, 2);
+    eprintln!("CHEST_LIST account=1 hidden=true video=false stale_clicks=0 cooldown_clicks=0 after_90s=1 before=460 after=510 other_chat_unchanged=true");
     drop(reader);
     background.close();
     window.close();

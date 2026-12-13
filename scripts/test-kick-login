@@ -192,7 +192,7 @@ if [[ ",$features," == *,dev-logs,* ]]; then
   "$test_bin" chrome_lives::tests::twitch_chest_stays_inside_the_current_official_chat \
     --exact --ignored --nocapture --test-threads=1
   env -u FIXTURE_LOCAL_LOADS FIXTURE_IDLETERINO=1 \
-    "$test_bin" chrome_lives::tests::twitch_free_bonus_is_one_click_and_needs_receipt \
+    "$test_bin" chrome_lives::tests::twitch_free_bonus_follows_the_per_channel_cooldown \
     --exact --ignored --nocapture --test-threads=1
   env -u FIXTURE_LOCAL_LOADS FIXTURE_IDLETERINO=1 \
     "$test_bin" chrome_lives::tests::twitch_store_checks_receipts_and_never_retries_an_uncertain_charge \

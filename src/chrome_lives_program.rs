@@ -456,7 +456,7 @@ impl Account {
             .entry(slug.into())
             .or_default()
     }
-    pub(super) fn credit_chest(&mut self, slug: &str) -> bool {
+    pub(super) fn record_chest_click(&mut self, slug: &str) -> bool {
         let Some(date) = local_day() else {
             return false;
         };

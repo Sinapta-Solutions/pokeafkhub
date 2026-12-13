@@ -308,7 +308,7 @@ impl LivesPage {
             ),
             "tw-totals",
         ));
-        row(body, "Baús confirmados").append(&label(&gains.chests.to_string(), "tw-totals"));
+        row(body, "Baús acionados").append(&label(&gains.chests.to_string(), "tw-totals"));
         row(body, "Tempo com bônus").append(&label(&week.duration(), "tw-totals"));
         let [xp, capture, drop_hours] = week.hours;
         caption(
@@ -507,7 +507,7 @@ impl LivesPage {
         ));
         caption(
             body,
-            "Ganhos e gastos são variações observadas. Só contamos baús com crédito confirmado.",
+            "Baús contam cliques no bônus grátis. Ganhos e gastos vêm do saldo da Twitch.",
         );
     }
 
