@@ -177,7 +177,13 @@
 .lives-watching .lives-empty-title.video { font-size: 16px; }
 .lives-panels.wide .lives-watching .lives-empty-title.video { font-size: 19px; }
 .lives-watching { background-color: #111316; }
-.lives-watch-info { background: #282b30; padding: 8px 10px; }
+.lives-watch-info { background: #282b30; padding: 8px 7px; }
+.lives-watch-info button.lives-stream-control {
+    padding: 3px; min-width: 18px; min-height: 23px; border: 0; border-radius: 3px;
+    color: #e7ebee; background: #363c42; box-shadow: none;
+}
+.lives-watch-info button.lives-stream-control:hover,
+.lives-watch-info button.lives-stream-control:focus-visible { color: #151920; background: #cbff55; }
 .lives-watch-goal { color: #eff0f2; font: 700 11px 'IBM Plex Mono'; }
 .lives-watch-state { color: #c8cbd1; font: 500 12px 'IBM Plex Sans'; }
 .lives-watch-state.warming { color: #91d2ff; }
@@ -210,3 +216,30 @@
 .lives-view-mode { padding: 0 10px; font: 600 12px 'IBM Plex Sans'; }
 .lives-view-mode:checked { background: #293735; color: #cbff55; border-bottom-color: #cbff55; }
 .lives-thumb-badge { margin: 8px; padding: 3px 6px; background: rgba(16,18,22,.88); color: #eff0f2; font: 600 10px 'IBM Plex Mono'; }
+
+.tw-menu > button {
+    padding: 0; min-width: 30px; min-height: 28px;
+    border: 1px solid #737b81; border-bottom: 3px solid #af90d3;
+    border-radius: 0 8px 0 0; color: #efdcff; background: #372a44;
+}
+.tw-menu > button:hover, .tw-menu > button:checked { background: #513261; }
+.tw-panel > contents {
+    padding: 14px; color: #eff0f2; background: #22262b; border: 1px solid #656e74;
+    border-radius: 0 10px 0 0; font: 13px 'IBM Plex Sans';
+}
+.tw-panel .tw-user { color: #c9ff47; font: 600 12px 'IBM Plex Mono'; }
+.tw-panel .tw-section { color: #d6d9df; font: 700 14px 'Barlow Semi Condensed'; margin-top: 5px; }
+.tw-panel .tw-caption { color: #c0c6cf; font-size: 12px; }
+.tw-panel .tw-totals { color: #d6e8bd; font: 12px 'IBM Plex Mono'; }
+.tw-panel button {
+    min-height: 27px; padding: 1px 8px; color: #e1e5eb;
+    border: 1px solid #515a61; background: #30343b; border-radius: 2px; box-shadow: none;
+}
+.tw-panel button:hover { border-color: #c9ff47; }
+.tw-panel button:checked { color: #213023; background: #d8dfcf; border-color: #d8dfcf; }
+.tw-panel switch:checked { background: #557134; }
+.tw-panel searchentry, .tw-panel entry.search, .tw-panel searchentry text { background: #1d2025; border: 1px solid #5a6167; color: #e7e9ec; }
+.lives-page .twitch-channel-detail { margin: 0 5px 4px 20px; color: #b0cfb1; font: 11px 'IBM Plex Sans'; }
+.tw-panel button.tw-emphasis { color: #12181e; background: #c9ff47; border-color: #e5fa9f; font-weight: 700; }
+.tw-panel dropdown popover contents { color: #eef1f4; background: #262a30; }
+.tw-panel dropdown popover row:hover { color: #ffffff; background: #40324e; }

@@ -20,7 +20,8 @@
             const path = [];
             for (let n = panel[key]; n && path.length < 768; n = n.return) path.push(n);
             let node = path.pop()?.stateNode?.current;
-            let points;
+            let points, disabled = false, member = 0;
+            const details = /*channel-details*/false;
             const slug = route[1].toLowerCase();
             while (node && path.length) {
                 const child = path.pop();
@@ -33,16 +34,28 @@
                 const p = node.memoizedProps;
                 if (!p || typeof p.channelLogin !== 'string') continue;
                 if (p.channelLogin.toLowerCase() !== slug) return '#scope';
+                if (p.isChannelPointsEnabled === false) {
+                    disabled = true;
+                    continue;
+                }
                 if (!Object.hasOwn(p, 'balance')) continue;
+                if (details) {
+                    const tier = p.subscriptionBenefit?.tier;
+                    if (tier === '1000' || tier === 1000) member = 1;
+                    else if (tier === '2000' || tier === 2000) member = 2;
+                    else if (tier === '3000' || tier === 3000) member = 3;
+                    else if (!member && (p.isSubscribed === true || p.isSubscriber === true)) member = 4;
+                }
                 if (p.isChannelPointsEnabled !== true || !Number.isSafeInteger(p.balance)
                     || p.balance < 0 || p.balance > 2147483647) return '#invalid_number';
                 if (points !== undefined && points !== p.balance) return '#ambiguous';
                 points = p.balance;
             }
             if (node?.stateNode !== panel) return '#scope';
+            if (disabled) return points === undefined ? '#disabled' : '#ambiguous';
             // An anonymous component also starts at zero while the viewer is loading.
             if (points === 0) return '#value_missing';
-            if (points !== undefined) return String(points);
+            if (points !== undefined) return details ? JSON.stringify([points, member]) : String(points);
         }
     }
     const summaries = panels.filter(visible);

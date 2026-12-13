@@ -20,6 +20,8 @@ fn twitch_free_bonus_is_one_click_and_needs_receipt() {
     page.fixture_account_session(1, webkit6::NetworkSession::new_ephemeral());
     page.fixture_auto_mark_confirmed(1);
     page.set_auto_scope(1, Some(("Treinador A", status.session.as_deref().unwrap())));
+    page.points_viewer("fixture_viewer");
+    let profile = page.shown_twitch_profile().unwrap();
     let window = gtk::Window::builder().default_width(1024).default_height(760).child(&page.root).build();
     window.present();
     fixture_wait("Lives mapped", &|| page.root.is_mapped());
@@ -33,7 +35,7 @@ fn twitch_free_bonus_is_one_click_and_needs_receipt() {
         <script>
           const panel = document.querySelector('.community-points-summary');
           const old = {balance: 777, channelLogin:'alpha', isChannelPointsEnabled:true, channelID:'8'};
-          const current = {...old, balance:1257, bitsBalanceData:{balance:99}};
+          const current = {...old, balance:1257, subscriptionBenefit:{tier:'2000'}, bitsBalanceData:{balance:99}};
           const root = {stateNode:{}};
           const a = {return:root, memoizedProps:old};
           const b = {return:root, memoizedProps:current, alternate:a};
@@ -64,7 +66,15 @@ fn twitch_free_bonus_is_one_click_and_needs_receipt() {
     let change = |script: &str| {
         chat.evaluate_javascript(script, None, None, gtk::gio::Cancellable::NONE, |r| { r.unwrap(); });
     };
+    let read = || gtk::glib::MainContext::default().block_on(points::read(&chat, url));
+    assert_eq!(read(), Some(points::Reading::Amount(1257, 2)));
+    change("current.isChannelPointsEnabled=false");
+    assert_eq!(read(), Some(points::Reading::Disabled));
+    change("current.isChannelPointsEnabled=true;delete current.subscriptionBenefit");
+    assert_eq!(read(), Some(points::Reading::Amount(1257, 0)));
+    eprintln!("TWITCH_MEMBERSHIP tier=2 disabled=confirmed unstated=unknown");
     change("current.channelLogin='beta'");
+    assert!(read().is_none());
     fixture_wait("a different channel never populates this row", &|| page.fixture_balance().is_none());
     change("current.channelLogin='alpha';current.balance=1261;panel.style.visibility='hidden'");
     fixture_wait("numeric value updates while panel is hidden", &|| page.fixture_balance()==Some(1261));
@@ -79,19 +89,36 @@ fn twitch_free_bonus_is_one_click_and_needs_receipt() {
     assert!(page.auto.is_active());
     fixture_quiet(710);
     assert_eq!(chat.title().as_deref(), Some("ready"));
+    fixture_wait("chat observer and free offer ready", &||page.program.borrow()[0].channels.get("alpha").is_some_and(|c|c.chest));
+    change(r#"document.body.insertAdjacentHTML("beforeend",'<div class="chat-line__message"><span class="chat-author__display-name">viewer</span><span class="text-fragment">!sorteio @fixture_viewer</span></div>')"#);
+    fixture_wait("new mention and giveaway in the account feed", &||page.program.borrow()[0].notices.len()==2);
+    assert!(page.program.borrow()[1].notices.is_empty());
+    change(r#"document.body.insertAdjacentHTML("beforeend",'<div class="chat-line__message"><span class="chat-author__display-name">fixture_viewer</span><span class="text-fragment">@fixture_viewer</span></div>')"#);
+    fixture_quiet(620);
+    assert_eq!(page.program.borrow()[0].notices.len(),2);
+    eprintln!("TWITCH_ACTIVITY mention=1 giveaway=1 other_account=0 own_mention=0");
     change("current.balance=0");
     fixture_wait("a zero placeholder is not a viewer balance", &|| page.fixture_balance().is_none());
     std::fs::write(&restriction, "1 alpha visible").unwrap();
     fixture_quiet(1150);
     assert_eq!(chat.title().as_deref(), Some("ready"));
     assert!(!dir.join("twitch-bonus/1-alpha.pending").exists());
+    assert!(page.set_twitch_option(&profile,|p|p.auto_chest=false));
     change("current.balance=1257");
+    fixture_wait("free offer, muted automatic collection", &||page.fixture_balance()==Some(1257));
+    fixture_quiet(1300);
+    assert_eq!(chat.title().as_deref(), Some("ready"),"disabled must not click");
+    assert!(page.program.borrow()[0].channels["alpha"].chest);
+    assert!(!dir.join("twitch-bonus/1-alpha.pending").exists());
+    assert!(page.set_twitch_option(&profile,|p|p.auto_chest=true));
     fixture_wait("Auto clicks the free chest without a user gesture", &|| {
         chat.title().as_deref() == Some("clicked")
     });
     assert!(page.bonus.credits.borrow().is_empty());
     fixture_wait("same-channel receipt", &|| !page.bonus.credits.borrow().is_empty());
     assert_eq!(*page.bonus.credits.borrow(), [(1, "alpha".to_owned(), 50)]);
+    assert_eq!(page.program.borrow()[0].today("alpha").unwrap().chests,1);
+    assert!(!page.program.borrow()[0].channels["alpha"].chest);
     fixture_wait("list follows the new exact balance", &|| page.fixture_balance()==Some(1307));
     assert_eq!(page.balance_rows.borrow()[0].0.text(), "1.307");
     eprintln!("CHEST_AUTO enabled=true user_gesture=false clicks=1 before=1257 receipt=50 after=1307");

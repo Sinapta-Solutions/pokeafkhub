@@ -2,8 +2,17 @@
 (() => {
     const target = __PK_URL__;
     if (window !== top || location.href !== target) return;
+    const minimum = /*pk-minimum*/true;
     try {
-        localStorage.setItem("video-quality", JSON.stringify({default: "160p30"}));
+        const low = JSON.stringify({default: "160p30"});
+        if (!minimum) {
+            if (localStorage.getItem("pk-quality") === low && localStorage.getItem("video-quality") === low)
+                localStorage.removeItem("video-quality");
+            localStorage.removeItem("pk-quality");
+            return;
+        }
+        localStorage.setItem("video-quality", low);
+        localStorage.setItem("pk-quality", low);
         // WebKit seeks when the live player speeds up to catch up. Respect a manual choice.
         if (localStorage.getItem("lowLatencyModeEnabled") === null) {
             localStorage.setItem("lowLatencyModeEnabled", "false");
@@ -12,6 +21,7 @@
         console.warn("PokéHUB: preferência de qualidade indisponível");
     }
 
+    if (!minimum) return;
     // A channel without 160p falls back to Auto. Resolve its actual minimum once.
     const find = selector => document.querySelector(selector);
     const menu = '[data-a-target="player-settings-menu"]';

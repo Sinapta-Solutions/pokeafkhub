@@ -134,6 +134,8 @@ pub(crate) trait Player {
     type Error;
     // Start errors guarantee that no player remains alive; only LocalNoEffect may be skipped.
     fn start(&mut self, scope: &Scope, channel: &Channel) -> Result<Self::Handle, StartError<Self::Error>>;
+    fn twitch_limit(&self, _scope:&Scope) -> usize { 2 }
+    fn twitch_plan(&self, _scope:&Scope, _eligible:&BTreeSet<&Channel>, _running:&BTreeSet<&Channel>, _manual:bool) -> Option<BTreeSet<Channel>> { None }
     fn failed(&self, _: &Self::Handle) -> bool { false }
     fn can_focus(&self, _: &Self::Handle) -> bool { false }
     // An error means the handle may still be alive; it must remain tracked and retried.
@@ -200,6 +202,7 @@ impl<P: Player> Auto<P> {
         if running.iter().any(|r| r.closing || &r.scope != scope) {
             return Err(AutoError::Scope);
         }
+        let limit = if channel.platform == Platform::Twitch { self.player.twitch_limit(scope).clamp(1,2) } else { 2 };
         loop {
             let same_platform: Vec<_> = running.iter().enumerate()
                 .filter(|(_, r)| &r.scope == scope && r.channel.platform == channel.platform)
@@ -208,7 +211,7 @@ impl<P: Player> Auto<P> {
             if matching.is_some_and(|i| self.player.can_focus(&running[i].handle)) {
                 return Ok(());
             }
-            let close = matching.or_else(|| (same_platform.len() > 1).then(|| *same_platform.last().unwrap()));
+            let close = matching.or_else(|| (same_platform.len() >= limit).then(|| *same_platform.last().unwrap()));
             let Some(index) = close else { break };
             running[index].closing = true;
             match self.player.close(&mut running[index].handle) {
@@ -252,7 +255,8 @@ impl<P: Player> Auto<P> {
                     })
                 {
                     let manual = s.manual.as_ref().filter(|c| c.platform == platform);
-                    let limit = 2 - usize::from(manual.is_some());
+                    let max = if platform == Platform::Twitch { self.player.twitch_limit(&s.current).clamp(1,2) } else { 2 };
+                    let limit = max - usize::from(manual.is_some());
                     // An existing Auto player can also be the focused video. It occupies one slot.
                     if let Some(channel) = manual.filter(|c| s.channels.contains(c))
                         && running.iter().any(|r| r.scope == s.current && r.channel == *channel
@@ -264,6 +268,14 @@ impl<P: Player> Auto<P> {
                         .iter()
                         .filter(|c| c.platform == platform && manual != Some(*c))
                         .collect();
+                    if platform == Platform::Twitch {
+                        let active = running.iter().filter(|r| !r.closing && r.scope==s.current && eligible.contains(&r.channel))
+                            .map(|r|&r.channel).collect();
+                        if let Some(plan) = self.player.twitch_plan(&s.current,&eligible,&active,manual.is_some()) {
+                            chosen.extend(plan.into_iter().filter(|c| eligible.contains(c)).take(limit));
+                            continue;
+                        }
+                    }
                     let kept: BTreeSet<_> = running
                         .iter()
                         .filter(|r| !r.closing && r.scope == s.current)

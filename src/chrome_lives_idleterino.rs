@@ -66,6 +66,14 @@ impl Channel {
 
 pub(crate) fn start(page: &Rc<LivesPage>, account: u8, url: &str, view: &WebView, target: &str) {
     page.track_video(view, account, url);
+    #[cfg(feature = "dev-logs")]
+    let minimum = page
+        .program
+        .borrow()
+        .get(usize::from(account.saturating_sub(1)))
+        .is_none_or(|s| s.saved.prefs.minimum);
+    #[cfg(not(feature = "dev-logs"))]
+    let minimum = true;
     let page = Rc::downgrade(page);
     if let Some(settings) = WebViewExt::settings(view) {
         settings.set_media_playback_requires_user_gesture(false);
@@ -77,7 +85,9 @@ pub(crate) fn start(page: &Rc<LivesPage>, account: u8, url: &str, view: &WebView
     {
         // Atauan webview-preload.js:189, applied before the first load to avoid a reload.
         manager.add_script(&webkit6::UserScript::for_world(
-            &include_str!("twitch_low_quality.js").replace("__PK_URL__", &url),
+            &include_str!("twitch_low_quality.js")
+                .replace("__PK_URL__", &url)
+                .replace("/*pk-minimum*/true", if minimum { "true" } else { "false" }),
             webkit6::UserContentInjectedFrames::TopFrame,
             webkit6::UserScriptInjectionTime::Start,
             "pokehub-direct-player",
@@ -98,6 +108,7 @@ pub(crate) fn start(page: &Rc<LivesPage>, account: u8, url: &str, view: &WebView
         move |view, event| {
             if event == webkit6::LoadEvent::Started {
                 if let Some(page) = page.upgrade() {
+                    view.set_is_muted(true);
                     page.sample_video(view, "reset");
                 }
                 generation.set(generation.get().wrapping_add(1));
@@ -356,6 +367,9 @@ impl LivesPage {
         if !enabled() {
             return;
         }
+        if !self.twitch_pair.get() {
+            self.silence_twitch();
+        }
         let stage = self.auto_video_parking.borrow();
         let account = self.shown_account.get();
         let active =
@@ -475,6 +489,13 @@ impl LivesPage {
     }
 
     #[cfg(test)]
+    pub(crate) fn fixture_audio(&self) -> [gtk::Button; 2] {
+        self.previews
+            .each_ref()
+            .map(|slot| slot.footer.sound.clone())
+    }
+
+    #[cfg(test)]
     pub(crate) fn fixture_photos(&self) -> [Option<gtk::gdk::Paintable>; 2] {
         self.previews.each_ref().map(|slot| slot.image.paintable())
     }
@@ -583,7 +604,50 @@ impl LivesPage {
         self.refresh_previews();
     }
 
-    // The same Auto chat supplies the balance and free chest on every Hub page.
+    // Manual picks do not have the background reader installed by Auto.
+    pub(super) fn parked_manual_scope(
+        &self,
+        account: u8,
+        channel: &Channel,
+        view: &WebView,
+    ) -> Option<crate::chrome_lives_auto::Scope> {
+        if !enabled()
+            || !self.auto.is_active()
+            || channel.platform != Platform::Twitch
+            || !self.direct_chat_parked(view)
+            || !self.owns_visible_chat(account, view)
+            || self
+                .direct_players
+                .borrow()
+                .contains_key(&(account, channel.url()))
+            || self.selected.borrow().as_ref() != Some(channel)
+            || self.loaded_channel.borrow().as_ref() != Some(channel)
+            || self.direct_points_session().as_ref() != Some(&view.network_session()?)
+            || self.account.get() != account
+            || view.uri().as_deref() != Some(channel.direct_routes().chat.as_str())
+            || view.is_loading()
+        {
+            return None;
+        }
+        let proof = self.current_auto_balance_scope(account)?;
+        if !self
+            .auto_scope
+            .borrow()
+            .as_ref()
+            .is_some_and(|(c, s)| *c == proof.character && *s == proof.session)
+        {
+            return None;
+        }
+        Some(crate::chrome_lives_auto::Scope {
+            account,
+            character: proof.character,
+            session: proof.session,
+            document_href: proof.href,
+            document_token: proof.token,
+        })
+    }
+
+    // Preserve the selected chat and its owner when Lives is hidden.
     pub(super) fn park_selected_chat(&self, account: u8, media: &Media) {
         let Some(stage) = self.auto_video_parking.borrow().clone() else {
             return;
@@ -593,13 +657,24 @@ impl LivesPage {
         };
         if channel.platform != Platform::Twitch
             || media.chat.parent().as_ref() != Some(self.chat.root.upcast_ref())
-            || !self.direct_registered(account, &channel.url(), &media.player)
-            || !self
+            || self.selected.borrow().as_ref() != Some(&channel)
+            || !self.owns_visible_chat(account, &media.chat)
+            || self
                 .direct_players
                 .borrow()
                 .get(&(account, channel.url()))
-                .is_some_and(|owner| owner.chat.as_ref() == Some(&media.chat))
-            || media.player.network_session() != media.chat.network_session()
+                .map_or(!self.auto.is_active(), |owner| {
+                    owner.player != media.player || owner.chat.as_ref() != Some(&media.chat)
+                })
+            || self
+                .media_sessions
+                .borrow()
+                .get(usize::from(account.saturating_sub(1)))
+                .and_then(Option::as_ref)
+                .is_none_or(|session| {
+                    media.player.network_session().as_ref() != Some(session)
+                        || media.chat.network_session().as_ref() != Some(session)
+                })
         {
             return;
         }

@@ -46,8 +46,8 @@ impl Progress {
             "paused" => ("Pausado".into(), "waiting"),
             "notice" => ("Intervalo".into(), "waiting"),
             "error" => ("Falha no vídeo".into(), "late"),
-            "advancing" if self.amount.is_none() => ("Aguardando saldo".into(), "waiting"),
-            "advancing" if seconds >= IDLE => ("Sem novos pontos".into(), "late"),
+            "advancing" if self.amount.is_none() => ("Lendo saldo".into(), "waiting"),
+            "advancing" if seconds >= IDLE => ("Sem ganho".into(), "late"),
             "advancing" => match self.gain {
                 Some(at) => {
                     let minutes = now.saturating_duration_since(at).as_secs() / 60;
@@ -61,11 +61,11 @@ impl Progress {
                     )
                 }
                 None => (
-                    format!("Aquecendo · {}/5 min", seconds.min(CYCLE) / 60),
+                    format!("Vídeo · {}/5 min", seconds.min(CYCLE) / 60),
                     "warming",
                 ),
             },
-            _ => ("Aguardando vídeo".into(), "waiting"),
+            _ => ("Iniciando".into(), "waiting"),
         }
     }
 }
@@ -158,10 +158,131 @@ pub(super) struct Watch {
     account: u8,
     url: String,
     progress: Progress,
+    opened: Instant,
     photo: Rc<Thumbnail>,
 }
 
 impl LivesPage {
+    // Idleterino d98ba6bb twitch.js:850,862,1358–1369. Keep the same view and
+    // use Atauan live-media-controls.js:6–16 for per-player sound.
+    pub(super) fn silence_twitch(&self) {
+        for view in self
+            .watches
+            .borrow()
+            .iter()
+            .filter_map(|w| w.player.upgrade())
+        {
+            if !view.is_muted() {
+                view.set_is_muted(true);
+            }
+        }
+    }
+
+    fn control_target(&self, button: &gtk::Button) -> Option<(WebView, String)> {
+        let slot = self
+            .previews
+            .iter()
+            .find(|s| &s.footer.sound == button || &s.footer.pause == button)?;
+        let view = slot.footer.player.upgrade()?;
+        let account = self.shown_account.get();
+        if self.account.get() != account
+            || !self.root.is_mapped()
+            || !self.twitch_pair.get()
+            || !button.is_mapped()
+            || !view.is_mapped()
+            || view.is_loading()
+            || self.video_cover.is_visible()
+            || self
+                .media_sessions
+                .borrow()
+                .get(usize::from(account.checked_sub(1)?))?
+                .as_ref()
+                != Some(&view.network_session()?)
+        {
+            return None;
+        }
+        let watches = self.watches.borrow();
+        let watch = watches
+            .iter()
+            .find(|w| w.account == account && w.player.upgrade().as_ref() == Some(&view))?;
+        let channel = Channel::link(&watch.url).filter(|c| c.platform == Platform::Twitch)?;
+        let expected = channel.direct_routes().player;
+        let manual = self.direct_focused(account, &view)
+            && self.loaded_channel.borrow().as_ref() == Some(&channel);
+        if (!manual && !self.direct_registered(account, &watch.url, &view))
+            || view.uri().as_deref() != Some(&expected)
+        {
+            return None;
+        }
+        Some((view, expected))
+    }
+
+    pub(super) fn player_control(self: &Rc<Self>, button: &gtk::Button, sound: bool) {
+        let Some((view, url)) = self.control_target(button) else {
+            return;
+        };
+        if sound && !view.is_muted() {
+            view.set_is_muted(true);
+            return;
+        }
+        let play = self
+            .previews
+            .iter()
+            .any(|slot| slot.footer.pause == *button && slot.footer.paused.get());
+        let action = if sound {
+            "video.muted=false; if (video.volume===0) video.volume=0.3; return !video.muted;"
+        } else if play {
+            "if(video.paused) await video.play(); return !video.paused;"
+        } else {
+            "video.pause(); return video.paused;"
+        };
+        let script = format!(
+            r#"
+            if (window!==top || location.href!=={} ||
+                [...document.querySelectorAll('[aria-modal="true"],[role="alertdialog"],dialog[open],[data-a-target="player-overlay-content-gate"],[data-a-target="video-ad-label"]')].some(n=>n.getClientRects().length)) return false;
+            const videos=document.querySelectorAll('video');
+            if (videos.length!==1 || videos[0].error) return false;
+            const video=videos[0];
+            {action}
+        "#,
+            serde_json::to_string(&url).expect("player route")
+        );
+        let weak = Rc::downgrade(self);
+        let owner = view.downgrade();
+        let control = button.downgrade();
+        let revision = self.video_recovery_revision.get();
+        view.call_async_javascript_function(
+            &script,
+            None,
+            Some("pokehub-direct-player"),
+            None,
+            gtk::gio::Cancellable::NONE,
+            move |result| {
+                let (Some(page), Some(button), Some(view)) =
+                    (weak.upgrade(), control.upgrade(), owner.upgrade())
+                else {
+                    return;
+                };
+                if page.video_recovery_revision.get() != revision
+                    || page.control_target(&button) != Some((view.clone(), url))
+                {
+                    return;
+                }
+                if result.is_ok_and(|v| v.is_boolean() && v.to_boolean()) {
+                    if sound {
+                        page.silence_twitch();
+                        view.set_is_muted(false);
+                    } else {
+                        page.sample_video(&view, if play { "waiting" } else { "paused" });
+                    }
+                } else {
+                    page.error
+                        .show("Controle indisponível.", "Confira o vídeo do canal.");
+                }
+            },
+        );
+    }
+
     pub(super) fn track_video(&self, view: &WebView, account: u8, url: &str) {
         let mut watches = self.watches.borrow_mut();
         watches.retain(|w| {
@@ -174,6 +295,7 @@ impl LivesPage {
                 account,
                 url: url.into(),
                 progress: Progress::default(),
+                opened: Instant::now(),
                 photo: Rc::default(),
             });
         }
@@ -217,6 +339,8 @@ impl LivesPage {
         if channel.platform != Platform::Twitch || !idleterino::enabled() {
             return;
         }
+        #[cfg(feature = "dev-logs")]
+        self.track_points(account, &channel.name, value);
         let url = channel.url();
         if let Some(watch) = self
             .watches
@@ -237,6 +361,32 @@ impl LivesPage {
         }
     }
 
+    #[cfg(feature = "dev-logs")]
+    pub(super) fn recycle_twitch(&self, account: u8, url: &str, now: Instant) -> bool {
+        self.watches.borrow().iter().any(|watch| {
+            watch.account == account
+                && watch.url == url
+                && watch.progress.state == "advancing"
+                && now.saturating_duration_since(watch.opened) >= Duration::from_secs(3 * 3600)
+                && watch
+                    .player
+                    .upgrade()
+                    .is_some_and(|v| v.parent().is_some() && !self.direct_focused(account, &v))
+        })
+    }
+    #[cfg(feature = "dev-logs")]
+    pub(super) fn stalled_twitch(&self, account: u8, url: &str) -> bool {
+        self.watches.borrow().iter().any(|w| {
+            w.account == account
+                && w.url == url
+                && w.player
+                    .upgrade()
+                    .is_some_and(|view| view.parent().is_some())
+                && w.progress.amount.is_some()
+                && w.progress.state == "advancing"
+                && w.progress.played.as_secs() >= IDLE
+        })
+    }
     pub(super) fn reset_watch_balances(&self, account: u8) {
         for watch in self
             .watches
@@ -259,6 +409,9 @@ pub(super) struct Footer {
     pub(super) caption: gtk::Label,
     pub(super) status: gtk::Label,
     player: gtk::glib::WeakRef<WebView>,
+    pub(super) sound: gtk::Button,
+    pub(super) pause: gtk::Button,
+    paused: Cell<bool>,
     ring: gtk::DrawingArea,
     seconds: Rc<Cell<u64>>,
 }
@@ -310,8 +463,21 @@ impl Footer {
             info.append(line);
         }
         root.append(&info);
+        let controls = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        controls.set_valign(gtk::Align::Center);
+        let pause = gtk::Button::new();
+        let sound = gtk::Button::new();
+        for b in [&pause, &sound] {
+            b.add_css_class("lives-stream-control");
+            b.set_cursor_from_name(Some("pointer"));
+            controls.append(b);
+        }
+        root.append(&controls);
         Self {
             root,
+            sound,
+            pause,
+            paused: Cell::new(false),
             caption,
             status,
             player: gtk::glib::WeakRef::new(),
@@ -355,6 +521,30 @@ impl Footer {
         if self.seconds.replace(seconds) != seconds {
             self.ring.queue_draw();
         }
+        let paused = progress.state == "paused";
+        self.paused.set(paused);
+        self.pause
+            .set_sensitive(matches!(progress.state, "paused" | "advancing" | "waiting"));
+        let muted = view.is_muted();
+        for (button, action, icon) in [
+            if paused {
+                (&self.pause, "Reproduzir", "media-playback-start-symbolic")
+            } else {
+                (&self.pause, "Pausar", "media-playback-pause-symbolic")
+            },
+            if muted {
+                (&self.sound, "Ativar som", "audio-volume-muted-symbolic")
+            } else {
+                (&self.sound, "Silenciar", "audio-volume-high-symbolic")
+            },
+        ] {
+            let title = format!("{action} · {}", self.caption.text());
+            if button.tooltip_text().as_deref() != Some(title.as_str()) {
+                button.set_icon_name(icon);
+                button.set_tooltip_text(Some(&title));
+                button.update_property(&[gtk::accessible::Property::Label(&title)]);
+            }
+        }
         let (text, class) = progress.status(Instant::now());
         if self.status.text() != text {
             self.status.set_label(&text);
@@ -369,12 +559,12 @@ fn watch_progress_requires_frames_and_a_real_increase() {
     let start = Instant::now();
     let at = |s| start + Duration::from_secs(s);
     p.sample("advancing", start);
-    assert_eq!(p.status(start).0, "Aguardando saldo");
+    assert_eq!(p.status(start).0, "Lendo saldo");
     p.balance(0, start);
     for s in 1..=300 {
         p.sample("advancing", at(s));
     }
-    assert_eq!(p.status(at(300)).0, "Aquecendo · 5/5 min");
+    assert_eq!(p.status(at(300)).0, "Vídeo · 5/5 min");
     assert_eq!(p.amount, Some(0));
     p.sample("paused", at(301));
     p.sample("advancing", at(500));
@@ -390,7 +580,7 @@ fn watch_progress_requires_frames_and_a_real_increase() {
         p.sample("advancing", at(s));
     }
     assert_eq!(p.gain, Some(at(700)));
-    assert_eq!(p.status(at(1480)).0, "Sem novos pontos");
+    assert_eq!(p.status(at(1480)).0, "Sem ganho");
     p.balance(30, at(1480));
     assert_eq!(p.status(at(1480)).0, "Ganho agora");
 }

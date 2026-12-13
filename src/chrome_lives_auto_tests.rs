@@ -2,6 +2,7 @@ use super::*;
 
 #[derive(Default)]
 struct Fake {
+    twitch_limit: Option<usize>,
     starts: Vec<(u8, String, String)>,
     attempts: Vec<(u8, String, String)>,
     closes: Vec<(u8, String)>,
@@ -21,6 +22,7 @@ impl Player for Fake {
             .push((scope.account, scope.session.clone(), channel.url.clone()));
         Ok((scope.account, channel.url.clone()))
     }
+    fn twitch_limit(&self,_:&Scope)->usize{ self.twitch_limit.unwrap_or(2) }
     fn failed(&self, handle: &Self::Handle) -> bool {
         self.failed.as_ref() == Some(handle)
     }
@@ -444,4 +446,21 @@ fn destinations_use_provider_and_validated_channel() {
     assert!(Channel { platform: Platform::Twitch, url: "https://www.twitch.tv/Alpha".into() }.destination().is_none());
     assert!(Channel { platform: Platform::Twitch, url: "https://www.twitch.tv.evil/alpha".into() }.destination().is_none());
     assert!(Channel { platform: Platform::Kick, url: "https://kick.com/Alpha".into() }.destination().is_none());
+}
+
+#[test]
+fn one_twitch_slot_is_reserved_before_a_manual_mount(){
+    let mut s=snapshot(1);
+    let mut auto=Auto::new(Fake{twitch_limit:Some(1),..Fake::default()});
+    auto.reconcile(1,Some(&s),1).unwrap();
+    assert_eq!(auto.player.starts.len(),3);
+    let chosen=s.channels[2].clone();
+    auto.prepare_manual(1,Some(&s.current),&chosen).unwrap();
+    assert_eq!(auto.player.closes,vec![(1,s.channels[0].url.clone())]);
+    s.manual=Some(chosen);
+    auto.reconcile(1,Some(&s),2).unwrap();
+    assert_eq!(auto.player.starts.len(),3);
+    s.manual=None;
+    auto.reconcile(1,Some(&s),3).unwrap();
+    assert_eq!(auto.player.starts.len(),4);
 }

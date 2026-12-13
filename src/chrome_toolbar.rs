@@ -558,6 +558,14 @@ impl crate::chrome_lives_auto::Player for AutoRuntimePlayer {
             view, direct_chat, stage, failed,
         })
     }
+    #[cfg(feature="dev-logs")]
+    fn twitch_limit(&self, scope:&crate::chrome_lives_auto::Scope) -> usize {
+        self.lives.upgrade().map_or(2,|lives|lives.twitch_limit(scope))
+    }
+    #[cfg(feature="dev-logs")]
+    fn twitch_plan(&self, scope:&crate::chrome_lives_auto::Scope, eligible:&std::collections::BTreeSet<&crate::chrome_lives_auto::Channel>, running:&std::collections::BTreeSet<&crate::chrome_lives_auto::Channel>, manual:bool) -> Option<std::collections::BTreeSet<crate::chrome_lives_auto::Channel>> {
+        self.lives.upgrade()?.choose_twitch(scope,eligible,running,manual)
+    }
     fn failed(&self, handle: &Self::Handle) -> bool {
         handle.failed.get()
     }
@@ -663,9 +671,12 @@ fn observe_auto_balance(
                 let _ = crate::chrome_restock::with_live_document(&dir, &scope, || {
                     if !auto_scope_is_current(&dir, &scope) { return }
                     if page.auto_twitch_confirmation(&dir, scope.account).is_some() {
-                        let points = result.ok().filter(|value| value.is_string())
-                            .and_then(|value| chrome_lives::parse_chat_balance(&value.to_str()));
-                        page.paint_auto_balance(scope.account, &channel.url, points);
+                        let raw = result.ok().filter(|value| value.is_string()).map(|value|value.to_str());
+                        if raw.as_deref()==Some("#twitch_signin") {
+                            page.forget_twitch_confirmation(scope.account);
+                            return;
+                        }
+                        page.paint_auto_balance(scope.account, &channel.url, raw.as_deref().and_then(chrome_lives::parse_chat_balance));
                     }
                 });
             });
@@ -2834,6 +2845,8 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
         })
     };
     let lives = chrome_lives::build(toolbar.account.clone(), open_official, Some(dir));
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    if chrome_lives::idleterino::enabled() {lives.attach_twitch_feed(&alerts);}
     #[cfg(feature = "lives-media")]
     playback_owner.replace(Rc::downgrade(&lives));
     #[cfg(feature = "lives-media")]
@@ -3250,6 +3263,17 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
             && result.matches_live_scope(account, &statuses[focused])
             && catalogs[focused].fresh_until[0].is_some_and(|until| until > Instant::now()) {
             lives.refresh_twitch_points(&scope.playback(), &result.twitch, Instant::now());
+        }
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        if crate::chrome_lives::idleterino::enabled() {
+            for (i, catalog) in catalogs.iter().enumerate() {
+                let current = catalog.scope.as_ref().zip(catalog.cached())
+                    .filter(|(_, list)| list.matches_live_scope(i as u8 + 1, &statuses[i])
+                        && catalog.fresh_until[0].is_some_and(|until| until > Instant::now()));
+                lives.twitch_partners(i as u8 + 1, current.map(|(s, list)| (s.playback(), list.twitch.as_slice())));
+            }
+            lives.update_twitch_rewards();
+            lives.refresh_twitch_shop();
         }
         gtk::glib::ControlFlow::Continue
     });

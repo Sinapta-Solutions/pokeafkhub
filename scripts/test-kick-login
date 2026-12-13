@@ -37,7 +37,7 @@ if [[ ${1:-} != --inside ]]; then
     exit "$result"
   fi
   expected=1
-  if [[ ",$features," == *,dev-logs,* ]]; then expected=10; fi
+  if [[ ",$features," == *,dev-logs,* ]]; then expected=11; fi
   [[ $(grep -Ec '^test result: ok\. 1 passed; 0 failed;' "$scratch/test.log") == "$expected" ]]
   exit
 fi
@@ -190,6 +190,9 @@ if [[ ",$features," == *,dev-logs,* ]]; then
     --exact --ignored --nocapture --test-threads=1
   env -u FIXTURE_LOCAL_LOADS FIXTURE_IDLETERINO=1 \
     "$test_bin" chrome_lives::tests::twitch_free_bonus_is_one_click_and_needs_receipt \
+    --exact --ignored --nocapture --test-threads=1
+  env -u FIXTURE_LOCAL_LOADS FIXTURE_IDLETERINO=1 \
+    "$test_bin" chrome_lives::tests::twitch_store_checks_receipts_and_never_retries_an_uncertain_charge \
     --exact --ignored --nocapture --test-threads=1
   env -u FIXTURE_TWITCH_PILOT POKEHUB_DEV_TWITCH_PAGE=0 FIXTURE_LOCAL_LOADS=1 \
     "$test_bin" chrome_lives::tests::manual_twitch_explicit_fallback_uses_player_and_chat_on_selection \

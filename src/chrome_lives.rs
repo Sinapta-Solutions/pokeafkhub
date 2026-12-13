@@ -10,6 +10,27 @@ mod bonus;
 #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
 #[path = "chrome_lives_points.rs"]
 mod points;
+#[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+#[path = "chrome_lives_program.rs"]
+mod program;
+#[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+#[path = "chrome_lives_options.rs"]
+mod options;
+#[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+#[path = "chrome_lives_store.rs"]
+mod store;
+#[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+#[path = "chrome_lives_rewards.rs"]
+mod rewards;
+#[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+#[path = "chrome_lives_rewards_ui.rs"]
+mod rewards_ui;
+#[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+#[path = "chrome_lives_report.rs"]
+mod report;
+#[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+#[path = "chrome_lives_control.rs"]
+mod control;
 
 use crate::chrome_pages::{ErrorToast, heading, note};
 use gtk::prelude::*;
@@ -1124,6 +1145,16 @@ pub(crate) struct LivesPage {
     balance_history: RefCell<Vec<(Channel, u64, std::time::Instant)>>,
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
     points: points::Refresh,
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    store_task: RefCell<Option<gtk::glib::JoinHandle<()>>>,
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    program: RefCell<[program::Account; 4]>,
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    twitch_menu: gtk::MenuButton,
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    twitch_feed: gtk::Box,
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    twitch_details: RefCell<BTreeMap<String, gtk::Label>>,
     #[cfg(feature = "lives-media")]
     auto_balance_history: RefCell<Vec<AutoBalanceHistory>>,
     #[cfg(feature = "lives-media")]
@@ -1146,6 +1177,8 @@ pub(crate) struct LivesPage {
     chest: gtk::Button,
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
     bonus: bonus::Queue,
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    rewards: rewards::Queue,
     auto: gtk::ToggleButton,
     auto_state: gtk::Label,
     auto_dir: Option<PathBuf>,
@@ -2097,6 +2130,7 @@ impl LivesPage {
 
     #[cfg(feature = "lives-media")]
     fn detach_video(&self, player: &webkit6::WebView) {
+        if !player.is_muted() { player.set_is_muted(true); }
         if player.parent().as_ref() == Some(self.player.root.upcast_ref()) {
             self.player.root.remove_overlay(player);
         } else if let Some(stage) = self.video_parking.borrow().as_ref()
@@ -2154,8 +2188,12 @@ impl LivesPage {
     }
 
     fn clear_view(self: &Rc<Self>, account: u8) {
+        #[cfg(feature = "lives-media")]
+        self.silence_twitch();
         #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
         {
+            self.twitch_menu.popdown();
+            self.rewards.selection.set(self.rewards.selection.get().wrapping_add(1));
             self.remove_channel_pilot(false);
             self.channel_fallback_deferred.set(false);
             self.channel_pilot_stable_count.set(0);
@@ -2182,6 +2220,8 @@ impl LivesPage {
             show_login_identity(button, platform, None);
         }
         self.auto_scope.borrow_mut().take();
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        { self.twitch_menu.popdown(); self.refresh_twitch_feed(); }
         self.show_auto_preference(false);
         self.auto.set_sensitive(false);
         if self.shown_account.replace(account) != account {
@@ -2255,6 +2295,15 @@ impl LivesPage {
         let filter = self.filter.get();
         let same_visible = self.display_catalog.borrow().iter().filter(|channel| filter.is_none_or(|p| channel.platform == p))
             .eq(display.iter().filter(|channel| filter.is_none_or(|p| channel.platform == p)));
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        if self.complete.get() && complete && !same_catalog && self.shown_twitch_profile().is_some() {
+            let favorites=self.program.borrow()[self.account_index()].saved.prefs.favorites.clone();
+            for c in &catalog {
+                if c.platform == Platform::Twitch && favorites.contains(&c.name) && !self.catalog.borrow().contains(c) {
+                    self.twitch_notice(self.account.get(),&c.name,"Favorito ao vivo");
+                }
+            }
+        }
         self.catalog.replace(catalog);
         self.display_catalog.replace(display);
         if same_catalog && !restored && *self.viewers.borrow() == *viewers && self.complete.get() == complete {
@@ -2343,6 +2392,8 @@ impl LivesPage {
             #[cfg(feature = "lives-media")]
             if self.auto_scope.borrow().is_some() { self.invalidate_chat_balance(); }
             self.auto_scope.replace(scope.map(|(c, s)| (c.to_owned(), s.to_owned())));
+            #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+            { self.twitch_menu.popdown(); self.bind_current_twitch_program(); self.refresh_twitch_feed(); }
             let enabled = scope.zip(self.auto_dir.as_deref()).is_some_and(|((character, _), dir)| {
                 crate::chrome_restock::live_playback_preference(dir, account, character)
             });
@@ -2568,6 +2619,8 @@ impl LivesPage {
         use webkit6::prelude::*;
         let account = self.account.get();
         if platform == Platform::Twitch {
+            #[cfg(feature = "dev-logs")]
+            if (1..=4).contains(&account) { self.program.borrow_mut()[usize::from(account - 1)] = program::Account::default(); }
             self.cancel_profile_recheck();
             self.auto_twitch_foreground_waiting.set(false);
             self.cancel_auto_twitch_work();
@@ -3037,6 +3090,8 @@ impl LivesPage {
         let valid = scope_current && same_session && !view.is_loading() && view.uri().as_deref().is_some_and(is_twitch_profile_document) && name.is_some();
         if valid {
             let now = std::time::Instant::now();
+            #[cfg(feature = "dev-logs")]
+            if let Some(name) = name { self.bind_program(scope.account, &scope.character, &scope.session, name); }
             self.auto_twitch_proofs.borrow_mut()[index] = Some(AutoTwitchProof { scope: scope.clone(), session: session.clone(), until: now + std::time::Duration::from_secs(30) });
             self.auto_twitch_next.borrow_mut()[index] = Some(now + std::time::Duration::from_secs(20));
             if self.root.is_mapped() && self.account.get() == scope.account && self.shown_account.get() == scope.account
@@ -3241,10 +3296,21 @@ impl LivesPage {
     }
 
     #[cfg(feature = "lives-media")]
-    fn forget_twitch_confirmation(&self, account: u8) {
+    pub(crate) fn forget_twitch_confirmation(&self, account: u8) {
         let index = usize::from(account - 1);
         self.confirmed_twitch_sessions.borrow_mut()[index] = None;
         self.auto_twitch_proofs.borrow_mut()[index] = None;
+        self.auto_twitch_next.borrow_mut()[index] = None;
+        #[cfg(feature = "dev-logs")]
+        { self.program.borrow_mut()[index] = program::Account::default(); }
+        if self.account.get() != account || self.shown_account.get() != account {
+            self.clear_auto_balance_history(account, Platform::Twitch);
+            return;
+        }
+        #[cfg(feature = "dev-logs")]
+        self.points.viewer.take();
+        #[cfg(feature = "dev-logs")]
+        { self.twitch_menu.popdown(); self.refresh_twitch_feed(); self.update_twitch_details(); }
         self.clear_platform_balance_history(Platform::Twitch);
         if self.selected.borrow().as_ref().is_some_and(|channel| channel.platform == Platform::Twitch) {
             self.invalidate_chat_balance();
@@ -3504,6 +3570,8 @@ impl LivesPage {
         inline.update_property(&[gtk::accessible::Property::Label(&description)]);
         buttons[index].1.update_property(&[gtk::accessible::Property::Description(&description)]);
         compact.show(points);
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        if channel.platform==Platform::Twitch { self.update_twitch_detail(&channel.name); }
     }
 
     #[cfg(feature = "lives-media")]
@@ -3653,6 +3721,8 @@ impl LivesPage {
         let mut resume = self.balance_resume_revision.get();
         resume[index] = None;
         self.balance_resume_revision.set(resume);
+        #[cfg(feature = "dev-logs")]
+        if channel.platform == Platform::Twitch { self.bind_current_twitch_program(); }
     }
 
     #[cfg(feature = "lives-media")]
@@ -3785,9 +3855,10 @@ impl LivesPage {
             if view.parent().is_none() { return gtk::glib::ControlFlow::Break }
             page.expire_balance_history();
             let Some(channel) = page.selected.borrow().clone() else { return gtk::glib::ControlFlow::Continue };
+            let parked = page.parked_manual_scope(account, &channel, &view);
             let current = check_owner(&page, &view)
                 && page.loaded_channel.borrow().as_ref() == Some(&channel)
-                && page.root.is_mapped() && view.is_mapped() && !view.is_loading();
+                && (page.root.is_mapped() || parked.is_some()) && view.is_mapped() && !view.is_loading();
             if !current || pending.get() || page.balance_login_suspended.get()[channel.platform.index()] { return gtk::glib::ControlFlow::Continue }
             let Some(uri) = view.uri() else { page.clear_chat_balance(); return gtk::glib::ControlFlow::Continue };
             if !page.accepts_visible_chat_uri(account, &channel, &view, &uri) {
@@ -3837,6 +3908,19 @@ impl LivesPage {
                 let (Some(page), Some(view)) = (weak_page.upgrade(), weak_view.upgrade()) else { return };
                 let raw = result.ok().filter(|value| value.is_string()).map(|value| value.to_str());
                 let points = raw.as_deref().and_then(parse_chat_balance);
+                if let Some(scope) = parked {
+                    if page.chat_balance_revision.get() == revision && view.is_mapped()
+                        && page.parked_manual_scope(account,&channel,&view).as_ref()==Some(&scope)
+                        && let Some(dir)=page.auto_dir.as_deref()
+                    {
+                        let _=crate::chrome_restock::with_live_document(dir,&scope,|| {
+                            if page.auto_twitch_confirmation(dir,account).is_none() {return}
+                            if raw.as_deref()==Some("#twitch_signin") {page.forget_twitch_confirmation(account);return}
+                            if points.is_some() {page.paint_auto_balance(account,&channel.url(),points);}
+                        });
+                    }
+                    return;
+                }
                 #[cfg(feature = "dev-logs")]
                 if page.chat_balance_revision.get() == revision
                     && page.account.get() == account && page.shown_account.get() == account
@@ -4687,6 +4771,11 @@ impl LivesPage {
         }
         self.selection_buttons.borrow_mut().clear();
         self.balance_rows.borrow_mut().clear();
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        {
+            self.twitch_details.borrow_mut().clear();
+            self.twitch_menu.set_visible(self.filter.get()!=Some(Platform::Kick));
+        }
         self.audience_rows.borrow_mut().clear();
         let catalog = self.display_catalog.borrow();
         let all_manual = self.manual.borrow();
@@ -4734,7 +4823,7 @@ impl LivesPage {
                     continue;
                 }
             }
-            for (channel, live) in catalog
+            let rows = catalog
                 .iter()
                 .map(|c| (c, true))
                 .chain(
@@ -4743,10 +4832,15 @@ impl LivesPage {
                         .filter(|c| !catalog.contains(c))
                         .map(|c| (c, false)),
                 )
-                .filter(|(c, _)| c.platform == p)
-            {
-                self.append_channel(channel, live);
+                .filter(|(c, _)| c.platform == p);
+            #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+            if p==Platform::Twitch && idleterino::enabled() {
+                let mut items:Vec<_>=rows.collect();
+                self.sort_twitch_rows(&mut items);
+                for (channel,live) in items { self.append_channel(channel,live); }
+                continue;
             }
+            for (channel,live) in rows {self.append_channel(channel,live);}
         }
         self.show_selection(false);
     }
@@ -4967,6 +5061,15 @@ impl LivesPage {
         inline_group.set_visible(wide);
         compact_balance.root.set_visible(!wide);
         self.balance_rows.borrow_mut().push((inline_balance, compact_balance));
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        if idleterino::enabled() && channel.platform==Platform::Twitch {
+            let detail=label("", "twitch-channel-detail");
+            detail.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            detail.set_visible(false);
+            item_root.append(&detail);
+            self.twitch_details.borrow_mut().insert(channel.name.clone(),detail);
+            self.update_twitch_detail(&channel.name);
+        }
         self.list.append(&item_root);
     }
 
@@ -5127,7 +5230,7 @@ pub(crate) fn build(
     let panels = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     panels.add_css_class("lives-panels");
     panels.set_vexpand_set(true);
-    let (directory, _, _) = panel("// CANAIS AO VIVO", false, true);
+    let (directory, _directory_header, _) = panel("// CANAIS AO VIVO", false, true);
     directory.set_hexpand_set(true);
     let directory_body = gtk::Box::new(gtk::Orientation::Vertical, 5);
     directory_body.add_css_class("lives-directory");
@@ -5476,6 +5579,16 @@ pub(crate) fn build(
         balance_history: RefCell::new(Vec::new()),
         #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
         points: points::Refresh::default(),
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        store_task: RefCell::default(),
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        program: RefCell::default(),
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        twitch_menu: gtk::MenuButton::new(),
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        twitch_feed: gtk::Box::new(gtk::Orientation::Vertical,10),
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        twitch_details: RefCell::default(),
         #[cfg(feature = "lives-media")]
         auto_balance_history: RefCell::new(Vec::new()),
         #[cfg(feature = "lives-media")]
@@ -5498,6 +5611,8 @@ pub(crate) fn build(
         chest,
         #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
         bonus: bonus::Queue::default(),
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        rewards: rewards::Queue::default(),
         auto,
         auto_state,
         auto_dir: automation_dir.map(Path::to_path_buf),
@@ -5622,6 +5737,8 @@ pub(crate) fn build(
         fixture_list_builds: Cell::new(0),
         audience_rows: RefCell::new(Vec::new()),
     });
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    if idleterino::enabled() {page.setup_twitch_menu(&_directory_header);}
     page.set_video_hidden(false);
     page.show_auto_preference(false);
     {
@@ -5658,6 +5775,12 @@ pub(crate) fn build(
     });
     #[cfg(feature = "lives-media")]
     for preview in &page.previews {
+        for (control,sound) in [(&preview.footer.sound,true),(&preview.footer.pause,false)] {
+            let weak=Rc::downgrade(&page);
+            control.connect_clicked(move |button| {
+                if let Some(page)=weak.upgrade(){page.player_control(button,sound);}
+            });
+        }
         let weak = Rc::downgrade(&page);
         let button = preview.button.downgrade();
         preview.photo.connect_clicked(move |_| {
@@ -5680,6 +5803,7 @@ pub(crate) fn build(
         move |_| {
             if let Some(page) = weak.upgrade() {
                 page.cancel_selection_resume();
+                page.silence_twitch();
                 page.park_previews();
                 page.auto_twitch_foreground_waiting.set(false);
                 page.cancel_profile_recheck();
@@ -5741,7 +5865,9 @@ pub(crate) fn build(
         if let Some(page) = weak.upgrade().filter(|p| p.shown_account.get() == p.account.get()) {
             if page.selected.borrow().as_ref().is_some_and(|channel| channel.platform == Platform::Twitch) {
                 #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
-                if page.auto.is_active() {
+                if !page.program.borrow()[page.account_index()].saved.prefs.auto_chest {
+                    page.error.inform("Coleta pausada nas opções da Twitch.");
+                } else if page.auto.is_active() {
                     page.error.inform("Auto ligado. Coleta de baús gratuitos da Twitch.");
                 } else {
                     page.error.inform("Ligue o Auto para coletar baús gratuitos da Twitch.");
@@ -5917,6 +6043,8 @@ mod tests {
     include!("idleterino_fixture.rs");
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
     include!("chrome_lives_chest_fixture.rs");
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    include!("chrome_lives_rewards_fixture.rs");
 
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
     #[test]

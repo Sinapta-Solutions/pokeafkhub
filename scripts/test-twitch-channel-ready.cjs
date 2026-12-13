@@ -75,10 +75,10 @@ test("navigation during video-only check prevents publication", async () => {
     assert.equal((await run(target, { leave: true })).result, "wrong-document");
 });
 
-function lowQualityCase({ latency, unavailable = false, height = 720, ad = false, open = false, intervene } = {}) {
+function lowQualityCase({ minimum=true, initial={}, latency, unavailable = false, height = 720, ad = false, open = false, intervene } = {}) {
     const file = name => fs.readFileSync(path.join(__dirname, "../src", name), "utf8");
     const url = "https://player.twitch.tv/?channel=alpha&muted=true&parent=www.twitch.tv";
-    const actions = [], listeners = {}, storage = {};
+    const actions = [], listeners = {}, storage = {...initial};
     if (latency !== undefined) storage.lowLatencyModeEnabled = latency;
     const video = { isConnected: true, videoHeight: height, paused: false, currentTime: 5, readyState: 4 };
     const radio = (textContent, flags) => ({
@@ -101,6 +101,7 @@ function lowQualityCase({ latency, unavailable = false, height = 720, ad = false
         location: { href: url },
         localStorage: {
             getItem(k) { return Object.hasOwn(storage, k) ? JSON.stringify(storage[k]) : null; },
+            removeItem(k) { delete storage[k]; },
             setItem(k, v) { if (unavailable) throw Error(); storage[k] = JSON.parse(v); } },
         console: { warn() {} },
         document: {
@@ -120,7 +121,7 @@ function lowQualityCase({ latency, unavailable = false, height = 720, ad = false
         },
     };
     page.window = page.top = page;
-    vm.runInNewContext(file("twitch_low_quality.js").replace("__PK_URL__", JSON.stringify(url)), page);
+    vm.runInNewContext(file("twitch_low_quality.js").replace("__PK_URL__", JSON.stringify(url)).replace("/*pk-minimum*/true",String(minimum)), page);
     return { actions, storage, apply: () => page.__pokehubLowQuality?.(video) };
 }
 
@@ -153,4 +154,16 @@ test("no quality switch over an ad, manual settings or a replaced channel", asyn
         await fixture.apply();
         assert.deepEqual(fixture.actions, ["user", "navigate"].includes(intervene) ? ["open"] : ["open", "close"]);
     }
+});
+
+test("Turning the minimum setting off only releases the app's previous 160p preference", async () => {
+    const initial = lowQualityCase().storage;
+    const released = lowQualityCase({minimum:false, initial});
+    await released.apply();
+    assert.deepEqual(released.actions, []);
+    assert.equal(released.storage["video-quality"], undefined);
+    const manual = {default:"480p30"};
+    const keep = lowQualityCase({minimum:false, initial:{...initial, "video-quality":manual}});
+    assert.deepEqual(keep.storage["video-quality"], manual);
+    assert.deepEqual(lowQualityCase({minimum:false}).storage,{});
 });

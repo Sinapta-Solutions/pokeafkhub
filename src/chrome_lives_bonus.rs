@@ -62,6 +62,7 @@ struct Target {
     selection: Option<u64>,
     character: String,
     session: String,
+    profile: PathBuf,
     document: Option<(String, String)>,
 }
 
@@ -72,7 +73,14 @@ impl LivesPage {
         }
         let href = view.uri()?.to_string();
         let parked = self.direct_chat_parked(view);
-        let (channel, character, session, document) = if parked {
+        let manual = self.selected.borrow().clone().and_then(|channel| {
+            let scope = self.parked_manual_scope(account, &channel, view)?;
+            Some((channel, scope))
+        });
+        let selection = (!parked || manual.is_some()).then(|| self.chat_balance_revision.get());
+        let (channel, character, session, document) = if let Some((channel, scope)) = manual {
+            (channel, scope.character, scope.session, Some((scope.document_href,scope.document_token)))
+        } else if parked {
             let proof = self.current_auto_balance_scope(account)?;
             let owners = self.direct_players.try_borrow().ok()?;
             let ((_, url), _) = owners
@@ -107,8 +115,14 @@ impl LivesPage {
             let (character, session) = self.auto_scope.borrow().clone()?;
             (channel, character, session, None)
         };
-        let selection = (!parked).then(|| self.chat_balance_revision.get());
-        Some(Target { channel, href, account, revision, parked, selection, character, session, document })
+        let accounts = self.program.try_borrow().ok()?;
+        let state = accounts.get(usize::from(account.checked_sub(1)?))?;
+        if state.character != character || state.session != session || (selection.is_some()
+            && self.points.viewer.borrow().as_deref() != Some(state.viewer.as_str())) {
+            return None;
+        }
+        let profile = state.file.clone()?;
+        Some(Target { channel, href, account, revision, parked, selection, character, session, document, profile })
     }
 
     pub(super) fn watch_bonus(self: &Rc<Self>, chat: &WebView, account: u8) {
@@ -144,6 +158,13 @@ impl LivesPage {
             let Some(script) = chest::observe_script(&target.channel.name, &target.href) else {
                 return ControlFlow::Continue;
             };
+            let (viewer,notify) = {
+                let states=page.program.borrow();
+                let state=&states[usize::from(account-1)];
+                (state.viewer.clone(),state.saved.prefs.notify_chat)
+            };
+            let args=serde_json::to_string(&(&viewer,&target.href,notify)).expect("valid chat scope");
+            let script = format!("(()=>{{let flags=0;try{{flags=({})(...{args})}}catch{{flags=4}}return JSON.stringify([flags,{script}])}})()",include_str!("lives_twitch_activity.js"));
             pending.set(true);
             let (weak, owner) = (Rc::downgrade(&page), view.downgrade());
             let (pending, revision, absent, observer) =
@@ -165,12 +186,25 @@ impl LivesPage {
                         absent.take();
                         return;
                     };
+                    let Ok((flags,raw))=serde_json::from_str::<(u8,String)>(&sample.to_str()) else {absent.take();return};
+                    if flags>0 && flags<=3 {
+                        for (bit,notice) in [(1,"Mencionaram você no chat"),(2,"Sorteio anunciado no chat")] {
+                            if flags & bit == 0 {continue}
+                            let key=(target.channel.name.clone(),bit);
+                            let mut accounts=page.program.borrow_mut();
+                            let state=&mut accounts[usize::from(account-1)];
+                            if !state.saved.prefs.notify_chat || state.chat_notices.get(&key).is_some_and(|at|at.elapsed() < Duration::from_secs(30)) { continue }
+                            state.chat_notices.insert(key,std::time::Instant::now());
+                            drop(accounts);
+                            page.twitch_notice(account,&target.channel.name,notice);
+                        }
+                    }
                     let result = observer.borrow_mut().observe(
                         account,
                         &target.channel.name,
                         &target.href,
                         target.revision,
-                        &sample.to_str(),
+                        &raw,
                     );
                     let path = attempt_path(dir, account, &target.channel.name);
                     if result == Observation::Absent {
@@ -178,7 +212,10 @@ impl LivesPage {
                             .take()
                             .filter(|(last, _)| last == &target)
                             .map_or(1, |(_, count)| if count == 4 { 1 } else { count + 1 });
-                        absent.replace(Some((target, count)));
+                        absent.replace(Some((target.clone(), count)));
+                        if count == 4 {
+                            page.chest_available(&target, false);
+                        }
                         if count == 4
                             && let Err(e) = release_confirmed(&path)
                             && e.kind() != std::io::ErrorKind::NotFound
@@ -198,6 +235,7 @@ impl LivesPage {
                         // Keep the click in the isolated world. Only the separate, read-only
                         // balance samples need the same page data as the channel list.
                         if path.exists() { return; }
+                        page.chest_available(&target, true);
                         if page.bonus.busy.get() || !page.allows_bonus(&view, &target) {
                             observer.replace(Observer::default());
                             return;
@@ -217,9 +255,30 @@ impl LivesPage {
         });
     }
 
+    fn chest_available(&self, target: &Target, available: bool) {
+        let mut accounts = self.program.borrow_mut();
+        let state = &mut accounts[usize::from(target.account - 1)];
+        let name = &target.channel.name;
+        let live = state.channels.entry(name.clone()).or_default();
+        if live.chest == available {return}
+        live.chest = available;
+        let prefs = &state.saved.prefs;
+        let notify = available && !prefs.auto_chest && prefs.notify_chest
+            && state.chest_notice.is_none_or(|t| t.elapsed() >= Duration::from_secs(900));
+        if notify {state.chest_notice = Some(std::time::Instant::now());}
+        drop(accounts);
+        if self.shown_account.get() == target.account {
+            self.update_twitch_detail(name);
+        }
+        if notify { self.twitch_notice(target.account, name, "Baú grátis disponível"); }
+    }
+
     fn allows_bonus(&self, view: &WebView, target: &Target) -> bool {
         let Some(dir) = self.auto_dir.as_deref() else { return false };
         let account = target.account;
+        let accounts = self.program.borrow();
+        let state = &accounts[usize::from(account - 1)];
+        if state.file.as_ref() != Some(&target.profile) || !state.saved.prefs.auto_chest {return false}
         // During a supervised dev run the operator may restrict which otherwise
         // eligible chat can proceed. The restriction never grants authorization.
         match std::fs::read_to_string(dir.join("twitch-bonus/validation-only")) {
@@ -253,7 +312,7 @@ impl LivesPage {
     ) -> bool {
         let Some(dir) = self.auto_dir.as_deref() else { return false };
         let account = target.account;
-        if self.bonus.busy.get()
+        if self.bonus.busy.get() || self.rewards.busy.get()
             || !offer.matches_current(account, &target.channel.name, &target.href, revision.get())
         {
             return false;
@@ -380,6 +439,11 @@ impl LivesPage {
                                     "Falha ao registrar a confirmação do baú.",
                                 );
                             }
+                            let saved = page.program.borrow_mut()[usize::from(account - 1)].credit_chest(&target.channel.name);
+                            if !saved {
+                                crate::chrome_activity::emit(dir,None,"error","lives.bau.historico","Falha ao salvar contagem do baú.");
+                            }
+                            if page.shown_account.get() == account { page.update_twitch_detail(&target.channel.name); }
                             #[cfg(test)]
                             page.bonus.credits.borrow_mut().push((account, target.channel.name.clone(), points));
                             crate::chrome_activity::emit(
@@ -389,10 +453,8 @@ impl LivesPage {
                                 "lives.bau.confirmado",
                                 "Crédito do baú confirmado no chat oficial.",
                             );
-                            if !target.parked {
-                                page.error
-                                    .inform(&format!("Baú confirmado. +{} pontos.", grouped_digits(points)));
-                            }
+                            page.twitch_notice(account, &target.channel.name,
+                                &format!("Baú confirmado. +{} pontos.", grouped_digits(points)));
                         } else {
                             crate::chrome_activity::emit(
                                 dir,

@@ -12,11 +12,20 @@ const INTERVAL: Duration = Duration::from_secs(60);
 #[derive(Default)]
 pub(super) struct Refresh {
     next: Cell<Option<Instant>>,
-    task: RefCell<Option<gtk::glib::JoinHandle<()>>>,
+    pub(super) task: RefCell<Option<gtk::glib::JoinHandle<()>>>,
     pub(super) viewer: RefCell<Option<String>>,
 }
 
 impl Refresh {
+    pub(super) fn request_refresh(&self) {
+        if !self.running() { self.next.set(None); }
+    }
+    pub(super) fn due_soon(&self) -> bool {
+        self.next.get().is_some_and(|next| {
+            let now = Instant::now();
+            next > now && next - now < Duration::from_secs(13)
+        })
+    }
     pub(super) fn cancel(&self) {
         if let Some(task) = self.task.take() {
             task.abort();
@@ -41,12 +50,17 @@ impl Drop for Refresh {
 impl LivesPage {
     pub(super) fn points_viewer(&self, name: &str) {
         let viewer = name.to_ascii_lowercase();
+        if self.account.get()==self.shown_account.get()
+            && let Some((character,session))=self.auto_scope.borrow().clone(){
+            self.bind_program(self.account.get(),&character,&session,&viewer);
+        }
         if self
             .points
             .viewer
             .replace(Some(viewer.clone()))
             .is_some_and(|previous| previous != viewer)
         {
+            self.twitch_menu.popdown();
             self.clear_platform_balance_history(Platform::Twitch);
             if self
                 .selected
@@ -57,9 +71,10 @@ impl LivesPage {
                 self.invalidate_chat_balance();
             }
         }
+        self.refresh_twitch_feed();
     }
 
-    fn points_current(&self, scope: &Scope, session: &NetworkSession) -> bool {
+    pub(super) fn points_current(&self, scope: &Scope, session: &NetworkSession) -> bool {
         self.account.get() == scope.account
             && self.direct_points_session().as_ref() == Some(session)
             && self
@@ -71,7 +86,7 @@ impl LivesPage {
                 })
     }
 
-    fn open_points_chat(&self, account: u8, channel: &Channel) -> Option<WebView> {
+    pub(super) fn open_points_chat(&self, account: u8, channel: &Channel) -> Option<WebView> {
         if self.loaded_channel.borrow().as_ref() == Some(channel)
             && let Some((owner, media)) = self.media.borrow().as_ref()
             && *owner == account
@@ -93,7 +108,8 @@ impl LivesPage {
         if !idleterino::enabled()
             || urls.is_empty()
             || self.points.next.get().is_some_and(|at| now < at)
-            || self.points.running()
+            || self.points.running() || self.shop_running() || self.rewards.busy.get()
+            || !self.rewards.waiting.borrow().is_empty()
         {
             return;
         }
@@ -107,6 +123,7 @@ impl LivesPage {
         {
             return;
         }
+        let viewer=self.points.viewer.borrow().clone();
         let mut channels = Vec::new();
         for url in urls {
             if let Some(channel) = Channel::link(url)
@@ -129,7 +146,7 @@ impl LivesPage {
                 for channel in part {
                     let Some(page) = weak
                         .upgrade()
-                        .filter(|p| p.points_current(&scope, &session))
+                        .filter(|p| p.points_current(&scope, &session) && *p.points.viewer.borrow()==viewer)
                     else {
                         return;
                     };
@@ -155,7 +172,7 @@ impl LivesPage {
                     };
                     let Some(page) = weak
                         .upgrade()
-                        .filter(|p| p.points_current(&scope, &session))
+                        .filter(|p| p.points_current(&scope, &session) && *p.points.viewer.borrow()==viewer)
                     else {
                         return;
                     };
@@ -167,7 +184,25 @@ impl LivesPage {
                         continue;
                     }
                     if with_live_document(&dir, &scope, || match reading {
-                        Reading::Amount(amount) => page.save_points(channel, amount, started),
+                        Reading::Amount(..) | Reading::Disabled => {
+                            {
+                                let mut states = page.program.borrow_mut();
+                                let a = &mut states[page.account_index()];
+                                // A confirmed WebKit session can display a balance while the
+                                // personal preferences for the newly selected account rebind.
+                                if a.file.is_some() && viewer.as_ref() == Some(&a.viewer)
+                                    && a.character == scope.character && a.session == scope.session {
+                                    let live = a.channels.entry(channel.name.clone()).or_default();
+                                    live.points_disabled = matches!(reading, Reading::Disabled);
+                                    live.tier = match reading { Reading::Amount(_, tier) => tier, _ => 0 };
+                                    if live.points_disabled { live.balance_at = None; }
+                                }
+                            }
+                            if let Reading::Amount(amount, _) = reading {
+                                page.save_points(channel, amount, started)
+                            }
+                            page.update_twitch_detail(&channel.name);
+                        }
                         Reading::SignIn => {
                             // Clearing history cancels outstanding work. This is the current task.
                             page.points.task.take();
@@ -214,13 +249,15 @@ impl LivesPage {
     }
 }
 
-struct Reader {
-    view: WebView,
+pub(super) struct Reader {
+    pub(super) view: WebView,
     expected: Rc<RefCell<String>>,
+    #[cfg(test)]
+    local_markup: Cell<bool>,
 }
 
 impl Reader {
-    fn new(session: &NetworkSession) -> Self {
+    pub(super) fn new(session: &NetworkSession) -> Self {
         let view = Media::new_view(session);
         view.allocate(360, 480, -1, None);
         view.connect_create(|_, _| None);
@@ -252,10 +289,18 @@ impl Reader {
                 true
             }
         });
-        Self { view, expected }
+        Self { view, expected, #[cfg(test)] local_markup: Cell::new(false) }
     }
 
-    fn load(&self, uri: &str) {
+    #[cfg(test)]
+    pub(super) fn local(&self, uri:&str, markup:&str) {
+        self.expected.replace(uri.to_owned());
+        assert!(self.view.network_session().unwrap().is_ephemeral());
+        self.local_markup.set(true);
+        self.view.load_html(markup, Some(uri));
+    }
+
+    pub(super) fn load(&self, uri: &str) {
         self.expected.replace(uri.to_owned());
         self.view.load_uri(uri);
     }
@@ -264,17 +309,24 @@ impl Reader {
 impl Drop for Reader {
     fn drop(&mut self) {
         self.view.stop_loading();
+        // libtest finalizes the WebKit cache on a different thread. Retire only
+        // the explicitly supplied synthetic documents while GTK can service them.
+        #[cfg(test)]
+        if self.local_markup.get() { self.view.terminate_web_process(); }
     }
 }
 
-enum Reading {
-    Amount(u64),
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(super) enum Reading {
+    Amount(u64, u8),
+    Disabled,
     SignIn,
 }
 
-async fn read(view: &WebView, uri: &str) -> Option<Reading> {
+pub(super) async fn read(view: &WebView, uri: &str) -> Option<Reading> {
+    let balance = TWITCH_CHAT_BALANCE.replace("/*channel-details*/false", "true");
     let script = format!(
-        "(()=>{{if(location.href!=={})return '#scope';return ({TWITCH_CHAT_BALANCE});}})()",
+        "(()=>{{if(location.href!=={})return '#scope';return ({balance});}})()",
         serde_json::to_string(uri).ok()?
     );
     let same = || view.uri().as_deref() == Some(uri) && !view.is_loading();
@@ -295,8 +347,14 @@ async fn read(view: &WebView, uri: &str) -> Option<Reading> {
             if raw == "#twitch_signin" {
                 return Some(Reading::SignIn);
             }
+            if raw == "#disabled" { return Some(Reading::Disabled); }
+            if raw.starts_with('[') {
+                let (amount, tier) = serde_json::from_str::<(u64, u8)>(&raw).ok()?;
+                return (amount > 0 && amount <= 2_147_483_647 && tier <= 4)
+                    .then_some(Reading::Amount(amount, tier));
+            }
             if let Some(points) = parse_chat_balance(&raw) {
-                return Some(Reading::Amount(points));
+                return Some(Reading::Amount(points, 0));
             }
             if matches!(raw.as_str(), "#scope" | "#ambiguous" | "#invalid_number") {
                 return None;

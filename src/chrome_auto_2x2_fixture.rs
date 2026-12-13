@@ -332,7 +332,7 @@ fn runtime_auto_two_platforms_same_account() {
             let footers = h.lives.fixture_watch_info();
             for ((name, state, seconds, rect), (expected, video)) in footers.iter().zip([(slug, top), (other, bottom)]) {
                 assert_eq!(name, expected);
-                assert!(state.starts_with("Aquecendo"), "{name} {state}");
+                assert!(state.starts_with("Vídeo"), "{name} {state}");
                 assert!(*seconds > 0 && *seconds >= *elapsed.entry(expected).or_insert(0));
                 elapsed.insert(expected, *seconds);
                 assert!(rect.y() >= video.y() + video.height() - 1.);
@@ -364,6 +364,17 @@ fn runtime_auto_two_platforms_same_account() {
                     let changed = initial[index].iter().zip(&photos_now[index]).filter(|(a,b)| a != b).count();
                     assert!(changed < 64, "photo changed while video ran: {changed}");
                     eprintln!("TWITCH_PHOTO slot={index} changed_bytes={changed} frames={}..{}",old["frames"],new["frames"]);
+                }
+                if captures == 0 {
+                    let [primary,secondary] = h.lives.fixture_audio();
+                    assert!(primary.is_mapped() && secondary.is_mapped());
+                    secondary.emit_clicked();
+                    wait("sound follows the lower photo only", &|| !other_view.is_muted() && player.is_muted());
+                    primary.emit_clicked();
+                    wait("sound moved to the upper photo", &|| other_view.is_muted() && !player.is_muted());
+                    primary.emit_clicked();
+                    assert!(other_view.is_muted() && player.is_muted());
+                    eprintln!("TWITCH_AUDIO lower=1 upper=1 exclusive=true muted=true");
                 }
                 switch.emit_clicked();
                 assert!(switch.is_active() && !photos.iter().any(|p| p.is_mapped()));
