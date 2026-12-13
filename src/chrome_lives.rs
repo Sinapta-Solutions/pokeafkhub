@@ -3852,6 +3852,8 @@ impl LivesPage {
                 }
             }
             pending.set(true);
+            #[cfg(feature = "dev-logs")]
+            let started = std::time::Instant::now();
             let revision = page.chat_balance_revision.get();
             let weak_page = Rc::downgrade(&page);
             let weak_view = view.downgrade();
@@ -3885,6 +3887,9 @@ impl LivesPage {
                 let (Some(page), Some(view)) = (weak_page.upgrade(), weak_view.upgrade()) else { return };
                 let raw = result.ok().filter(|value| value.is_string()).map(|value| value.to_str());
                 let points = raw.as_deref().and_then(parse_chat_balance);
+                #[cfg(feature = "dev-logs")]
+                if points.is_some() && channel.platform == Platform::Twitch
+                    && !page.current_points_read(account, &channel.name, started) { return }
                 if let Some(scope) = parked {
                     if page.chat_balance_revision.get() == revision && view.is_mapped()
                         && page.parked_manual_scope(account,&channel,&view).as_ref()==Some(&scope)
@@ -3941,7 +3946,12 @@ impl LivesPage {
                     page.chat_balance_test_value.set(points);
                     let page_weak = Rc::downgrade(&page);
                     page.chat_balance_test_delivery.replace(Some(Box::new(move || {
-                        if let Some(page) = page_weak.upgrade() { page.apply_chat_balance(account, &channel, &view, revision, &uri, points); }
+                        if let Some(page) = page_weak.upgrade() {
+                            #[cfg(feature = "dev-logs")]
+                            if points.is_some() && channel.platform == Platform::Twitch
+                                && !page.current_points_read(account, &channel.name, started) { return }
+                            page.apply_chat_balance(account, &channel, &view, revision, &uri, points);
+                        }
                     })));
                     return;
                 }
@@ -6178,22 +6188,22 @@ mod tests {
         assert!(!player.is_visible() && !popout.is_visible());
         assert!(!page.confirmed_twitch_chat_session(2, &native));
         assert_eq!(page.fixture_media_load_count().0, 0);
-        native.evaluate_javascript(r#"{
+        let evaluate = |script: &str| gtk::glib::MainContext::default()
+            .block_on(native.evaluate_javascript_future(script, None, None)).unwrap().to_boolean();
+        assert!(evaluate(r#"(() => {
             const v = document.querySelector('video');
             v.pause();
             const before = v.currentTime, frames = v.getVideoPlaybackQuality().totalVideoFrames;
-            v.addEventListener('timeupdate', () => {
+            v.addEventListener('timeupdate', function advanced() {
                 if (!v.paused && v.currentTime > before && v.getVideoPlaybackQuality().totalVideoFrames > frames) {
+                    v.removeEventListener('timeupdate', advanced);
                     document.querySelector('[data-test-selector="copo-balance-string"]').textContent = '660';
-                    document.title = 'advanced';
                 }
             });
-            document.title = 'paused';
-        }"#, None, None, gtk::gio::Cancellable::NONE, |r| { r.unwrap(); });
-        fixture_wait("paused on the channel", &|| native.title().as_deref() == Some("paused"));
+            return v.paused;
+        })()"#), "paused on the channel");
         page.video_resume.emit_clicked();
-        fixture_wait("video advances in the same document after resume", &|| native.title().as_deref() == Some("advanced"));
-        fixture_wait("same visible counter updated", &|| page.fixture_balance() == Some(660));
+        fixture_wait("frames and time advanced in the same document and counter updated", &|| page.fixture_balance() == Some(660));
         assert_eq!(page.fixture_channel_pilot_load_starts.get(), 1);
         assert_eq!(page.fixture_media_load_count().0, 0);
         assert_eq!(page.fixture_published_channel_view(), Some(native.clone()));
@@ -6201,11 +6211,11 @@ mod tests {
             .unwrap_or_default().contains("Quadros avançando e controle da conta presente."));
         page.profile_recheck_fixture.borrow_mut()[0] = Some(
             "<header><button data-a-target='login-button'>Log In</button></header>".into());
-        native.evaluate_javascript(r#"{
+        assert!(evaluate(r#"(() => {
             document.querySelector('nav').innerHTML = '<button data-a-target="login-button">Log In</button>';
-            document.title = 'signed-out';
-        }"#, None, None, gtk::gio::Cancellable::NONE, |r| { r.unwrap(); });
-        fixture_wait("anonymous channel still has the previous numeric counter", &|| native.title().as_deref() == Some("signed-out"));
+            return !!document.querySelector('[data-a-target="login-button"]')
+                && document.querySelector('[data-test-selector="copo-balance-string"]').textContent === '660';
+        })()"#), "anonymous channel still has the previous numeric counter");
         fixture_wait("profile rechecked after sign-out with stale counter", &|| {
             page.fixture_balance().is_none() && !page.confirmed_twitch_chat_session(1, &native)
         });

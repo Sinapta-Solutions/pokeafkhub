@@ -283,6 +283,9 @@ fn twitch_store_checks_receipts_and_never_retries_an_uncertain_charge() {
         session: page.media_session(1).unwrap(),
         until: Instant::now() + std::time::Duration::from_secs(120),
     });
+    page.rewards.repeat_chat_before_receipt.set(true);
+    let earlier = Instant::now();
+    let alpha = Channel::named(Platform::Twitch, "alpha").unwrap();
     page.root.set_visible(false);
     auto();
     assert!(!done());
@@ -294,6 +297,24 @@ fn twitch_store_checks_receipts_and_never_retries_an_uncertain_charge() {
         page.program.borrow()[0].saved.ledger.entries[0].source,
         Some(("alpha".into(), 300))
     );
+    let check_history = || {
+        let states = page.program.borrow();
+        let week = report::Report::week(&states[0], rewards::now()).unwrap();
+        assert_eq!(week.records.len(), 1, "only the confirmed store receipt");
+        assert_eq!(week.records[0].amount, 300);
+        assert!(matches!(week.records[0].kind, report::RecordKind::Bonus(_)));
+    };
+    assert!(!page.rewards.repeat_chat_before_receipt.get());
+    assert!(!page.current_points_read(1, "alpha", earlier));
+    assert!(page.current_points_read(1, "beta", earlier));
+    assert!(page.current_points_read(2, "alpha", earlier));
+    page.save_points(&alpha, 900, earlier);
+    assert_eq!(page.program.borrow()[0].channels["alpha"].balance, Some(600));
+    page.save_points(&alpha, 600, Instant::now());
+    assert_eq!(page.program.borrow()[0].today("alpha").unwrap().spent, 300);
+    assert_eq!(page.program.borrow()[0].today("alpha").unwrap().earned, 0);
+    eprintln!("TWITCH_DEBIT confirmed=600 stale_900=rejected fresh=600 spent=300 unrelated=preserved");
+    check_history();
     page.root.set_visible(true);
     eprintln!(
         "TWITCH_AUTO_REWARD synthetic=true no_proof=blocked hidden=true slot=1 no_repeat=true"
@@ -366,6 +387,7 @@ fn twitch_store_checks_receipts_and_never_retries_an_uncertain_charge() {
     assert!(page.program.borrow()[0].saved.ledger.pending.is_some());
     assert_eq!(page.rewards.sends.get(), 2);
     page.track_points(1, "alpha", 600);
+    check_history();
     assert!(
         page.program.borrow()[0].outside.is_empty(),
         "a pending receipt must stay pending"

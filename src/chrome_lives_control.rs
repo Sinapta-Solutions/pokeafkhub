@@ -350,12 +350,7 @@ impl Request {
                             self.target.checked(page, || {
                                 let mut states = page.program.borrow_mut();
                                 let a = &mut states[self.i()];
-                                if a.saved.ledger.pending.as_ref() == Some(&attempt) {
-                                    a.saved.ledger.pending = None;
-                                    if !a.save() {
-                                        a.saved.ledger.pending = Some(attempt.clone())
-                                    }
-                                }
+                                a.resolve(&attempt, Resolution::NotSent);
                             })?;
                             return None;
                         }
@@ -371,12 +366,30 @@ impl Request {
                 if before.checked_sub(after) != Some(self.order.offer.cost) {
                     continue;
                 }
+                #[cfg(test)]
+                if page.rewards.repeat_chat_before_receipt.replace(false) {
+                    page.track_points(self.target.scope.account, &self.order.slug, before);
+                }
                 self.target.checked(page, || {
-                    page.program.borrow_mut()[self.i()]
-                        .resolve(&attempt, Resolution::Receipt)
-                        .then_some(())
+                    let mut accounts = page.program.borrow_mut();
+                    let a = &mut accounts[self.i()];
+                    if a.saved.ledger.pending.as_ref() != Some(&attempt) {
+                        return None;
+                    }
+                    // Repeated samples of the same balance do not supersede an exact receipt.
+                    // Book it while the order is still pending, in the same durable write.
+                    let slug = &self.order.slug;
+                    if let Some(live) = a.channels.get_mut(slug) {
+                        let at = Instant::now();
+                        if live.balance == Some(before) || live.balance == Some(after) {
+                            a.record(slug, after, at);
+                        } else if live.balance_at.is_some() {
+                            // Preserve a newer combined balance and reject earlier async reads.
+                            live.balance_at = Some(at);
+                        }
+                    }
+                    a.resolve(&attempt, Resolution::Receipt).then_some(())
                 })??;
-                page.track_points(self.target.scope.account, &self.order.slug, after);
                 page.points.request_refresh();
                 page.twitch_redemption_result(
                     self.target.scope.account,

@@ -647,6 +647,8 @@ fn observe_auto_balance(
             let script = script.replace(&channel.url, &expected);
             pending.set(true);
             let current = revision.get();
+            #[cfg(feature = "dev-logs")]
+            let started = Instant::now();
             let pending = pending.clone();
             let revision = revision.clone();
             let (page, owner) = (Rc::downgrade(&page), chat.downgrade());
@@ -667,7 +669,11 @@ fn observe_auto_balance(
                             page.forget_twitch_confirmation(scope.account);
                             return;
                         }
-                        page.paint_auto_balance(scope.account, &channel.url, raw.as_deref().and_then(chrome_lives::parse_chat_balance));
+                        let points = raw.as_deref().and_then(chrome_lives::parse_chat_balance);
+                        #[cfg(feature = "dev-logs")]
+                        if points.is_some() && let Some(crate::chrome_lives_auto::Destination::Twitch(slug)) = channel.destination()
+                            && !page.current_points_read(scope.account, slug, started) { return }
+                        page.paint_auto_balance(scope.account, &channel.url, points);
                     }
                 });
             });

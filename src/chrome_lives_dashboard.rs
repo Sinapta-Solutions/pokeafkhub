@@ -2,8 +2,8 @@
 use super::{
     options::Profile,
     program::{Account, Kind},
-    report::Report,
-    rewards::{Entry, now},
+    report::{Record, RecordKind, Report},
+    rewards::now,
     *,
 };
 use gtk::{Orientation::{Horizontal, Vertical}, gio, glib};
@@ -203,25 +203,47 @@ fn history_list(records: &gio::ListStore) -> gtk::ListView {
     factory.connect_bind(|_, item| {
         let item = item.downcast_ref::<gtk::ListItem>().unwrap();
         let record = item.item().and_downcast::<glib::BoxedAnyObject>().unwrap();
-        let e = record.borrow::<Entry>();
+        let e = record.borrow::<Record>();
         let date = glib::DateTime::from_unix_local(e.time as i64).ok();
-        let clock = date.as_ref().and_then(|d| d.format("%H:%M").ok());
-        let origin = e.source.as_ref().map_or("Registro manual", |(name, _)| name);
+        let daily = e.kind == RecordKind::Daily;
+        let clock = date.as_ref().and_then(|d| d.format(if daily { "%d/%m" } else { "%H:%M" }).ok());
         let line = gtk::Box::new(Horizontal, 7);
         line.set_height_request(ROW_HEIGHT);
         line.add_css_class("tw-data-row");
         let time = label(clock.as_deref().unwrap_or("—"), "tw-stamp");
         time.set_width_request(76);
         line.append(&time);
-        line.append(&cell(origin, "tw-origin"));
-        let kind = e.package.kind;
-        line.append(&symbol(kind, 15));
-        let bonus = label(&format!("{} +{} h", kind.label(), e.package.hours), "tw-record");
-        bonus.add_css_class(tone(kind));
-        line.append(&bonus);
-        if let Some(stamp) = date.and_then(|d| d.format("%d/%m/%Y %H:%M").ok()) {
-            let cost = e.source.as_ref().map(|(_, n)| format!(" · {} pts", grouped_digits(*n))).unwrap_or_default();
-            line.set_tooltip_text(Some(&format!("{stamp} · {origin}{cost}")));
+        line.append(&cell(&e.slug, "tw-origin"));
+        let cost = grouped_digits(e.amount);
+        let detail = match &e.kind {
+            RecordKind::Bonus(package) => {
+                let kind = package.kind;
+                line.append(&symbol(kind, 15));
+                let bonus = label(&format!("{} +{} h", kind.label(), package.hours), "tw-record");
+                bonus.add_css_class(tone(kind));
+                line.append(&bonus);
+                if e.amount > 0 { format!(" · {cost} pts") } else { String::new() }
+            }
+            RecordKind::Observed(estimate) => {
+                if let Some(p) = estimate {
+                    let hint = label(&format!("≈ {} {} h", p.kind.label(), p.hours), "tw-record");
+                    hint.add_css_class(tone(p.kind));
+                    line.append(&hint);
+                }
+                line.append(&label(&format!("−{cost} pts"), "tw-record"));
+                if estimate.is_some() {
+                    " · Bônus estimado pelo preço do canal.".into()
+                } else {
+                    " · Gasto observado na Twitch. Bônus não identificado.".into()
+                }
+            }
+            RecordKind::Daily => {
+                line.append(&label(&format!("Sem detalhes · −{cost} pts"), "tw-record"));
+                " · Gastos do dia sem detalhes individuais.".into()
+            }
+        };
+        if let Some(stamp) = date.and_then(|d| d.format(if daily { "%d/%m/%Y" } else { "%d/%m/%Y %H:%M" }).ok()) {
+            line.set_tooltip_text(Some(&format!("{stamp} · {}{detail}", e.slug)));
         }
         item.set_child(Some(&line));
     });
@@ -351,7 +373,7 @@ impl Dashboard {
             label.set_text(&hours.map_or_else(|| "—".into(), |h| format!("{h} h")));
             bar.set(hours.unwrap_or(0), peak);
         }
-        let values = week.map(|w| {
+        let values = week.as_ref().map(|w| {
             let duration = w.duration();
             [
                 duration.split(" · ").next().unwrap_or(&duration).to_owned(),
@@ -365,16 +387,13 @@ impl Dashboard {
             label.set_tooltip_text(Some(&value));
         }
 
-        let entries = &a.saved.ledger.entries;
-        let first = entries.partition_point(|e| e.time < t.saturating_sub(7 * 86400));
-        let end = entries.partition_point(|e| e.time <= t);
-        let visible = &entries[first..end];
+        let visible = week.as_ref().map(|w| w.records.as_slice()).unwrap_or_default();
         self.empty_records.set_visible(visible.is_empty());
         // Keep unchanged list items (including the focused row) when a record arrives or expires.
         let old = self.records.n_items() as usize;
-        let same = |i: usize, entry: &Entry| {
+        let same = |i: usize, entry: &Record| {
             self.records.item(i as u32).and_downcast::<glib::BoxedAnyObject>()
-                .is_some_and(|v| *v.borrow::<Entry>() == *entry)
+                .is_some_and(|v| *v.borrow::<Record>() == *entry)
         };
         let head = visible.iter().rev().take(old).enumerate().take_while(|(i, e)| same(*i, e)).count();
         if head == old && head == visible.len() {

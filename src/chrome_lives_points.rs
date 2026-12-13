@@ -233,7 +233,10 @@ impl LivesPage {
         self.points.task.replace(Some(task));
     }
 
-    fn save_points(&self, channel: &Channel, amount: u64, started: Instant) {
+    pub(super) fn save_points(&self, channel: &Channel, amount: u64, started: Instant) {
+        if !self.current_points_read(self.account.get(), &channel.name, started) {
+            return;
+        }
         let history = self.balance_history.borrow();
         if history
             .iter()

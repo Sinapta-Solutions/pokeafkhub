@@ -157,6 +157,52 @@ pub(super) struct Day {
     pub earned: u64,
     pub spent: u64,
     pub chests: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub debits: Vec<Debit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shop_spent: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<Debit>,
+}
+
+// Observations are for history only. They cannot extend a bonus or authorize renewal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Debit {
+    pub time: u64,
+    pub amount: u64,
+    pub estimate: Option<Package>,
+}
+
+impl Day {
+    pub(super) fn push_debit(&mut self, debit: Debit, released: bool) {
+        let index = if released {
+            self.debits.partition_point(|d| d.time < debit.time)
+        } else {
+            self.debits.len()
+        };
+        self.debits.insert(index, debit);
+        if self.debits.len() > 256 {
+            self.debits.remove(0);
+        }
+    }
+    fn valid(&self) -> bool {
+        self.debits.len() <= 256
+            && self.debits.iter().chain(&self.held).all(|d| {
+                (1..=253_402_300_799).contains(&d.time)
+                    && (1..=rewards::MAX_POINTS).contains(&d.amount)
+                    && d.estimate.is_none_or(|p| HOURS.contains(&p.hours))
+            })
+            && self
+                .debits
+                .iter()
+                .chain(&self.held)
+                .map(|d| d.amount)
+                .sum::<u64>()
+                <= self
+                    .spent
+                    .saturating_sub(self.shop_spent.unwrap_or_default())
+            && self.shop_spent.unwrap_or_default() <= self.spent
+    }
 }
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -366,12 +412,25 @@ impl Account {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Saved::default(),
             Err(e) => return Err(e),
         };
-        if !saved.prefs.valid()
+        let mut held = saved
+            .daily
+            .values()
+            .flat_map(|rows| rows.iter())
+            .filter_map(|(slug, day)| day.held.as_ref().map(|d| (slug, d)));
+        let matching_hold = held.next().is_none_or(|(slug, d)| {
+            saved.ledger.pending.as_ref().is_some_and(|p| {
+                p.order.slug == *slug
+                    && (p.order.offer.cost..=p.before).contains(&d.amount)
+                    && d.estimate.is_none()
+            }) && held.next().is_none()
+        });
+        if !matching_hold
+            || !saved.prefs.valid()
             || !saved.ledger.valid()
             || saved
                 .daily
                 .values()
-                .any(|items| !items.keys().all(|n| valid_slug(n)))
+                .any(|items| items.iter().any(|(n, day)| !valid_slug(n) || !day.valid()))
         {
             return Err(io::Error::other("preferências da Twitch inválidas"));
         }
@@ -484,8 +543,13 @@ impl Account {
         }
         reset
     }
-    fn record(&mut self, slug: &str, value: u64, now: Instant) -> bool {
+    pub(super) fn record(&mut self, slug: &str, value: u64, now: Instant) -> bool {
         self.roll_day();
+        if value > rewards::MAX_POINTS {
+            return false;
+        }
+        let t = rewards::now();
+        let estimate = self.check_outside(slug, value, now, t);
         let live = self.channels.entry(slug.into()).or_default();
         live.balance_at = Some(now);
         let Some(old) = live.balance.replace(value) else {
@@ -504,9 +568,38 @@ impl Account {
         let Some(date) = self.gain_day.clone() else {
             return false;
         };
+        // A single sample can include both the order and a chat redemption.
+        // Keep the whole drop intact until we know whether the order was sent.
+        let hold = self.saved.ledger.pending.as_ref().is_some_and(|p| {
+            p.order.slug == slug
+                && p.before == old
+                && old.saturating_sub(value) >= p.order.offer.cost
+        }) && !self
+            .saved
+            .daily
+            .values()
+            .any(|rows| rows.get(slug).is_some_and(|d| d.held.is_some()));
         let day = self.day(date, slug);
         day.earned = day.earned.saturating_add(value.saturating_sub(old));
-        day.spent = day.spent.saturating_add(old.saturating_sub(value));
+        if value < old {
+            let amount = old - value;
+            // Attribute a Hub debit to the day the balance changed, even across midnight.
+            // For legacy days the report can only reconcile old receipts by date.
+            if day.spent == 0 {
+                day.shop_spent = Some(0);
+            }
+            day.spent = day.spent.saturating_add(amount);
+            let debit = Debit {
+                time: t,
+                amount,
+                estimate,
+            };
+            if hold {
+                day.held = Some(debit);
+            } else {
+                day.push_debit(debit, false);
+            }
+        }
         true
     }
 }
@@ -786,6 +879,19 @@ impl LivesPage {
         }
     }
 
+    // The shop, foreground chat, Auto and list can finish out of order.
+    pub(crate) fn current_points_read(&self, account: u8, slug: &str, started: Instant) -> bool {
+        self.program
+            .borrow()
+            .get(usize::from(account.wrapping_sub(1)))
+            .is_some_and(|a| {
+                a.channels
+                    .get(slug)
+                    .and_then(|l| l.balance_at)
+                    .is_none_or(|at| at <= started)
+            })
+    }
+
     pub(super) fn track_points(&self, account: u8, slug: &str, value: u64) {
         let mut accounts = self.program.borrow_mut();
         let Some(state) = accounts.get_mut(usize::from(account.saturating_sub(1))) else {
@@ -824,10 +930,6 @@ impl LivesPage {
                 )
             });
         let was_failed = state.write_failed;
-        // During a Hub redemption the balance may arrive before or after its receipt.
-        if !self.rewards.busy.get() {
-            state.check_outside(slug, value, now, rewards::now());
-        }
         if state.record(slug, value, now) && !state.save() && !was_failed {
             self.error.show(
                 "Não foi possível salvar os pontos.",
@@ -1173,6 +1275,262 @@ mod tests {
             assert_eq!(live.minutes_left(120), expected);
         }
     }
+    #[test]
+    fn repeated_chat_debits_are_distinct_and_estimates_never_grant_hours() {
+        use super::super::report::{RecordKind, Report};
+        let mut a = Account::default();
+        let at = Instant::now();
+        let item = Offer {
+            available: true,
+            cost: 450,
+            package: Package {
+                kind: Kind::Capture,
+                hours: 1,
+            },
+            title: "pokeAFK +10% Captura · 1h".into(),
+        };
+        a.partners.insert("alpha".into());
+        assert!(!a.record("alpha", 1350, at));
+        a.channels
+            .get_mut("alpha")
+            .unwrap()
+            .replace_offers(vec![item.clone()], at);
+        assert!(a.record("alpha", 900, at));
+        assert!(!a.record("alpha", 900, at));
+        let mut another = item.clone();
+        another.package.kind = Kind::Xp;
+        another.title = "pokeAFK +10% XP · 1h".into();
+        a.channels
+            .get_mut("alpha")
+            .unwrap()
+            .replace_offers(vec![item.clone(), another], at);
+        assert!(a.record("alpha", 450, at));
+        assert!(!a.record("alpha", u64::MAX, at));
+        assert!(a.record("alpha", 0, at));
+        let report = Report::week(&a, rewards::now()).unwrap();
+        assert_eq!(report.records.len(), 3);
+        assert_eq!(
+            report.records[0].kind,
+            RecordKind::Observed(Some(item.package))
+        );
+        assert_eq!(report.records[1].kind, RecordKind::Observed(None));
+        assert!(report.records.iter().all(|r| r.amount == 450));
+        assert_eq!(report.sums.spent, 1350);
+        assert_eq!(report.hours, [0; 3]);
+        assert!(a.saved.ledger.entries.is_empty() && a.saved.ledger.pending.is_none());
+        let mut day = a.today("alpha").unwrap().clone();
+        assert!(day.valid());
+        day.debits[0].estimate.as_mut().unwrap().hours = 2;
+        assert!(!day.valid());
+        day.debits[0].estimate = None;
+        day.debits[0].amount += 1;
+        assert!(!day.valid());
+    }
+
+    fn chat_test_order() -> rewards::Purchase {
+        rewards::Purchase {
+            slug: "alpha".into(),
+            offer: Offer {
+                package: Package {
+                    kind: Kind::Xp,
+                    hours: 1,
+                },
+                cost: 300,
+                title: "pokeAFK +10% XP · 1h".into(),
+                available: true,
+            },
+        }
+    }
+
+    #[test]
+    fn receipt_splits_a_combined_chat_drop_and_preserves_the_later_balance() {
+        use super::super::{
+            report::{RecordKind, Report},
+            rewards::{Attempt, Resolution},
+        };
+        let dir =
+            std::env::temp_dir().join(format!("twitch-review-{}", glib::uuid_string_random()));
+        crate::private_dir(&dir).unwrap();
+        let now = Instant::now();
+        let order = chat_test_order();
+        let load = || Account::load(&dir, 1, "trainer", "restart", "combined").unwrap();
+        let mut a = load();
+        let attempt = Attempt {
+            order,
+            time: rewards::now(),
+            before: 900,
+        };
+        a.record("alpha", 900, now);
+        a.saved.ledger.pending = Some(attempt.clone());
+        a.record("alpha", 150, now);
+        assert!(a.save());
+        let pending = Report::week(&a, rewards::now()).unwrap();
+        assert_eq!(
+            pending.records[0].amount, 750,
+            "no assumed receipt while pending"
+        );
+        assert!(a.resolve(&attempt, Resolution::Receipt));
+        assert_eq!(a.channels["alpha"].balance, Some(150));
+        let a = load();
+        let r = Report::week(&a, rewards::now()).unwrap();
+        assert_eq!(r.records.iter().map(|d| d.amount).sum::<u64>(), 750);
+        assert_eq!(r.sums.spent, 750);
+        assert_eq!(r.records.len(), 2);
+        assert!(
+            r.records
+                .iter()
+                .any(|d| d.kind == RecordKind::Observed(None) && d.amount == 450)
+        );
+        assert_eq!(r.hours, [1, 0, 0]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn midnight_receipt_and_observation_share_one_accounting_day() {
+        use super::super::{
+            report::Report,
+            rewards::{Attempt, Resolution},
+        };
+        let dir =
+            std::env::temp_dir().join(format!("twitch-review-{}", glib::uuid_string_random()));
+        crate::private_dir(&dir).unwrap();
+        let now = Instant::now();
+        let order = chat_test_order();
+        let midnight = glib::DateTime::from_local(2026, 12, 7, 0, 0, 0.)
+            .unwrap()
+            .to_unix() as u64;
+        let mut a = Account::load(&dir, 1, "trainer", "session", "midnight").unwrap();
+        let attempt = Attempt {
+            order,
+            time: midnight - 1,
+            before: 900,
+        };
+        a.record("alpha", 900, now);
+        a.saved.ledger.pending = Some(attempt.clone());
+        a.record("alpha", 600, now);
+        let (_, mut rows) = a.saved.daily.pop_first().unwrap();
+        rows.get_mut("alpha").unwrap().held.as_mut().unwrap().time = midnight + 1;
+        a.saved.daily.insert("2026-12-07".to_owned(), rows);
+        assert!(a.resolve(&attempt, Resolution::Receipt));
+        let w = Report::week(&a, midnight + 6 * 86400 + 3600).unwrap();
+        assert_eq!(w.sums.spent, 300);
+        assert_eq!(w.records.len(), 1);
+        assert_eq!(w.records[0].time, midnight + 1);
+        let last = Report::week(&a, midnight + 7 * 86400).unwrap();
+        assert_eq!(last.sums.spent, 300);
+        assert_eq!(
+            Report::week(&a, midnight + 7 * 86400 + 2)
+                .unwrap()
+                .sums
+                .spent,
+            0
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reporting_a_redemption_keeps_the_observed_spend_without_inventing_a_receipt() {
+        use super::super::{
+            report::{RecordKind, Report},
+            rewards::{Attempt, Resolution},
+        };
+        let dir =
+            std::env::temp_dir().join(format!("twitch-review-{}", glib::uuid_string_random()));
+        crate::private_dir(&dir).unwrap();
+        let now = Instant::now();
+        let order = chat_test_order();
+        let load = || Account::load(&dir, 1, "trainer", "session", "reported").unwrap();
+        let mut a = load();
+        let attempt = Attempt {
+            order,
+            time: rewards::now(),
+            before: 900,
+        };
+        a.record("alpha", 900, now);
+        a.saved.ledger.pending = Some(attempt.clone());
+        a.record("alpha", 600, now);
+        assert!(a.save());
+        assert!(load().resolve(&attempt, Resolution::Reported));
+        let a = load();
+        let w = Report::week(&a, rewards::now()).unwrap();
+        assert_eq!(a.saved.ledger.entries[0].source, None);
+        assert!(
+            w.records.iter().any(|r| r.slug == "alpha"
+                && r.kind == RecordKind::Observed(None)
+                && r.amount == 300)
+        );
+        assert_eq!(w.records.iter().map(|r| r.amount).sum::<u64>(), 300);
+        assert_eq!(w.sums.spent, 300);
+        assert_eq!(w.hours, [1, 0, 0]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn uncertain_shop_never_consumes_independent_chat_debits() {
+        use super::super::{
+            report::Report,
+            rewards::{Attempt, Resolution},
+        };
+        let dir =
+            std::env::temp_dir().join(format!("twitch-review-{}", glib::uuid_string_random()));
+        crate::private_dir(&dir).unwrap();
+        let now = Instant::now();
+        let order = chat_test_order();
+        let read = |a: &Account| {
+            Report::week(a, rewards::now())
+                .unwrap()
+                .records
+                .iter()
+                .map(|r| r.amount)
+                .collect::<Vec<_>>()
+        };
+        let load = |viewer| Account::load(&dir, 1, "trainer", "restart", viewer).unwrap();
+        let mut a = load("independent");
+        let attempt = Attempt {
+            order,
+            time: rewards::now(),
+            before: 1500,
+        };
+        a.record("alpha", 1500, now);
+        a.saved.ledger.pending = Some(attempt.clone());
+        a.record("alpha", 1050, now);
+        a.record("alpha", 600, now);
+        assert_eq!(read(&a), [450, 450]);
+        assert!(a.save());
+        let mut a = load("independent");
+        assert!(a.resolve(&attempt, Resolution::Cancelled));
+        assert_eq!(read(&load("independent")), [450, 450]);
+        for (who, decision) in [
+            ("rejected", Resolution::Cancelled),
+            ("notsent", Resolution::NotSent),
+            ("approved", Resolution::Receipt),
+        ] {
+            let mut a = load(who);
+            a.record("alpha", 1500, now);
+            a.saved.ledger.pending = Some(attempt.clone());
+            a.record("alpha", 1200, now);
+            a.record("alpha", 750, now);
+            a.record("alpha", 300, now);
+            assert_eq!(read(&a), [450, 450]);
+            assert!(a.save());
+            let mut a = load(who);
+            let file = a.file.take();
+            assert!(!a.resolve(&attempt, decision));
+            assert_eq!(a.saved.ledger.pending.as_ref(), Some(&attempt));
+            assert_eq!(read(&a), [450, 450]);
+            a.file = file;
+            assert!(a.resolve(&attempt, decision));
+            let a = load(who);
+            assert_eq!(read(&a), [300, 450, 450]);
+            assert_eq!(a.today("alpha").unwrap().spent, 1200);
+            assert_eq!(
+                a.saved.ledger.entries.len(),
+                usize::from(decision == Resolution::Receipt)
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn private_preferences_restart_without_auth_or_fake_points() {
         use std::os::unix::fs::PermissionsExt;

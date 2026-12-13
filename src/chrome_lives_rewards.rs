@@ -138,7 +138,7 @@ pub(super) struct Ledger {
     pub pending: Option<Attempt>,
     pub entries: Vec<Entry>,
 }
-const MAX_POINTS: u64 = 2_147_483_647;
+pub(super) const MAX_POINTS: u64 = 2_147_483_647;
 const WEEK: u64 = 7 * 86400;
 const RESERVE: u64 = 48 * 3600;
 impl Ledger {
@@ -199,25 +199,22 @@ impl Live {
 }
 
 impl Account {
-    pub(super) fn check_outside(&mut self, slug: &str, after: u64, at: Instant, time: u64) {
+    pub(super) fn check_outside(
+        &mut self,
+        slug: &str,
+        after: u64,
+        at: Instant,
+        time: u64,
+    ) -> Option<Package> {
         if !self.partners.contains(slug) || self.saved.ledger.pending.is_some() {
-            return;
+            return None;
         }
-        let Some(live) = self.channels.get(slug) else {
-            return;
-        };
-        let Some(spent) = live
-            .recent_balance(at)
-            .and_then(|before| before.checked_sub(after))
-        else {
-            return;
-        };
+        let live = self.channels.get(slug)?;
+        let spent = live.recent_balance(at)?.checked_sub(after)?;
         let goal = self.saved.prefs.target().map(|p| p.kind);
-        let Some((packages, alternatives)) =
-            matching_packages(live.current_offers(at), spent, goal)
-        else {
-            return;
-        };
+        let (packages, alternatives) = matching_packages(live.current_offers(at), spent, goal)?;
+        // An ambiguous price or a combination does not identify one specific reward.
+        let estimate = (packages.len() == 1 && alternatives.len() == 1).then(|| packages[0]);
         self.outside.retain(|d| d.current(time));
         self.outside.push_front(Outside {
             slug: slug.into(),
@@ -228,6 +225,7 @@ impl Account {
             before: self.game_until,
         });
         self.outside.truncate(8);
+        estimate
     }
     pub(super) fn update_outside(&mut self, seen: u64) {
         for change in &mut self.outside {
@@ -415,19 +413,50 @@ impl Account {
             return false;
         }
         let prefs = self.saved.prefs.automatic;
+        let slug = &attempt.order.slug;
+        let mut receipt_time = attempt.time;
+        let held = self.saved.daily.iter_mut().find_map(|(date, rows)| {
+            let day = rows.get_mut(slug)?;
+            day.held.as_ref()?;
+            let backup = (date.clone(), day.clone());
+            let mut debit = day.held.take()?;
+            // Idleterino twitch.js:377–382. Only a receipt offsets the observed drop.
+            // A manual confirmation has no amount or origin in the bonus ledger.
+            if decision == Resolution::Receipt {
+                receipt_time = debit.time;
+                let cost = attempt.order.offer.cost;
+                debit.amount -= cost;
+                if let Some(total) = &mut day.shop_spent {
+                    *total = total.saturating_add(cost);
+                }
+            }
+            if debit.amount > 0 {
+                day.push_debit(debit, true);
+            }
+            Some(backup)
+        });
         self.saved.ledger.pending = None;
-        let ok = if decision != Resolution::Cancelled {
+        let ok = if matches!(decision, Resolution::Receipt | Resolution::Reported) {
             self.record_bonus(Entry {
-                time: attempt.time,
+                time: receipt_time,
                 package: attempt.order.offer.package,
                 source: (decision == Resolution::Receipt)
                     .then(|| (attempt.order.slug.clone(), attempt.order.offer.cost)),
             })
         } else {
-            self.saved.prefs.automatic = false;
+            if decision == Resolution::Cancelled {
+                self.saved.prefs.automatic = false;
+            }
             self.save()
         };
         if !ok {
+            if let Some((date, day)) = held {
+                self.saved
+                    .daily
+                    .entry(date)
+                    .or_default()
+                    .insert(slug.clone(), day);
+            }
             self.saved.ledger.pending = Some(attempt.clone());
             self.saved.prefs.automatic = prefs;
         }
@@ -440,6 +469,7 @@ pub(super) enum Resolution {
     Receipt,
     Reported,
     Cancelled,
+    NotSent,
 }
 
 #[derive(Default)]
@@ -451,6 +481,8 @@ pub(super) struct Queue {
     pub(super) sample: RefCell<Option<String>>,
     #[cfg(test)]
     pub(super) sends: Cell<usize>,
+    #[cfg(test)]
+    pub(super) repeat_chat_before_receipt: Cell<bool>,
     pub(super) waiting: RefCell<VecDeque<Request>>,
 }
 #[derive(Clone)]

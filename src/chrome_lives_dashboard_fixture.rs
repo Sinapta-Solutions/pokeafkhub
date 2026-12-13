@@ -46,7 +46,7 @@ fn idleterino_direct_dashboard_five_rows() {
         }
         let saved = &mut account.saved;
         saved.daily.insert(day, names.iter().enumerate().map(|(i, n)| {
-            (n.to_string(), program::Day{ earned:10*(i+1) as u64, spent:40, chests:1 })
+            (n.to_string(), program::Day{ earned:10*(i+1) as u64, spent:40, chests:1, ..Default::default() })
         }).collect());
         saved.ledger.entries = names.iter().enumerate().map(|(i,n)| rewards::Entry{
             time: t-(7-i as u64)*120,
@@ -210,7 +210,7 @@ fn idleterino_direct_dashboard_five_rows() {
     fixture_quiet(280);
     assert_eq!(right.value(),66.);
     assert!(a.emit_by_name::<bool>("scroll-child",&[&gtk::ScrollType::PageBackward,&false]));
-    fixture_quiet(240);
+    fixture_wait("left scroll returned", &|| left.value() == 0.);
     assert_eq!((left.value(),right.value()),(0.,66.));
     capture("scrolled");
     // A partner leaving invalidates shop callbacks but preserves both scroll offsets.
@@ -221,6 +221,58 @@ fn idleterino_direct_dashboard_five_rows() {
     page.refresh_dashboard();
     fixture_quiet(120);
     assert_eq!((left.value(),right.value()),(66.,66.));
+
+    // The scroll fixture advanced the serial in memory only. Start from the file's revision.
+    let load = || program::Account::load(&dir, 1, "Demo", "test-ui", "tester").unwrap();
+    let mut account = load();
+    account.saved = program::Saved { serial: account.saved.serial, ..Default::default() };
+    account.partners = ["alpha".into(), "beta".into()].into();
+    let today = gtk::glib::DateTime::now_local().unwrap().format("%F").unwrap().to_string();
+    account.saved.daily.entry(today).or_default().insert(
+        "beta".into(), program::Day { spent: 900, ..Default::default() },
+    );
+    assert!(account.save());
+    page.program.borrow_mut()[0] = account;
+    let check_debits = |alpha_count: usize| {
+        page.refresh_dashboard();
+        fixture_quiet(150);
+        assert!(b.is_mapped());
+        let mut counts = [0; 2];
+        for row in widgets(b.upcast_ref()).filter(|w| w.is_mapped() && w.has_css_class("tw-data-row")) {
+            let labels: Vec<_> = widgets(&row).filter(|w| w.is_mapped())
+                .filter_map(|w| w.downcast::<gtk::Label>().ok()).map(|l| l.text()).collect();
+            let (index, cost) = labels.iter().find_map(|s| match s.as_str() {
+                "alpha" => Some((0, "450 pts")),
+                "beta" => Some((1, "900 pts")),
+                _ => None,
+            }).unwrap_or_else(|| panic!("Canal ausente: {labels:?}"));
+            assert!(labels.iter().any(|s| s.strip_suffix(cost).is_some_and(|prefix|
+                !prefix.ends_with(|c: char| c.is_ascii_digit()))), "{labels:?}");
+            counts[index] += 1;
+        }
+        assert_eq!(counts, [alpha_count, 1]);
+        assert_eq!(page.rewards.sends.get(), 0);
+    };
+    check_debits(0);
+    capture("debits-legacy");
+    for (balance, count) in [(1500, 0), (1050, 1), (1050, 1)] {
+        page.track_points(1, "alpha", balance);
+        check_debits(count);
+    }
+    page.track_points(1, "alpha", 600);
+    page.program.borrow_mut()[0].saved = load().saved;
+    check_debits(2);
+    page.track_points(1, "alpha", 600);
+    check_debits(2);
+    capture("debits");
+    let restored = load();
+    assert_eq!(restored.today("alpha").unwrap().spent, 900);
+    assert_eq!(restored.today("beta").unwrap().spent, 900);
+    assert!(restored.saved.ledger.entries.is_empty());
+    let week = report::Report::week(&restored, rewards::now()).unwrap();
+    assert_eq!(week.sums.spent, 1800);
+    assert_eq!(week.hours, [0; 3]);
+
     page.select_account(2);
     page.refresh_dashboard();
     fixture_quiet(200);
