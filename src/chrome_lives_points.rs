@@ -12,13 +12,15 @@ const INTERVAL: Duration = Duration::from_secs(60);
 #[derive(Default)]
 pub(super) struct Refresh {
     next: Cell<Option<Instant>>,
+    pub(super) list_changed: Cell<bool>,
     pub(super) task: RefCell<Option<gtk::glib::JoinHandle<()>>>,
     pub(super) viewer: RefCell<Option<String>>,
 }
 
 impl Refresh {
     pub(super) fn request_refresh(&self) {
-        if !self.running() { self.next.set(None); }
+        // A manual refresh during a sweep queues exactly one new pass.
+        self.next.set(None);
     }
     pub(super) fn due_soon(&self) -> bool {
         self.next.get().is_some_and(|next| {
@@ -54,12 +56,12 @@ impl LivesPage {
             && let Some((character,session))=self.auto_scope.borrow().clone(){
             self.bind_program(self.account.get(),&character,&session,&viewer);
         }
-        if self
-            .points
-            .viewer
-            .replace(Some(viewer.clone()))
-            .is_some_and(|previous| previous != viewer)
-        {
+        let previous = self.points.viewer.replace(Some(viewer.clone()));
+        if previous.as_ref() != Some(&viewer) {
+            self.points.request_refresh();
+            self.points.list_changed.set(true);
+        }
+        if previous.is_some_and(|previous| previous != viewer) {
             self.twitch_menu.popdown();
             self.clear_platform_balance_history(Platform::Twitch);
             if self
@@ -123,16 +125,22 @@ impl LivesPage {
         {
             return;
         }
-        let viewer=self.points.viewer.borrow().clone();
+        // A cached WebKit session may precede the returning account's profile.
+        let Some(viewer) = self.points.viewer.borrow().clone() else { return };
         let mut channels = Vec::new();
+        let accounts = self.program.borrow();
+        let state = &accounts[self.account_index()];
+        let hidden = &state.saved.prefs.removed;
         for url in urls {
             if let Some(channel) = Channel::link(url)
                 && channel.platform == Platform::Twitch
+                && !hidden.contains(&channel.name)
                 && !channels.contains(&channel)
             {
                 channels.push(channel);
             }
         }
+        drop(accounts);
         if channels.is_empty() {
             return;
         }
@@ -146,7 +154,7 @@ impl LivesPage {
                 for channel in part {
                     let Some(page) = weak
                         .upgrade()
-                        .filter(|p| p.points_current(&scope, &session) && *p.points.viewer.borrow()==viewer)
+                        .filter(|p| p.points_current(&scope, &session) && p.points.viewer.borrow().as_ref() == Some(&viewer))
                     else {
                         return;
                     };
@@ -172,7 +180,7 @@ impl LivesPage {
                     };
                     let Some(page) = weak
                         .upgrade()
-                        .filter(|p| p.points_current(&scope, &session) && *p.points.viewer.borrow()==viewer)
+                        .filter(|p| p.points_current(&scope, &session) && p.points.viewer.borrow().as_ref() == Some(&viewer))
                     else {
                         return;
                     };
@@ -188,9 +196,7 @@ impl LivesPage {
                             {
                                 let mut states = page.program.borrow_mut();
                                 let a = &mut states[page.account_index()];
-                                // A confirmed WebKit session can display a balance while the
-                                // personal preferences for the newly selected account rebind.
-                                if a.file.is_some() && viewer.as_ref() == Some(&a.viewer)
+                                if a.file.is_some() && viewer == a.viewer
                                     && a.character == scope.character && a.session == scope.session {
                                     let live = a.channels.entry(channel.name.clone()).or_default();
                                     live.points_disabled = matches!(reading, Reading::Disabled);

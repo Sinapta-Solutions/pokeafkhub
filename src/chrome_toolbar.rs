@@ -3154,6 +3154,8 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
         TEST_STOP_AUTO_TICK.with(|stop| stop.set(false));
         TEST_AUTO_TICK_STOPPED.with(|stopped| stopped.set(false));
     }
+    #[cfg(all(feature="dev-logs",feature="lives-media"))]
+    let mut twitch_power=chrome_lives::TwitchPower::new(app);
     gtk::glib::timeout_add_seconds_local(2, move || {
         #[cfg(all(test, feature = "lives-media"))]
         if TEST_STOP_AUTO_TICK.with(Cell::get) {
@@ -3177,6 +3179,8 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
         let lives_selected = page_window_tick.upgrade().is_some_and(|window| window.is_visible())
             && pages_tick.visible_child_name().as_deref() == Some("lives")
             && !profiles_tick.is_open() && !log_visible;
+        #[cfg(all(feature="dev-logs",feature="lives-media"))]
+        if crate::chrome_lives::idleterino::enabled() { twitch_power.tick(&lives); }
         #[cfg(feature = "lives-media")]
         lives.tick_auto_twitch(&catalog_dir, &statuses, auto_stage_available && auto_surface_supported());
         let show_cached = account_changed || (lives_selected && !was_selected);
@@ -3272,6 +3276,8 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
                         && catalog.fresh_until[0].is_some_and(|until| until > Instant::now()));
                 lives.twitch_partners(i as u8 + 1, current.map(|(s, list)| (s.playback(), list.twitch.as_slice())));
             }
+            lives.sync_twitch_list();
+            lives.tick_twitch_trials();
             lives.update_twitch_rewards();
             lives.refresh_twitch_shop();
         }

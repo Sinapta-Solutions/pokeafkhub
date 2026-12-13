@@ -49,6 +49,22 @@ impl LivesPage {
             };
             line.append(&label(&text, "tw-totals"));
         }
+        if !a.recent_redemptions.is_empty() {
+            let line = row(body, "Últimos resgates");
+            let owner = a.owner.clone();
+            self.reward_button(&line, profile, "Limpar lista", move |page, _| {
+                let mut states = page.program.borrow_mut();
+                let a = &mut states[page.account_index()];
+                if Rc::ptr_eq(&owner, &a.owner) {
+                    a.recent_redemptions.clear();
+                    drop(states);
+                    page.twitch_menu.popdown();
+                }
+            });
+            for item in &a.recent_redemptions {
+                caption(body, item);
+            }
+        }
         let hold = self.rewards_on_hold();
         if self.rewards.busy.get() || !self.rewards.waiting.borrow().is_empty() {
             caption(
@@ -129,8 +145,24 @@ impl LivesPage {
                 "Modo de teste. A consulta de preços continua disponível e o gasto de pontos está suspenso.",
             );
         }
+        if !a.partners.is_empty() {
+            let stores: Vec<_> = a.partners.iter().cloned().collect();
+            let owner = a.owner.clone();
+            let list = body.downgrade();
+            self.reward_button(
+                body,
+                profile,
+                "Ver lojas em sequência",
+                move |page, key| {
+                    if let Some(body) = list.upgrade() {
+                        page.show_twitch_store(&body, key, &owner, &stores);
+                    }
+                },
+            );
+        }
         let at = Instant::now();
         let prices = a.all_offers(at);
+        self.next_twitch_bonuses(body, profile, a, &prices, at);
         if prices.is_empty() {
             caption(body, "Aguardando os preços no chat dos canais parceiros.");
         } else {
@@ -150,6 +182,7 @@ impl LivesPage {
             );
         }
         self.renewal_options(body, profile, prefs);
+        self.copy_package_options(body, profile, &states[..]);
         if hold || prefs.automatic {
             return;
         }
@@ -183,6 +216,187 @@ impl LivesPage {
             ok.set_tooltip_text(Some("Autorizar os gastos recorrentes nos canais e valores exibidos"));
             if let Some(scroll)=root.ancestor(gtk::ScrolledWindow::static_type()).and_downcast::<gtk::ScrolledWindow>() {scroll.vadjustment().set_value(0.0);}
         });
+    }
+
+    // Idleterino 0.3.10 twitch.js:886–915,1286–1293. Advance through the
+    // account's official popout catalogues in the Hub without opening extra players.
+    fn next_twitch_bonuses(
+        self: &Rc<Self>,
+        body: &gtk::Box,
+        key: &Profile,
+        a: &Account,
+        prices: &[Purchase],
+        at: Instant,
+    ) {
+        let (ready, coming): (Vec<_>, Vec<_>) = a
+            .next_bonuses(prices, at)
+            .into_iter()
+            .partition(|(p, b)| *b >= p.offer.cost);
+        let mut estimates: Vec<_> = coming
+            .iter()
+            .filter(|(p, _)| self.advancing_twitch(key.account, &p.slug, at))
+            .map(|(p, b)| (a.channels[&p.slug].minutes_left(p.offer.cost - b), &p.slug))
+            .collect();
+        estimates.sort_unstable();
+        section(body, "PRÓXIMOS BÔNUS");
+        if ready.is_empty() && estimates.is_empty() {
+            caption(body, "Ainda nenhum canal perto do bônus.");
+        }
+        for (p, b) in ready.iter().take(4) {
+            let line = row(body, &format!("{} · {} pts", p.slug, grouped_digits(*b)));
+            let owner = a.owner.clone();
+            let slug = p.slug.clone();
+            let panel = body.downgrade();
+            self.reward_button(&line, key, "Loja", move |page, key| {
+                if let Some(body) = panel.upgrade() {
+                    page.show_twitch_store(&body, key, &owner, std::slice::from_ref(&slug));
+                }
+            });
+        }
+        for (minutes, slug) in estimates.into_iter().take(3) {
+            let line = row(body, slug);
+            line.append(&label(&format!("≈ {minutes} min"), "tw-totals"));
+        }
+        if !a.saved.prefs.sleep_mode || ready.is_empty() {
+            return;
+        }
+        let total: u64 = ready.iter().map(|(p, b)| b / p.offer.cost).sum();
+        section(body, "ANTES DE DORMIR");
+        caption(
+            body,
+            &format!("Até {total} bônus. Escolha as lojas para consultar, sem gastar pontos."),
+        );
+        let mut picks = vec![];
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        for (p, b) in ready {
+            let check = gtk::CheckButton::with_label(&format!(
+                "{} · {} pts · {}×",
+                p.slug,
+                grouped_digits(b),
+                b / p.offer.cost
+            ));
+            body.append(&check);
+            picks.push((p.clone(), check));
+        }
+        let picks = Rc::new(picks);
+        let all = picks.clone();
+        self.reward_button(&actions, key, "Marcar todos", move |_, _| {
+            for (_, c) in all.iter() {
+                c.set_active(true);
+            }
+        });
+        let owner = a.owner.clone();
+        let panel = body.downgrade();
+        let selected = picks.clone();
+        let open = self.reward_button(&actions, key, "Ver selecionadas", move |page, key| {
+            let Some(body) = panel.upgrade() else {
+                return;
+            };
+            let at = Instant::now();
+            let stores: Vec<_> = {
+                let states = page.program.borrow();
+                let a = &states[page.account_index()];
+                if !Rc::ptr_eq(&a.owner, &owner) {
+                    return;
+                }
+                selected
+                    .iter()
+                    .filter(|(p, c)| c.is_active() && a.can_pay(p, at))
+                    .map(|(p, _)| p.slug.clone())
+                    .collect()
+            };
+            page.show_twitch_store(&body, key, &owner, &stores);
+        });
+        open.set_sensitive(false);
+        for (_, check) in picks.iter() {
+            let weak = Rc::downgrade(&picks);
+            let button = open.downgrade();
+            check.connect_toggled(move |_| {
+                if let (Some(list), Some(open)) = (weak.upgrade(), button.upgrade()) {
+                    open.set_sensitive(list.iter().any(|(_, c)| c.is_active()));
+                }
+            });
+        }
+
+        body.append(&actions);
+    }
+
+    fn show_twitch_store(
+        self: &Rc<Self>,
+        body: &gtk::Box,
+        key: &Profile,
+        owner: &Rc<()>,
+        stores: &[String],
+    ) {
+        while let Some(child) = body.first_child() {
+            body.remove(&child);
+        }
+        let Some((slug, tail)) = stores.split_first() else {
+            self.fill_twitch_rewards(body, key);
+            return;
+        };
+        let Some(target) = self
+            .store_target(key.account, slug)
+            .filter(|t| Rc::ptr_eq(&t.owner, owner))
+        else {
+            self.twitch_menu.popdown();
+            return;
+        };
+        if target.checked(self, || ()).is_none() {
+            self.twitch_menu.popdown();
+            return;
+        }
+        let states = self.program.borrow();
+        let a = &states[self.account_index()];
+        let live = a.channels.get(slug);
+        let at = Instant::now();
+        section(body, &format!("LOJA · {slug}"));
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let panel = body.downgrade();
+        let back = owner.clone();
+        self.reward_button(&actions, key, "Voltar aos bônus", move |p, k| {
+            if let Some(body) = panel.upgrade() {
+                p.show_twitch_store(&body, k, &back, &[]);
+            }
+        });
+        if !tail.is_empty() {
+            let next = tail.to_vec();
+            let owner = owner.clone();
+            let panel = body.downgrade();
+            self.reward_button(
+                &actions,
+                key,
+                &format!("Próxima ({})", tail.len()),
+                move |p, k| {
+                    if let Some(body) = panel.upgrade() {
+                        p.show_twitch_store(&body, k, &owner, &next);
+                    }
+                },
+            );
+        }
+        body.append(&actions);
+        if let Some(n) = live.and_then(|l| l.recent_balance(at)) {
+            caption(body, &format!("Saldo de {} pts", grouped_digits(n)));
+        }
+        if let Some(change) = live.and_then(|l| l.changed_price(at)) {
+            caption(body, &format!("Preço alterado · {change}"));
+        }
+        let offers = live.map(|l| l.current_offers(at)).unwrap_or_default();
+        if offers.is_empty() {
+            caption(
+                body,
+                "Sem ofertas confirmadas. Os preços são atualizados pelo chat do canal.",
+            );
+        }
+        for offer in offers {
+            let line = row(body, &package_label(offer.package));
+            let text = if offer.available {
+                format!("{} pts", grouped_digits(offer.cost))
+            } else {
+                "Indisponível".to_owned()
+            };
+            line.append(&label(&text, "tw-totals"));
+        }
     }
 
     fn stop_renewals(self: &Rc<Self>, body: &gtk::Box, profile: &Profile) {
@@ -333,6 +547,101 @@ impl LivesPage {
                 confirm.remove(&b)
             }
         });
+    }
+
+    // Idleterino 0.3.90 renderer/app.js:355–362. Only package choices are portable.
+    fn copy_package_options(self: &Rc<Self>, body: &gtk::Box, key: &Profile, states: &[Account]) {
+        let mut others = vec![];
+        for (i, other) in states.iter().enumerate() {
+            if i == self.account_index()
+                || other.saved.prefs.automatic
+                || other.saved.ledger.pending.is_some()
+            {
+                continue;
+            }
+            if let Some(target) = other
+                .partners
+                .iter()
+                .next()
+                .and_then(|slug| self.store_target((i + 1) as u8, slug))
+            {
+                others.push(target);
+            }
+        }
+        if others.is_empty() {
+            return;
+        }
+        caption(
+            body,
+            "Copie prioridade e duração para outras contas conectadas. A renovação automática continua desligada nelas.",
+        );
+        let owner = states[self.account_index()].owner.clone();
+        let ids = others
+            .iter()
+            .map(|t| t.scope.account.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.reward_button(
+            body,
+            key,
+            &format!("Copiar pacotes · Contas {ids}"),
+            move |page, k| {
+                let mut count = 0;
+                for target in &others {
+                    if page.copy_twitch_packages(k, &owner, target) {
+                        count += 1
+                    }
+                }
+                page.twitch_menu.popdown();
+                page.twitch_notice(
+                    k.account,
+                    "Bônus",
+                    &format!("Pacotes copiados para {count} de {} contas.", others.len()),
+                );
+            },
+        );
+    }
+    pub(super) fn copy_twitch_packages(
+        &self,
+        profile: &Profile,
+        owner: &Rc<()>,
+        target: &store::Target,
+    ) -> bool {
+        if self.shown_twitch_profile().as_ref() != Some(profile)
+            || self.rewards.busy.get()
+            || !self.rewards.waiting.borrow().is_empty()
+            || profile.account == target.scope.account
+        {
+            return false;
+        }
+        let (order, hours, enabled) = {
+            let states = self.program.borrow();
+            let src = &states[self.account_index()];
+            if !Rc::ptr_eq(owner, &src.owner) {
+                return false;
+            }
+            let p = &src.saved.prefs;
+            (p.order, p.hours, p.enabled)
+        };
+        target.checked(self, || {
+            let mut states = self.program.borrow_mut();
+            let a = &mut states[usize::from(target.scope.account - 1)];
+            if a.saved.prefs.automatic || a.saved.ledger.pending.is_some() || a.write_failed {
+                return false;
+            }
+            let previous = a.saved.prefs.clone();
+            let p = &mut a.saved.prefs;
+            p.order = order;
+            p.hours = hours;
+            p.enabled = enabled;
+            p.authorized.clear();
+            if !p.valid() || !a.save() {
+                a.saved.prefs = previous;
+                return false;
+            }
+            a.revision = a.revision.wrapping_add(1);
+            true
+        }) == Some(true)
     }
 
     fn renewal_options(self: &Rc<Self>, body: &gtk::Box, key: &Profile, prefs: &Preferences) {

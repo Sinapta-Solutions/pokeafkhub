@@ -76,9 +76,23 @@ impl LivesPage {
         let a = &mut states[self.account_index()];
         let saved = a.saved.prefs.clone();
         change(&mut a.saved.prefs);
+        let changed = saved.removed != a.saved.prefs.removed || saved.added != a.saved.prefs.added;
+        if changed
+            && (a.saved.ledger.pending.is_some()
+                || self.rewards.busy.get()
+                || !self.rewards.waiting.borrow().is_empty())
+        {
+            a.saved.prefs = saved;
+            drop(states);
+            self.twitch_menu.popdown();
+            self.error
+                .show("Aguarde a confirmação do bônus.", "A lista foi mantida.");
+            return false;
+        }
         let policy_changed = saved.order != a.saved.prefs.order
             || saved.hours != a.saved.prefs.hours
             || saved.enabled != a.saved.prefs.enabled
+            || saved.removed != a.saved.prefs.removed
             || saved.excluded != a.saved.prefs.excluded;
         if policy_changed {
             a.saved.prefs.automatic = false;
@@ -100,6 +114,22 @@ impl LivesPage {
         {
             a.revision = a.revision.wrapping_add(1);
         }
+        if saved.rotation != a.saved.prefs.rotation
+            || saved.limit != a.saved.prefs.limit
+            || saved.excluded != a.saved.prefs.excluded
+        {
+            a.trial = None;
+        }
+        if changed {
+            // Invalidate even a request that left and came back in the same toolbar tick.
+            a.owner = Rc::new(());
+            a.trial = None;
+            a.partners
+                .retain(|name| !a.saved.prefs.removed.contains(name));
+            for name in a.saved.prefs.removed.difference(&saved.removed) {
+                a.channels.remove(name);
+            }
+        }
         let sort = saved.favorites != a.saved.prefs.favorites;
         drop(states);
         if policy_changed && saved.automatic {
@@ -110,7 +140,10 @@ impl LivesPage {
                 "Renovação pausada. Confira as novas opções.",
             );
         }
-        if sort {
+        if changed {
+            self.points.cancel();
+        }
+        if changed || sort {
             self.refresh();
         } else {
             self.update_twitch_details();
@@ -277,12 +310,211 @@ impl LivesPage {
             prefs.quiet,
             |p, b| p.quiet = b,
         );
+        self.toggle(
+            &settings,
+            &profile,
+            "Antes de dormir",
+            prefs.sleep_mode,
+            |p, b| p.sleep_mode = b,
+        );
+        self.toggle(
+            &settings,
+            &profile,
+            "Evitar suspensão com Auto",
+            prefs.keep_awake,
+            |p, b| p.keep_awake = b,
+        );
+        caption(
+            &settings,
+            "Durante a reprodução, pede ao sistema para evitar a suspensão. A tela pode desligar.",
+        );
+        self.trial_controls(&settings, &profile);
+        self.profile_options(&settings, &profile, &prefs);
         let channels = tab(&stack, "channels", "Canais");
         self.channel_options(&channels, &profile, &prefs);
         let rewards = tab(&stack, "bonus", "Bônus");
         self.fill_twitch_rewards(&rewards, &profile);
         let history = tab(&stack, "history", "Histórico");
         self.history_options(&history, &profile);
+    }
+
+    // Idleterino twitch.js:1142,1307,1336–1356. Removal is scoped as in
+    // Atauan provider-connection-service.js:20–36 because a slot shares its WebKit session.
+    fn profile_options(self: &Rc<Self>, body: &gtk::Box, key: &Profile, prefs: &Preferences) {
+        const VERSION: &str = crate::chrome_activity::HUB_VERSION;
+        if prefs.intro_version != VERSION {
+            section(
+                body,
+                if prefs.intro_version.is_empty() {
+                    "PRIMEIROS PASSOS"
+                } else {
+                    "NOVIDADES DA TWITCH"
+                },
+            );
+            caption(
+                body,
+                "O Auto mantém até dois canais em outras telas. Escolha um deles para abrir o chat. Ver vídeos troca as fotos pelos players.",
+            );
+            caption(
+                body,
+                "O anel indica tempo de reprodução. O saldo vem da Twitch. Renovar bônus usa pontos e exige sua autorização.",
+            );
+            self.reward_button(body, key, "Entendi", |p, k| {
+                if p.set_twitch_option(k, |prefs| prefs.intro_version = VERSION.into()) {
+                    p.twitch_menu.popdown();
+                }
+            });
+        }
+        section(body, "CONTA");
+        let confirm = gtk::Expander::new(Some("Sair da Twitch"));
+        let panel = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        caption(
+            &panel,
+            &format!(
+                "Desconectar a Twitch da Conta {} neste Hub? Os vídeos serão fechados. Para voltar a juntar pontos, entre de novo.",
+                key.account
+            ),
+        );
+        let owner = self.program.borrow()[self.account_index()].owner.clone();
+        self.reward_button(&panel, key, "Confirmar saída", move |p, k| {
+            if Rc::ptr_eq(&p.program.borrow()[p.account_index()].owner, &owner) {
+                p.disconnect_twitch(k);
+            }
+        });
+        confirm.set_child(Some(&panel));
+        body.append(&confirm);
+    }
+
+    pub(super) fn disconnect_twitch(self: &Rc<Self>, key: &Profile) {
+        if self.shown_twitch_profile().as_ref() != Some(key)
+            || self.twitch_disconnecting.get().is_some()
+            || self.login_owner.get().is_some()
+        {
+            return;
+        }
+        let Some(session) = self.direct_points_session() else {
+            return;
+        };
+        let slot = key.account;
+        let i = usize::from(slot - 1);
+        if self.bonus.busy.get()
+            || self.rewards.busy.get()
+            || !self.rewards.waiting.borrow().is_empty()
+        {
+            self.error.show(
+                "Há uma coleta em andamento.",
+                "Aguarde o fim da fila para sair.",
+            );
+            return;
+        }
+        // A new login must never inherit an earlier approval to spend. Keep the ledger.
+        if !self.set_twitch_option(key, |p| {
+            p.automatic = false;
+            p.authorized.clear()
+        }) {
+            return;
+        }
+        self.twitch_disconnecting.set(Some(slot));
+        self.points.cancel();
+        if let Some(task) = self.store_task.take() {
+            task.abort()
+        }
+        self.cancel_profile_recheck();
+        self.auto_twitch_foreground_waiting.set(false);
+        if self
+            .auto_twitch_work
+            .borrow()
+            .as_ref()
+            .is_some_and(|work| work.scope.account == slot)
+        {
+            self.cancel_auto_twitch_work();
+        }
+        let mut logged_out = self.twitch_logged_out.get();
+        logged_out[i] = true;
+        self.twitch_logged_out.set(logged_out);
+        self.forget_twitch_confirmation(slot);
+        if self.saved_selection.borrow()[i]
+            .as_ref()
+            .is_some_and(|c| c.platform == Platform::Twitch)
+        {
+            self.forget_saved_selection(slot)
+        }
+        if self
+            .selected
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| c.platform == Platform::Twitch)
+        {
+            self.cancel_selection_resume();
+            self.selected.take();
+            self.show_selection(false);
+        }
+        let weak = Rc::downgrade(self);
+        gtk::glib::spawn_future_local(async move {
+            // The normal Auto reconciliation owns teardown, including parked chats.
+            let idle =
+                || {
+                    weak.upgrade().is_some_and(|page| {
+                        !page.direct_players.borrow().keys().any(|(id, url)| {
+                            *id == slot && url.starts_with("https://www.twitch.tv/")
+                        })
+                    })
+                };
+            for _ in 0..60 {
+                if idle() {
+                    break;
+                }
+                gtk::glib::timeout_future(std::time::Duration::from_millis(100)).await;
+            }
+            let ok = idle() && clear_account_twitch(&session).await;
+            let Some(page) = weak.upgrade() else { return };
+            page.twitch_disconnecting.set(None);
+            if !ok {
+                eprintln!("Twitch: não foi possível confirmar a limpeza do perfil local.");
+                if page.shown_account.get() == slot {
+                    page.error.show(
+                        "Saída da Twitch sem confirmação.",
+                        "Confira a conta antes de entrar de novo.",
+                    );
+                }
+            }
+        });
+    }
+
+    fn trial_controls(self: &Rc<Self>, body: &gtk::Box, key: &Profile) {
+        section(body, "MEDIR DOIS CANAIS");
+        let states = self.program.borrow();
+        let a = &states[self.account_index()];
+        if let Some(trial) = &a.trial {
+            caption(body, &trial.status());
+            self.reward_button(body, key, "Parar medição", |p, _| {
+                p.program.borrow_mut()[p.account_index()].trial = None;
+                p.twitch_menu.popdown();
+            });
+        } else {
+            caption(
+                body,
+                "20 min com o mesmo par. Os 7 primeiros ficam fora do cálculo. A estimativa inclui aumentos de saldo por baús.",
+            );
+            self.reward_button(body, key, "Medir por 20 minutos", |p, key| {
+                p.twitch_menu.popdown();
+                if p.start_twitch_trial(key.account) {
+                    p.twitch_notice(
+                        key.account,
+                        "Dois canais",
+                        "Medição iniciada. Rodízio pausado por até 20 min.",
+                    );
+                } else {
+                    p.error.show(
+                        "Não foi possível iniciar a medição.",
+                        "Ligue o Auto e aguarde dois vídeos com saldos confirmados.",
+                    );
+                }
+            });
+        }
+        if let Some(result) = &a.saved.measurement {
+            caption(body, &format!("Última medição · {}", result.summary()));
+        }
     }
 
     pub(super) fn toggle(
@@ -337,13 +569,53 @@ impl LivesPage {
         row(body, name).append(&picker);
     }
 
+    pub(crate) fn sync_twitch_list(self: &Rc<Self>) {
+        if self.points.list_changed.replace(false) {
+            self.refresh();
+        }
+    }
+
+    fn change_channel(self: &Rc<Self>, key: &Profile, name: &str, restore: bool) -> bool {
+        let Some(channel) = Channel::named(Platform::Twitch, name) else {
+            return false;
+        };
+        let focused = self.selected.borrow().as_ref() == Some(&channel);
+        let partner = self.display_catalog.borrow().contains(&channel);
+        if !self.set_twitch_option(key, |pref| {
+            if restore {
+                pref.removed.remove(name);
+                if !partner {
+                    pref.added.insert(name.to_owned());
+                }
+            } else {
+                pref.added.remove(name);
+                pref.favorites.remove(name);
+                pref.excluded.remove(name);
+                pref.removed.insert(name.to_owned());
+            }
+        }) {
+            return false;
+        }
+        if !restore {
+            self.manual.borrow_mut()[self.account_index()].retain(|c| c != &channel);
+            if focused {
+                self.selected.take();
+                self.invalidate_chat_balance();
+                self.forget_saved_selection(key.account);
+                self.show_selection(false);
+            }
+        }
+        self.twitch_menu.popdown();
+        true
+    }
+
     fn channel_options(self: &Rc<Self>, body: &gtk::Box, profile: &Profile, prefs: &Preferences) {
         let search = gtk::SearchEntry::new();
         search.set_placeholder_text(Some("Buscar canal"));
         body.append(&search);
         caption(
             body,
-            "Fixe um canal na lista ou tire-o do rodízio. A escolha manual continua disponível.",
+            "Pular tira o canal do rodízio. Remover também o tira da lista. Restaure aqui quando quiser.",
         );
         let list = gtk::Box::new(gtk::Orientation::Vertical, 6);
         body.append(&list);
@@ -365,7 +637,13 @@ impl LivesPage {
                 names.push(c.name.clone());
             }
         }
-        for name in prefs.excluded.iter().chain(&prefs.favorites) {
+        for name in prefs
+            .excluded
+            .iter()
+            .chain(&prefs.favorites)
+            .chain(&prefs.added)
+            .chain(&prefs.removed)
+        {
             if !names.contains(name) {
                 names.push(name.clone());
             }
@@ -373,6 +651,34 @@ impl LivesPage {
         let mut rows = vec![];
         for slug in names {
             let item = row(&list, &slug);
+            let removed = prefs.removed.contains(&slug);
+            let button = gtk::Button::from_icon_name(if removed {
+                "edit-undo-symbolic"
+            } else {
+                "user-trash-symbolic"
+            });
+            let title = if removed { "Restaurar" } else { "Remover" };
+            let action = format!("{title} {slug}");
+            button.set_tooltip_text(Some(&action));
+            button.update_property(&[gtk::accessible::Property::Label(&action)]);
+            let weak = Rc::downgrade(self);
+            let k = profile.clone();
+            let name = slug.clone();
+            button.connect_clicked(move |b| {
+                if let Some(page) = weak
+                    .upgrade()
+                    .filter(|p| b.is_mapped() && p.twitch_menu.is_active())
+                {
+                    page.change_channel(&k, &name, removed);
+                }
+            });
+            if removed {
+                item.append(&label("Removido", "tw-caption"));
+                item.append(&button);
+                rows.push((slug, item));
+                continue;
+            }
+            item.append(&button);
             for (title, favorite, active) in [
                 ("Fixar", true, prefs.favorites.contains(&slug)),
                 ("Pular", false, prefs.excluded.contains(&slug)),
@@ -497,6 +803,9 @@ fn channel_detail(a: &Account, slug: &str, watching: bool, now: Instant) -> Stri
                 "Sub".into()
             });
         }
+        if let Some(change) = ch.changed_price(now) {
+            parts.push(format!("Novo preço · {change}"));
+        }
         if ch.points_disabled {
             parts.push("Pontos desativados".into());
         }
@@ -523,6 +832,10 @@ fn channel_detail(a: &Account, slug: &str, watching: bool, now: Instant) -> Stri
                 },
                 ch.minutes_left(left)
             ));
+        }
+        let minutes = ch.watched.as_secs() / 60;
+        if minutes > 0 {
+            parts.push(format!("{minutes} min de vídeo"));
         }
     }
     parts.join("  ·  ")
@@ -595,4 +908,48 @@ impl LivesPage {
             list.append(&note(&format!("{time}     {channel}   ·   {message}")));
         }
     }
+}
+
+// WebKit removes opaque website records. Never read login material or clear the shared profile.
+async fn clear_account_twitch(session: &webkit6::NetworkSession) -> bool {
+    use webkit6::WebsiteDataTypes as Data;
+    let Some(manager) = session.website_data_manager() else {
+        return false;
+    };
+    let types = Data::COOKIES
+        | Data::LOCAL_STORAGE
+        | Data::SESSION_STORAGE
+        | Data::INDEXEDDB_DATABASES
+        | Data::SERVICE_WORKER_REGISTRATIONS
+        | Data::DOM_CACHE
+        | Data::DISK_CACHE
+        | Data::MEMORY_CACHE;
+    let twitch = |r: &webkit6::WebsiteData| {
+        r.name()
+            .is_some_and(|n| n == "twitch.tv" || n.ends_with(".twitch.tv"))
+    };
+    let Ok(records) = manager.fetch_future(types).await else {
+        return false;
+    };
+    let scoped: Vec<_> = records.into_iter().filter(twitch).collect();
+    if scoped.is_empty() {
+        return true;
+    }
+    if gtk::gio::GioFuture::new(&manager, move |m, cancel, send| {
+        m.remove(
+            types,
+            &scoped.iter().collect::<Vec<_>>(),
+            Some(cancel),
+            move |res| send.resolve(res),
+        );
+    })
+    .await
+    .is_err()
+    {
+        return false;
+    }
+    manager
+        .fetch_future(Data::COOKIES | Data::LOCAL_STORAGE | Data::INDEXEDDB_DATABASES)
+        .await
+        .is_ok_and(|after| !after.iter().any(twitch))
 }

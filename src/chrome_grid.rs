@@ -1182,9 +1182,16 @@ fn status_version_probe(mut command: Command) -> bool {
             _ => { let _ = child.kill(); let _ = child.wait(); break false; }
         }
     };
-    let mut byte = [0u8];
-    let ended = unsafe { recv(parent.as_raw_fd(), byte.as_mut_ptr().cast(), 1, 2 | 0x40) } == 0;
-    valid && exit && ended
+    valid && exit && probe_ended(&mut parent, deadline)
+}
+
+fn probe_ended(parent: &mut std::os::unix::net::UnixStream, deadline: Instant) -> bool {
+    use std::io::Read;
+    // A concurrent fork may retain a duplicate until exec. Require EOF within
+    // the original deadline, rejecting even one extra byte.
+    deadline.checked_duration_since(Instant::now()).is_some_and(|left| {
+        parent.set_read_timeout(Some(left)).is_ok() && matches!(parent.read(&mut [0u8]), Ok(0))
+    })
 }
 
 fn spawn_supervised(mut command: Command, verified_bundle: bool) -> io::Result<(Child, Option<RuntimeStatus>)> {
@@ -2163,6 +2170,21 @@ mod status_protocol_tests {
         let mut cmd = Command::new("/usr/bin/python3");
         cmd.args(["-c", script]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         spawn_supervised(cmd, enabled).unwrap()
+    }
+    #[test]
+    fn probe_allows_late_eof_but_never_late_data_or_an_open_endpoint() {
+        use std::io::Write;
+        for extra in [false, true] {
+            let (mut parent, mut inherited) = status_pair().unwrap();
+            let release = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(40));
+                if extra { inherited.write_all(b"x").unwrap(); }
+            });
+            assert_eq!(probe_ended(&mut parent, Instant::now()+Duration::from_secs(2)), !extra);
+            release.join().unwrap();
+        }
+        let (mut parent, _open) = status_pair().unwrap();
+        assert!(!probe_ended(&mut parent, Instant::now()+Duration::from_millis(30)));
     }
     #[test]
     fn rejects_fixture_bad_eof_and_tracks_new_child() {

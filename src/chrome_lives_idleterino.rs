@@ -104,6 +104,7 @@ pub(crate) fn start(page: &Rc<LivesPage>, account: u8, url: &str, view: &WebView
     let previous_state = Rc::new(Cell::new(("", 0u32)));
     view.connect_load_changed({
         let (generation, sample, started) = (generation.clone(), sample.clone(), started.clone());
+        let pending = pending.clone();
         let page = page.clone();
         move |view, event| {
             if event == webkit6::LoadEvent::Started {
@@ -112,6 +113,7 @@ pub(crate) fn start(page: &Rc<LivesPage>, account: u8, url: &str, view: &WebView
                     page.sample_video(view, "reset");
                 }
                 generation.set(generation.get().wrapping_add(1));
+                pending.set(false);
                 sample.set(None);
                 started.set(false);
             }
@@ -130,8 +132,12 @@ pub(crate) fn start(page: &Rc<LivesPage>, account: u8, url: &str, view: &WebView
         let Some(page) = page.upgrade() else {
             return ControlFlow::Break;
         };
-        if view.uri().as_deref() != Some(expected.as_str()) || pending.replace(true) {
+        if view.uri().as_deref() != Some(expected.as_str()) {
             page.sample_video(&view, "waiting");
+            return ControlFlow::Continue;
+        }
+        if pending.replace(true) {
+            page.sample_video(&view, "pending");
             return ControlFlow::Continue;
         }
         let page = Rc::downgrade(&page);
@@ -150,12 +156,14 @@ pub(crate) fn start(page: &Rc<LivesPage>, account: u8, url: &str, view: &WebView
             None,
             gtk::gio::Cancellable::NONE,
             move |result| {
+                if generation.get() != revision {
+                    return;
+                }
                 pending.set(false);
-                let Some(view) = owner.upgrade().filter(|v| {
-                    generation.get() == revision
-                        && v.parent().is_some()
-                        && v.uri().as_deref() == Some(&url)
-                }) else {
+                let Some(view) = owner
+                    .upgrade()
+                    .filter(|v| v.parent().is_some() && v.uri().as_deref() == Some(&url))
+                else {
                     return;
                 };
                 let raw = result.ok().filter(|v| v.is_string()).map(|v| v.to_str());
@@ -180,6 +188,7 @@ pub(crate) fn start(page: &Rc<LivesPage>, account: u8, url: &str, view: &WebView
                     }
                     "paused" => "paused",
                     "notice" => "notice",
+                    "action" => "action",
                     "missing" => "missing",
                     "waiting" => "waiting",
                     "error" => "error",
@@ -887,8 +896,8 @@ impl LivesPage {
         let js = format!(
             r#"
             if (location.href !== {url}) return 'cancel';
-            const warning = document.querySelector('[aria-modal="true"],[role="alertdialog"],dialog[open],[data-a-target="player-overlay-content-gate"],[data-a-target="video-ad-label"]');
-            if (warning?.getClientRects().length) return 'notice';
+            const warning = [...document.querySelectorAll('[aria-modal="true"],[role="alertdialog"],dialog[open],[data-a-target="player-overlay-content-gate"],[data-a-target="video-ad-label"],[data-a-target="content-classification-gate-overlay-start-watching-button"],[data-a-target="player-overlay-mature-accept"]')].some(n => n.getClientRects().length);
+            if (warning) return 'notice';
             const videos = document.querySelectorAll('video');
             if (videos.length !== 1 || videos[0].error) return 'reload';
             if (videos[0].paused) await videos[0].play();

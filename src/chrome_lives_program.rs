@@ -62,11 +62,15 @@ pub(super) enum Gains {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Preferences {
+    pub intro_version: String,
     pub limit: usize,
     pub rotation: bool,
     pub minimum: bool,
     pub target: Option<Package>,
     pub favorites: BTreeSet<String>,
+    // Idleterino twitch.js:1254–1266. A removed partner stays out on the next catalog.
+    pub added: BTreeSet<String>,
+    pub removed: BTreeSet<String>,
     pub excluded: BTreeSet<String>,
     pub gains: Gains,
     pub auto_chest: bool,
@@ -74,6 +78,8 @@ pub(super) struct Preferences {
     pub notify_bonus: bool,
     pub notify_chat: bool,
     pub quiet: bool,
+    pub sleep_mode: bool,
+    pub keep_awake: bool,
     pub automatic: bool,
     pub order: [Kind; 3],
     pub enabled: [bool; 3],
@@ -83,11 +89,14 @@ pub(super) struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            intro_version: String::new(),
             limit: 2,
             rotation: true,
             minimum: true,
             target: None,
             favorites: Default::default(),
+            added: Default::default(),
+            removed: Default::default(),
             excluded: Default::default(),
             gains: Gains::Watching,
             auto_chest: true,
@@ -95,6 +104,8 @@ impl Default for Preferences {
             notify_bonus: true,
             notify_chat: true,
             quiet: false,
+            sleep_mode: false,
+            keep_awake: false,
             automatic: false,
             order: KINDS,
             enabled: [true, false, false],
@@ -123,9 +134,14 @@ impl Preferences {
             && self.authorized.iter().all(super::rewards::Purchase::valid)
             && (!self.automatic || self.enabled.contains(&true) && !self.authorized.is_empty())
             && self.target.is_none_or(|p| HOURS.contains(&p.hours))
+            && self.added.len() <= 64
+            && self.added.is_disjoint(&self.removed)
+            && self.removed.is_disjoint(&self.favorites)
             && self
                 .favorites
                 .iter()
+                .chain(&self.added)
+                .chain(&self.removed)
                 .chain(&self.excluded)
                 .all(|n| valid_slug(n))
     }
@@ -148,17 +164,21 @@ pub(super) struct Saved {
     pub prefs: Preferences,
     pub daily: BTreeMap<String, BTreeMap<String, Day>>,
     pub ledger: super::rewards::Ledger,
+    pub measurement: Option<Measurement>,
     pub serial: u64,
 }
 #[derive(Default)]
 pub(super) struct Live {
     pub balance: Option<u64>,
     pub gain_shown: u64,
+    pub(super) gained: u64,
     pub balance_at: Option<Instant>,
     // 1..=3 are explicit Twitch levels, 4 is subscribed with no stated level.
     pub tier: u8,
     pub points_disabled: bool,
+    pub watched: Duration,
     pub offers: Vec<Offer>,
+    pub price_change: Option<(Instant, String)>,
     pub offers_at: Option<Instant>,
     pub shop_checked: Option<Instant>,
     pub cooling: Option<Instant>,
@@ -185,8 +205,131 @@ pub(super) struct Account {
     pub failed_attempt: [Option<Instant>; 3],
     pub revision: u64,
     pub owner: Rc<()>,
+    pub trial: Option<Trial>,
     pub chat_notices: BTreeMap<(String, u8), Instant>,
     pub notices: std::collections::VecDeque<(String, String, String)>,
+    pub recent_redemptions: std::collections::VecDeque<String>,
+}
+
+// Idleterino 0.3.10 twitch.js:1066–1134. The Hub's cap permits only the
+// two-channel step. The result describes observed balance changes, not a credit promise.
+pub(super) type Pair = [(String, Instant); 2];
+const STEP: u64 = 20 * 60;
+const WARMUP: u64 = 7 * 60;
+
+#[derive(Default, Serialize, Deserialize, PartialEq, Debug)]
+pub(super) struct Measurement {
+    pub points: u64,
+    pub seconds: u64,
+}
+impl Measurement {
+    pub fn summary(&self) -> String {
+        let rate = self.points as f64 * 30.0 / self.seconds.max(1) as f64;
+        format!(
+            "+{} pts em {} min · estimativa de {:.1} canais a 2 pts/min",
+            grouped_digits(self.points),
+            self.seconds / 60,
+            rate
+        )
+    }
+}
+pub(super) struct Trial {
+    pair: Pair,
+    start: Instant,
+    baseline: Option<(Instant, u64)>,
+}
+
+impl Trial {
+    fn new(pair: Pair, start: Instant) -> Self {
+        Self {
+            pair,
+            start,
+            baseline: None,
+        }
+    }
+    pub fn status(&self) -> String {
+        let minutes = match self.baseline {
+            None => STEP.saturating_sub(self.start.elapsed().as_secs()),
+            Some((at, _)) => (STEP - WARMUP).saturating_sub(at.elapsed().as_secs()),
+        }
+        .div_ceil(60);
+        let phase = if self.baseline.is_none() {
+            "Preparando"
+        } else {
+            "Medindo"
+        };
+        format!(
+            "{phase} · {} e {} · {} min restantes",
+            self.pair[0].0, self.pair[1].0, minutes
+        )
+    }
+    fn sample(&mut self, now: Instant, earned: u64) -> Option<Measurement> {
+        let elapsed = now.saturating_duration_since(self.start).as_secs();
+        if elapsed < WARMUP {
+            return None;
+        }
+        let &(at, base) = &*self.baseline.get_or_insert((now, earned));
+        let seconds = now.saturating_duration_since(at).as_secs();
+        (seconds >= STEP - WARMUP).then(|| Measurement {
+            points: earned.saturating_sub(base),
+            seconds,
+        })
+    }
+}
+
+impl LivesPage {
+    #[cfg(test)]
+    pub(crate) fn fixture_trial_running(&self, slot: u8) -> bool {
+        self.program.borrow()[usize::from(slot - 1)].trial.is_some()
+    }
+    pub(crate) fn start_twitch_trial(&self, slot: u8) -> bool {
+        let Some(pair) = self.playing_pair(slot, true) else {
+            return false;
+        };
+        let mut accounts = self.program.borrow_mut();
+        let a = &mut accounts[usize::from(slot - 1)];
+        if a.trial.is_some() || a.saved.prefs.limit != 2 {
+            return false;
+        }
+        a.trial = Some(Trial::new(pair, Instant::now()));
+        true
+    }
+    pub(crate) fn tick_twitch_trials(&self) {
+        for slot in 1..=4 {
+            let i = usize::from(slot - 1);
+            if self.program.borrow()[i].trial.is_none() {
+                continue;
+            }
+            let current = self.playing_pair(slot, false);
+            let mut states = self.program.borrow_mut();
+            let state = &mut states[i];
+            let Some(trial) = &mut state.trial else {
+                continue;
+            };
+            let notice = if current.as_ref() != Some(&trial.pair) {
+                "Medição interrompida. Confira os dois canais e a sessão.".to_owned()
+            } else {
+                let sum = trial.pair.iter().fold(0u64, |sum, (slug, _)| {
+                    sum.saturating_add(state.channels[slug].gained)
+                });
+                let Some(result) = trial.sample(Instant::now(), sum) else {
+                    continue;
+                };
+                let text = result.summary();
+                state.saved.measurement = Some(result);
+                if !state.save() {
+                    self.error.show(
+                        "Não foi possível salvar a medição.",
+                        "Confira o resultado em Alertas.",
+                    );
+                }
+                text
+            };
+            state.trial = None;
+            drop(states);
+            self.twitch_notice(slot, "Dois canais", &notice);
+        }
+    }
 }
 
 fn local_day() -> Option<String> {
@@ -316,7 +459,10 @@ impl Account {
         }
     }
     pub(super) fn roll_day(&mut self) -> bool {
-        let Some(day) = local_day() else { return false };
+        let Some(day) = local_day() else {
+            self.gain_day = None;
+            return false;
+        };
         if self.gain_day.as_ref() == Some(&day) {
             return false;
         }
@@ -339,6 +485,7 @@ impl Account {
         if value > old {
             live.cooling = None;
             live.gain_shown = live.gain_shown.saturating_add(value - old);
+            live.gained = live.gained.saturating_add(value - old);
         } else {
             live.gain_shown = 0;
         }
@@ -380,6 +527,36 @@ impl Rank {
     }
 }
 impl Live {
+    // Idleterino twitch.js:560–566,1160. Compare the same kind and duration.
+    pub(super) fn replace_offers(&mut self, offers: Vec<Offer>, now: Instant) -> Option<String> {
+        let mut changes = Vec::new();
+        for new in &offers {
+            if let Some(old) = self.offers.iter().find(|o| o.package == new.package)
+                && old.cost != new.cost
+            {
+                changes.push(format!(
+                    "{} {} h · {} → {} pts",
+                    new.package.kind.label(),
+                    new.package.hours,
+                    grouped_digits(old.cost),
+                    grouped_digits(new.cost)
+                ));
+            }
+        }
+        self.offers = offers;
+        self.offers_at = Some(now);
+        if changes.is_empty() {
+            return None;
+        }
+        let text = changes.join("  ·  ");
+        self.price_change = Some((now, text.clone()));
+        Some(text)
+    }
+    pub(super) fn changed_price(&self, now: Instant) -> Option<&str> {
+        let (at, change) = self.price_change.as_ref()?;
+        (now.saturating_duration_since(*at) < Duration::from_secs(24 * 3600))
+            .then_some(change.as_str())
+    }
     pub(super) fn current_offers(&self, now: Instant) -> &[Offer] {
         if self
             .offers_at
@@ -460,6 +637,7 @@ impl Account {
     ) -> BTreeSet<Stream> {
         let prefs = &self.saved.prefs;
         let limit = prefs.limit.saturating_sub(usize::from(manual));
+        let rotate = prefs.rotation && self.trial.is_none();
         let unknown = Live::default();
         let mut kept = Vec::new();
         let mut waiting = Vec::new();
@@ -468,7 +646,8 @@ impl Account {
                 continue;
             };
             let live = self.channels.get(slug).unwrap_or(&unknown);
-            if prefs.excluded.contains(slug) || live.points_disabled {
+            if prefs.removed.contains(slug) || prefs.excluded.contains(slug) || live.points_disabled
+            {
                 continue;
             }
             let entry = (live.rank(prefs.target(), now), stream);
@@ -478,14 +657,14 @@ impl Account {
                 waiting.push(entry)
             }
         }
-        if prefs.rotation {
+        if rotate {
             waiting.sort_by_key(|v| v.0);
             kept.sort_by_key(|v| v.0);
         }
         kept.truncate(limit);
         let mut waiting = waiting.into_iter();
         kept.extend(waiting.by_ref().take(limit - kept.len()));
-        if prefs.rotation {
+        if rotate {
             kept.sort_by_key(|v| std::cmp::Reverse(v.0));
             for slot in &mut kept {
                 let Some(candidate) = waiting.next() else {
@@ -551,6 +730,7 @@ impl LivesPage {
         drop(accounts);
         if self.shown_account.get() == account {
             self.twitch_menu.popdown();
+            self.points.list_changed.set(true);
             self.refresh_twitch_feed();
         }
         if prior {
@@ -646,6 +826,10 @@ impl LivesPage {
         }
         let mut recycle = BTreeSet::new();
         let mut idle = Vec::new();
+        // A user-requested two-channel measurement holds the current pair.
+        if a.trial.is_some() {
+            return Some(a.choose(eligible, running, manual, now));
+        }
         for stream in running {
             let Some(Destination::Twitch(slug)) = stream.destination() else {
                 continue;
@@ -698,6 +882,36 @@ mod tests {
         }
     }
     #[test]
+    fn only_the_measured_pair_counts_after_seven_minutes() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let pair = [("a".into(), start), ("b".into(), start)];
+        let mut trial = Trial::new(pair, start);
+        assert!(trial.sample(at(419), 10).is_none());
+        assert!(trial.baseline.is_none());
+        assert!(trial.sample(at(420), 20).is_none());
+        assert!(trial.sample(at(1199), 60).is_none());
+        let measured = trial.sample(at(1200), 72).unwrap();
+        assert_eq!(
+            measured,
+            Measurement {
+                points: 52,
+                seconds: 780
+            }
+        );
+        assert!(measured.summary().contains("2.0 canais"));
+        let mut late = Trial::new(trial.pair.clone(), start);
+        assert!(late.sample(at(1000), 80).is_none());
+        assert!(late.sample(at(1200), 90).is_none());
+        assert_eq!(late.sample(at(1780), 100).unwrap().points, 20);
+        let mut a = Account::default();
+        a.record("a", 10, start);
+        a.record("a", 20, at(50));
+        a.record("a", 0, at(55));
+        a.clear_gains();
+        assert_eq!(a.channels["a"].gained, 10);
+    }
+    #[test]
     fn rotation_accounts_for_thresholds_membership_offers_and_the_manual_place() {
         let now = Instant::now();
         let (a, b, c, d) = (stream("a"), stream("b"), stream("c"), stream("d"));
@@ -718,6 +932,12 @@ mod tests {
         );
         state.channels.insert("c".into(), data(101));
         assert_eq!(chosen(&state), BTreeSet::from([b.clone(), c.clone()]));
+        state.trial = Some(Trial::new(
+            [("a".to_owned(), now), ("b".to_owned(), now)],
+            now,
+        ));
+        assert_eq!(chosen(&state), BTreeSet::from([a.clone(), b.clone()]));
+        state.trial = None;
         state.channels.get_mut("a").unwrap().tier = 1;
         assert!(chosen(&state).contains(&a));
         state.channels.get_mut("c").unwrap().tier = 1;
@@ -768,6 +988,34 @@ mod tests {
         state.channels.get_mut("alpha").unwrap().cooling = None;
         state.channels.insert("gamma".into(), data(0));
         assert!(chosen(&state).contains(&c));
+    }
+    #[test]
+    fn shop_tracks_the_same_product_for_one_day_without_renewing_old_prices() {
+        let mut l = Live::default();
+        let t = Instant::now();
+        let at = |s| t + Duration::from_secs(s);
+        let offer = |hours, cost| Offer {
+            package: Package {
+                kind: Kind::Xp,
+                hours,
+            },
+            cost,
+            available: true,
+            title: format!("pokeAFK +10% XP · {hours}h"),
+        };
+        assert!(l.replace_offers(vec![offer(1, 300)], t).is_none());
+        assert!(
+            l.replace_offers(vec![offer(3, 900), offer(1, 300)], at(1))
+                .is_none()
+        );
+        assert_eq!(
+            l.replace_offers(vec![offer(1, 350)], at(2)).as_deref(),
+            Some("XP 1 h · 300 → 350 pts")
+        );
+        assert!(l.replace_offers(vec![offer(1, 350)], at(20)).is_none());
+        assert!(l.current_offers(at(240)).is_empty());
+        assert!(l.changed_price(at(86401)).is_some());
+        assert!(l.changed_price(at(86402)).is_none());
     }
     #[test]
     fn package_goal_uses_current_channel_price_then_its_hourly_rate() {
@@ -831,6 +1079,8 @@ mod tests {
             glib::uuid_string_random()
         ));
         let mut state = Account::load(&dir, 1, "trainer", "session-a", "alpha").unwrap();
+        state.saved.prefs.added.insert("manual".into());
+        state.saved.prefs.removed.insert("removed".into());
         state.saved.prefs.limit = 1;
         let now = Instant::now();
         assert!(!state.record("a", 500, now));
@@ -851,6 +1101,14 @@ mod tests {
         );
         let restored = Account::load(&dir, 1, "trainer", "new", "alpha").unwrap();
         assert_eq!(restored.saved.prefs.limit, 1);
+        assert!(restored.saved.prefs.added.contains("manual"));
+        assert!(restored.saved.prefs.removed.contains("removed"));
+        let mut invalid = restored.saved.prefs.clone();
+        invalid.removed.insert("manual".into());
+        assert!(!invalid.valid());
+        invalid.removed.remove("manual");
+        invalid.added.insert("https://example.org".into());
+        assert!(!invalid.valid());
         assert_eq!(restored.today("a").unwrap().earned, 10);
         assert_eq!(restored.today("a").unwrap().spent, 510);
         assert!(restored.channels.is_empty());
@@ -862,6 +1120,7 @@ mod tests {
             let other = Account::load(&dir, i, c, "fresh", v).unwrap();
             assert!(other.saved.daily.is_empty());
             assert_eq!(other.saved.prefs.limit, 2);
+            assert!(other.saved.prefs.added.is_empty() && other.saved.prefs.removed.is_empty());
         }
         std::fs::write(&path, "{\"prefs\":{\"limit\":3}}").unwrap();
         assert!(Account::load(&dir, 1, "trainer", "new", "alpha").is_err());

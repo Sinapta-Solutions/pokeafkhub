@@ -141,6 +141,7 @@ impl Target {
             || a.file.as_ref() != Some(&self.account_file)
             || a.scope.as_ref() != Some(&self.scope)
             || !a.partners.contains(&self.channel.name)
+            || a.saved.prefs.removed.contains(&self.channel.name)
             || self.channel.platform != Platform::Twitch
             || a.character != self.scope.character
             || a.session != self.scope.session
@@ -195,6 +196,7 @@ impl LivesPage {
             a.warned = [None; 3];
             for live in a.channels.values_mut() {
                 live.offers.clear();
+                live.price_change = None;
                 live.offers_at = None;
                 live.shop_checked = None;
                 live.points_disabled = false;
@@ -208,6 +210,7 @@ impl LivesPage {
                 Channel::link(url).filter(|c| c.platform == Platform::Twitch && c.url() == *url)
             })
             .map(|c| c.name)
+            .filter(|name| !a.saved.prefs.removed.contains(name))
             .collect();
         if !a.partners.is_subset(&partners) {
             // An older callback is not current if a channel left and came back.
@@ -215,6 +218,7 @@ impl LivesPage {
             for slug in a.partners.difference(&partners) {
                 if let Some(live) = a.channels.get_mut(slug) {
                     live.offers.clear();
+                    live.price_change = None;
                     live.offers_at = None;
                     live.shop_checked = None;
                     live.balance_at = None;
@@ -301,16 +305,19 @@ impl LivesPage {
                     return;
                 }
                 let slug = &target.channel.name;
-                if target
-                    .checked(&page, || {
-                        let mut accounts = page.program.borrow_mut();
-                        let state = accounts[slot].channels.entry(slug.clone()).or_default();
-                        state.offers = offers;
-                        state.offers_at = Some(Instant::now());
-                    })
-                    .is_some()
-                    && page.shown_account.get() == target.scope.account
-                {
+                let Some(change) = target.checked(&page, || {
+                    page.program.borrow_mut()[slot]
+                        .channels
+                        .entry(slug.clone())
+                        .or_default()
+                        .replace_offers(offers, Instant::now())
+                }) else {
+                    return;
+                };
+                if let Some(text) = change {
+                    page.twitch_notice(target.scope.account, slug, &format!("Novo preço · {text}"));
+                }
+                if page.shown_account.get() == target.scope.account {
                     page.update_twitch_detail(slug);
                 }
             })));

@@ -1,8 +1,10 @@
 (() => {
     if (window !== top || location.href !== __PK_URL__) return null;
     const visible = node => node.getClientRects().length && getComputedStyle(node).visibility === 'visible';
-    const blocked = [...document.querySelectorAll('[aria-modal="true"], [role="alertdialog"], dialog[open], [data-a-target="player-overlay-content-gate"], [data-a-target="video-ad-label"]')].some(visible);
-    if (blocked) return JSON.stringify(['notice', 0, 0]);
+    const shown = selector => [...document.querySelectorAll(selector)].some(visible);
+    if (shown('[data-a-target="video-ad-label"]')) return JSON.stringify(['notice', 0, 0]);
+    if (shown('[aria-modal="true"], [role="alertdialog"], dialog[open], [data-a-target="player-overlay-content-gate"], [data-a-target="content-classification-gate-overlay-start-watching-button"], [data-a-target="player-overlay-mature-accept"]'))
+        return JSON.stringify(['action', 0, 0]);
     const videos = document.querySelectorAll('video');
     if (videos.length !== 1) return JSON.stringify(['missing', 0, 0]);
     const video = videos[0];

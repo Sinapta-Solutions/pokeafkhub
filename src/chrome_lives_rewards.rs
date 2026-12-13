@@ -99,7 +99,7 @@ impl Ledger {
 }
 
 impl Live {
-    fn recent_balance(&self, at: Instant) -> Option<u64> {
+    pub(super) fn recent_balance(&self, at: Instant) -> Option<u64> {
         self.balance.filter(|&n| {
             n <= MAX_POINTS
                 && !self.points_disabled
@@ -149,6 +149,32 @@ impl Account {
             }
         }
         result
+    }
+    // Idleterino renderer/app.js:641–669,1357–1396. Keep one current price per partner.
+    pub(super) fn next_bonuses<'a>(
+        &self,
+        prices: &'a [Purchase],
+        at: Instant,
+    ) -> Vec<(&'a Purchase, u64)> {
+        let target = self.saved.prefs.target();
+        let mut list: Vec<_> = self
+            .partners
+            .iter()
+            .filter_map(|slug| {
+                let amount = self.channels.get(slug)?.recent_balance(at)?;
+                let order = prices
+                    .iter()
+                    .filter(|p| {
+                        p.slug == *slug
+                            && p.offer.cost > 0
+                            && target.is_none_or(|goal| goal == p.offer.package)
+                    })
+                    .min_by_key(|p| p.offer.cost)?;
+                Some((order, amount))
+            })
+            .collect();
+        list.sort_by_key(|(_, amount)| std::cmp::Reverse(*amount));
+        list
     }
     pub(super) fn can_pay(&self, order: &Purchase, at: Instant) -> bool {
         self.partners.contains(&order.slug)
@@ -342,6 +368,42 @@ mod tests {
             },
         );
         state.saved.prefs.authorized = state.all_offers(time);
+    }
+    #[test]
+    fn next_bonuses_use_the_selected_offer_once_per_current_partner() {
+        let mut s = Account::default();
+        let t = Instant::now();
+        make(
+            &mut s,
+            "a",
+            700,
+            vec![offer(Kind::Xp, 3, 800), offer(Kind::Capture, 1, 300)],
+            t,
+        );
+        make(&mut s, "b", 840, vec![offer(Kind::Xp, 3, 800)], t);
+        make(&mut s, "old", 2000, vec![offer(Kind::Xp, 3, 800)], t);
+        s.channels.get_mut("old").unwrap().balance_at = None;
+        let prices = s.all_offers(t);
+        let list = s.next_bonuses(&prices, t);
+        assert_eq!(
+            list.iter()
+                .map(|(p, v)| (p.slug.as_str(), p.offer.cost, *v))
+                .collect::<Vec<_>>(),
+            vec![("b", 800, 840), ("a", 300, 700)]
+        );
+        s.saved.prefs.target = Some(Package {
+            kind: Kind::Xp,
+            hours: 3,
+        });
+        let list = s.next_bonuses(&prices, t);
+        assert_eq!(list[1].0.offer.cost, 800);
+        assert!(!s.can_pay(list[1].0, t));
+        s.partners.remove("b");
+        assert_eq!(s.next_bonuses(&prices, t).len(), 1);
+        assert!(
+            s.next_bonuses(&prices, t + Duration::from_secs(180))
+                .is_empty()
+        );
     }
     #[test]
     fn nearest_unambiguous_package_and_reserve_for_higher_priority() {

@@ -44,6 +44,81 @@ fn twitch_store_checks_receipts_and_never_retries_an_uncertain_charge() {
     ];
     page.set_catalog(&list, &[], true);
     page.twitch_partners(1, Some((scope.clone(), &list)));
+    // Only copy the package selection to a currently connected, unarmed destination.
+    let lock2 = std::fs::File::create(dir.join("conta-2.lock")).unwrap();
+    lock2.try_lock().unwrap();
+    let mut second = crate::chrome_restock::Status::default();
+    second.connected = true;
+    second.live.twitch = crate::chrome_restock::LiveHudState::Eligible;
+    second.character = Some("Treinador B".into());
+    second.session = Some(format!("{}:2", std::process::id()));
+    second.document_href = status.document_href.clone();
+    second.document_token = Some("second-document".into());
+    crate::chrome_restock::fixture_write_live_document(&dir, 2, &second).unwrap();
+    page.fixture_account_session(2, webkit6::NetworkSession::new_ephemeral());
+    assert!(auto_twitch_scope(&dir, 2, &second).is_none());
+    crate::chrome_restock::save_live_playback_preference(
+        &dir,
+        2,
+        "Treinador B",
+        second.session.as_deref().unwrap(),
+        true,
+    )
+    .unwrap();
+    let proof2 = auto_twitch_scope(&dir, 2, &second).unwrap();
+    let scope2 = Scope {
+        account: 2,
+        character: proof2.character.clone(),
+        session: proof2.session.clone(),
+        document_href: proof2.href.clone(),
+        document_token: proof2.token.clone(),
+    };
+    page.auto_twitch_scopes.borrow_mut()[1] = Some(proof2.clone());
+    page.auto_twitch_proofs.borrow_mut()[1] = Some(AutoTwitchProof {
+        scope: proof2,
+        session: page.media_session(2).unwrap(),
+        until: Instant::now() + std::time::Duration::from_secs(120),
+    });
+    let owner = {
+        let mut states = page.program.borrow_mut();
+        states[1] =
+            program::Account::load(&dir, 2, &scope2.character, &scope2.session, "second_viewer")
+                .unwrap();
+        states[1].saved.prefs.limit = 1;
+        states[0].saved.prefs.hours = [3, 5, 10];
+        states[0].saved.prefs.enabled = [true, false, true];
+        states[0].saved.prefs.order.swap(0, 2);
+        states[0].owner.clone()
+    };
+    page.twitch_partners(2, Some((scope2.clone(), &list)));
+    let target2 = page.store_target(2, "alpha").unwrap();
+    assert!(!page.copy_twitch_packages(&profile, &Rc::new(()), &target2));
+    assert!(page.copy_twitch_packages(&profile, &owner, &target2));
+    let other =
+        program::Account::load(&dir, 2, &scope2.character, &scope2.session, "second_viewer")
+            .unwrap();
+    assert_eq!(other.saved.prefs.hours, [3, 5, 10]);
+    assert_eq!(other.saved.prefs.enabled, [true, false, true]);
+    assert_eq!(
+        other.saved.prefs.order,
+        page.program.borrow()[0].saved.prefs.order
+    );
+    assert_eq!(other.saved.prefs.limit, 1);
+    assert!(
+        !other.saved.prefs.automatic
+            && other.saved.prefs.authorized.is_empty()
+            && other.saved.ledger.entries.is_empty()
+    );
+    page.program.borrow_mut()[1].saved.prefs.automatic = true;
+    assert!(!page.copy_twitch_packages(&profile, &owner, &target2));
+    page.program.borrow_mut()[1].saved.prefs.automatic = false;
+    page.fixture_auto_expire(2);
+    assert!(!page.copy_twitch_packages(&profile, &owner, &target2));
+    page.twitch_partners(2, None);
+    page.program.borrow_mut()[0].saved.prefs = program::Preferences::default();
+    eprintln!(
+        "TWITCH_PACKAGE_COPY priority=true durations=true automatic=false active_and_expired=blocked"
+    );
     let markup = r#"<div class="community-points-summary">
       <button aria-label="Pontos do canal" onclick="document.getElementById('shop').hidden=false">
       <span data-test-selector="copo-balance-string">900</span></button>
@@ -223,6 +298,66 @@ fn twitch_store_checks_receipts_and_never_retries_an_uncertain_charge() {
     assert!(!page.submit_rewards(&profile, vec![item.clone()]));
     assert_eq!(page.rewards.sends.get(), 2);
     assert_eq!(page.program.borrow()[0].saved.ledger.entries.len(), 1);
+    {
+        let states = page.program.borrow();
+        let recent = &states[0].recent_redemptions;
+        assert!(recent.front().unwrap().contains("sem confirmação"));
+        assert!(recent.iter().any(|s| s.contains("Resgate confirmado")));
+        assert!(states[1].recent_redemptions.is_empty());
+    }
+    assert!(page.twitch_menu.grab_focus());
+    page.twitch_menu.popup();
+    let pop = page.twitch_menu.popover().unwrap();
+    fixture_wait("pending receipt review", &|| pop.is_mapped());
+    let stack = pop
+        .child()
+        .unwrap()
+        .last_child()
+        .unwrap()
+        .downcast::<gtk::Stack>()
+        .unwrap();
+    stack.set_visible_child_name("bonus");
+    let mut pending = vec![stack.visible_child().unwrap()];
+    while let Some(widget) = pending.pop() {
+        if let Some(b) = widget
+            .downcast_ref::<gtk::Button>()
+            .filter(|b| b.label().as_deref() == Some("Limpar lista"))
+        {
+            fixture_wait("results button", &|| b.is_mapped());
+            b.emit_clicked();
+            break;
+        }
+        let mut child = widget.first_child();
+        while let Some(c) = child {
+            child = c.next_sibling();
+            pending.push(c);
+        }
+    }
+    assert!(page.program.borrow()[0].recent_redemptions.is_empty());
+    assert!(page.program.borrow()[0].saved.ledger.pending.is_some());
+    assert_eq!(page.rewards.sends.get(), 2);
+    eprintln!("TWITCH_RECEIPTS cleared_display=true pending_preserved=true sends=2");
+    assert!(page.current_auto_balance_scope(1).is_some());
+    // The request started from the background. Waking off the Lives page
+    // must not bring up an interactive login or retry the pending action.
+    page.root.set_visible(false);
+    page.twitch_after_sleep();
+    assert!(!page.fixture_foreground_recheck_running());
+    assert!(page.current_auto_balance_scope(1).is_none());
+    assert!(
+        page.program.borrow()[0].channels["alpha"]
+            .recent_balance(Instant::now())
+            .is_none()
+    );
+    assert!(
+        page.program.borrow()[0]
+            .all_offers(Instant::now())
+            .is_empty()
+    );
+    assert!(page.program.borrow()[0].saved.ledger.pending.is_some());
+    assert!(!page.twitch_inhibit_requested(Instant::now()));
+    assert_eq!(page.rewards.sends.get(), 2);
+    eprintln!("TWITCH_WAKE old_price=false old_session=false pending=true repeated=false");
     let disk = program::Account::load(&dir, 1, "Treinador A", "after", "fixture_viewer").unwrap();
     assert!(disk.saved.ledger.pending.is_some());
     assert_eq!(disk.saved.ledger.entries.len(), 1);

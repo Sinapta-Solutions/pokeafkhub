@@ -2,7 +2,7 @@
 // renderer/app.js:692 in 0.3.90. A manual correction never sends a Twitch request.
 use super::{
     options::{Profile, caption, row, section},
-    program::{Account, Day, KINDS, Kind, Package},
+    program::{Account, Day, KINDS, Package},
     rewards::{Entry, now},
     *,
 };
@@ -517,6 +517,7 @@ impl LivesPage {
 #[cfg(test)]
 #[test]
 fn weekly_twitch_report_stacks_same_kind_and_counts_overlaps_once() {
+    use super::program::Kind;
     let mut a = Account::default();
     let t = 1800000000;
     let date = glib::DateTime::from_unix_local(t as i64)

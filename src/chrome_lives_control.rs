@@ -362,7 +362,7 @@ impl Request {
                 })??;
                 page.track_points(self.target.scope.account, &self.order.slug, after);
                 page.points.request_refresh();
-                page.twitch_notice(
+                page.twitch_redemption_result(
                     self.target.scope.account,
                     &self.order.slug,
                     &format!(
@@ -466,13 +466,28 @@ impl LivesPage {
                         .insert(item.order.slug.clone(), at + Duration::from_secs(1800));
                     let pending = a.saved.ledger.pending.is_some();
                     drop(states);
-                    page.twitch_notice(slot,&item.order.slug,if pending {"Resgate sem confirmação. Confira o histórico antes de continuar."}
+                    page.twitch_redemption_result(slot,&item.order.slug,if pending {"Resgate sem confirmação. Confira o histórico antes de continuar."}
                         else {"Resgate interrompido antes da confirmação. Confira conta, saldo e preço."});
                 }
             }
             page.rewards.busy.set(false);
             page.points.request_refresh();
         });
+    }
+
+    fn twitch_redemption_result(&self, slot: u8, channel: &str, message: &str) {
+        let mut states = self.program.borrow_mut();
+        let Some(a) = slot
+            .checked_sub(1)
+            .and_then(|i| states.get_mut(usize::from(i)))
+        else {
+            return;
+        };
+        a.recent_redemptions
+            .push_front(format!("{channel} · {message}"));
+        a.recent_redemptions.truncate(3);
+        drop(states);
+        self.twitch_notice(slot, channel, message);
     }
 
     pub(crate) fn update_twitch_rewards(self: &Rc<Self>) {

@@ -12,24 +12,42 @@ struct Progress {
     state: &'static str,
     last: Option<Instant>,
     played: Duration,
+    watched: Duration,
+    unanswered: Duration,
     amount: Option<u64>,
     gain: Option<Instant>,
 }
 
 impl Progress {
     fn sample(&mut self, state: &'static str, now: Instant) {
-        if state == "advancing"
-            && self.state == "advancing"
-            && let Some(last) = self.last
-        {
-            let gap = now.saturating_duration_since(last);
-            // A sleeping compositor or an unanswered probe is not observed playback.
-            if gap <= Duration::from_secs(3) {
-                self.played += gap;
-            }
+        // A suspended compositor is neither observed playback nor a series of missed replies.
+        let gap = self
+            .last
+            .map(|t| now.saturating_duration_since(t))
+            .filter(|d| *d <= Duration::from_secs(3))
+            .unwrap_or_default();
+        if state == "pending" && matches!(self.state, "paused" | "notice" | "action") {
+            return;
+        }
+        if state == "advancing" && self.state == "advancing" {
+            self.played += gap;
+            self.watched += gap;
+        }
+        if state == "pending" && self.state == state && !gap.is_zero() {
+            self.unanswered += gap;
+        } else {
+            self.unanswered = Duration::ZERO;
         }
         self.last = Some(now);
         self.state = state;
+    }
+
+    #[cfg(feature = "dev-logs")]
+    fn needs_recycle(&self, age: Duration) -> bool {
+        // Idleterino twitch.js:919–941,1034–1040. One pending request spans three
+        // 30 s deadlines spaced a minute apart. Never issue probes in parallel.
+        (self.state == "pending" && self.unanswered.as_secs() >= 30 + 2 * 60 && age.as_secs() > 180)
+            || self.state == "advancing" && age.as_secs() >= 3 * 3600
     }
 
     fn balance(&mut self, value: u64, now: Instant) {
@@ -45,6 +63,7 @@ impl Progress {
         match self.state {
             "paused" => ("Pausado".into(), "waiting"),
             "notice" => ("Intervalo".into(), "waiting"),
+            "action" => ("Ver aviso".into(), "late"),
             "error" => ("Falha no vídeo".into(), "late"),
             "advancing" if self.amount.is_none() => ("Lendo saldo".into(), "waiting"),
             "advancing" if seconds >= IDLE => ("Sem ganho".into(), "late"),
@@ -153,11 +172,174 @@ impl Thumbnail {
     }
 }
 
+// Idleterino twitch.js:1226–1249, main.js:451. A desktop inhibitor is temporary.
+// Do not touch the screensaver, DPMS, DBus policy or compositor settings.
+#[cfg(feature = "dev-logs")]
+pub(crate) struct TwitchPower {
+    app: gtk::glib::WeakRef<gtk::Application>,
+    cookie: Option<u32>,
+    last: (std::time::SystemTime, Instant),
+}
+
+#[cfg(feature = "dev-logs")]
+impl TwitchPower {
+    pub(crate) fn new(app: &gtk::Application) -> Self {
+        Self {
+            app: app.downgrade(),
+            cookie: None,
+            last: (std::time::SystemTime::now(), Instant::now()),
+        }
+    }
+
+    fn resumed(wall: Duration, running: Duration) -> bool {
+        wall.saturating_sub(running) >= Duration::from_secs(15)
+    }
+
+    pub(crate) fn tick(&mut self, page: &Rc<LivesPage>) {
+        let now = (std::time::SystemTime::now(), Instant::now());
+        let (wall, monotonic) = std::mem::replace(&mut self.last, now);
+        if Self::resumed(
+            now.0.duration_since(wall).unwrap_or_default(),
+            now.1.saturating_duration_since(monotonic),
+        ) {
+            page.twitch_after_sleep();
+        }
+        let requested = page.twitch_inhibit_requested(now.1);
+        if requested && self.cookie.is_none() {
+            if let Some(app) = self.app.upgrade() {
+                // Zero means unsupported. Retry on the next activation, never every tick.
+                let cookie = app.inhibit(
+                    gtk::Window::NONE,
+                    gtk::ApplicationInhibitFlags::SUSPEND,
+                    Some("Reprodução da Twitch no PokéHUB"),
+                );
+                self.cookie = Some(cookie);
+                if cookie == 0 {
+                    eprintln!("Twitch: proteção contra suspensão indisponível neste ambiente.");
+                }
+            }
+        } else if !requested {
+            self.release();
+        }
+    }
+    fn release(&mut self) {
+        if let Some(cookie) = self.cookie.take().filter(|id| *id != 0)
+            && let Some(app) = self.app.upgrade()
+        {
+            app.uninhibit(cookie);
+        }
+    }
+}
+
+#[cfg(feature = "dev-logs")]
+impl Drop for TwitchPower {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+#[cfg(feature = "dev-logs")]
+impl LivesPage {
+    #[cfg(test)]
+    pub(crate) fn fixture_keep_awake(&self, slot: u8, value: bool, at: Instant) -> bool {
+        self.program.borrow_mut()[usize::from(slot - 1)]
+            .saved
+            .prefs
+            .keep_awake = value;
+        self.twitch_inhibit_requested(at)
+    }
+    pub(super) fn twitch_inhibit_requested(&self, now: Instant) -> bool {
+        let accounts = self.program.borrow();
+        accounts.iter().enumerate().any(|(i, a)| {
+            if !a.saved.prefs.keep_awake || a.file.is_none() {
+                return false;
+            }
+            let slot = (i + 1) as u8;
+            let Some(proof) = self.current_auto_balance_scope(slot) else {
+                return false;
+            };
+            if !a.scope.as_ref().is_some_and(|s| {
+                s.account == slot
+                    && s.character == proof.character
+                    && s.session == proof.session
+                    && s.document_href == proof.href
+                    && s.document_token == proof.token
+            }) {
+                return false;
+            }
+            self.watches.borrow().iter().any(|w| {
+                w.account == slot
+                    && w.progress.state == "advancing"
+                    && w.progress.last.is_some_and(|last| {
+                        now.saturating_duration_since(last) <= Duration::from_secs(3)
+                    })
+                    && w.url
+                        .strip_prefix("https://www.twitch.tv/")
+                        .is_some_and(|slug| a.partners.contains(slug))
+                    && w.player.upgrade().is_some_and(|view| {
+                        view.parent().is_some()
+                            && (self.direct_registered(slot, &w.url, &view)
+                                || (self.direct_focused(slot, &view)
+                                    && self
+                                        .loaded_channel
+                                        .borrow()
+                                        .as_ref()
+                                        .is_some_and(|c| c.url() == w.url)))
+                    })
+            })
+        })
+    }
+    pub(super) fn twitch_after_sleep(self: &Rc<Self>) {
+        // Wake invalidates short monotonic leases. Preserve actual receipts, user
+        // pauses and the selected player. The normal dispatcher rechecks each account.
+        self.points.cancel();
+        if let Some(task) = self.store_task.take() {
+            task.abort();
+        }
+        let rechecking = self.auto_twitch_foreground_waiting.replace(false)
+            || self.profile_recheck.borrow().is_some();
+        self.cancel_profile_recheck();
+        self.cancel_auto_twitch_work();
+        self.auto_twitch_proofs.replace(Default::default());
+        self.auto_twitch_next.replace(Default::default());
+        self.twitch_menu.popdown();
+        for (i, a) in self.program.borrow_mut().iter_mut().enumerate() {
+            if a.file.is_none() {
+                continue;
+            }
+            a.trial = None;
+            for data in a.channels.values_mut() {
+                data.balance_at = None;
+                data.offers_at = None;
+                data.shop_checked = None;
+            }
+            self.reset_watch_balances((i + 1) as u8);
+        }
+        if self.login_owner.get().is_none()
+            && self.root.is_mapped()
+            && (rechecking || self.points.viewer.borrow().is_some())
+        {
+            self.recheck_twitch_profile();
+        }
+    }
+}
+
+#[cfg(all(test, feature = "dev-logs"))]
+#[test]
+fn wake_requires_time_missing_from_the_monotonic_clock() {
+    let s = Duration::from_secs;
+    assert!(TwitchPower::resumed(s(302), s(2)));
+    assert!(!TwitchPower::resumed(s(302), s(302)));
+    assert!(!TwitchPower::resumed(s(0), s(60)));
+    assert!(!TwitchPower::resumed(s(15), s(2)));
+}
+
 pub(super) struct Watch {
     player: gtk::glib::WeakRef<WebView>,
     account: u8,
     url: String,
     progress: Progress,
+    #[cfg(feature = "dev-logs")]
     opened: Instant,
     photo: Rc<Thumbnail>,
 }
@@ -239,7 +421,7 @@ impl LivesPage {
         let script = format!(
             r#"
             if (window!==top || location.href!=={} ||
-                [...document.querySelectorAll('[aria-modal="true"],[role="alertdialog"],dialog[open],[data-a-target="player-overlay-content-gate"],[data-a-target="video-ad-label"]')].some(n=>n.getClientRects().length)) return false;
+                [...document.querySelectorAll('[aria-modal="true"],[role="alertdialog"],dialog[open],[data-a-target="player-overlay-content-gate"],[data-a-target="video-ad-label"],[data-a-target="content-classification-gate-overlay-start-watching-button"],[data-a-target="player-overlay-mature-accept"]')].some(n=>n.getClientRects().length)) return false;
             const videos=document.querySelectorAll('video');
             if (videos.length!==1 || videos[0].error) return false;
             const video=videos[0];
@@ -295,6 +477,7 @@ impl LivesPage {
                 account,
                 url: url.into(),
                 progress: Progress::default(),
+                #[cfg(feature = "dev-logs")]
                 opened: Instant::now(),
                 photo: Rc::default(),
             });
@@ -323,7 +506,20 @@ impl LivesPage {
         if state == "reset" {
             watch.progress = Progress::default();
         } else {
+            #[cfg(feature = "dev-logs")]
+            let before = watch.progress.watched;
             watch.progress.sample(state, Instant::now());
+            #[cfg(feature = "dev-logs")]
+            if watch.progress.watched > before
+                && let Some(slug) = watch.url.strip_prefix("https://www.twitch.tv/")
+                && let Ok(mut accounts) = self.program.try_borrow_mut()
+                && let Some(a) = accounts.get_mut(usize::from(watch.account.saturating_sub(1)))
+                && a.scope.is_some()
+                && a.partners.contains(slug)
+                && let Some(data) = a.channels.get_mut(slug)
+            {
+                data.watched += watch.progress.watched - before;
+            }
         }
         if watch.account == self.shown_account.get() && watch.account == self.account.get() {
             for slot in &self.previews {
@@ -362,16 +558,95 @@ impl LivesPage {
     }
 
     #[cfg(feature = "dev-logs")]
+    pub(super) fn advancing_twitch(&self, account: u8, slug: &str, at: Instant) -> bool {
+        let Some(c) = Channel::named(Platform::Twitch, slug) else {
+            return false;
+        };
+        let url = c.url();
+        self.watches.borrow().iter().any(|w| {
+            w.account == account
+                && w.url == url
+                && w.progress.state == "advancing"
+                && w.progress.amount.is_some()
+                && w.progress.played.as_secs() < IDLE
+                && w.progress.last.is_some_and(|last| {
+                    at.saturating_duration_since(last) <= Duration::from_secs(3)
+                })
+                && w.player.upgrade().is_some_and(|v| {
+                    v.parent().is_some()
+                        && v.uri().as_deref() == Some(c.direct_routes().player.as_str())
+                        && ((self.direct_focused(account, &v)
+                            && self.loaded_channel.borrow().as_ref() == Some(&c))
+                            || self.direct_registered(account, &url, &v))
+                })
+        })
+    }
+
+    #[cfg(feature = "dev-logs")]
+    pub(crate) fn playing_pair(&self, slot: u8, starting: bool) -> Option<program::Pair> {
+        let i = usize::from(slot.checked_sub(1)?);
+        let proof = self.current_auto_balance_scope(slot)?;
+        let states = self.program.borrow();
+        let a = states.get(i)?;
+        let scope = a.scope.as_ref()?;
+        if proof.character != a.character
+            || proof.session != a.session
+            || scope.document_token != proof.token
+            || scope.document_href != proof.href
+            || a.saved.prefs.limit != 2
+        {
+            return None;
+        }
+        let sessions = self.media_sessions.borrow();
+        let session = sessions.get(i)?.as_ref()?;
+        let now = Instant::now();
+        let mut pair = Vec::new();
+        for w in self.watches.borrow().iter().filter(|w| w.account == slot) {
+            let Some(v) = w.player.upgrade().filter(|v| v.parent().is_some()) else {
+                continue;
+            };
+            let c = Channel::link(&w.url)?;
+            let focused =
+                self.direct_focused(slot, &v) && self.loaded_channel.borrow().as_ref() == Some(&c);
+            if !focused && !self.direct_registered(slot, &w.url, &v) {
+                continue;
+            }
+            if !a.partners.contains(&c.name)
+                || v.network_session().as_ref() != Some(session)
+                || v.uri().as_deref() != Some(c.direct_routes().player.as_str())
+                || w.progress.amount.is_none()
+                || w.progress
+                    .last
+                    .is_none_or(|last| now.saturating_duration_since(last) > Duration::from_secs(3))
+                || (w.progress.state != "advancing"
+                    && (starting || !matches!(w.progress.state, "notice" | "waiting")))
+            {
+                return None;
+            }
+            a.channels.get(&c.name)?.recent_balance(now)?;
+            pair.push((c.name, w.opened));
+        }
+        pair.sort_unstable();
+        let pair: program::Pair = pair.try_into().ok()?;
+        (pair[0].0 != pair[1].0).then_some(pair)
+    }
+
+    #[cfg(feature = "dev-logs")]
     pub(super) fn recycle_twitch(&self, account: u8, url: &str, now: Instant) -> bool {
         self.watches.borrow().iter().any(|watch| {
             watch.account == account
                 && watch.url == url
-                && watch.progress.state == "advancing"
-                && now.saturating_duration_since(watch.opened) >= Duration::from_secs(3 * 3600)
                 && watch
-                    .player
-                    .upgrade()
-                    .is_some_and(|v| v.parent().is_some() && !self.direct_focused(account, &v))
+                    .progress
+                    .needs_recycle(now.saturating_duration_since(watch.opened))
+                && watch.player.upgrade().is_some_and(|v| {
+                    v.parent().is_some()
+                        && !self.direct_focused(account, &v)
+                        && self.direct_registered(account, url, &v)
+                        && Channel::link(url).is_some_and(|c| {
+                            v.uri().as_deref() == Some(c.direct_routes().player.as_str())
+                        })
+                })
         })
     }
     #[cfg(feature = "dev-logs")]
@@ -521,6 +796,15 @@ impl Footer {
         if self.seconds.replace(seconds) != seconds {
             self.ring.queue_draw();
         }
+        let minutes = progress.watched.as_secs() / 60;
+        let hint = if progress.state == "action" {
+            "Abra o vídeo para conferir o aviso da Twitch.".to_owned()
+        } else {
+            format!("Nesta transmissão · {minutes} min de vídeo reproduzido")
+        };
+        if self.status.tooltip_text().as_deref() != Some(hint.as_str()) {
+            self.status.set_tooltip_text(Some(&hint));
+        }
         let paused = progress.state == "paused";
         self.paused.set(paused);
         self.pause
@@ -579,8 +863,40 @@ fn watch_progress_requires_frames_and_a_real_increase() {
     for s in 701..=1480 {
         p.sample("advancing", at(s));
     }
+    assert_eq!(p.watched.as_secs(), 1080);
     assert_eq!(p.gain, Some(at(700)));
     assert_eq!(p.status(at(1480)).0, "Sem ganho");
     p.balance(30, at(1480));
     assert_eq!(p.status(at(1480)).0, "Ganho agora");
+}
+
+#[cfg(all(test, feature = "dev-logs"))]
+#[test]
+fn unresponsive_auto_requires_three_missed_checks_outside_warmup() {
+    let mut p = Progress::default();
+    let start = Instant::now();
+    let at = |s| start + Duration::from_secs(s);
+    let age = Duration::from_secs(190);
+    for s in 0..=149 {
+        p.sample("pending", at(s));
+    }
+    assert!(!p.needs_recycle(age));
+    p.sample("pending", at(150));
+    assert!(!p.needs_recycle(Duration::from_secs(179)));
+    assert!(p.needs_recycle(age));
+    p.sample("pending", at(1000));
+    assert!(!p.needs_recycle(age));
+    p.sample("waiting", at(1001));
+    for protected in ["action", "notice", "paused"] {
+        p.sample(protected, at(1002));
+        for t in 1003..=1160 {
+            p.sample("pending", at(t));
+        }
+        assert!(!p.needs_recycle(Duration::from_secs(4 * 3600)));
+        assert_eq!(p.state, protected);
+    }
+    p.sample("advancing", at(1161));
+    assert!(!p.needs_recycle(age));
+    assert!(p.needs_recycle(Duration::from_secs(3 * 3600)));
+    assert_eq!(p.played, Duration::ZERO);
 }

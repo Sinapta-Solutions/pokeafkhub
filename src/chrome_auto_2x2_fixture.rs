@@ -420,6 +420,20 @@ fn runtime_auto_two_platforms_same_account() {
         h.lives.fixture_video_toggle().emit_clicked();
         switch.emit_clicked();
         assert!(!switch.is_active() && photos.iter().all(|p| p.is_mapped()));
+        #[cfg(feature = "dev-logs")]
+        {
+            assert!(!h.lives.start_twitch_trial(2),"another account cannot count this pair");
+            wait("two playing Twitch partners for the timed measurement", &|| h.lives.playing_pair(1,true).is_some());
+            let observed=std::time::Instant::now();
+            assert!(!h.lives.fixture_keep_awake(2,true,observed));
+            assert!(h.lives.fixture_keep_awake(1,true,observed));
+            assert!(!h.lives.fixture_keep_awake(1,true,observed+std::time::Duration::from_secs(4)));
+            assert!(!h.lives.fixture_keep_awake(1,false,observed));
+            assert!(!h.lives.fixture_keep_awake(2,false,observed));
+            eprintln!("TWITCH_POWER active=true other_slot=false stale_video=false disabled=false");
+            assert!(h.lives.start_twitch_trial(1));
+            assert!(!h.lives.start_twitch_trial(1));
+        }
         // A selected Auto channel leaves the page with its peer. Test changes while
         // each destination is still open. Returning to Lives must not produce the evidence.
         let pair = [
@@ -432,7 +446,12 @@ fn runtime_auto_two_platforms_same_account() {
                 if event == webkit6::LoadEvent::Started { loads.set(loads.get() + 1); }
             });
         }
-        for (i, route) in ["resumo", "alertas", "ajustes", "jogo"].into_iter().enumerate() {
+        let desktop=std::env::var_os("FIXTURE_DESKTOP_TRANSITIONS").map(PathBuf::from);
+        let mut routes=vec!["resumo", "alertas", "ajustes", "jogo"];
+        if desktop.is_some() {routes.extend(["workspace","minimized"]);}
+        for (i, phase) in routes.into_iter().enumerate() {
+            let transition = desktop.as_ref().filter(|_|matches!(phase,"workspace"|"minimized"));
+            let route=if transition.is_some() {"resumo"} else {phase};
             nav(route);
             wait("park both Twitch videos", &|| !h.lives.root.is_mapped()
                 && h.lives.fixture_watching().iter().all(|(_, v)| v.is_none())
@@ -440,6 +459,11 @@ fn runtime_auto_two_platforms_same_account() {
             let current_route = || if route == "jogo" { !h.page.is_mapped() && game.is_active() }
                 else { h.page.is_mapped() && h.pages.visible_child_name().as_deref() == Some(route) };
             wait("background destination", &current_route);
+            if let Some(dir)=transition {
+                fs::write(dir.join(format!("{phase}.ready")),b"ready").unwrap();
+                wait(phase,&||dir.join(format!("{phase}.start")).is_file());
+            }
+            let begin = Instant::now();
             let before = pair.map(|(slug, _, _)| sample(&views[&format!("https://www.twitch.tv/{slug}")]));
             let gain = 10 * (i as u64 + 1);
             for (_, chat, base) in pair {
@@ -454,12 +478,15 @@ fn runtime_auto_two_platforms_same_account() {
             }
             let until = Instant::now() + Duration::from_millis(650);
             while Instant::now() < until { step(); }
+            if transition.is_some() {
+                while begin.elapsed()<Duration::from_secs(5) {step();}
+            }
             assert!(current_route() && !h.lives.root.is_mapped());
             for ((slug, chat, base), old) in pair.into_iter().zip(before) {
                 let player = &views[&format!("https://www.twitch.tv/{slug}")];
                 let new = sample(player);
                 let points = h.lives.fixture_auto_twitch_balance(1, slug);
-                eprintln!("TWITCH_BACKGROUND route={route} channel={slug} frames={}..{} t={}..{} same_doc={} chat_mapped={} points={points:?} loads={}",
+                eprintln!("TWITCH_BACKGROUND route={phase} channel={slug} frames={}..{} t={}..{} same_doc={} chat_mapped={} points={points:?} loads={}",
                     old["frames"], new["frames"], old["time"], new["time"], old["origin"] == new["origin"], chat.is_mapped(), loads.get());
                 assert_eq!(old["origin"], new["origin"]);
                 assert_eq!(new["paused"], false);
@@ -470,6 +497,10 @@ fn runtime_auto_two_platforms_same_account() {
                 assert_eq!(h.lives.fixture_auto_twitch_balance(2, slug), None);
                 assert!(!chat.can_target() && !chat.can_focus() && chat.is_mapped());
                 assert_eq!(loads.get(), 0);
+            }
+            if let Some(dir)=transition {
+                fs::write(dir.join(format!("{phase}.done")),b"done").unwrap();
+                wait("restored desktop",&||dir.join(format!("{phase}.restored")).is_file());
             }
         }
         nav("lives");
@@ -485,6 +516,11 @@ fn runtime_auto_two_platforms_same_account() {
         photos[0].emit_clicked();
         assert!(switch.is_active() && views["https://www.twitch.tv/alpha"].can_target());
         assert_eq!(loads.get(), 0);
+        #[cfg(feature = "dev-logs")]
+        {
+            assert!(h.lives.fixture_trial_running(1));
+            eprintln!("TWITCH_MEASUREMENT active=true account_2=false two_channels=true all_pages=true");
+        }
         h.lives.fixture_clear_manual();
         assert!(views.values().all(|v| !v.can_target() && v.parent().is_some()));
         eprintln!("DIRECT_AUTO_FOCUS same_document=true loads=0 players=4");
@@ -563,6 +599,11 @@ fn runtime_auto_two_platforms_same_account() {
     failed_twitch.load_uri("about:blank");
     wait("changed Twitch document retires Auto view", &|| count(false, false) == 1);
     assert!(failed_twitch.parent().is_none());
+    #[cfg(feature = "dev-logs")]
+    {
+        h.lives.tick_twitch_trials();
+        assert!(!h.lives.fixture_trial_running(1), "a changed player must stop the measurement");
+    }
     let starts_after_failure = count(true, false);
     let retry_window = Instant::now() + Duration::from_millis(2300);
     while Instant::now() < retry_window {

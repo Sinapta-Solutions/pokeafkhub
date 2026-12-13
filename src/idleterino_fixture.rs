@@ -219,6 +219,25 @@ fn idleterino_direct_switches_channels() {
     footer.pause.emit_clicked();
     fixture_wait("play the same video",&||footer.status.text()=="Ganho agora");
     eprintln!("TWITCH_CONTROLS audio=on..off chat_muted=true photo=pause..play");
+    for (target, status) in [
+        ("video-ad-label", "Intervalo"),
+        ("content-classification-gate-overlay-start-watching-button", "Ver aviso"),
+        ("player-overlay-mature-accept", "Ver aviso"),
+    ] {
+        player.evaluate_javascript(
+            &format!("document.querySelector('button[data-a-target]')?.remove(); var b=document.createElement('button'); b.dataset.aTarget='{target}'; b.textContent='official notice'; b.onclick=()=>document.title='unexpected'; document.body.append(b); true"),
+            None, None, gtk::gio::Cancellable::NONE, |r| {r.unwrap();},
+        );
+        fixture_wait(status, &|| footer.status.text()==status);
+        assert!(!footer.pause.is_sensitive());
+        assert_ne!(player.title().as_deref(),Some("unexpected"));
+    }
+    player.evaluate_javascript(
+        "document.querySelector('button[data-a-target]').remove();true",
+        None, None, gtk::gio::Cancellable::NONE, |r| {r.unwrap();},
+    );
+    fixture_wait("video still advancing after notice", &|| footer.status.text().starts_with("Ganho"));
+    eprintln!("TWITCH_NOTICES interval=true action=true unrequested_click=false resumed=true");
     let loads = Rc::new(Cell::new(0));
     let chat_loads = Rc::new(Cell::new(0));
     for (view, count) in [(&player, loads.clone()), (&chat, chat_loads.clone())] {
@@ -371,7 +390,21 @@ fn idleterino_direct_switches_channels() {
         let mut states=page.program.borrow_mut();
         let data=states[0].channels.entry("alpha".into()).or_default();
         data.offers=store::decode(r#"[{"kind":"xp","hours":1,"title":"pokeAFK +10% XP · 1h","cost":300,"available":true},{"kind":"capture","hours":1,"title":"pokeAFK +10% Captura · 1h","cost":450,"available":true}]"#).unwrap();
-        data.offers_at=Some(std::time::Instant::now());
+        let mut current=data.offers.clone();
+        current[0].cost=350;
+        assert!(data.replace_offers(current,std::time::Instant::now()).is_some());
+        data.watched=std::time::Duration::from_secs(91);
+        data.balance=Some(731);
+        data.balance_at=Some(std::time::Instant::now());
+        states[0].saved.prefs.sleep_mode=true;
+    }
+    page.update_twitch_details();
+    {
+        let details=page.twitch_details.borrow();
+        let detail=details["alpha"].tooltip_text().unwrap();
+        assert!(detail.contains("300 → 350 pts") && detail.contains("1 min de vídeo"),"{detail}");
+        assert!(!details["beta"].text().contains("Novo preço"));
+        eprintln!("TWITCH_PRICE_UPDATE channel=alpha 300..350 other_channel=unchanged");
     }
     assert!(page.twitch_menu.grab_focus());
     page.twitch_menu.popup();
@@ -405,14 +438,8 @@ fn idleterino_direct_switches_channels() {
     pin.set_active(true);
     assert!(page.program.borrow()[0].saved.prefs.favorites.contains("alpha"));
     assert_eq!(page.fixture_default_views(),Some((player.clone(), chat.clone())));
-    save_menu("bonus");
-    assert!(page.program.borrow()[0].all_offers(std::time::Instant::now()).len()==2);
-    assert!(page.program.borrow()[0].saved.prefs.authorized.is_empty());
-    assert!(!page.program.borrow()[0].saved.prefs.automatic);
-    save_menu("history");
-    let history=child("history");
-    let button=|name:&str| {
-        let mut stack=vec![history.clone().upcast::<gtk::Widget>()];
+    let menu_button=|pane:&gtk::Box,name:&str| {
+        let mut stack=vec![pane.clone().upcast::<gtk::Widget>()];
         while let Some(widget)=stack.pop() {
             if let Some(b)=widget.downcast_ref::<gtk::Button>().filter(|b|b.label().as_deref()==Some(name)){return b.clone();}
             let mut c=widget.first_child();
@@ -420,6 +447,41 @@ fn idleterino_direct_switches_channels() {
         }
         panic!("Missing {name}")
     };
+    save_menu("bonus");
+    let bonus = child("bonus");
+    menu_button(&bonus,"Ver lojas em sequência").emit_clicked();
+    fixture_quiet(120);
+    let heading=||bonus.first_child().unwrap().downcast::<gtk::Label>().unwrap().text().to_string();
+    assert_eq!(heading(),"LOJA · alpha");
+    assert!(bonus.last_child().unwrap().downcast::<gtk::Box>().unwrap().last_child().unwrap()
+        .downcast::<gtk::Label>().unwrap().text().contains("450 pts"));
+    if let Some(dest)=std::env::var_os("FIXTURE_CAPTURE_DIR"){
+        assert!(std::process::Command::new("/usr/bin/grim").arg(std::path::PathBuf::from(dest).join("stores.png")).status().unwrap().success());
+    }
+    menu_button(&bonus,"Próxima (1)").emit_clicked();
+    fixture_quiet(100);
+    assert_eq!(heading(),"LOJA · beta");
+    menu_button(&bonus,"Voltar aos bônus").emit_clicked();
+    fixture_quiet(100);
+    assert!(menu_button(&bonus,"Ver lojas em sequência").is_mapped());
+    assert!(!menu_button(&bonus,"Ver selecionadas").is_sensitive());
+    menu_button(&bonus,"Marcar todos").emit_clicked();
+    assert!(menu_button(&bonus,"Ver selecionadas").is_sensitive());
+    menu_button(&bonus,"Ver selecionadas").emit_clicked();
+    fixture_quiet(100);
+    assert_eq!(heading(),"LOJA · alpha");
+    menu_button(&bonus,"Voltar aos bônus").emit_clicked();
+    fixture_quiet(100);
+    eprintln!("TWITCH_SLEEP current_stores=1 skipped_without_price=1 sends=0");
+    assert!(page.rewards.waiting.borrow().is_empty() && page.rewards.sends.get()==0);
+    assert_eq!(page.fixture_default_views(),Some((player.clone(),chat.clone())));
+    eprintln!("TWITCH_STORES first=alpha second=beta player_and_chat_retained=true sends=0");
+    assert!(page.program.borrow()[0].all_offers(std::time::Instant::now()).len()==2);
+    assert!(page.program.borrow()[0].saved.prefs.authorized.is_empty());
+    assert!(!page.program.borrow()[0].saved.prefs.automatic);
+    save_menu("history");
+    let history=child("history");
+    let button=|name:&str|menu_button(&history,name);
     button("Salvar resumo em PNG").emit_clicked();
     let folder=profile.file.parent().unwrap().join("relatorios");
     let export=std::fs::read_dir(folder).unwrap().next().unwrap().unwrap().path();
@@ -439,6 +501,42 @@ fn idleterino_direct_switches_channels() {
     fixture_wait("Twitch menu closed", &||!pop.is_mapped());
     assert_eq!(page.program.borrow()[0].saved.prefs.limit,2);
     eprintln!("TWITCH_OPTIONS viewer=bound limit=1..2 favorite=alpha unchanged_media=true");
+    let listed = |slug:&str| page.selection_buttons.borrow().iter().any(|(c,_)| c.platform==Platform::Twitch && c.name == slug);
+    page.input.set_text("https://www.twitch.tv/extra");
+    page.add();
+    assert!(listed("extra"));
+    assert!(!page.program.borrow()[0].partners.contains("extra"));
+    let modify_channel = |action:&str| {
+        page.twitch_menu.popup();
+        fixture_wait("channel preferences", &|| pop.is_mapped());
+        let opts=pop.child().unwrap().last_child().unwrap().downcast::<gtk::Stack>().unwrap();
+        opts.set_visible_child_name("channels");
+        let mut children=vec![opts.visible_child().unwrap()];
+        while let Some(w)=children.pop() {
+            if let Some(b)=w.downcast_ref::<gtk::Button>().filter(|b|b.tooltip_text().as_deref()==Some(action)) {
+                fixture_wait("remove or restore button", &|| b.is_mapped());
+                b.emit_clicked();
+                fixture_wait("channel preference applied",&||!pop.is_mapped());
+                return;
+            }
+            let mut child = w.first_child();
+            while let Some(c)=child {child=c.next_sibling();children.push(c);}
+        }
+        panic!("action not found: {action}");
+    };
+    modify_channel("Remover beta");
+    assert!(!listed("beta") && listed("extra"));
+    let live=["alpha","beta"].map(|slug|format!("https://www.twitch.tv/{slug}"));
+    page.set_catalog(&live, &[], true);
+    page.twitch_partners(1,Some((scope.clone(),&live)));
+    assert!(!listed("beta") && !page.program.borrow()[0].partners.contains("beta"));
+    assert_eq!(page.counts[1].label(), "1");
+    assert_eq!(page.fixture_default_views(),Some((player.clone(),chat.clone())));
+    modify_channel("Restaurar beta");
+    assert!(listed("beta") && listed("extra"));
+    let restored=program::Account::load(&dir,1,&scope.character,&scope.session,"fixture_viewer").unwrap();
+    assert!(restored.saved.prefs.added.contains("extra") && !restored.saved.prefs.removed.contains("beta"));
+    eprintln!("TWITCH_CUSTOM extra=manual beta=removed_then_restored catalog=unchanged media=same");
     page.fixture_hold_chat_balance();
     fixture_wait("hold a sample from account 1", &|| {
         page.fixture_held_chat_balance() == Some(731)
@@ -448,6 +546,7 @@ fn idleterino_direct_switches_channels() {
     page.refresh_twitch_points(&scope, &urls, start + std::time::Duration::from_secs(240));
     assert!(page.points.running());
     assert!(page.select_account(2));
+    assert!(!listed("extra"));
     assert!(!page.set_twitch_option(&profile,|p|p.limit=1));
     assert_eq!(page.program.borrow()[1].saved.prefs.limit,2);
     assert!(!page.points.running());
@@ -476,7 +575,10 @@ fn idleterino_direct_switches_channels() {
     assert!(unavailable_balance(&page.balance_rows.borrow()[1].0));
     eprintln!("DIRECT_ACCOUNT_SWITCH stale_discarded=true no_anonymous_balance=true");
     page.fixture_clear_manual();
-    // No chat is on screen. The list must handle both zero and explicit sign-out.
+    // The previous WebKit session is cached while the profile for A is checked again.
+    page.profile_recheck_fixture.borrow_mut()[0] = Some(
+        "<title>Profile Settings</title><h1>Profile Settings</h1><label id='label' for='field'>Username</label><input id='field' aria-labelledby='label' value='fixture_viewer' disabled>".into());
+    page.profile_recheck_hold.set(true);
     page.select_account(1);
     page.set_auto_scope(1, Some((&scope.character, &scope.session)));
     let empty = Channel::named(Platform::Twitch, "empty").unwrap();
@@ -484,9 +586,38 @@ fn idleterino_direct_switches_channels() {
     page.set_catalog(&[empty.url(), loggedout.url()], &[], true);
     page.tabs[Platform::Twitch.index() + 1].emit_clicked();
     page.fixture_clear_manual();
-    fixture_wait("original session", &|| {
+    fixture_wait("old session and delayed current profile", &|| {
         page.direct_points_session() == Some(session.clone())
+            && page.profile_recheck_delivery.borrow().is_some()
     });
+    assert!(page.points.viewer.borrow().is_none());
+    page.refresh_twitch_points(&scope, &[empty.url()], std::time::Instant::now());
+    assert!(!page.points.running(), "do not start a list sweep before the viewer has been rebound");
+    let confirmed = page.profile_recheck_delivery.borrow_mut().take().unwrap();
+    confirmed();
+    fixture_wait("profile revalidated after account switch", &|| {
+        !page.fixture_foreground_recheck_running()
+            && page.points.viewer.borrow().as_deref()==Some("fixture_viewer")
+    });
+    page.sync_twitch_list();
+    assert!(listed("extra"), "the original profile restored its list");
+    let rebound=page.shown_twitch_profile().expect("fresh profile");
+    page.recheck_twitch_profile();
+    let pre_sleep=page.profile_recheck_generation.get();
+    assert!(page.fixture_foreground_recheck_running());
+    page.twitch_after_sleep();
+    assert_ne!(pre_sleep,page.profile_recheck_generation.get(),"a pre-sleep answer must be retired");
+    assert!(page.fixture_foreground_recheck_running());
+    fixture_wait("fresh visible Twitch profile after wake", &|| !page.fixture_foreground_recheck_running()
+        && page.shown_twitch_profile().as_ref()==Some(&rebound));
+    assert!(listed("extra"));
+    eprintln!("TWITCH_WAKE visible=confirmed manual_list=preserved");
+    modify_channel("Remover extra");
+    assert!(!listed("extra"));
+    modify_channel("Restaurar extra");
+    assert!(listed("extra") && !page.program.borrow()[0].partners.contains("extra"));
+    modify_channel("Remover extra");
+    assert!(!listed("extra"));
     assert!(!page.set_twitch_option(&profile,|p|p.limit=1),"retired account selection");
     page.remember_points(&empty, 521);
     page.paint_saved_balance(&empty);
@@ -497,6 +628,9 @@ fn idleterino_direct_switches_channels() {
     fixture_wait("read zero on a closed channel", &|| !page.points.running());
     let zero = row(0);
     assert_eq!(page.historical_balance(&empty), Some(0));
+    assert_eq!(page.balance_rows.borrow()[0].0.tooltip_text().as_deref(),
+        Some("Último saldo observado: 0 pontos; pode ter mudado"));
+    assert_eq!(page.balance_rows.borrow()[0].1.value.text(), "0 pts");
     assert!(!unavailable_balance(&page.balance_rows.borrow()[0].0));
     assert!(page.balance_rows.borrow()[0].1.coin.get_visible());
     page.profile_recheck_fixture.borrow_mut()[0] =
@@ -526,5 +660,131 @@ fn idleterino_direct_switches_channels() {
     assert!(page.twitch_logged_out.get()[0]);
     assert!(page.direct_points_session().is_none());
     assert!(page.fixture_default_views().is_none());
+    window.close();
+}
+
+
+#[test]
+#[ignore = "private GTK and two disposable WebKit profiles, no network"]
+fn idleterino_direct_disconnects_only_the_current_twitch_profile() {
+    use webkit6::{NetworkSession,WebsiteDataTypes,prelude::*};
+    gtk::init().unwrap();
+    let _drain=DrainWebKit;
+    let dir=std::env::temp_dir().join(format!("pk-logout-{}/automacao",std::process::id()));
+    crate::private_dir(&dir).unwrap();
+    let page=build(Rc::new(Cell::new(1)),Rc::new(|_,_,_|{}),Some(&dir));
+    page.enable_media(&dir);
+    let one=Media::new_session(&dir,1).unwrap();
+    let two=Media::new_session(&dir,2).unwrap();
+    assert!(one!=two);
+    // Only disposable origin names and test data, using the real WebKit storage API.
+    let domains=|session:&NetworkSession| {
+        gtk::glib::MainContext::default().block_on(session.website_data_manager().unwrap()
+            .fetch_future(WebsiteDataTypes::LOCAL_STORAGE)).unwrap().into_iter()
+            .filter_map(|d|d.name().map(|n|n.to_string())).collect::<std::collections::BTreeSet<_>>()
+    };
+    for (session,site) in [(&one,"www.twitch.tv"),(&one,"nottwitch.tv"),(&two,"www.twitch.tv")] {
+        let view=Media::new_view(session);
+        view.load_html("<script>localStorage.setItem('demo','ok');document.title='stored';</script>",Some(&format!("https://{site}/")));
+        fixture_wait("synthetic origin stored",&||view.title().as_deref()==Some("stored"));
+        // End the synthetic origin before it can enter WebKit's process cache.
+        // libtest tears that cache down on a different thread from GTK.
+        assert!(domains(session).iter().any(|name|site==name || site==format!("www.{name}")));
+        let ended=Rc::new(Cell::new(false));
+        view.connect_web_process_terminated({let ended=ended.clone(); move|_,_|ended.set(true)});
+        view.terminate_web_process();
+        fixture_wait("synthetic process ended",&||ended.get());
+    }
+    let first=domains(&one);
+    assert_eq!(first.len(),2);
+    assert!(first.contains("nottwitch.tv")&&first.contains("twitch.tv"));
+    assert_eq!(domains(&two).len(),1);
+    page.fixture_account_session(1,one.clone());
+    page.fixture_account_session(2,two.clone());
+    let window=gtk::Window::builder().default_width(1024).default_height(760).child(&page.root).build();
+    let css=gtk::CssProvider::new();
+    css.load_from_data(STYLE);
+    gtk::style_context_add_provider_for_display(&gtk::gdk::Display::default().unwrap(),&css,gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+    window.present();
+    fixture_wait("visible profile",&||page.twitch_menu.is_mapped() && page.twitch_menu.width()>0 && window.is_active());
+    fixture_quiet(160);
+    // Map before confirming the fake profiles. A confirmed slot on map opens
+    // the real profile verifier, which has no role in this offline test.
+    assert!(page.profile_recheck.borrow().is_none());
+    page.fixture_auto_mark_confirmed(1);
+    page.fixture_auto_mark_confirmed(2);
+    page.set_auto_scope(1,Some(("Treinador A","test-session")));
+    page.points_viewer("fixture_a");
+    let key=page.shown_twitch_profile().unwrap();
+    let controls=||{
+        assert!(page.twitch_menu.grab_focus());
+
+        page.twitch_menu.popup();
+        let pop=page.twitch_menu.popover().unwrap();
+        fixture_wait("profile options",&||pop.is_mapped()&&pop.width()>300);
+        let stack=pop.child().unwrap().last_child().unwrap().downcast::<gtk::Stack>().unwrap();
+        let scroll=stack.child_by_name("auto").unwrap().downcast::<gtk::ScrolledWindow>().unwrap();
+        let mut v=scroll.child().unwrap();
+        while !v.is::<gtk::Box>() {v=v.first_child().unwrap();}
+        let expand=v.last_child().unwrap().downcast::<gtk::Expander>().unwrap();
+        assert!(!expand.is_expanded());
+        (scroll,expand)
+    };
+    let (scroll,expand)=controls();
+    let adjustment=scroll.vadjustment();
+    fixture_quiet(200);
+    adjustment.set_value(adjustment.upper());
+    fixture_quiet(220);
+    if let Some(dest)=std::env::var_os("FIXTURE_CAPTURE_DIR"){
+        assert!(std::process::Command::new("/usr/bin/grim").arg(std::path::PathBuf::from(dest).join("welcome.png")).status().unwrap().success());
+    }
+    let done=expand.prev_sibling().unwrap().prev_sibling().unwrap().downcast::<gtk::Button>().unwrap();
+    assert_eq!(done.label().as_deref(),Some("Entendi"));
+    done.emit_clicked();
+    fixture_wait("dismissed", &||!page.twitch_menu.is_active() && page.twitch_menu.popover().unwrap().child().is_none());
+    fixture_quiet(200);
+    assert_eq!(page.program.borrow()[0].saved.prefs.intro_version,crate::chrome_activity::HUB_VERSION);
+    drop(scroll);
+    let (scroll,expand)=controls();
+    assert!(!expand.prev_sibling().unwrap().prev_sibling().unwrap().downcast::<gtk::Button>().ok()
+        .is_some_and(|b|b.label().as_deref()==Some("Entendi")));
+    expand.set_expanded(true);
+    let confirm=expand.child().unwrap().last_child().unwrap().downcast::<gtk::Button>().unwrap();
+    fixture_wait("explicit confirmation",&||confirm.is_mapped());
+    fixture_quiet(200);
+    let adjustment=scroll.vadjustment();
+    adjustment.set_value(adjustment.upper());
+    fixture_quiet(220);
+    if let Some(dest)=std::env::var_os("FIXTURE_CAPTURE_DIR"){
+        assert!(std::process::Command::new("/usr/bin/grim").arg(std::path::PathBuf::from(dest).join("sign-out.png")).status().unwrap().success());
+    }
+    page.twitch_menu.popdown();
+    fixture_quiet(300);
+    confirm.emit_clicked();
+    assert_eq!(page.direct_points_session(),Some(one.clone()),"dismissal cancels the action");
+    let mut wrong=key.clone();wrong.account=2;
+    page.disconnect_twitch(&wrong);
+    assert_eq!(domains(&one),first);
+    assert!(!page.twitch_logged_out.get()[0]);
+    page.rewards.busy.set(true);
+    page.disconnect_twitch(&key);
+    assert!(page.twitch_disconnecting.get().is_none());
+    page.rewards.busy.set(false);
+    let (_scroll,expand)=controls();
+    expand.set_expanded(true);
+    let confirm=expand.child().unwrap().last_child().unwrap().downcast::<gtk::Button>().unwrap();
+    fixture_wait("new confirmation",&||confirm.is_mapped());
+    confirm.emit_clicked();
+    assert_eq!(page.twitch_disconnecting.get(),Some(1));
+    assert!(!page.twitch_logged_out.get()[1]);
+    assert!(page.direct_points_session().is_none());
+    page.open_login(Platform::Twitch);
+    assert!(page.login_window.borrow().is_none());
+    fixture_wait("scoped cleanup",&||page.twitch_disconnecting.get().is_none());
+    assert_eq!(domains(&one),["nottwitch.tv".to_string()].into());
+    assert_eq!(domains(&two),["twitch.tv".to_string()].into());
+    assert_eq!(page.confirmed_twitch_sessions.borrow()[1],Some(two));
+    assert!(!page.set_twitch_option(&key,|p|p.limit=1));
+    eprintln!("TWITCH_DISCONNECT actual_webkit=true slot1=removed slot2=preserved other_site=preserved cancelled=no_action busy=no_action stale=ignored");
     window.close();
 }

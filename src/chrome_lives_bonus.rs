@@ -117,7 +117,8 @@ impl LivesPage {
         };
         let accounts = self.program.try_borrow().ok()?;
         let state = accounts.get(usize::from(account.checked_sub(1)?))?;
-        if state.character != character || state.session != session || (selection.is_some()
+        if state.saved.prefs.removed.contains(&channel.name)
+            || state.character != character || state.session != session || (selection.is_some()
             && self.points.viewer.borrow().as_deref() != Some(state.viewer.as_str())) {
             return None;
         }

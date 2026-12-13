@@ -21,7 +21,10 @@ if [[ ${1:-} != --inside ]]; then
   printf '<busconfig><type>session</type><listen>unix:tmpdir=%s</listen><policy context="default"><allow send_destination="*"/><allow receive_sender="*"/><allow own="*"/></policy></busconfig>\n' "$scratch" > "$scratch/dbus.conf"
   # Keep the source and Cargo target accessible while giving WebKit a private profile.
   set +e
-  timeout --kill-after=5s 180s bwrap --unshare-net --unshare-pid --die-with-parent --new-session \
+  # The dev gate includes the two 1-minute media scenarios plus the provider checks.
+  seconds=180
+  if [[ ",$features," == *,dev-logs,* ]]; then seconds=300; fi
+  timeout --kill-after=5s "${seconds}s" bwrap --unshare-net --unshare-pid --die-with-parent --new-session \
     --ro-bind / / --tmpfs /tmp --bind "$scratch" "$scratch" --ro-bind "$scratch/hosts" /etc/hosts \
     --ro-bind "$scratch/nsswitch.conf" /etc/nsswitch.conf --dev /dev --proc /proc \
     --unsetenv DBUS_SESSION_BUS_ADDRESS --unsetenv WAYLAND_DISPLAY --unsetenv WAYLAND_SOCKET \
@@ -37,7 +40,7 @@ if [[ ${1:-} != --inside ]]; then
     exit "$result"
   fi
   expected=1
-  if [[ ",$features," == *,dev-logs,* ]]; then expected=11; fi
+  if [[ ",$features," == *,dev-logs,* ]]; then expected=12; fi
   [[ $(grep -Ec '^test result: ok\. 1 passed; 0 failed;' "$scratch/test.log") == "$expected" ]]
   exit
 fi
@@ -211,6 +214,9 @@ if [[ ",$features," == *,dev-logs,* ]]; then
   export SWAYSOCK
   SWAYSOCK=$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -type s -name 'sway-ipc.*.sock' -print -quit)
   [[ -S "$SWAYSOCK" ]]
+  env -u FIXTURE_LOCAL_LOADS FIXTURE_IDLETERINO=1 \
+    "$test_bin" chrome_lives::tests::idleterino_direct_disconnects_only_the_current_twitch_profile \
+    --exact --ignored --nocapture --test-threads=1
   FIXTURE_FOCUS_GAME="$(command -v swaymsg)" FIXTURE_CAPTURE_DIR="$scratch/auto" FIXTURE_TOOLBAR_LIVES=1 FIXTURE_ALLOW_CATALOG_TICK=1 \
     FIXTURE_LOCAL_LOADS=1 FIXTURE_AUTO_LOCAL=1 FIXTURE_AUTO_STREAM_ID=1 FIXTURE_IDLETERINO=1 \
     "$test_bin" chrome_toolbar::fixture_background_lives::runtime_auto_two_platforms_same_account \

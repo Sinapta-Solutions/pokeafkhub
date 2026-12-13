@@ -4,6 +4,8 @@ pub(crate) mod idleterino;
 #[cfg(feature = "lives-media")]
 #[path = "chrome_lives_watch.rs"]
 mod watch;
+#[cfg(all(feature="lives-media",feature="dev-logs"))]
+pub(crate) use watch::TwitchPower;
 #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
 #[path = "chrome_lives_bonus.rs"]
 mod bonus;
@@ -1196,6 +1198,8 @@ pub(crate) struct LivesPage {
     #[cfg(feature = "lives-media")]
     twitch_logged_out: Cell<[bool; 4]>,
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    twitch_disconnecting: Cell<Option<u8>>,
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
     confirmed_kick_sessions: RefCell<[Option<(webkit6::NetworkSession, String)>; 4]>,
     #[cfg(feature = "lives-media")]
     profile_recheck: RefCell<Option<(u8, u64, webkit6::NetworkSession, webkit6::WebView)>>,
@@ -2307,14 +2311,16 @@ impl LivesPage {
         self.catalog.replace(catalog);
         self.display_catalog.replace(display);
         if same_catalog && !restored && *self.viewers.borrow() == *viewers && self.complete.get() == complete {
-            self.refresh_empty();
+            let (catalog,manual) = self.listed_channels();
+            self.refresh_empty(&catalog,&manual);
             return;
         }
         self.complete.set(complete);
         self.viewers.replace(viewers.clone());
         if same_visible {
-            self.update_tabs();
-            self.refresh_empty();
+            let (catalog,manual) = self.listed_channels();
+            self.update_tabs(&catalog);
+            self.refresh_empty(&catalog,&manual);
             for (channel, metric, value, open) in self.audience_rows.borrow().iter() {
                 let count = viewers.get(&channel.url());
                 if let Some(count) = count { value.set_label(&grouped_digits(u64::from(*count))); }
@@ -2393,7 +2399,7 @@ impl LivesPage {
             if self.auto_scope.borrow().is_some() { self.invalidate_chat_balance(); }
             self.auto_scope.replace(scope.map(|(c, s)| (c.to_owned(), s.to_owned())));
             #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
-            { self.twitch_menu.popdown(); self.bind_current_twitch_program(); self.refresh_twitch_feed(); }
+            { self.points.list_changed.set(true); self.twitch_menu.popdown(); self.bind_current_twitch_program(); self.refresh_twitch_feed(); }
             let enabled = scope.zip(self.auto_dir.as_deref()).is_some_and(|((character, _), dir)| {
                 crate::chrome_restock::live_playback_preference(dir, account, character)
             });
@@ -2619,6 +2625,8 @@ impl LivesPage {
         use webkit6::prelude::*;
         let account = self.account.get();
         if platform == Platform::Twitch {
+            #[cfg(feature = "dev-logs")]
+            if self.twitch_disconnecting.get() == Some(account) { return; }
             #[cfg(feature = "dev-logs")]
             if (1..=4).contains(&account) { self.program.borrow_mut()[usize::from(account - 1)] = program::Account::default(); }
             self.cancel_profile_recheck();
@@ -3310,7 +3318,7 @@ impl LivesPage {
         #[cfg(feature = "dev-logs")]
         self.points.viewer.take();
         #[cfg(feature = "dev-logs")]
-        { self.twitch_menu.popdown(); self.refresh_twitch_feed(); self.update_twitch_details(); }
+        { self.points.list_changed.set(true); self.twitch_menu.popdown(); self.refresh_twitch_feed(); self.update_twitch_details(); }
         self.clear_platform_balance_history(Platform::Twitch);
         if self.selected.borrow().as_ref().is_some_and(|channel| channel.platform == Platform::Twitch) {
             self.invalidate_chat_balance();
@@ -4716,13 +4724,30 @@ impl LivesPage {
         true
     }
 
-    fn refresh_empty(&self) -> bool {
+    // The provider catalog stays independent of each viewer's display preferences.
+    fn listed_channels(&self) -> (Vec<Channel>, Vec<Channel>) {
+        let catalog = self.display_catalog.borrow().clone();
+        let manual = self.manual.borrow()[self.account_index()].clone();
+        #[cfg(all(feature="lives-media",feature="dev-logs"))]
+        if self.shown_twitch_profile().is_some() {
+            let states = self.program.borrow();
+            let prefs = &states[self.account_index()].saved.prefs;
+            let keep = |c:&Channel| c.platform != Platform::Twitch || !prefs.removed.contains(&c.name);
+            let mut manual = manual;
+            manual.retain(keep);
+            for slug in &prefs.added {
+                if let Some(c) = Channel::named(Platform::Twitch,slug) && !manual.contains(&c) {manual.push(c);}
+            }
+            return (catalog.into_iter().filter(keep).collect(),manual);
+        }
+        (catalog,manual)
+    }
+
+    fn refresh_empty(&self, catalog: &[Channel], manual: &[Channel]) -> bool {
         let filter = self.filter.get();
-        let catalog = self.display_catalog.borrow();
-        let manuals = self.manual.borrow();
         let has_channels = catalog
             .iter()
-            .chain(&manuals[self.account_index()])
+            .chain(manual)
             .any(|c| filter.is_none_or(|platform| c.platform == platform));
         let empty = self.complete.get() && !has_channels;
         self.empty.root.set_visible(empty);
@@ -4730,8 +4755,7 @@ impl LivesPage {
         empty
     }
 
-    fn update_tabs(&self) {
-        let catalog = self.display_catalog.borrow();
+    fn update_tabs(&self, catalog: &[Channel]) {
         let filter = self.filter.get();
         for ((tab, badge), scope) in
             self.tabs
@@ -4777,13 +4801,13 @@ impl LivesPage {
             self.twitch_menu.set_visible(self.filter.get()!=Some(Platform::Kick));
         }
         self.audience_rows.borrow_mut().clear();
-        let catalog = self.display_catalog.borrow();
-        let all_manual = self.manual.borrow();
-        let manual = &all_manual[self.account_index()];
+        #[cfg(all(feature="lives-media",feature="dev-logs"))]
+        self.points.list_changed.set(false);
+        let (catalog,manual) = self.listed_channels();
         let filter = self.filter.get();
-        self.update_tabs();
+        self.update_tabs(&catalog);
 
-        if self.refresh_empty() {
+        if self.refresh_empty(&catalog,&manual) {
             self.show_selection(false);
             return;
         }
@@ -4846,6 +4870,8 @@ impl LivesPage {
     }
 
     fn select_channel(self: &Rc<Self>, item: &Channel) {
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        if item.platform == Platform::Twitch && self.twitch_disconnecting.get() == Some(self.account.get()) { return; }
         self.forget_saved_selection(self.shown_account.get());
         let reselecting = self.selected.borrow().as_ref() == Some(item);
         if reselecting {
@@ -5078,14 +5104,23 @@ impl LivesPage {
             return;
         }
         let account = self.account_index();
-        let result = manual_batch(
-            &self.input.text(),
-            self.filter.get(),
-            &self.display_catalog.borrow(),
-            &self.manual.borrow()[account],
-        );
+        let (catalog,manual) = self.listed_channels();
+        let result = manual_batch(&self.input.text(), self.filter.get(), &catalog, &manual);
         match result {
             Ok(batch) => {
+                #[cfg(all(feature="lives-media", feature="dev-logs"))]
+                let persisted = if let Some(profile) = self.shown_twitch_profile()
+                    && batch.iter().any(|c| c.platform == Platform::Twitch) {
+                    if !self.set_twitch_option(&profile, |prefs| {
+                        for c in batch.iter().filter(|c| c.platform==Platform::Twitch) {
+                            prefs.removed.remove(&c.name);
+                            prefs.added.insert(c.name.clone());
+                        }
+                    }) {return;}
+                    true
+                } else {false};
+                #[cfg(not(all(feature="lives-media", feature="dev-logs")))]
+                let persisted = false;
                 for channel in &batch {
                     self.expanded[channel.platform.index()].set(true);
                 }
@@ -5096,7 +5131,8 @@ impl LivesPage {
                 {
                     self.filter.set(None);
                 }
-                self.manual.borrow_mut()[account].extend(batch);
+                self.manual.borrow_mut()[account].extend(batch.into_iter()
+                    .filter(|c| !persisted || c.platform != Platform::Twitch));
                 self.input.set_text("");
                 self.error.inform("Canais adicionados.");
                 self.refresh();
@@ -5628,6 +5664,8 @@ pub(crate) fn build(
         confirmed_twitch_sessions: RefCell::new(Default::default()),
         #[cfg(feature = "lives-media")]
         twitch_logged_out: Cell::new([false; 4]),
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        twitch_disconnecting: Cell::new(None),
         #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
         confirmed_kick_sessions: RefCell::new(Default::default()),
         #[cfg(feature = "lives-media")]
