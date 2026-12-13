@@ -42,8 +42,26 @@ fn twitch_store_checks_receipts_and_never_retries_an_uncertain_charge() {
         "https://www.twitch.tv/alpha".into(),
         "https://www.twitch.tv/beta".into(),
     ];
+    page.program.borrow_mut()[0]
+        .saved
+        .prefs
+        .favorites
+        .insert("alpha".into());
     page.set_catalog(&list, &[], true);
     page.twitch_partners(1, Some((scope.clone(), &list)));
+    assert!(page.program.borrow()[0].notices.is_empty());
+    page.twitch_partners(1, Some((scope.clone(), &list[1..])));
+    page.twitch_partners(1, Some((scope.clone(), &list)));
+    page.twitch_partners(1, Some((scope.clone(), &list)));
+    assert_eq!(page.program.borrow()[0].notices.len(), 1);
+    assert!(
+        page.program.borrow()[0].notices[0]
+            .text
+            .contains("alpha   ·   Favorito ao vivo")
+    );
+    assert!(page.program.borrow()[1].notices.is_empty());
+    page.program.borrow_mut()[0].saved.prefs.favorites.clear();
+    eprintln!("TWITCH_FAVORITE first=0 came_online=1 duplicate=0 other_account=0");
     // Only copy the package selection to a currently connected, unarmed destination.
     let lock2 = std::fs::File::create(dir.join("conta-2.lock")).unwrap();
     lock2.try_lock().unwrap();

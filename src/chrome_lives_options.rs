@@ -142,6 +142,7 @@ impl LivesPage {
         }
         if changed {
             self.points.cancel();
+            self.refresh_twitch_feed();
         }
         if changed || sort {
             self.refresh();
@@ -333,7 +334,21 @@ impl LivesPage {
         let channels = tab(&stack, "channels", "Canais");
         self.channel_options(&channels, &profile, &prefs);
         let rewards = tab(&stack, "bonus", "Bônus");
-        self.fill_twitch_rewards(&rewards, &profile);
+        if let Some(target) = self
+            .twitch_alert_store
+            .take()
+            .filter(|t| t.scope.account == profile.account && t.current(self))
+        {
+            self.show_twitch_store(
+                &rewards,
+                &profile,
+                &target.owner,
+                std::slice::from_ref(&target.channel.name),
+            );
+            stack.set_visible_child_name("bonus");
+        } else {
+            self.fill_twitch_rewards(&rewards, &profile);
+        }
         let history = tab(&stack, "history", "Histórico");
         self.history_options(&history, &profile);
     }
@@ -841,9 +856,91 @@ fn channel_detail(a: &Account, slug: &str, watching: bool, now: Instant) -> Stri
     parts.join("  ·  ")
 }
 
-// Keep only short, local events. Chat contents are never carried into this list.
+// Idleterino twitch.js:326–346,450–460,546,594. Notices contain no chat text.
+#[derive(Clone, Copy)]
+pub(super) enum Jump {
+    Chat,
+    Store,
+}
+pub(super) struct Notice {
+    pub(super) text: String,
+    channel: String,
+    action: Option<Jump>,
+    owner: std::rc::Weak<()>,
+}
 impl LivesPage {
-    pub(crate) fn attach_twitch_feed(&self, alerts: &gtk::Box) {
+    pub(crate) fn attach_twitch_feed(self: &Rc<Self>, alerts: &gtk::Box, lives: &gtk::Button) {
+        self.twitch_feed
+            .set_selection_mode(gtk::SelectionMode::None);
+        self.twitch_feed.add_css_class("twitch-alerts");
+        let weak = Rc::downgrade(self);
+        let nav = lives.downgrade();
+        self.twitch_feed.connect_row_activated(move |list, row| {
+            let Some(page) = weak
+                .upgrade()
+                .filter(|_| row.is_mapped() && row.is_ancestor(list))
+            else {
+                return;
+            };
+            let Some(index) = usize::try_from(row.index())
+                .ok()
+                .and_then(|i| i.checked_sub(1))
+            else {
+                return;
+            };
+            let Some(profile) = page.shown_twitch_profile() else {
+                return;
+            };
+            let (action, target) = {
+                let states = page.program.borrow();
+                let Some(event) = states[page.account_index()].notices.get(index) else {
+                    return;
+                };
+                let Some(action) = event.action else { return };
+                let Some(target) = page
+                    .store_target(profile.account, &event.channel)
+                    .filter(|t| event.owner.ptr_eq(&Rc::downgrade(&t.owner)))
+                else {
+                    return;
+                };
+                (action, target)
+            };
+            let Some(nav) = nav
+                .upgrade()
+                .filter(|_| target.checked(&page, || ()).is_some())
+            else {
+                return;
+            };
+            nav.emit_clicked();
+            if !page.root.is_mapped()
+                || page.shown_twitch_profile().as_ref() != Some(&profile)
+                || !target.current(&page)
+            {
+                return;
+            }
+            if page.filter.get() != Some(Platform::Twitch) {
+                page.tabs[1].emit_clicked();
+            }
+            match action {
+                Jump::Store => {
+                    page.twitch_alert_store.set(Some(target));
+                    page.twitch_menu.popup();
+                    page.twitch_alert_store.take();
+                }
+                Jump::Chat if page.selected.borrow().as_ref() != Some(&target.channel) => {
+                    let button = page
+                        .selection_buttons
+                        .borrow()
+                        .iter()
+                        .find(|(c, _)| c == &target.channel)
+                        .map(|(_, button)| button.clone());
+                    if let Some(button) = button {
+                        button.emit_clicked();
+                    }
+                }
+                Jump::Chat => {}
+            }
+        });
         let scroll = gtk::ScrolledWindow::builder()
             .child(&self.twitch_feed)
             .vexpand(true)
@@ -854,6 +951,16 @@ impl LivesPage {
     }
 
     pub(super) fn twitch_notice(&self, account: u8, channel: &str, message: &str) {
+        self.twitch_alert(account, channel, message, None);
+    }
+
+    pub(super) fn twitch_alert(
+        &self,
+        account: u8,
+        channel: &str,
+        message: &str,
+        action: Option<Jump>,
+    ) {
         let Ok(now) = gtk::glib::DateTime::now_local() else {
             return;
         };
@@ -871,9 +978,12 @@ impl LivesPage {
             return;
         }
         let quiet = state.saved.prefs.quiet;
-        state
-            .notices
-            .push_front((stamp.to_string(), channel.into(), message.into()));
+        state.notices.push_front(Notice {
+            text: format!("{stamp}     {channel}   ·   {message}"),
+            channel: channel.to_owned(),
+            action,
+            owner: Rc::downgrade(&state.owner),
+        });
         state.notices.truncate(40);
         drop(accounts);
         if self
@@ -982,6 +1092,23 @@ impl LivesPage {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixture_alert_links(&self) -> (gtk::ListBox, gtk::MenuButton) {
+        assert!(
+            self.shown_twitch_profile().is_some(),
+            "expected the current Twitch login"
+        );
+        self.twitch_alert(
+            1,
+            "beta",
+            "Meta atingida · XP de 1 h por 300 pts",
+            Some(Jump::Store),
+        );
+        self.twitch_alert(1, "alpha", "Mencionaram você no chat", Some(Jump::Chat));
+        self.twitch_alert(1, "beta", "Sorteio anunciado no chat", Some(Jump::Chat));
+        (self.twitch_feed.clone(), self.twitch_menu.clone())
+    }
+
     pub(super) fn refresh_twitch_feed(&self) {
         self.refresh_twitch_overview();
         let list = &self.twitch_feed;
@@ -996,12 +1123,35 @@ impl LivesPage {
         if state.notices.is_empty() {
             return;
         }
-        list.append(&heading(&format!(
+        let title = gtk::ListBoxRow::new();
+        title.set_activatable(false);
+        title.set_child(Some(&heading(&format!(
             "Twitch  /  Conta {}",
             self.account.get()
-        )));
-        for (time, channel, message) in &state.notices {
-            list.append(&note(&format!("{time}     {channel}   ·   {message}")));
+        ))));
+        list.append(&title);
+        let owner = Rc::downgrade(&state.owner);
+        for notice in &state.notices {
+            let row = gtk::ListBoxRow::new();
+            let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+            let message = note(&notice.text);
+            message.set_hexpand(true);
+            line.append(&message);
+            let action = notice.action.filter(|_| {
+                notice.owner.ptr_eq(&owner) && state.partners.contains(&notice.channel)
+            });
+            row.set_activatable(action.is_some());
+            row.set_focusable(action.is_some());
+            if let Some(action) = action {
+                let label = match action {
+                    Jump::Chat => "Abrir chat",
+                    Jump::Store => "Ver loja",
+                };
+                line.append(&super::label(label, "tw-link"));
+                row.set_cursor_from_name(Some("pointer"));
+            }
+            row.set_child(Some(&line));
+            list.append(&row);
         }
     }
 }

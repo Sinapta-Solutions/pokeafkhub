@@ -201,6 +201,20 @@ fn runtime_auto_two_platforms_same_account() {
             .1
             .emit_clicked()
     };
+    #[cfg(feature = "dev-logs")]
+    if crate::chrome_lives::idleterino::enabled() {
+        // A persisted Auto account must publish in Summary before the user ever opens Lives.
+        assert!(!h.lives.root.is_mapped());
+        let status = &h.lives.twitch_overview;
+        wait("Auto scope in Summary before opening Lives", &|| {
+            status.is_visible() && status.text().contains("2/3 em reprodução")
+                && status.tooltip_text().is_some_and(|t| t.contains("Auto ligado")
+                    && t.contains("alpha  ·  731 pts") && t.contains("beta  ·  521 pts"))
+        });
+        assert_eq!(loads.get(), 0);
+        assert!(!h.lives.root.is_mapped());
+        eprintln!("TWITCH_STARTUP before_lives=true status={:?} loads=0",status.text());
+    }
     if let Some(swaymsg) = std::env::var_os("FIXTURE_FOCUS_GAME") {
         let command = Command::new(swaymsg).args(["-r", "[title=neutral-auto-game] focus"]).output().unwrap();
         assert!(command.status.success(), "could not focus the synthetic game");
@@ -530,6 +544,51 @@ fn runtime_auto_two_platforms_same_account() {
                 let path = PathBuf::from(std::env::var_os("FIXTURE_CAPTURE_DIR").unwrap());
                 img.save_to_png(path.join("summary-twitch.png")).unwrap();
                 eprintln!("TWITCH_HOME width={} line={:?} points_and_frames_in_background=true", root.width(), status.text());
+            }
+            #[cfg(feature = "dev-logs")]
+            if phase == "alertas" {
+                let (feed, menu) = h.lives.fixture_alert_links();
+                let open = |index| {
+                    let row = feed.row_at_index(index).unwrap();
+                    assert!(row.is_activatable() && row.is_mapped());
+                    feed.emit_by_name::<()>("row-activated",&[&row]);
+                };
+                wait("alert rows", &||feed.row_at_index(2).is_some_and(|r|r.is_mapped()&&r.height()>0));
+                let until = Instant::now() + Duration::from_millis(280);
+                while Instant::now() < until {step();}
+                let snap=gtk::Snapshot::new();
+                h.pages.parent().unwrap().snapshot_child(&h.pages,&snap);
+                let image=h.page.renderer().unwrap().render_texture(&snap.to_node().unwrap(),None);
+                let path=PathBuf::from(std::env::var_os("FIXTURE_CAPTURE_DIR").unwrap());
+                image.save_to_png(path.join("twitch-alerts.png")).unwrap();
+                open(3);
+                let pop=menu.popover().unwrap();
+                wait("store linked from Alerts",&||pop.is_mapped() && h.lives.root.is_mapped());
+                let stack=pop.child().unwrap().last_child().unwrap().downcast::<gtk::Stack>().unwrap();
+                assert_eq!(stack.visible_child_name().as_deref(),Some("bonus"));
+                let mut body=stack.visible_child().unwrap();
+                while !body.is::<gtk::Box>() {body=body.first_child().unwrap();}
+                assert_eq!(body.first_child().unwrap().downcast::<gtk::Label>().unwrap().text(),"LOJA · beta");
+                assert_eq!(h.lives.fixture_current_channel().as_deref(),Some("alpha"));
+                menu.popdown();
+                wait("close store",&|| !pop.is_mapped());
+                nav("alertas");
+                wait("return to Alerts",&||current_route() && feed.is_mapped());
+                for (i,slug,chat) in [(1,"beta",second_chat.as_ref().unwrap()),(2,"alpha",first_chat.as_ref().unwrap())] {
+                    open(i);
+                    wait("chat linked from Alerts",&|| h.lives.root.is_mapped() && chat.is_mapped() && chat.can_target());
+                    assert_eq!(h.lives.fixture_current_channel().as_deref(),Some(slug));
+                    assert!(!menu.is_active());
+                    nav("alertas");
+                    wait("next alert",&||current_route() && feed.is_mapped());
+                }
+                let old = feed.row_at_index(1).unwrap();
+                h.lives.fixture_alert_links();
+                assert!(old.parent().is_none());
+                feed.emit_by_name::<()>("row-activated",&[&old]);
+                assert!(current_route() && !menu.is_active());
+                assert_eq!(loads.get(),0);
+                eprintln!("TWITCH_ALERTS store=beta selected=alpha chat=beta..alpha replaced_row=ignored reloads=0");
             }
             if let Some(dir)=transition {
                 fs::write(dir.join(format!("{phase}.done")),b"done").unwrap();

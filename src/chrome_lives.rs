@@ -1156,7 +1156,9 @@ pub(crate) struct LivesPage {
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
     pub(crate) twitch_overview: gtk::Label,
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
-    twitch_feed: gtk::Box,
+    twitch_feed: gtk::ListBox,
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    twitch_alert_store: Cell<Option<store::Target>>,
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
     twitch_details: RefCell<BTreeMap<String, gtk::Label>>,
     #[cfg(feature = "lives-media")]
@@ -2301,15 +2303,6 @@ impl LivesPage {
         let filter = self.filter.get();
         let same_visible = self.display_catalog.borrow().iter().filter(|channel| filter.is_none_or(|p| channel.platform == p))
             .eq(display.iter().filter(|channel| filter.is_none_or(|p| channel.platform == p)));
-        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
-        if self.complete.get() && complete && !same_catalog && self.shown_twitch_profile().is_some() {
-            let favorites=self.program.borrow()[self.account_index()].saved.prefs.favorites.clone();
-            for c in &catalog {
-                if c.platform == Platform::Twitch && favorites.contains(&c.name) && !self.catalog.borrow().contains(c) {
-                    self.twitch_notice(self.account.get(),&c.name,"Favorito ao vivo");
-                }
-            }
-        }
         self.catalog.replace(catalog);
         self.display_catalog.replace(display);
         if same_catalog && !restored && *self.viewers.borrow() == *viewers && self.complete.get() == complete {
@@ -5628,7 +5621,9 @@ pub(crate) fn build(
             .visible(false).ellipsize(gtk::pango::EllipsizeMode::End)
             .margin_start(9).margin_end(9).build(),
         #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
-        twitch_feed: gtk::Box::new(gtk::Orientation::Vertical,10),
+        twitch_feed: gtk::ListBox::new(),
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        twitch_alert_store: Cell::default(),
         #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
         twitch_details: RefCell::default(),
         #[cfg(feature = "lives-media")]

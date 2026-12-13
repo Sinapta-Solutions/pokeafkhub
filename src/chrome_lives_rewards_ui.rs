@@ -321,7 +321,7 @@ impl LivesPage {
         body.append(&actions);
     }
 
-    fn show_twitch_store(
+    pub(super) fn show_twitch_store(
         self: &Rc<Self>,
         body: &gtk::Box,
         key: &Profile,

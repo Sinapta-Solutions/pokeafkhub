@@ -2845,8 +2845,6 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
         })
     };
     let lives = chrome_lives::build(toolbar.account.clone(), open_official, Some(dir));
-    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
-    if chrome_lives::idleterino::enabled() {lives.attach_twitch_feed(&alerts);}
     #[cfg(feature = "lives-media")]
     playback_owner.replace(Rc::downgrade(&lives));
     #[cfg(feature = "lives-media")]
@@ -2875,7 +2873,10 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
     let twitch = nav.iter().find(|(key,_)| *key == "lives")
         .filter(|_| chrome_lives::idleterino::enabled())
-        .map(|(_,button)| (&lives.twitch_overview, button));
+        .map(|(_,button)| {
+            lives.attach_twitch_feed(&alerts, button);
+            (&lives.twitch_overview, button)
+        });
     #[cfg(not(all(feature = "lives-media", feature = "dev-logs")))]
     let twitch = None;
     let summary = crate::chrome_summary::build(
@@ -3227,8 +3228,15 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
             catalog_error_shown = false;
             last_catalog_notice = None;
         }
-        if lives_selected {
+        // The Twitch overview also needs the current account before the first visit to Lives.
+        #[cfg(feature = "lives-media")]
+        let sync_scope = lives_selected || chrome_lives::idleterino::enabled();
+        #[cfg(not(feature = "lives-media"))]
+        let sync_scope = lives_selected;
+        if sync_scope {
             lives.set_auto_scope(account, selected_scope.as_ref().map(|scope| (scope.character.as_str(), scope.session.as_str())));
+        }
+        if lives_selected {
             let mut scope_missing = selected_scope.is_none();
             if catalogs[focused].should_publish_catalog(show_cached, event.as_ref(), Instant::now()) {
                 let (invalidated, presentation) = catalogs[focused].prepare_presentation(&catalog_dir);

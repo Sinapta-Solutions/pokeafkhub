@@ -197,7 +197,7 @@ impl LivesPage {
                             if !state.saved.prefs.notify_chat || state.chat_notices.get(&key).is_some_and(|at|at.elapsed() < Duration::from_secs(30)) { continue }
                             state.chat_notices.insert(key,std::time::Instant::now());
                             drop(accounts);
-                            page.twitch_notice(account,&target.channel.name,notice);
+                            page.twitch_alert(account,&target.channel.name,notice,Some(options::Jump::Chat));
                         }
                     }
                     let result = observer.borrow_mut().observe(
@@ -271,7 +271,7 @@ impl LivesPage {
         if self.shown_account.get() == target.account {
             self.update_twitch_detail(name);
         }
-        if notify { self.twitch_notice(target.account, name, "Baú grátis disponível"); }
+        if notify { self.twitch_alert(target.account, name, "Baú grátis disponível", Some(options::Jump::Chat)); }
     }
 
     fn allows_bonus(&self, view: &WebView, target: &Target) -> bool {
@@ -410,26 +410,34 @@ impl LivesPage {
                     }
                     page.bonus.busy.set(true);
                     gtk::glib::spawn_future_local(async move {
-                        let after = match owner.upgrade() {
-                            Some(view) if page.bonus_target(account, &view, revision.get()).as_ref() == Some(&target) => {
-                                channel_points(&view).await
+                        let mut after = None;
+                        // A Twitch pode atualizar o saldo depois do aviso. A nova consulta só lê.
+                        for delay in [0, 600, 900] {
+                            if delay != 0 {
+                                gtk::glib::timeout_future(std::time::Duration::from_millis(delay)).await;
                             }
-                            _ => None,
-                        };
+                            let Some(view) = owner.upgrade() else { break };
+                            if page.bonus_target(account, &view, revision.get()).as_ref() != Some(&target) {
+                                break;
+                            }
+                            after = channel_points(&view).await;
+                            if before.is_none() || reply.is_none() || (after.is_some() && after != before) {
+                                break;
+                            }
+                        }
                         page.bonus.busy.set(false);
                         let Some(dir) = page.auto_dir.as_deref() else { return };
                         let current =
                             owner.upgrade().and_then(|view| page.bonus_target(account, &view, revision.get()));
-                        let receipt = confirmed_amount(before, after, reply.as_deref()).filter(|_| {
-                            current.as_ref() == Some(&target)
+                        let same_channel = current.as_ref() == Some(&target)
                                 && crate::chrome_restock::with_live_document(dir, &scope, || {
                                     crate::chrome_restock::live_playback_preference(
                                         dir,
                                         account,
                                         &scope.character,
                                     )
-                                }) == Some(true)
-                        });
+                                }) == Some(true);
+                        let receipt = confirmed_amount(before, after, reply.as_deref()).filter(|_| same_channel);
                         if let Some(points) = receipt {
                             if std::fs::write(&path, b"confirmed").is_err() {
                                 crate::chrome_activity::emit(
@@ -464,10 +472,15 @@ impl LivesPage {
                                 "lives.bau.incerto",
                                 "Coleta sem confirmação de crédito.",
                             );
-                            if !target.parked
-                                && current.as_ref() == Some(&target)
-                                && crate::chrome_restock::with_live_document(dir, &scope, || ()).is_some()
+                            if same_channel && reply.as_deref() == Some("#unconfirmed")
+                                && let (Some(start), Some(end)) = (before, after)
+                                && end > start
                             {
+                                page.twitch_notice(account, &target.channel.name, &format!(
+                                    "Após o clique, saldo de {} para {} pts (+{}). Baú sem recibo.",
+                                    grouped_digits(start), grouped_digits(end), grouped_digits(end - start)
+                                ));
+                            } else if !target.parked && same_channel {
                                 page.error.show("Baú sem confirmação.", "Confira o saldo na lista de canais.");
                             }
                         }

@@ -26,6 +26,21 @@ fn duration(clock: &str) -> Option<u64> {
 }
 
 impl Account {
+    // Idleterino checkBonusEnding opens the shop of the richest eligible channel.
+    pub(super) fn renewal_channel(&self, kind: Kind, now: Instant) -> Option<(&str, u64)> {
+        self.partners
+            .iter()
+            .filter_map(|slug| {
+                let live = self.channels.get(slug)?;
+                let points = live.recent_balance(now)?;
+                live.current_offers(now)
+                    .iter()
+                    .any(|o| o.available && o.package.kind == kind && o.cost <= points)
+                    .then_some((slug.as_str(), points))
+            })
+            .max_by_key(|(_, points)| *points)
+    }
+
     // Dashboard samples predate per-document receipts. A fresh visible boost
     // can postpone renewal. It cannot prove a redemption or authorize one.
     fn refresh_effects(&mut self, dir: &Path, slot: u8, time: u64) {
@@ -527,7 +542,16 @@ impl LivesPage {
                         && a.warned[kind as usize].is_none_or(|prev| prev.abs_diff(end) > 45)
                     {
                         a.warned[kind as usize] = Some(end);
-                        alerts.push(format!("{} expira em até 5 min", kind.label()));
+                        let minutes = ((end.saturating_sub(t) + 30) / 60).max(1);
+                        let text = format!("{} termina em {minutes} min", kind.label());
+                        alerts.push(match a.renewal_channel(kind, Instant::now()) {
+                            Some((slug, points)) => (
+                                slug.to_owned(),
+                                format!("{text} · {} pts no canal", grouped_digits(points)),
+                                Some(options::Jump::Store),
+                            ),
+                            None => ("Bônus".into(), text, None),
+                        });
                     }
                 }
                 (
@@ -538,8 +562,8 @@ impl LivesPage {
             if new_day && slot == self.shown_account.get() {
                 self.update_twitch_details();
             }
-            for note in alerts {
-                self.twitch_notice(slot, "Bônus", &note)
+            for (channel, note, action) in alerts {
+                self.twitch_alert(slot, &channel, &note, action)
             }
             if let Some((order, revision)) = plan
                 && let Some(target) = self.store_target(slot, &order.slug)

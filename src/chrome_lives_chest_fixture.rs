@@ -165,10 +165,14 @@ fn twitch_free_bonus_is_one_click_and_needs_receipt() {
     eprintln!("CHEST_AUTO paid_clicks=0");
     chat.load_html(r#"<title>retry</title><div data-test-selector="community-points-summary">
       <span data-test-selector="copo-balance-string">710</span><button aria-label="Resgatar bônus" type="button"
-      onclick="this.hidden=true;document.title='uncertain';document.querySelector('span').textContent='760'">Bônus</button>
+      onclick="this.hidden=true;document.title='uncertain';setTimeout(()=>document.querySelector('span').textContent='747',3350)">Bônus</button>
       <div role="status">You claimed 50 bonus points!</div></div>"#, Some(beta));
     fixture_wait("automatic localized button", &|| chat.title().as_deref() == Some("uncertain"));
     fixture_wait("response without fresh receipt", &|| !page.bonus.busy.get());
+    assert!(page.program.borrow()[0].notices.front().is_some_and(|n|
+        n.text.contains("710 para 747 pts (+37). Baú sem recibo.")));
+    assert!(dir.join("twitch-bonus/1-beta.pending").exists());
+    eprintln!("CHEST_AUTO delayed_balance=+37 receipt=false retry=false");
     assert_eq!(page.bonus.credits.borrow().len(), 1);
     let rows = crate::chrome_activity::recent(&dir).unwrap();
     for (event, n) in [("lives.bau.clique", 2), ("lives.bau.confirmado", 1), ("lives.bau.incerto", 1)] {

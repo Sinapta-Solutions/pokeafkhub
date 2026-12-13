@@ -207,7 +207,7 @@ pub(super) struct Account {
     pub owner: Rc<()>,
     pub trial: Option<Trial>,
     pub chat_notices: BTreeMap<(String, u8), Instant>,
-    pub notices: std::collections::VecDeque<(String, String, String)>,
+    pub notices: std::collections::VecDeque<options::Notice>,
     pub recent_redemptions: std::collections::VecDeque<String>,
     pub outside: std::collections::VecDeque<rewards::Outside>,
 }
@@ -578,11 +578,30 @@ impl Live {
             &[]
         }
     }
-    fn hourly(&self, kind: Kind, now: Instant) -> u64 {
+    fn shortest(&self, kind: Kind, now: Instant) -> Option<&Offer> {
         self.current_offers(now)
             .iter()
             .filter(|o| o.available && o.package.kind == kind)
             .min_by_key(|o| o.package.hours)
+    }
+    // Idleterino checkBonus. Estimates belong in the countdown, never in a shop link.
+    fn reached(&self, next: u64, target: Option<Package>, now: Instant) -> Option<&Offer> {
+        let old = self.recent_balance(now)?;
+        if let Some(package) = target {
+            let offer = self
+                .current_offers(now)
+                .iter()
+                .find(|o| o.available && o.package == package)?;
+            return (next / offer.cost > old / offer.cost).then_some(offer);
+        }
+        KINDS
+            .into_iter()
+            .filter_map(|kind| self.shortest(kind, now))
+            .filter(|offer| old < offer.cost && next >= offer.cost)
+            .max_by_key(|offer| offer.cost)
+    }
+    fn hourly(&self, kind: Kind, now: Instant) -> u64 {
+        self.shortest(kind, now)
             .map(|o| {
                 let h = u64::from(o.package.hours);
                 (o.cost + h / 2) / h
@@ -784,17 +803,19 @@ impl LivesPage {
             return;
         }
         let now = Instant::now();
-        let goal = state.saved.prefs.target();
-        let tier = |a: &Account| {
-            a.channels.get(slug).and_then(|l| {
-                (l.balance.is_some()
-                    && l.current_offers(now)
-                        .iter()
-                        .any(|o| o.available && goal.is_none_or(|p| p == o.package)))
-                .then(|| l.goal(goal, now).0)
-            })
-        };
-        let old = tier(state);
+        let reached = state
+            .channels
+            .get(slug)
+            .filter(|_| state.saved.prefs.notify_bonus && state.partners.contains(slug))
+            .and_then(|l| l.reached(value, state.saved.prefs.target(), now))
+            .map(|o| {
+                format!(
+                    "Meta atingida · {} de {} h por {} pts",
+                    o.package.kind.label(),
+                    o.package.hours,
+                    grouped_digits(o.cost)
+                )
+            });
         let was_failed = state.write_failed;
         // During a Hub redemption the balance may arrive before or after its receipt.
         if !self.rewards.busy.get() {
@@ -806,11 +827,9 @@ impl LivesPage {
                 "O saldo atual continua na lista.",
             );
         }
-        let reached =
-            state.saved.prefs.notify_bonus && old.zip(tier(state)).is_some_and(|(a, b)| b > a);
         drop(accounts);
-        if reached {
-            self.twitch_notice(account, slug, "Você atingiu a meta de pontos");
+        if let Some(message) = reached {
+            self.twitch_alert(account, slug, &message, Some(options::Jump::Store));
         }
     }
 
@@ -1031,6 +1050,49 @@ mod tests {
         assert!(l.current_offers(at(240)).is_empty());
         assert!(l.changed_price(at(86401)).is_some());
         assert!(l.changed_price(at(86402)).is_none());
+    }
+    #[test]
+    fn shop_links_require_newly_affordable_packages_and_current_partner_balances() {
+        let t = Instant::now();
+        let one = Package {
+            kind: Kind::Xp,
+            hours: 1,
+        };
+        let three = Package {
+            kind: Kind::Xp,
+            hours: 3,
+        };
+        let mut a = Account::default();
+        for (slug, points) in [("alpha", 299), ("beta", 650), ("gamma", 1100)] {
+            let l = a.channels.entry(slug.into()).or_default();
+            l.balance_at = Some(t);
+            l.balance = Some(points);
+            l.replace_offers(
+                vec![Offer {
+                    package: one,
+                    cost: 300,
+                    available: true,
+                    title: "pokeAFK +10% XP · 1h".into(),
+                }],
+                t,
+            );
+        }
+        a.partners.extend(["alpha".into(), "beta".into()]);
+        let live = &a.channels["alpha"];
+        assert_eq!(live.reached(305, None, t).unwrap().package, one);
+        assert!(live.reached(299, None, t).is_none());
+        assert!(live.reached(999, Some(three), t).is_none());
+        assert!(a.channels["beta"].reached(910, None, t).is_none());
+        assert!(a.channels["beta"].reached(910, Some(one), t).is_some());
+        assert_eq!(a.renewal_channel(Kind::Xp, t), Some(("beta", 650)));
+        assert_eq!(a.renewal_channel(Kind::Drop, t), None);
+        assert_eq!(
+            a.renewal_channel(Kind::Xp, t + Duration::from_secs(91)),
+            None
+        );
+        let beta = a.channels.get_mut("beta").unwrap();
+        beta.offers[0].available = false;
+        assert_eq!(a.renewal_channel(Kind::Xp, t), None);
     }
     #[test]
     fn package_goal_uses_current_channel_price_then_its_hourly_rate() {

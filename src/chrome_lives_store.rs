@@ -187,7 +187,8 @@ impl LivesPage {
                 && a.session == s.session
         });
         let scope = current.as_ref().map(|(s, _)| s);
-        if a.scope.as_ref() != scope {
+        let scope_changed = a.scope.as_ref() != scope;
+        if scope_changed {
             a.scope = scope.cloned();
             a.owner = Rc::new(());
             a.scoped_since = rewards::now();
@@ -230,7 +231,27 @@ impl LivesPage {
                 }
             }
         }
+        let refresh = (scope_changed || a.partners != partners)
+            && slot == self.account.get()
+            && !a.notices.is_empty();
+        // Compare two complete lists from the same account and game document, even outside Lives.
+        let online = if !scope_changed && !a.saved.prefs.favorites.is_empty() {
+            partners
+                .difference(&a.partners)
+                .filter(|name| a.saved.prefs.favorites.contains(*name))
+                .cloned()
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         a.partners = partners;
+        drop(states);
+        if refresh {
+            self.refresh_twitch_feed();
+        }
+        for name in online {
+            self.twitch_alert(slot, &name, "Favorito ao vivo", Some(options::Jump::Chat));
+        }
     }
 
     pub(super) fn store_target(&self, account: u8, slug: &str) -> Option<Target> {
@@ -318,7 +339,12 @@ impl LivesPage {
                     return;
                 };
                 if let Some(text) = change {
-                    page.twitch_notice(target.scope.account, slug, &format!("Novo preço · {text}"));
+                    page.twitch_alert(
+                        target.scope.account,
+                        slug,
+                        &format!("Novo preço · {text}"),
+                        Some(options::Jump::Store),
+                    );
                 }
                 if page.shown_account.get() == target.scope.account {
                     page.update_twitch_detail(slug);

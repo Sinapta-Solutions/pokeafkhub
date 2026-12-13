@@ -243,3 +243,8 @@
 .tw-panel button.tw-emphasis { color: #12181e; background: #c9ff47; border-color: #e5fa9f; font-weight: 700; }
 .tw-panel dropdown popover contents { color: #eef1f4; background: #262a30; }
 .tw-panel dropdown popover row:hover { color: #ffffff; background: #40324e; }
+
+.twitch-alerts { background: transparent; }
+.twitch-alerts > row { padding: 7px 9px; border-radius: 0; }
+.twitch-alerts > row.activatable:hover, .twitch-alerts > row.activatable:focus { background: #242d30; }
+.twitch-alerts .tw-link { color: #c1ed98; font: 700 13px 'Barlow Semi Condensed'; }
