@@ -378,6 +378,37 @@ fn idleterino_direct_switches_channels() {
     status.document_token=Some(scope.document_token.clone());
     crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
     fixture_wait("current document can report manual balance", &|| page.fixture_auto_twitch_balance(1,"alpha")==Some(731));
+    // The player still answers after losing its stream in a background tab.
+    player.evaluate_javascript(
+        "document.querySelector('video').remove(); document.title='missing'",
+        None, None, gtk::gio::Cancellable::NONE, |r| { r.unwrap(); },
+    );
+    fixture_wait("missing in the background", &|| player.title().as_deref()==Some("missing"));
+    status.document_token=Some("stale".into());
+    crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
+    fixture_wait("confirmed loss of video", &|| page.fixture_stalled(&player));
+    fixture_quiet(1400);
+    assert_eq!(loads.get(),1, "no retry for a stale document");
+    status.document_token=Some(scope.document_token.clone());
+    status.paused=true;
+    crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
+    fixture_quiet(1400);
+    assert_eq!(loads.get(),1, "no retry for a paused account");
+    status.paused=false;
+    page.fixture_account_session(1, webkit6::NetworkSession::new_ephemeral());
+    crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
+    fixture_quiet(1400);
+    assert_eq!(loads.get(),1, "no retry for a different account session");
+    page.fixture_account_session(1, session.clone());
+    fixture_wait("background player reload without visiting Lives", &|| {
+        loads.get()==2 && !player.is_loading() && player.title().as_deref()!=Some("missing")
+    });
+    fixture_wait("frames restored under photo", &|| page.advancing_twitch(1,"alpha",std::time::Instant::now()));
+    assert_eq!(chat_loads.get(),0);
+    assert_eq!(loads.get(),2);
+    assert!(!page.root.is_mapped());
+    assert_eq!(page.fixture_auto_twitch_balance(1,"alpha"), Some(731));
+    eprintln!("TWITCH_STALL background=true reload=1 frames_restored=true chat_loads=0");
     page.root.set_visible(true);
     page.restore_selected_video();
     fixture_wait("same chat again", &|| chat.is_mapped() && chat.can_focus() && chat.can_target());

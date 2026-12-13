@@ -14,6 +14,7 @@ struct Progress {
     played: Duration,
     watched: Duration,
     unanswered: Duration,
+    stalled: Duration,
     amount: Option<u64>,
     gain: Option<Instant>,
 }
@@ -32,6 +33,14 @@ impl Progress {
         if state == "advancing" && self.state == "advancing" {
             self.played += gap;
             self.watched += gap;
+        }
+        // Atauan live-player-watchdog.js:4–29. A responsive document can have no
+        // decoded frames. Never treat an advert, a user pause or sleep as a stall.
+        let stalled = |s| matches!(s, "waiting" | "missing" | "error");
+        if stalled(state) && stalled(self.state) && !gap.is_zero() {
+            self.stalled += gap;
+        } else {
+            self.stalled = Duration::ZERO;
         }
         if state == "pending" && self.state == state && !gap.is_zero() {
             self.unanswered += gap;
@@ -339,6 +348,7 @@ pub(super) struct Watch {
     account: u8,
     url: String,
     progress: Progress,
+    retried: bool,
     #[cfg(feature = "dev-logs")]
     opened: Instant,
     photo: Rc<Thumbnail>,
@@ -477,6 +487,7 @@ impl LivesPage {
                 account,
                 url: url.into(),
                 progress: Progress::default(),
+                retried: false,
                 #[cfg(feature = "dev-logs")]
                 opened: Instant::now(),
                 photo: Rc::default(),
@@ -497,18 +508,22 @@ impl LivesPage {
 
     pub(super) fn sample_video(&self, view: &WebView, state: &'static str) {
         let mut watches = self.watches.borrow_mut();
-        let Some(watch) = watches
-            .iter_mut()
-            .find(|w| w.player.upgrade().as_ref() == Some(view))
+        let Some(index) = watches
+            .iter()
+            .position(|w| w.player.upgrade().as_ref() == Some(view))
         else {
             return;
         };
+        let watch = &mut watches[index];
         if state == "reset" {
             watch.progress = Progress::default();
         } else {
             #[cfg(feature = "dev-logs")]
             let before = watch.progress.watched;
             watch.progress.sample(state, Instant::now());
+            if state == "advancing" {
+                watch.retried = false;
+            }
             #[cfg(feature = "dev-logs")]
             if watch.progress.watched > before
                 && let Some(slug) = watch.url.strip_prefix("https://www.twitch.tv/")
@@ -529,6 +544,74 @@ impl LivesPage {
                 }
             }
         }
+        if watch.retried
+            || watch.progress.stalled < Duration::from_secs(3 * 60)
+            || view.is_loading()
+            || view.parent().is_none()
+            || !view.is_visible()
+        {
+            return;
+        }
+        let account = watch.account;
+        let Some(channel) = Channel::link(&watch.url) else {
+            return;
+        };
+        if channel.platform != Platform::Twitch
+            || view.uri().as_deref() != Some(channel.direct_routes().player.as_str())
+            || !self.direct_registered(account, &watch.url, view)
+                && !(self.account.get() == account
+                    && self.shown_account.get() == account
+                    && self.direct_focused(account, view)
+                    && self.loaded_channel.borrow().as_ref() == Some(&channel))
+        {
+            return;
+        }
+        let (Some(dir), Some(proof)) = (
+            self.auto_dir.as_deref(),
+            self.current_auto_balance_scope(account),
+        ) else {
+            return;
+        };
+        if self.media_sessions.borrow()[usize::from(account - 1)].as_ref()
+            != view.network_session().as_ref()
+        {
+            return;
+        }
+        let scope = crate::chrome_lives_auto::Scope {
+            account,
+            character: proof.character.clone(),
+            session: proof.session.clone(),
+            document_href: proof.href.clone(),
+            document_token: proof.token.clone(),
+        };
+        crate::chrome_restock::with_live_document(dir, &scope, || {
+            let status = crate::chrome_restock::load_lives_status(dir, account);
+            if status.paused
+                || status.failed
+                || status.busy
+                || auto_twitch_scope(dir, account, &status).as_ref() != Some(&proof)
+            {
+                return;
+            }
+            // A new load resets Progress but must not grant another retry before playback.
+            watches[index].retried = true;
+            drop(watches);
+            view.reload();
+        });
+    }
+
+    #[cfg(all(test, feature = "dev-logs"))]
+    pub(crate) fn fixture_stalled(&self, view: &WebView) -> bool {
+        let mut watches = self.watches.borrow_mut();
+        let w = watches
+            .iter_mut()
+            .find(|w| w.player.upgrade().as_ref() == Some(view))
+            .unwrap();
+        if w.progress.state != "missing" {
+            return false;
+        }
+        w.progress.stalled = Duration::from_secs(180);
+        true
     }
 
     pub(super) fn watch_balance(&self, account: u8, channel: &Channel, value: u64) {
@@ -835,6 +918,36 @@ impl Footer {
             self.status.set_css_classes(&["lives-watch-state", class]);
         }
     }
+}
+
+#[test]
+fn replying_without_frames_requires_three_uninterrupted_minutes() {
+    let mut p = Progress::default();
+    let start = Instant::now();
+    let at = |s| start + Duration::from_secs(s);
+    for s in 0..180 {
+        p.sample("waiting", at(s));
+    }
+    assert_eq!(p.stalled, Duration::from_secs(179));
+    p.sample("missing", at(180));
+    assert_eq!(p.stalled, Duration::from_secs(180));
+    for state in [
+        "paused",
+        "notice",
+        "action",
+        "advancing",
+        "pending",
+        "unavailable",
+        "starting",
+    ] {
+        let mut protected = p;
+        protected.sample(state, at(181));
+        protected.sample("waiting", at(182));
+        assert_eq!(protected.stalled, Duration::ZERO, "{state}");
+    }
+    p.sample("waiting", at(900));
+    assert_eq!(p.stalled, Duration::ZERO);
+    assert_eq!(p.watched, Duration::ZERO);
 }
 
 #[test]

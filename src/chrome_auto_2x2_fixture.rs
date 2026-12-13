@@ -524,6 +524,34 @@ fn runtime_auto_two_platforms_same_account() {
         h.lives.fixture_clear_manual();
         assert!(views.values().all(|v| !v.can_target() && v.parent().is_some()));
         eprintln!("DIRECT_AUTO_FOCUS same_document=true loads=0 players=4");
+        #[cfg(feature = "dev-logs")]
+        {
+            nav("resumo");
+            wait("away before losing one Auto video", &|| !h.lives.root.is_mapped());
+            let good = &views["https://www.twitch.tv/alpha"];
+            let stuck = &views["https://www.twitch.tv/beta"];
+            let before = sample(good);
+            let old = sample(stuck);
+            stuck.evaluate_javascript(
+                "document.querySelector('video').remove();document.title='missing'",
+                None, None, gtk::gio::Cancellable::NONE, |r| { r.unwrap(); },
+            );
+            wait("Auto lost one stream", &|| h.lives.fixture_stalled(stuck));
+            wait("only the stalled player reloads", &|| {
+                loads.get() == 1 && !stuck.is_loading() && stuck.title().as_deref() == Some("video-neutral")
+            });
+            wait("frames after Auto restart", &|| sample(stuck)["frames"].as_u64().unwrap_or(0) > 6);
+            let after=sample(good);
+            assert_ne!(sample(stuck)["origin"],old["origin"]);
+            assert_eq!(after["origin"],before["origin"]);
+            assert_ne!(after["time"],before["time"]);
+            assert_eq!(loads.get(),1,"the other video and both chats must stay put");
+            assert!(!h.lives.root.is_mapped());
+            assert_eq!(count(true,false),2);
+            assert_eq!(count(false,false),0);
+            assert!(h.lives.fixture_auto_twitch_balance(1, "beta").is_some());
+            eprintln!("TWITCH_AUTO_STALL background=true beta_reloads=1 alpha_continues=true chat_loads=0 players_replaced=0");
+        }
     }
 
     if std::env::var_os("FIXTURE_MANUAL_MOUNT_RECOVERY").is_some() {
