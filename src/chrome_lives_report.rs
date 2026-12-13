@@ -378,6 +378,29 @@ impl LivesPage {
             }
         });
         body.append(&path);
+        if a.outside.iter().any(|s| s.current(t)) {
+            section(body, "POSSÍVEIS RESGATES FORA DO HUB");
+            caption(
+                body,
+                "Estimativas pelo preço da loja. Confira antes de ajustar as horas abaixo.",
+            );
+            for change in a.outside.iter().filter(|s| s.current(t)) {
+                let packages = change
+                    .packages
+                    .iter()
+                    .map(|p| format!("{} {} h", p.kind.label(), p.hours))
+                    .collect::<Vec<_>>()
+                    .join(" + ");
+                caption(
+                    body,
+                    &format!(
+                        "{} · −{} pts · {packages}",
+                        change.slug,
+                        grouped_digits(change.spent)
+                    ),
+                );
+            }
+        }
         section(body, "REGISTROS DE BÔNUS");
         caption(
             body,

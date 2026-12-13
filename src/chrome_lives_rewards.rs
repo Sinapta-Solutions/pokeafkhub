@@ -46,6 +46,86 @@ pub(super) struct Attempt {
     pub before: u64,
 }
 
+// Idleterino 0.3.10 twitch.js:363–384 and 0.3.90:414–451. A balance drop is
+// a hint, never a receipt. Keep it outside the ledger and renewal decisions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Outside {
+    pub slug: String,
+    pub time: u64,
+    pub spent: u64,
+    pub packages: Vec<Package>,
+    alternatives: Vec<Package>,
+    before: [Option<u64>; 3],
+}
+
+impl Outside {
+    pub(super) fn current(&self, time: u64) -> bool {
+        self.time <= time && time - self.time <= 1800
+    }
+    fn select(&mut self, until: [Option<u64>; 3]) {
+        let mut growth = 0;
+        let mut best = None;
+        for p in &self.alternatives {
+            let i = p.kind as usize;
+            let previous = self.time.max(self.before[i].unwrap_or(0));
+            let extra = until[i].unwrap_or(0).saturating_sub(previous);
+            if extra > growth + 300 {
+                best = Some(*p);
+                growth = extra;
+            }
+        }
+        if let Some(p) = best.filter(|_| growth > 1800) {
+            self.packages[0] = p;
+            self.alternatives.clear();
+        }
+    }
+}
+
+// At most twelve distinct offers. Packages can repeat, in nondecreasing duration order.
+fn matching_packages(
+    offers: &[Offer],
+    spent: u64,
+    target: Option<Kind>,
+) -> Option<(Vec<Package>, Vec<Package>)> {
+    if spent < 100 {
+        return None;
+    }
+    let mut options: Vec<_> = offers
+        .iter()
+        .filter(|o| o.available && o.cost <= spent + 60)
+        .collect();
+    options.sort_by_key(|o| o.package.hours);
+    let score = |packages: &[Package]| {
+        packages
+            .iter()
+            .map(|p| 100 + p.kind as usize - 10 * usize::from(Some(p.kind) == target))
+            .sum::<usize>()
+    };
+    let mut best: Vec<Package> = vec![];
+    let mut singles = vec![];
+    let mut stack = vec![(0, 0, Vec::new())];
+    while let Some((i, sum, list)) = stack.pop() {
+        if sum >= spent {
+            if list.len() == 1 {
+                singles.push(list[0]);
+            }
+            if best.is_empty() || score(&list) < score(&best) {
+                best = list;
+            }
+        } else if list.len() < 4 && (best.is_empty() || list.len() < best.len()) {
+            for j in (i..options.len()).rev() {
+                let item = options[j];
+                if sum + item.cost <= spent + 60 {
+                    let mut next = list.clone();
+                    next.push(item.package);
+                    stack.push((j, sum + item.cost, next));
+                }
+            }
+        }
+    }
+    (!best.is_empty()).then_some((best, singles))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Entry {
     pub time: u64,
@@ -119,6 +199,44 @@ impl Live {
 }
 
 impl Account {
+    pub(super) fn check_outside(&mut self, slug: &str, after: u64, at: Instant, time: u64) {
+        if !self.partners.contains(slug) || self.saved.ledger.pending.is_some() {
+            return;
+        }
+        let Some(live) = self.channels.get(slug) else {
+            return;
+        };
+        let Some(spent) = live
+            .recent_balance(at)
+            .and_then(|before| before.checked_sub(after))
+        else {
+            return;
+        };
+        let goal = self.saved.prefs.target().map(|p| p.kind);
+        let Some((packages, alternatives)) =
+            matching_packages(live.current_offers(at), spent, goal)
+        else {
+            return;
+        };
+        self.outside.retain(|d| d.current(time));
+        self.outside.push_front(Outside {
+            slug: slug.into(),
+            time,
+            spent,
+            packages,
+            alternatives,
+            before: self.game_until,
+        });
+        self.outside.truncate(8);
+    }
+    pub(super) fn update_outside(&mut self, seen: u64) {
+        for change in &mut self.outside {
+            if change.alternatives.len() > 1 && change.current(seen) {
+                change.select(self.game_until);
+            }
+        }
+    }
+
     pub(super) fn ends(&self, kind: Kind, t: u64) -> Option<u64> {
         let end = self.game_until[kind as usize]
             .filter(|&end| end > t && self.game_sample.is_some_and(|s| s <= t && t - s < 600));
@@ -369,6 +487,68 @@ mod tests {
         );
         state.saved.prefs.authorized = state.all_offers(time);
     }
+    #[test]
+    fn outside_drop_uses_store_prices_but_never_confirms_spending() {
+        let mut a = Account::default();
+        let at = Instant::now();
+        let t = now();
+        let mut gone = offer(Kind::Xp, 1, 500);
+        gone.available = false;
+        make(
+            &mut a,
+            "alpha",
+            5000,
+            vec![
+                offer(Kind::Xp, 10, 3000),
+                offer(Kind::Drop, 3, 3000),
+                offer(Kind::Capture, 1, 450),
+                gone,
+            ],
+            at,
+        );
+        a.check_outside("alpha", 4901, at, t);
+        a.check_outside("alpha", 4500, at, t);
+        a.check_outside("alpha", 4611, at, t);
+        a.check_outside("alpha", 2750, at, t);
+        a.check_outside("alpha", 2000, at + Duration::from_secs(91), t);
+        a.check_outside("beta", 2000, at, t);
+        assert!(a.outside.is_empty());
+        a.check_outside("alpha", 3260, at, t);
+        assert_eq!(
+            a.outside[0].packages,
+            vec![
+                Package {
+                    kind: Kind::Capture,
+                    hours: 1
+                };
+                4
+            ]
+        );
+        a.check_outside("alpha", 2000, at, t);
+        assert_eq!(a.outside[0].packages[0].kind, Kind::Xp);
+        a.game_until[Kind::Drop as usize] = Some(t + 3 * 3600);
+        a.update_outside(t + 30);
+        assert_eq!(a.outside[0].packages[0].kind, Kind::Drop);
+        a.game_until[Kind::Xp as usize] = Some(t + 10 * 3600);
+        a.update_outside(t + 90);
+        assert_eq!(
+            a.outside[0].packages[0].kind,
+            Kind::Drop,
+            "later boost must not reassign a resolved alternative"
+        );
+        a.game_until[Kind::Xp as usize] = None;
+        assert!(!a.outside[0].current(t + 1801));
+        a.saved.prefs.target = Some(Package {
+            kind: Kind::Drop,
+            hours: 3,
+        });
+        a.check_outside("alpha", 2010, at, t + 40);
+        assert_eq!(a.outside[0].packages[0].kind, Kind::Drop);
+        assert!(a.saved.ledger.entries.is_empty() && a.saved.ledger.pending.is_none());
+        assert!(a.saved.daily.is_empty());
+        assert!(a.ends(Kind::Xp, t).is_none());
+    }
+
     #[test]
     fn next_bonuses_use_the_selected_offer_once_per_current_partner() {
         let mut s = Account::default();

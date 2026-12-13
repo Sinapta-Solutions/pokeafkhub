@@ -887,7 +887,103 @@ impl LivesPage {
         }
     }
 
+    // Idleterino renderer/app.js:53–82 and platforms/twitch.js:1417–1423.
+    // Reuse the selected account's live readings. This surface never starts a player.
+    fn twitch_home(&self) -> Option<(String, String)> {
+        let slot = self.account.get();
+        let states = self.program.try_borrow().ok()?;
+        let a = states.get(usize::from(slot.checked_sub(1)?))?;
+        if slot != self.shown_account.get()
+            || !self
+                .auto_scope
+                .borrow()
+                .as_ref()
+                .is_some_and(|(c, s)| *c == a.character && *s == a.session)
+        {
+            return None;
+        }
+        self.store_target(slot, a.partners.first()?)?;
+        let at = Instant::now();
+        let mut playing = Vec::new();
+        let mut total = 0u64;
+        let mut known = 0usize;
+        for slug in &a.partners {
+            let balance = a.channels.get(slug).and_then(|ch| ch.recent_balance(at));
+            if let Some(n) = balance {
+                total = total.saturating_add(n);
+                known += 1;
+            }
+            if self.twitch_playing(slot, slug, at, false) {
+                playing.push(match balance {
+                    Some(n) => format!("{slug}  ·  {} pts", grouped_digits(n)),
+                    None => format!("{slug}  ·  Aguardando saldo"),
+                });
+            }
+        }
+        let n = playing.len();
+        let live = a.partners.len();
+        let sum = if known == 0 {
+            "Aguardando saldo".into()
+        } else {
+            let suffix = if known < live { " parciais" } else { "" };
+            format!("{} pts{suffix}", grouped_digits(total))
+        };
+        let gain = grouped_digits(a.earned_today()?);
+        let line = format!("Twitch   {n}/{live} em reprodução   ·   {sum}   ·   +{gain} hoje   ›");
+        let mut details = vec![format!(
+            "Twitch · Conta {slot}\n{n} em reprodução · {live} ao vivo"
+        )];
+        details.extend(playing);
+        details.push(format!("Saldos atuais {known}/{live} · +{gain} hoje"));
+        let auto = if self.auto.is_active() {
+            "ligado"
+        } else {
+            "desligado"
+        };
+        let renewal = if a.saved.ledger.pending.is_some() {
+            "em revisão"
+        } else if !a.saved.prefs.automatic {
+            "desligada"
+        } else if self.rewards_on_hold() {
+            "suspensa"
+        } else {
+            "ligada"
+        };
+        details.push(format!("Auto {auto} · Renovação de bônus {renewal}"));
+        let now = rewards::now();
+        for k in KINDS {
+            if let Some(end) = a.ends(k, now) {
+                let mins = (end - now).div_ceil(60);
+                details.push(format!(
+                    "{} · {} h {:02} min",
+                    k.label(),
+                    mins / 60,
+                    mins % 60
+                ));
+            }
+        }
+        Some((line, details.join("\n")))
+    }
+
+    pub(crate) fn refresh_twitch_overview(&self) {
+        let label = &self.twitch_overview;
+        if let Some((line, details)) = self.twitch_home() {
+            if label.text() != line {
+                label.set_text(&line);
+            }
+            if label.tooltip_text().as_deref() != Some(&details) {
+                label.set_tooltip_text(Some(&details));
+            }
+            label.set_visible(true);
+        } else if label.is_visible() || !label.text().is_empty() {
+            label.set_visible(false);
+            label.set_text("");
+            label.set_tooltip_text(None);
+        }
+    }
+
     pub(super) fn refresh_twitch_feed(&self) {
+        self.refresh_twitch_overview();
         let list = &self.twitch_feed;
         while let Some(child) = list.first_child() {
             list.remove(&child);

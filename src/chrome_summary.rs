@@ -2053,6 +2053,7 @@ pub(crate) fn build(
     current: Rc<Cell<u8>>,
     select: Rc<dyn Fn(u8)>,
     show_game: Rc<dyn Fn()>,
+    twitch: Option<(&gtk::Label, &gtk::Button)>,
 ) -> gtk::Box {
     let root = column(0);
     root.add_css_class("hub-summary");
@@ -2110,7 +2111,25 @@ pub(crate) fn build(
     content.append(&top);
 
     let automation = column(5);
-    automation.append(&heading("Automações"));
+    let automation_title = heading("Automações");
+    if let Some((activity, lives)) = twitch {
+        let open = gtk::Button::builder().child(activity).hexpand(true)
+            .halign(gtk::Align::End).valign(gtk::Align::Center).build();
+        open.add_css_class("resumo-control");
+        open.set_cursor_from_name(Some("pointer"));
+        activity.bind_property("visible", &open, "visible").sync_create().build();
+        for target in [&open, lives] {
+            activity.bind_property("tooltip-text", target, "tooltip-text").sync_create().build();
+        }
+        let lives = lives.downgrade();
+        open.connect_clicked(move |_| {
+            if let Some(button) = lives.upgrade().filter(|b| b.is_sensitive()) {
+                button.emit_clicked();
+            }
+        });
+        automation_title.append(&open);
+    }
+    automation.append(&automation_title);
     let account_flow = flow(4, 6);
     let mut cards = Vec::new();
     for slot in 1..=4 {
@@ -2959,7 +2978,7 @@ mod tests {
             (1024, 770),
         ] {
             let current = Rc::new(Cell::new(1));
-            let view = build(&fixture, current.clone(), Rc::new(|_| {}), Rc::new(|| {}));
+            let view = build(&fixture, current.clone(), Rc::new(|_| {}), Rc::new(|| {}), None);
             let page = gtk::Window::builder()
                 .default_width(width)
                 .default_height(height)

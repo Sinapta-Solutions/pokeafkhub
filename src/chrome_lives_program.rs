@@ -209,6 +209,7 @@ pub(super) struct Account {
     pub chat_notices: BTreeMap<(String, u8), Instant>,
     pub notices: std::collections::VecDeque<(String, String, String)>,
     pub recent_redemptions: std::collections::VecDeque<String>,
+    pub outside: std::collections::VecDeque<rewards::Outside>,
 }
 
 // Idleterino 0.3.10 twitch.js:1066–1134. The Hub's cap permits only the
@@ -429,6 +430,16 @@ impl Account {
         }
         self.write_failed = result.is_err();
         result.is_ok()
+    }
+    pub(super) fn earned_today(&self) -> Option<u64> {
+        Some(
+            self.saved
+                .daily
+                .get(&local_day()?)
+                .into_iter()
+                .flat_map(|d| d.values())
+                .fold(0u64, |n, day| n.saturating_add(day.earned)),
+        )
     }
     pub(super) fn today(&self, slug: &str) -> Option<&Day> {
         self.saved.daily.get(&local_day()?)?.get(slug)
@@ -785,7 +796,11 @@ impl LivesPage {
         };
         let old = tier(state);
         let was_failed = state.write_failed;
-        if state.record(slug, value, Instant::now()) && !state.save() && !was_failed {
+        // During a Hub redemption the balance may arrive before or after its receipt.
+        if !self.rewards.busy.get() {
+            state.check_outside(slug, value, now, rewards::now());
+        }
+        if state.record(slug, value, now) && !state.save() && !was_failed {
             self.error.show(
                 "Não foi possível salvar os pontos.",
                 "O saldo atual continua na lista.",

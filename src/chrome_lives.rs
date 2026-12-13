@@ -1154,6 +1154,8 @@ pub(crate) struct LivesPage {
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
     twitch_menu: gtk::MenuButton,
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    pub(crate) twitch_overview: gtk::Label,
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
     twitch_feed: gtk::Box,
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
     twitch_details: RefCell<BTreeMap<String, gtk::Label>>,
@@ -5622,6 +5624,10 @@ pub(crate) fn build(
         #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
         twitch_menu: gtk::MenuButton::new(),
         #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        twitch_overview: gtk::Label::builder()
+            .visible(false).ellipsize(gtk::pango::EllipsizeMode::End)
+            .margin_start(9).margin_end(9).build(),
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
         twitch_feed: gtk::Box::new(gtk::Orientation::Vertical,10),
         #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
         twitch_details: RefCell::default(),
@@ -6410,7 +6416,7 @@ mod tests {
         let callback = { let page=page.clone(); let observed=observed.clone(); Rc::new(move |account| {observed.set(page.select_account(account));}) };
         let dir=std::env::temp_dir().join(format!("fixture-summary-account-{}",std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let summary=crate::chrome_summary::build(&dir,page.account.clone(),callback,Rc::new(|| {}));
+        let summary=crate::chrome_summary::build(&dir,page.account.clone(),callback,Rc::new(|| {}), None);
         fn collect(widget:&gtk::Widget, found:&mut Vec<gtk::Button>) {
             if widget.has_css_class("resumo-account") { found.push(widget.clone().downcast::<gtk::Button>().unwrap()); }
             let mut child=widget.first_child();

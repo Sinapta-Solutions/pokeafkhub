@@ -317,6 +317,7 @@ impl LivesPage {
                 continue;
             }
             a.trial = None;
+            a.outside.clear();
             for data in a.channels.values_mut() {
                 data.balance_at = None;
                 data.offers_at = None;
@@ -642,6 +643,17 @@ impl LivesPage {
 
     #[cfg(feature = "dev-logs")]
     pub(super) fn advancing_twitch(&self, account: u8, slug: &str, at: Instant) -> bool {
+        self.twitch_playing(account, slug, at, true)
+    }
+
+    #[cfg(feature = "dev-logs")]
+    pub(super) fn twitch_playing(
+        &self,
+        account: u8,
+        slug: &str,
+        at: Instant,
+        need_points: bool,
+    ) -> bool {
         let Some(c) = Channel::named(Platform::Twitch, slug) else {
             return false;
         };
@@ -650,8 +662,8 @@ impl LivesPage {
             w.account == account
                 && w.url == url
                 && w.progress.state == "advancing"
-                && w.progress.amount.is_some()
-                && w.progress.played.as_secs() < IDLE
+                && (!need_points
+                    || (w.progress.amount.is_some() && w.progress.played.as_secs() < IDLE))
                 && w.progress.last.is_some_and(|last| {
                     at.saturating_duration_since(last) <= Duration::from_secs(3)
                 })

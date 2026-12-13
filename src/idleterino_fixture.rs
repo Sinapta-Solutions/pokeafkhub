@@ -429,6 +429,9 @@ fn idleterino_direct_switches_channels() {
         data.balance_at=Some(std::time::Instant::now());
         states[0].saved.prefs.sleep_mode=true;
     }
+    page.track_points(1, "alpha", 391);
+    assert_eq!(page.program.borrow()[0].outside.len(),1);
+    assert!(page.program.borrow()[0].saved.ledger.entries.is_empty());
     page.update_twitch_details();
     {
         let details=page.twitch_details.borrow();
@@ -523,6 +526,23 @@ fn idleterino_direct_switches_channels() {
     if let Some(dest)=std::env::var_os("FIXTURE_CAPTURE_DIR"){
         std::fs::write(std::path::PathBuf::from(dest).join("weekly.png"),png).unwrap();
     }
+    let mut labels=vec![history.clone().upcast::<gtk::Widget>()];
+    let mut estimate=false;
+    while let Some(w)=labels.pop() {
+        if w.downcast_ref::<gtk::Label>().is_some_and(|l| l.text().contains("alpha · −340 pts · XP 1 h")) { estimate=true; break }
+        let mut child=w.first_child();
+        while let Some(c)=child {child=c.next_sibling();labels.push(c)}
+    }
+    assert!(estimate && page.program.borrow()[0].saved.ledger.entries.is_empty());
+    let pane=stack.child_by_name("history").unwrap().downcast::<gtk::ScrolledWindow>().unwrap();
+    let adjust=pane.vadjustment();
+    adjust.set_value((adjust.page_size()-58.0).max(0.0));
+    fixture_quiet(180);
+    if let Some(dest)=std::env::var_os("FIXTURE_CAPTURE_DIR") {
+        let file=std::path::PathBuf::from(dest).join("outside.png");
+        assert!(std::process::Command::new("/usr/bin/grim").arg(file).status().unwrap().success());
+    }
+    eprintln!("TWITCH_OUTSIDE account=1 price=350 drop=340 hint=xp1 confirmed=0 sends=0");
     button("XP +1 h").emit_clicked();
     assert_eq!(page.program.borrow()[0].saved.ledger.entries.len(),1);
     assert!(page.program.borrow()[0].saved.ledger.entries[0].source.is_none());
@@ -572,17 +592,24 @@ fn idleterino_direct_switches_channels() {
     fixture_wait("hold a sample from account 1", &|| {
         page.fixture_held_chat_balance() == Some(731)
     });
+    page.refresh_twitch_overview();
+    assert!(page.twitch_overview.tooltip_text().is_some_and(|t| t.contains("Conta 1")));
     let second = webkit6::NetworkSession::new_ephemeral();
     page.fixture_account_session(2, second.clone());
     page.refresh_twitch_points(&scope, &urls, start + std::time::Duration::from_secs(240));
     assert!(page.points.running());
     assert!(page.select_account(2));
+    assert!(page.program.borrow()[1].outside.is_empty());
+    assert!(page.twitch_overview.text().is_empty() && page.twitch_overview.tooltip_text().is_none());
     assert!(!listed("extra"));
     assert!(!page.set_twitch_option(&profile,|p|p.limit=1));
     assert_eq!(page.program.borrow()[1].saved.prefs.limit,2);
     assert!(!page.points.running());
     page.fixture_select_stream("twitch", "beta");
     page.fixture_deliver_chat_balance();
+    page.refresh_twitch_overview();
+    assert!(page.twitch_overview.text().is_empty() && page.twitch_overview.tooltip_text().is_none());
+    eprintln!("TWITCH_HOME selection_changed=true delayed_balance_rejected=true");
     assert_eq!(footer.caption.text(), "beta");
     assert_ne!(footer.status.text(), "Ganho agora", "stale gain leaked to another account");
     let (player_two, chat_two) = page.fixture_default_views().unwrap();

@@ -448,7 +448,7 @@ mod tests {
             ..Default::default()
         }).unwrap();
         let current = Rc::new(Cell::new(1));
-        let page = crate::chrome_summary::build(&dir, current.clone(), Rc::new(|_| {}), Rc::new(|| {}));
+        let page = crate::chrome_summary::build(&dir, current.clone(), Rc::new(|_| {}), Rc::new(|| {}), None);
         let check = |widget: &gtk::Widget, stocks: [&str; 2]| {
             for (class, expected) in [
                 ("resumo-stat-shiny", ["—", "—"]),
@@ -475,7 +475,7 @@ mod tests {
         buttons[1].emit_clicked();
         assert_eq!(current.get(), 2);
         check(page.upcast_ref(), ["6", "2"]);
-        let restarted = crate::chrome_summary::build(&dir, Rc::new(Cell::new(2)), Rc::new(|_| {}), Rc::new(|| {}));
+        let restarted = crate::chrome_summary::build(&dir, Rc::new(Cell::new(2)), Rc::new(|_| {}), Rc::new(|| {}), None);
         check(restarted.upcast_ref(), ["6", "2"]);
         fs::remove_dir_all(dir).unwrap();
     }

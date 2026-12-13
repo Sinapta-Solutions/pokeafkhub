@@ -284,6 +284,10 @@ fn twitch_store_checks_receipts_and_never_retries_an_uncertain_charge() {
         Some(600)
     );
     assert_eq!(page.program.borrow()[0].channels["beta"].balance, Some(900));
+    assert!(
+        page.program.borrow()[0].outside.is_empty(),
+        "a Hub receipt is not an outside purchase"
+    );
     eprintln!(
         "TWITCH_STORE guard=hold price_change=blocked profile_change=blocked old_document=blocked sent=1 receipt=1 cost=300"
     );
@@ -336,6 +340,11 @@ fn twitch_store_checks_receipts_and_never_retries_an_uncertain_charge() {
     assert!(page.program.borrow()[0].recent_redemptions.is_empty());
     assert!(page.program.borrow()[0].saved.ledger.pending.is_some());
     assert_eq!(page.rewards.sends.get(), 2);
+    page.track_points(1, "alpha", 600);
+    assert!(
+        page.program.borrow()[0].outside.is_empty(),
+        "a pending receipt must stay pending"
+    );
     eprintln!("TWITCH_RECEIPTS cleared_display=true pending_preserved=true sends=2");
     assert!(page.current_auto_balance_scope(1).is_some());
     // The request started from the background. Waking off the Lives page

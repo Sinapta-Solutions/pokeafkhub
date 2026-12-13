@@ -2872,6 +2872,12 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
     if std::env::var_os("FIXTURE_TOOLBAR_LIVES").is_some() {
         fixture_background_lives::capture(&toolbar, &page_window, &pages, &nav, &lives, &profiles);
     }
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    let twitch = nav.iter().find(|(key,_)| *key == "lives")
+        .filter(|_| chrome_lives::idleterino::enabled())
+        .map(|(_,button)| (&lives.twitch_overview, button));
+    #[cfg(not(all(feature = "lives-media", feature = "dev-logs")))]
+    let twitch = None;
     let summary = crate::chrome_summary::build(
         dir,
         toolbar.account.clone(),
@@ -2888,6 +2894,7 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
             let show_page = show_page.clone();
             Rc::new(move || show_page("jogo"))
         },
+        twitch,
     );
     pages.add_named(&summary, Some("resumo"));
     let settings = chrome_pages::frame("Ajustes");
@@ -3280,6 +3287,7 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
             lives.tick_twitch_trials();
             lives.update_twitch_rewards();
             lives.refresh_twitch_shop();
+            lives.refresh_twitch_overview();
         }
         gtk::glib::ControlFlow::Continue
     });

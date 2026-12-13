@@ -498,6 +498,39 @@ fn runtime_auto_two_platforms_same_account() {
                 assert!(!chat.can_target() && !chat.can_focus() && chat.is_mapped());
                 assert_eq!(loads.get(), 0);
             }
+            #[cfg(feature = "dev-logs")]
+            if phase == "resumo" {
+                let status = &h.lives.twitch_overview;
+                let tab = &h.nav.iter().find(|(name,_)| *name == "lives").unwrap().1;
+                let details = || tab.tooltip_text().unwrap_or_default().to_string();
+                eprintln!("TWITCH_HOME initial={:?} tooltip={:?}", status.text(), details());
+                wait("current Twitch balances in Summary", &|| {
+                    status.is_mapped() && status.text().contains("2/3") &&
+                    details().contains("alpha  ·  741 pts") && details().contains("beta  ·  531 pts")
+                });
+                assert_eq!(status.tooltip_text(), tab.tooltip_text());
+                assert!(details().starts_with("Twitch · Conta 1\n"));
+                assert!(!details().contains("Kick"));
+                assert!(status.text().contains("+20 hoje"), "{}", status.text());
+                assert!(details().contains("Renovação de bônus desligada"));
+                assert!(status.text().contains("1.272 pts"), "{}", status.text());
+                let open = status.parent().unwrap().downcast::<gtk::Button>().unwrap();
+                open.emit_clicked();
+                wait("Twitch activity opens Lives", &|| h.lives.root.is_mapped());
+                nav("resumo");
+                wait("back to Summary", &|| current_route() && status.is_mapped());
+                let settle = Instant::now() + Duration::from_millis(240);
+                while Instant::now() < settle { step(); }
+                assert_eq!(loads.get(), 0);
+                assert!(!status.layout().is_ellipsized(), "summary clipped at {}", h.pages.width());
+                let root=h.pages.child_by_name("resumo").unwrap();
+                let snap=gtk::Snapshot::new();
+                h.pages.snapshot_child(&root, &snap);
+                let img=h.page.renderer().unwrap().render_texture(&snap.to_node().unwrap(), None);
+                let path = PathBuf::from(std::env::var_os("FIXTURE_CAPTURE_DIR").unwrap());
+                img.save_to_png(path.join("summary-twitch.png")).unwrap();
+                eprintln!("TWITCH_HOME width={} line={:?} points_and_frames_in_background=true", root.width(), status.text());
+            }
             if let Some(dir)=transition {
                 fs::write(dir.join(format!("{phase}.done")),b"done").unwrap();
                 wait("restored desktop",&||dir.join(format!("{phase}.restored")).is_file());
@@ -653,6 +686,13 @@ fn runtime_auto_two_platforms_same_account() {
         "late old-document proof cannot restart Kick"
     );
     assert_eq!(count(true, false), 2, "old catalog cannot restart Twitch");
+    #[cfg(feature = "dev-logs")]
+    if direct {
+        let tab = &h.nav.iter().find(|(name,_)| *name == "lives").unwrap().1;
+        assert!(h.lives.twitch_overview.text().is_empty());
+        assert!(!h.lives.twitch_overview.is_visible() && tab.tooltip_text().is_none());
+        eprintln!("TWITCH_HOME old_document_cleared=true");
+    }
     eprintln!("AUTO_SAME_ACCOUNT_REVOCATION kick_only=true old_document_revoked=true new_starts=0");
     super::fixture_stop_auto_tick();
     wait("fixture timer stopped", &super::fixture_auto_tick_stopped);

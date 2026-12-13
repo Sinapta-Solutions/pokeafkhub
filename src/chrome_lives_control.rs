@@ -60,6 +60,7 @@ impl Account {
             }
         }
         self.game_sample = Some(seen);
+        self.update_outside(seen);
     }
 }
 

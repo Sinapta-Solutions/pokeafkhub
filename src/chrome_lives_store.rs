@@ -193,8 +193,10 @@ impl LivesPage {
             a.scoped_since = rewards::now();
             a.game_until = [None; 3];
             a.game_sample = None;
+            a.outside.clear();
             a.warned = [None; 3];
             for live in a.channels.values_mut() {
+                live.balance_at = None;
                 live.offers.clear();
                 live.price_change = None;
                 live.offers_at = None;
@@ -213,6 +215,7 @@ impl LivesPage {
             .filter(|name| !a.saved.prefs.removed.contains(name))
             .collect();
         if !a.partners.is_subset(&partners) {
+            a.outside.retain(|change| partners.contains(&change.slug));
             // An older callback is not current if a channel left and came back.
             a.owner = Rc::new(());
             for slug in a.partners.difference(&partners) {
