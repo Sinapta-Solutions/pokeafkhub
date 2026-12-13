@@ -9,7 +9,10 @@
     const frames = video.getVideoPlaybackQuality?.().totalVideoFrames ?? 0;
     const sample = state => JSON.stringify([state, video.currentTime, frames]);
     if (video.error) return sample('error');
-    if (!video.paused) return sample('playing');
+    if (!video.paused) {
+        window.__pokehubLowQuality?.(video);
+        return sample('playing');
+    }
     if (!__PK_START__ || video.played.length || video.ended) return sample('paused');
     if (video.readyState < 1) return sample('waiting');
     video.muted = true;

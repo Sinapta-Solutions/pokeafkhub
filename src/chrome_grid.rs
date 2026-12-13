@@ -1218,6 +1218,19 @@ fn spawn_supervised(mut command: Command, verified_bundle: bool) -> io::Result<(
     Ok((child, status))
 }
 
+// The update format only carries the stock WebKit libraries. Pass the embedded
+// plugin to bwrap on an anonymous file, mounted read-only in the toolbar alone.
+#[cfg(hub_vulkan)]
+fn embedded_decoder(session: &Path) -> io::Result<File> {
+    use std::io::Seek;
+    let path = session.join("gst-decoder");
+    let mut file = File::options().read(true).write(true).create_new(true).open(&path)?;
+    fs::remove_file(path)?;
+    file.write_all(include_bytes!(concat!(env!("OUT_DIR"), "/libgsthubvk.so")))?;
+    file.rewind()?;
+    Ok(file)
+}
+
 fn serve(
     dir: &Path,
     data: &Path,
@@ -1370,9 +1383,25 @@ fn serve(
                     "--setenv", "WEBKIT_DISABLE_DMABUF_RENDERER", "1",
                     "--setenv", "GSETTINGS_BACKEND", "memory"]);
                 let plugins = webkit.join("gstreamer-1.0");
+                wrapped.stdin(Stdio::null());
                 if bundled_webkit.is_some() || plugins.is_dir() {
-                    wrapped.arg("--setenv").arg("GST_PLUGIN_PATH").arg(plugins)
-                        .args(["--setenv", "GST_PLUGIN_FEATURE_RANK", "nvh264dec:NONE,vulkanh264dec:NONE,avdec_h264:MAX"]);
+                    #[cfg(hub_vulkan)]
+                    let decoder = bundled_webkit.as_ref().and_then(|_| {
+                        embedded_decoder(&session).map_err(|error| {
+                            eprintln!("Decodificador por GPU indisponível: {error}");
+                        }).ok()
+                    });
+                    #[cfg(not(hub_vulkan))]
+                    let decoder: Option<File> = None;
+                    if let Some(file) = decoder {
+                        wrapped.stdin(Stdio::from(file))
+                            .args(["--perms", "0555", "--ro-bind-data", "0", "/usr/lib/pokehub-gst/libgsthubvk.so",
+                                "--setenv", "GST_PLUGIN_PATH", "/usr/lib/pokehub-gst:/usr/lib/pokehub-webkit/lib/gstreamer-1.0",
+                                "--setenv", "GST_PLUGIN_FEATURE_RANK", "nvh264dec:NONE,vulkanh264dec:NONE,hubvkdec:MAX,avdec_h264:PRIMARY"]);
+                    } else {
+                        wrapped.arg("--setenv").arg("GST_PLUGIN_PATH").arg(plugins)
+                            .args(["--setenv", "GST_PLUGIN_FEATURE_RANK", "nvh264dec:NONE,vulkanh264dec:NONE,avdec_h264:MAX"]);
+                    }
                 }
                 if bundled_webkit.is_some() {
                     wrapped.args(["--unsetenv", "WEBKIT_EXEC_PATH", "--unsetenv", "WEBKIT_INJECTED_BUNDLE_PATH"]);
@@ -1380,7 +1409,9 @@ fn serve(
                 wrapped.arg("--").arg(&executable);
                 wrapped
             } else {
-                Command::new(executable)
+                let mut native = Command::new(executable);
+                native.stdin(Stdio::null());
+                native
             };
             let fonts = automation.with_file_name("visor").join("fonts.conf");
             if fonts.is_file() {
@@ -1401,7 +1432,6 @@ fn serve(
                     .env("GDK_BACKEND", "wayland")
                     .env_remove("WAYLAND_SOCKET")
                     .env_remove("DISPLAY")
-                    .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::from(log))
                     .spawn()
@@ -1995,6 +2025,18 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(hub_vulkan)]
+    #[test]
+    fn embedded_decoder_is_anonymous_and_rewound_for_the_toolbar() {
+        let dir = std::env::temp_dir().join(format!("pokehub-gst-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let mut file = embedded_decoder(&dir).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, include_bytes!(concat!(env!("OUT_DIR"), "/libgsthubvk.so")).as_slice());
+    }
 
     #[test]
     fn restart_protects_its_source_workspace_independent_of_prior_focus() {

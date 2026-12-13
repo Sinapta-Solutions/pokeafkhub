@@ -21,7 +21,7 @@ if [[ ${1:-} != --inside ]]; then
   printf '<busconfig><type>session</type><listen>unix:tmpdir=%s</listen><policy context="default"><allow send_destination="*"/><allow receive_sender="*"/><allow own="*"/></policy></busconfig>\n' "$scratch" > "$scratch/dbus.conf"
   # Keep the source and Cargo target accessible while giving WebKit a private profile.
   set +e
-  timeout --kill-after=5s 135s bwrap --unshare-net --unshare-pid --die-with-parent --new-session \
+  timeout --kill-after=5s 180s bwrap --unshare-net --unshare-pid --die-with-parent --new-session \
     --ro-bind / / --tmpfs /tmp --bind "$scratch" "$scratch" --ro-bind "$scratch/hosts" /etc/hosts \
     --ro-bind "$scratch/nsswitch.conf" /etc/nsswitch.conf --dev /dev --proc /proc \
     --unsetenv DBUS_SESSION_BUS_ADDRESS --unsetenv WAYLAND_DISPLAY --unsetenv WAYLAND_SOCKET \
@@ -201,7 +201,7 @@ if [[ ",$features," == *,dev-logs,* ]]; then
     --exact --ignored --nocapture --test-threads=1
   install -d -m 700 "$scratch/auto"
   # Headless Sway needs a keyboard seat to report activation.
-  wtype -s 45000 > "$scratch/keyboard.log" 2>&1 &
+  wtype -s 180000 > "$scratch/keyboard.log" 2>&1 &
   keyboard=$!
   sleep .1
   if ! kill -0 "$keyboard" 2>/dev/null; then cat "$scratch/keyboard.log" >&2; exit 1; fi

@@ -1,6 +1,9 @@
 #[cfg(feature = "lives-media")]
 #[path = "chrome_lives_idleterino.rs"]
 pub(crate) mod idleterino;
+#[cfg(feature = "lives-media")]
+#[path = "chrome_lives_watch.rs"]
+mod watch;
 #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
 #[path = "chrome_lives_bonus.rs"]
 mod bonus;
@@ -266,7 +269,7 @@ fn show_login_identity(button: &gtk::Button, platform: Platform, username: Optio
     button.update_property(&[gtk::accessible::Property::Label(&description)]);
 }
 
-fn panel(title: &str, cut_left: bool, cut_right: bool) -> (gtk::Box, gtk::Overlay) {
+fn panel(title: &str, cut_left: bool, cut_right: bool) -> (gtk::Box, gtk::Overlay, gtk::Label) {
     let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let header = gtk::Overlay::new();
     let plate = gtk::DrawingArea::new();
@@ -302,7 +305,7 @@ fn panel(title: &str, cut_left: bool, cut_right: bool) -> (gtk::Box, gtk::Overla
     title.set_valign(gtk::Align::Center);
     header.add_overlay(&title);
     panel.append(&header);
-    (panel, header)
+    (panel, header, title)
 }
 
 fn grouped_digits(value: u64) -> String {
@@ -700,31 +703,27 @@ impl EmptySlot {
         block.set_halign(gtk::Align::Fill);
         block.set_margin_start(14);
         block.set_margin_end(14);
-        let (pixel, mask) = match panel {
-            EmptyPanel::Channels => (
-                3,
-                [
-                    "#.....#", ".#...#.", "#.#.#.#", ".##.##.", "...#...", "...#...", "..###..",
-                ],
-            ),
-            EmptyPanel::Video => (
-                8,
-                [
-                    "#######", "#.#...#", "#.##..#", "#.###.#", "#.##..#", "#.#...#", "#######",
-                ],
-            ),
-            EmptyPanel::Chat => (
-                3,
-                [
-                    "#######", "#.....#", "#.#.#.#", "#.....#", "######.", ".#.#...", ".##....",
-                ],
-            ),
+        let mask = match panel {
+            EmptyPanel::Channels => [
+                "#.....#", ".#...#.", "#.#.#.#", ".##.##.", "...#...", "...#...", "..###..",
+            ],
+            EmptyPanel::Video => [
+                "#######", "#.#...#", "#.##..#", "#.###.#", "#.##..#", "#.#...#", "#######",
+            ],
+            EmptyPanel::Chat => [
+                "#######", "#.....#", "#.#.#.#", "#.....#", "######.", ".#.#...", ".##....",
+            ],
         };
         let icon = gtk::DrawingArea::new();
-        icon.set_content_width(pixel * 7);
-        icon.set_content_height(pixel * 7);
+        if panel == EmptyPanel::Video {
+            icon.add_css_class("lives-empty-video-icon");
+        } else {
+            icon.set_content_width(21);
+            icon.set_content_height(21);
+        }
         icon.set_halign(gtk::Align::Center);
-        icon.set_draw_func(move |_, cr, _, _| {
+        icon.set_draw_func(move |_, cr, width, height| {
+            let pixel = width.min(height) / 7;
             if panel == EmptyPanel::Chat {
                 cr.set_source_rgb(0.788, 0.706, 0.878);
             } else {
@@ -1105,6 +1104,14 @@ pub(crate) struct LivesPage {
     empty: EmptySlot,
     list_scroll: gtk::ScrolledWindow,
     player: EmptySlot,
+    #[cfg(feature = "lives-media")]
+    previews: [idleterino::Preview; 2],
+    #[cfg(feature = "lives-media")]
+    twitch_pair: Rc<Cell<bool>>,
+    #[cfg(feature = "lives-media")]
+    live_pictures: gtk::ToggleButton,
+    #[cfg(feature = "lives-media")]
+    watches: RefCell<Vec<watch::Watch>>,
     chat: EmptySlot,
     video_toggle: gtk::Button,
     #[cfg(feature = "lives-media")]
@@ -1894,6 +1901,10 @@ impl LivesPage {
     #[cfg(all(test, feature = "lives-media"))]
     pub(crate) fn fixture_video_toggle(&self)->gtk::Button { self.video_toggle.clone() }
     #[cfg(all(test, feature = "lives-media"))]
+    pub(crate) fn fixture_preview_mode(&self) -> (gtk::ToggleButton, [gtk::Button; 2]) {
+        (self.live_pictures.clone(), self.previews.each_ref().map(|slot| slot.photo.clone()))
+    }
+    #[cfg(all(test, feature = "lives-media"))]
     pub(crate) fn fixture_hold_chat_balance(&self) { self.chat_balance_test_hold.set(true); }
     #[cfg(all(test, feature = "lives-media"))]
     pub(crate) fn fixture_held_chat_balance(&self)->Option<u64> { if self.chat_balance_test_delivery.borrow().is_some() { self.chat_balance_test_value.get() } else { None } }
@@ -2031,7 +2042,12 @@ impl LivesPage {
         media.player.set_can_focus(false);
         media.player.set_can_target(false);
         self.player.root.remove_overlay(&media.player);
-        media.player.set_size_request(480, 270);
+        if idleterino::enabled() && self.loaded_channel.borrow().as_ref().is_some_and(|c| c.platform == Platform::Twitch) {
+            self.park_selected_chat(self.account.get(), media);
+            media.player.set_size_request(320, 180);
+        } else {
+            media.player.set_size_request(480, 270);
+        }
         stage.append(&media.player);
     }
 
@@ -2055,6 +2071,11 @@ impl LivesPage {
         let media = self.media.borrow();
         let Some((_, media)) = media.as_ref().filter(|(owner, _)| *owner == self.account.get() && *owner == self.shown_account.get()) else { return };
         self.restore_video(&media.player);
+        if idleterino::enabled() && self.unpark_selected_chat(&media.chat) {
+            self.chat.root.add_overlay(&media.chat);
+            media.chat.set_can_target(true);
+            media.chat.set_can_focus(true);
+        }
     }
 
     #[cfg(feature = "lives-media")]
@@ -2069,8 +2090,9 @@ impl LivesPage {
             self.player.root.remove_overlay(&self.video_cover);
             self.player.root.add_overlay(&self.video_cover);
         }
-        player.set_can_focus(!self.video_cover.is_visible());
-        player.set_can_target(!self.video_cover.is_visible());
+        let interactive = !self.video_cover.is_visible() && player.opacity() > 0.0;
+        player.set_can_focus(interactive);
+        player.set_can_target(interactive);
     }
 
     #[cfg(feature = "lives-media")]
@@ -2091,6 +2113,8 @@ impl LivesPage {
         self.detach_video(&media.player);
         if media.chat.parent().as_ref() == Some(self.chat.root.upcast_ref()) {
             self.chat.root.remove_overlay(&media.chat);
+        } else if idleterino::enabled() {
+            self.unpark_selected_chat(&media.chat);
         }
         if idleterino::enabled() && self.park_direct_auto(&media) {
             if self.direct_players.borrow().values().any(|owner| owner.chat.as_ref() == Some(&media.chat)) {
@@ -2347,6 +2371,9 @@ impl LivesPage {
 
     fn show_selection(self: &Rc<Self>, _recover: bool) {
         let selection = self.selected.borrow();
+        #[cfg(feature = "lives-media")]
+        self.twitch_pair.set(idleterino::enabled()
+            && selection.as_ref().map(|channel| channel.platform).or(self.filter.get()) != Some(Platform::Kick));
         self.video_toggle.set_visible(selection.is_some());
         #[cfg(feature = "lives-media")]
         self.video_resume.set_visible(selection.as_ref().is_some_and(|c| c.platform == Platform::Twitch));
@@ -2381,6 +2408,7 @@ impl LivesPage {
                 self.channel_fallback_deferred.set(false);
             }
             let ready = self.update_media(selection.as_ref(), _recover);
+            self.refresh_previews();
             self.sync_video_resume();
             if ready { return; }
         }
@@ -2457,8 +2485,9 @@ impl LivesPage {
         if let Some((_, media)) = self.media.borrow().as_ref() {
             let parked = self.video_parking.borrow().as_ref().is_some_and(|stage|
                 media.player.parent().as_ref() == Some(stage.upcast_ref()));
-            media.player.set_can_focus(!hidden && !parked);
-            media.player.set_can_target(!hidden && !parked);
+            let interactive = !hidden && !parked && media.player.opacity() > 0.0;
+            media.player.set_can_focus(interactive);
+            media.player.set_can_target(interactive);
         }
         let title = if hidden { "Mostrar vídeo" } else { "Ocultar vídeo" };
         self.video_toggle.set_tooltip_text(Some(title));
@@ -2934,16 +2963,20 @@ impl LivesPage {
             history.push(AutoBalanceHistory { scope, channel: channel.clone(), points, at: now });
         }
         drop(history);
-        if self.shown_account.get() == account && self.account.get() == account {
-            if let Some(value) = points.filter(|_| self.direct_points_session().is_some()) {
+        let shown = self.shown_account.get() == account && self.account.get() == account;
+        if let Some(value) = points {
+            if shown && self.direct_points_session().is_some() {
                 self.remember_points(&channel, value);
+            } else {
+                self.watch_balance(account, &channel, value);
             }
-            if self.selected.borrow().as_ref() != Some(&channel) { self.paint_saved_balance(&channel); }
         }
+        if shown && self.selected.borrow().as_ref() != Some(&channel) { self.paint_saved_balance(&channel); }
     }
 
     #[cfg(feature = "lives-media")]
     fn clear_auto_balance_history(&self, account: u8, platform: Platform) {
+        if platform == Platform::Twitch { self.reset_watch_balances(account); }
         let mut removed = Vec::new();
         self.auto_balance_history.borrow_mut().retain(|entry| {
             if entry.scope.account == account && entry.channel.platform == platform {
@@ -3014,7 +3047,10 @@ impl LivesPage {
             }
         } else {
             let obsolete = self.auto_twitch_proofs.borrow()[index].as_ref().is_some_and(|proof| proof.scope == *scope);
-            if obsolete { self.auto_twitch_proofs.borrow_mut()[index] = None; }
+            if obsolete {
+                self.auto_twitch_proofs.borrow_mut()[index] = None;
+                self.reset_watch_balances(scope.account);
+            }
         }
         self.cancel_auto_twitch_work();
         self.resume_deferred_profile();
@@ -3030,13 +3066,20 @@ impl LivesPage {
         for index in 0..4 {
             let changed = self.auto_twitch_scopes.borrow()[index] != scopes[index];
             if changed {
+                if self.auto_twitch_scopes.borrow()[index].is_some() {
+                    self.reset_watch_balances(index as u8 + 1);
+                }
                 self.auto_twitch_scopes.borrow_mut()[index] = scopes[index].clone();
                 self.auto_twitch_next.borrow_mut()[index] = None;
             }
             let invalid = self.auto_twitch_proofs.borrow()[index].as_ref().is_some_and(|proof|
                 Some(&proof.scope) != scopes[index].as_ref() || proof.until <= now
                     || self.media_sessions.borrow()[index].as_ref() != Some(&proof.session));
-            if invalid { self.auto_twitch_proofs.borrow_mut()[index] = None; self.auto_twitch_next.borrow_mut()[index] = None; }
+            if invalid {
+                self.auto_twitch_proofs.borrow_mut()[index] = None;
+                self.auto_twitch_next.borrow_mut()[index] = None;
+                self.reset_watch_balances(index as u8 + 1);
+            }
         }
         let invalid_work = self.auto_twitch_work.borrow().as_ref().is_some_and(|work| {
             let index = usize::from(work.scope.account - 1);
@@ -3471,6 +3514,7 @@ impl LivesPage {
 
     #[cfg(feature = "lives-media")]
     fn remember_points(&self, channel: &Channel, value: u64) {
+        self.watch_balance(self.shown_account.get(), channel, value);
         let mut history = self.balance_history.borrow_mut();
         history.retain(|(row, _, _)| row != channel);
         history.push((channel.clone(), value, std::time::Instant::now()));
@@ -3525,6 +3569,7 @@ impl LivesPage {
 
     #[cfg(feature = "lives-media")]
     fn clear_platform_balance_history(&self, platform: Platform) {
+        if platform == Platform::Twitch { self.reset_watch_balances(self.account.get()); }
         #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
         if platform == Platform::Twitch { self.points.cancel(); }
         let mut removed = Vec::new();
@@ -4186,7 +4231,9 @@ impl LivesPage {
         media.player = Media::new_view(&session);
         self.attach_video(&media.player, *account);
         if idleterino::enabled() {
-            idleterino::start(&media.player, &channel.direct_routes().player);
+            idleterino::start(self, *account, &channel.url(), &media.player, &channel.direct_routes().player);
+            drop(slot);
+            self.refresh_previews();
         } else {
             media.load_video(channel.platform == Platform::Twitch, &channel.name);
         }
@@ -4704,6 +4751,65 @@ impl LivesPage {
         self.show_selection(false);
     }
 
+    fn select_channel(self: &Rc<Self>, item: &Channel) {
+        self.forget_saved_selection(self.shown_account.get());
+        let reselecting = self.selected.borrow().as_ref() == Some(item);
+        if reselecting {
+            #[cfg(feature = "lives-media")]
+            {
+                if self.loaded_channel.borrow().as_ref() == Some(item) {
+                    self.video_crash_retried.set(false);
+                    self.resume_video(item, None);
+                } else {
+                    self.show_selection(true);
+                }
+            }
+        } else {
+            #[cfg(feature = "lives-media")]
+            if !self.prepare_manual_admission(item) { return; }
+            #[cfg(feature = "lives-media")]
+            let previous = self.selected.borrow().clone();
+            #[cfg(feature = "lives-media")]
+            {
+                self.cancel_selection_resume();
+                self.invalidate_chat_balance();
+            }
+            self.set_video_hidden(false);
+            #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+            if self.channel_pilot_stable_count.get() == u8::MAX {
+                self.channel_pilot_stable_count.set(0);
+            }
+            self.selected.replace(Some(item.clone()));
+            #[cfg(feature = "lives-media")]
+            self.paint_saved_balance(item);
+            #[cfg(feature = "lives-media")]
+            if let Some(previous) = previous {
+                if let Some(points) = self.historical_balance(&previous) {
+                    self.paint_chat_balance(&previous, Some(points), true);
+                    let remaining = self.balance_history.borrow().iter().find(|(channel, _, _)| *channel == previous)
+                        .map(|(_, _, at)| std::time::Duration::from_secs(60).saturating_sub(at.elapsed()));
+                    if let Some(remaining) = remaining.filter(|_| !idleterino::enabled() || previous.platform != Platform::Twitch) {
+                        let weak = Rc::downgrade(self);
+                        gtk::glib::timeout_add_local_once(remaining, move || {
+                            if let Some(page) = weak.upgrade() { page.expire_balance_history(); }
+                        });
+                    }
+                }
+            }
+            #[cfg(feature = "lives-media")]
+            if item.platform == Platform::Twitch && !idleterino::enabled() {
+                let weak = Rc::downgrade(self);
+                let timer = gtk::glib::timeout_add_local(std::time::Duration::from_secs(30), move || {
+                    let Some(page) = weak.upgrade() else { return gtk::glib::ControlFlow::Break };
+                    page.video_resume.emit_clicked();
+                    gtk::glib::ControlFlow::Continue
+                });
+                self.selection_resume_timer.replace(Some(timer));
+            }
+        }
+        self.show_selection(true);
+    }
+
     fn append_channel(self: &Rc<Self>, channel: &Channel, live: bool) {
         let item_root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         item_root.add_css_class("lives-channel-item");
@@ -4737,62 +4843,7 @@ impl LivesPage {
             if let Some(page) = weak.upgrade().filter(|page| {
                 page.shown_account.get() == page.account.get() && button.is_ancestor(&page.list)
             }) {
-                page.forget_saved_selection(page.shown_account.get());
-                let reselecting = page.selected.borrow().as_ref() == Some(&item);
-                if reselecting {
-                    #[cfg(feature = "lives-media")]
-                    {
-                        if page.loaded_channel.borrow().as_ref() == Some(&item) {
-                            page.video_crash_retried.set(false);
-                            page.resume_video(&item, None);
-                        } else {
-                            page.show_selection(true);
-                        }
-                    }
-                } else {
-                    #[cfg(feature = "lives-media")]
-                    if !page.prepare_manual_admission(&item) { return; }
-                    #[cfg(feature = "lives-media")]
-                    let previous = page.selected.borrow().clone();
-                    #[cfg(feature = "lives-media")]
-                    {
-                        page.cancel_selection_resume();
-                        page.invalidate_chat_balance();
-                    }
-                    page.set_video_hidden(false);
-                    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
-                    if page.channel_pilot_stable_count.get() == u8::MAX {
-                        page.channel_pilot_stable_count.set(0);
-                    }
-                    page.selected.replace(Some(item.clone()));
-                    #[cfg(feature = "lives-media")]
-                    page.paint_saved_balance(&item);
-                    #[cfg(feature = "lives-media")]
-                    if let Some(previous) = previous {
-                        if let Some(points) = page.historical_balance(&previous) {
-                            page.paint_chat_balance(&previous, Some(points), true);
-                            let remaining = page.balance_history.borrow().iter().find(|(channel, _, _)| *channel == previous)
-                                .map(|(_, _, at)| std::time::Duration::from_secs(60).saturating_sub(at.elapsed()));
-                            if let Some(remaining) = remaining.filter(|_| !idleterino::enabled() || previous.platform != Platform::Twitch) {
-                                let weak = Rc::downgrade(&page);
-                                gtk::glib::timeout_add_local_once(remaining, move || {
-                                    if let Some(page) = weak.upgrade() { page.expire_balance_history(); }
-                                });
-                            }
-                        }
-                    }
-                    #[cfg(feature = "lives-media")]
-                    if item.platform == Platform::Twitch && !idleterino::enabled() {
-                        let weak = Rc::downgrade(&page);
-                        let timer = gtk::glib::timeout_add_local(std::time::Duration::from_secs(30), move || {
-                            let Some(page) = weak.upgrade() else { return gtk::glib::ControlFlow::Break };
-                            page.video_resume.emit_clicked();
-                            gtk::glib::ControlFlow::Continue
-                        });
-                        page.selection_resume_timer.replace(Some(timer));
-                    }
-                }
-                page.show_selection(true);
+                page.select_channel(&item);
             }
         });
         self.selection_buttons
@@ -5076,7 +5127,7 @@ pub(crate) fn build(
     let panels = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     panels.add_css_class("lives-panels");
     panels.set_vexpand_set(true);
-    let (directory, _) = panel("// CANAIS AO VIVO", false, true);
+    let (directory, _, _) = panel("// CANAIS AO VIVO", false, true);
     directory.set_hexpand_set(true);
     let directory_body = gtk::Box::new(gtk::Orientation::Vertical, 5);
     directory_body.add_css_class("lives-directory");
@@ -5139,7 +5190,22 @@ pub(crate) fn build(
     directory_body.append(&hint);
     directory.append(&directory_body);
 
-    let (player_panel, player_header) = panel("// AO VIVO", true, true);
+    let (middle, middle_header, middle_title) = panel("// AO VIVO", true, true);
+    let (side_panel, _side_header, side_title) = panel("// CHAT", true, false);
+    #[cfg(feature = "lives-media")]
+    let live_pictures = {
+        let toggle = gtk::ToggleButton::with_label("Ver vídeos");
+        toggle.set_cursor_from_name(Some("pointer"));
+        toggle.set_halign(gtk::Align::End);
+        toggle.set_valign(gtk::Align::Center);
+        toggle.set_margin_end(12);
+        toggle.add_css_class("lives-video-action");
+        toggle.add_css_class("lives-view-mode");
+        toggle.set_visible(false);
+        _side_header.add_overlay(&toggle);
+        toggle
+    };
+    let twitch_pair = Rc::new(Cell::new(false));
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     actions.set_halign(gtk::Align::End);
     actions.set_valign(gtk::Align::Center);
@@ -5170,7 +5236,7 @@ pub(crate) fn build(
         control.set_visible(false);
         actions.append(control);
     }
-    player_header.add_overlay(&actions);
+    middle_header.add_overlay(&actions);
     let player = EmptySlot::new(
         EmptyPanel::Video,
         "Nenhuma live selecionada",
@@ -5185,17 +5251,51 @@ pub(crate) fn build(
     video_cover.append(&status);
     video_cover.set_visible(false);
     player.root.add_overlay(&video_cover);
-    let media = gtk::AspectFrame::builder()
-        .ratio(16.0 / 9.0)
-        .obey_child(false)
-        .child(&player.root)
-        .vexpand(true)
-        .build();
-    media.add_css_class("lives-media");
-    player_panel.append(&media);
-    player_panel.set_hexpand(true);
-    let (chat_panel, _) = panel("// CHAT", true, false);
-    chat_panel.set_hexpand_set(true);
+    let video_frame = |content: &gtk::Overlay| {
+        let frame = gtk::AspectFrame::builder()
+            .ratio(16.0 / 9.0)
+            .obey_child(false)
+            .child(content)
+            .vexpand(true)
+            .build();
+        frame.add_css_class("lives-media");
+        frame
+    };
+    let media = video_frame(&player.root);
+    // AspectFrame's natural width grows with its height. Keep that request out
+    // of the column calculation so the chat gets the original center width.
+    let videos = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let stack = gtk::Overlay::new();
+    stack.set_vexpand(true);
+    stack.set_child(Some(&gtk::Box::new(gtk::Orientation::Vertical, 0)));
+    stack.add_overlay(&videos);
+    stack.set_clip_overlay(&videos, true);
+    middle.append(&stack);
+    #[cfg(feature = "lives-media")]
+    let previews = {
+        let first = idleterino::Preview::new(&player.root);
+        let second = gtk::Overlay::new();
+        let next = idleterino::Preview::new(&second);
+        videos.set_homogeneous(true);
+        for (preview, frame) in [(&first, &media), (&next, &video_frame(&second))] {
+            let tile = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let picture = gtk::Overlay::new();
+            picture.set_child(Some(frame));
+            picture.add_overlay(&preview.photo);
+            picture.set_clip_overlay(&preview.photo, true);
+            tile.append(&picture);
+            tile.append(&preview.footer.root);
+            if preview.button == next.button {
+                next.button.bind_property("visible", &tile, "visible").sync_create().build();
+            }
+            videos.append(&tile);
+        }
+        [first, next]
+    };
+    #[cfg(not(feature = "lives-media"))]
+    videos.append(&media);
+    middle.set_hexpand(true);
+    side_panel.set_hexpand(false);
     let chat_body = gtk::Box::new(gtk::Orientation::Vertical, 0);
     chat_body.add_css_class("lives-chat");
     chat_body.set_vexpand(true);
@@ -5238,10 +5338,10 @@ pub(crate) fn build(
     send.set_sensitive(false);
     composer.append(&send);
     chat_body.append(&composer);
-    chat_panel.append(&chat_body);
+    side_panel.append(&chat_body);
     panels.append(&directory);
-    panels.append(&player_panel);
-    panels.append(&chat_panel);
+    panels.append(&middle);
+    panels.append(&side_panel);
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
     let channel_pilot_surface = {
         let surface: gtk::Fixed = gtk::glib::Object::new::<channel_surface::ChannelSurface>().upcast();
@@ -5263,13 +5363,30 @@ pub(crate) fn build(
     content.append(&bonuses);
     content.append(&checklist);
 
-    let last_width = Cell::new(0);
+    let layout = twitch_pair.clone();
+    let last_layout = Cell::new((0, false));
     let directory_layout = directory.downgrade();
     let content = content.downgrade();
     scroll.add_tick_callback(move |scroll, _| {
         let width = scroll.width();
-        if width <= 0 || last_width.replace(width) == width {
+        let pair = layout.get();
+        if width <= 0 || last_layout.get() == (width, pair) {
             return gtk::glib::ControlFlow::Continue;
+        }
+        if last_layout.replace((width, pair)).1 != pair {
+            let (from, to, left_title, right_title) = if pair {
+                side_panel.add_css_class("lives-watching");
+                (&middle, &side_panel, "// CHAT", "// AO VIVO")
+            } else {
+                side_panel.remove_css_class("lives-watching");
+                (&side_panel, &middle, "// AO VIVO", "// CHAT")
+            };
+            from.remove(&stack);
+            to.remove(&chat_body);
+            from.append(&chat_body);
+            to.append(&stack);
+            middle_title.set_label(left_title);
+            side_title.set_label(right_title);
         }
         let narrow = width < 760;
         let direction = if narrow {
@@ -5306,15 +5423,18 @@ pub(crate) fn build(
         } else {
             (f64::from(width) * 0.0145).round().clamp(10.0, 22.0) as i32
         };
-        let player_width = inside - 2 * (side + gap);
-        let player_height = player_width * 9 / 16 + 46;
+        let center_width = inside - 2 * (side + gap);
+        let height = center_width * 9 / 16 + 46;
+        // Two 16:9 views and their 54 px captions share the narrow column.
+        let video_height = 46 + 2 * ((if narrow { inside } else { side }) * 9 / 16 + 54);
+        let height = if pair && !narrow { height.max(video_height) } else { height };
         directory.set_width_request(side);
-        chat_panel.set_width_request(side);
+        side_panel.set_width_request(side);
         directory.set_margin_end(gap);
-        chat_panel.set_margin_start(gap);
-        player_panel.set_height_request(player_height);
-        directory.set_height_request(if narrow { 278 } else { player_height });
-        chat_panel.set_height_request(if narrow { 278 } else { player_height });
+        side_panel.set_margin_start(gap);
+        middle.set_height_request(height);
+        directory.set_height_request(if narrow { 278 } else { height });
+        side_panel.set_height_request(if narrow && pair { video_height } else if narrow { 278 } else { height });
         modules.set_orientation(direction);
         checklist.set_orientation(direction);
         for widget in [checklist.upcast_ref::<gtk::Widget>(), panels.upcast_ref()] {
@@ -5336,6 +5456,14 @@ pub(crate) fn build(
         empty,
         list_scroll,
         player,
+        #[cfg(feature = "lives-media")]
+        previews,
+        #[cfg(feature = "lives-media")]
+        twitch_pair,
+        #[cfg(feature = "lives-media")]
+        live_pictures,
+        #[cfg(feature = "lives-media")]
+        watches: RefCell::new(Vec::new()),
         chat,
         video_toggle,
         #[cfg(feature = "lives-media")]
@@ -5518,11 +5646,41 @@ pub(crate) fn build(
         });
     }
     #[cfg(feature = "lives-media")]
+    page.live_pictures.connect_toggled({
+        let weak = Rc::downgrade(&page);
+        move |button| if let Some(page) = weak.upgrade() {
+            button.set_label(if button.is_active() { "Ver fotos" } else { "Ver vídeos" });
+            if page.video_cover.is_visible() && page.twitch_pair.get() {
+                page.set_video_hidden(false);
+            }
+            page.refresh_previews();
+        }
+    });
+    #[cfg(feature = "lives-media")]
+    for preview in &page.previews {
+        let weak = Rc::downgrade(&page);
+        let button = preview.button.downgrade();
+        preview.photo.connect_clicked(move |_| {
+            if let Some(button) = button.upgrade().filter(|button| button.is_visible()) {
+                button.emit_clicked();
+            } else if let Some(page) = weak.upgrade() {
+                page.live_pictures.set_active(true);
+            }
+        });
+        let weak = Rc::downgrade(&page);
+        preview.button.connect_clicked(move |button| {
+            if let Some(page) = weak.upgrade() {
+                page.focus_preview(button);
+            }
+        });
+    }
+    #[cfg(feature = "lives-media")]
     page.root.connect_unmap({
         let weak = Rc::downgrade(&page);
         move |_| {
             if let Some(page) = weak.upgrade() {
                 page.cancel_selection_resume();
+                page.park_previews();
                 page.auto_twitch_foreground_waiting.set(false);
                 page.cancel_profile_recheck();
                 page.close_login();
@@ -5537,7 +5695,12 @@ pub(crate) fn build(
     #[cfg(feature = "lives-media")]
     page.root.connect_map({
         let weak = Rc::downgrade(&page);
-        move |_| if let Some(page) = weak.upgrade() { page.reset_twitch_observation(); page.resume_automatic_pause(); page.recheck_twitch_profile(); }
+        move |_| if let Some(page) = weak.upgrade() {
+            page.refresh_previews();
+            page.reset_twitch_observation();
+            page.resume_automatic_pause();
+            page.recheck_twitch_profile();
+        }
     });
     for (platform, button) in Platform::ALL.into_iter().zip(&page.login_controls) {
         let weak = Rc::downgrade(&page);
@@ -11190,6 +11353,14 @@ mod tests {
         let first = page.selection_buttons.borrow()[0].1.clone();
         first.emit_clicked();
         assert_eq!(page.selected.borrow().as_ref().unwrap().name, "kick-1");
+        paint();
+        let icon = page.player.title.prev_sibling().unwrap();
+        assert_eq!((icon.width(), icon.height()), (56, 56), "full-size player placeholder");
+        let kick_player = page.player.root.compute_bounds(&page.root).unwrap();
+        let kick_chat = page.chat.root.compute_bounds(&page.root).unwrap();
+        assert!(kick_player.x() + kick_player.width() < kick_chat.x()
+            && kick_player.width() > kick_chat.width() * 1.65,
+            "Kick must keep the large center player and right chat: {kick_player:?} {kick_chat:?}");
         assert!(click.borrow().is_none());
         assert!(page.video_toggle.is_visible());
         assert!(!page.chest.is_visible());
@@ -11236,7 +11407,18 @@ mod tests {
         paint();
         assert!(page.chest.is_visible());
         #[cfg(feature = "lives-media")]
-        assert!(page.video_resume.is_visible() && page.video_resume.is_mapped());
+        {
+            assert!(page.video_resume.is_visible() && page.video_resume.is_mapped());
+            if idleterino::enabled() {
+                assert!(page.live_pictures.is_mapped() && !page.live_pictures.is_active());
+                assert!(!page.video_toggle.is_visible());
+                let icon = page.player.title.prev_sibling().unwrap();
+                assert_eq!((icon.width(), icon.height()), (28, 28));
+                page.live_pictures.emit_clicked();
+                paint();
+                assert!(page.video_toggle.is_mapped());
+            }
+        }
         for action in [&page.video_toggle, &page.chest] {
             let rect = action.compute_bounds(&page.root).unwrap();
             assert_eq!((rect.width(), rect.height()), (32.0, 32.0));
@@ -11405,6 +11587,15 @@ mod tests {
             assert_eq!(content_bounds.x(), inset as f32);
             assert_eq!(content_bounds.width(), width as f32 - 2.0 * content_bounds.x());
             let video = page.player.root.compute_bounds(&page.root).unwrap();
+            #[cfg(feature = "lives-media")]
+            if idleterino::enabled() {
+                let chat = page.chat.root.compute_bounds(&page.root).unwrap();
+                let right = page.player.root.parent().unwrap().compute_bounds(&page.root).unwrap();
+                assert!(chat.width() >= right.width() * 1.75, "{width}: {chat:?} {right:?}");
+                assert!(chat.x() + chat.width() < right.x());
+                assert!(right.width() <= content_bounds.width() * 0.25);
+                eprintln!("LIVES_COLUMNS width={width} chat={chat:?} player={video:?}");
+            }
             assert!((video.height() - video.width() * 9.0 / 16.0).abs() <= 1.0, "{video:?}");
             #[cfg(feature = "lives-media")]
             page.composer.set_visible(false);

@@ -462,7 +462,11 @@ impl crate::chrome_lives_auto::Player for AutoRuntimePlayer {
                 .ok_or(crate::chrome_lives_auto::StartError::LocalNoEffect(()))?;
             view.set_halign(gtk::Align::Start);
             view.set_valign(gtk::Align::Start);
-            view.set_size_request(480, 270);
+            if direct.is_some() && channel.platform == Platform::Twitch {
+                view.set_size_request(320, 180);
+            } else {
+                view.set_size_request(480, 270);
+            }
             if !view.is_mapped() {
                 stage.remove_overlay(&view);
                 return Err(crate::chrome_lives_auto::StartError::LocalNoEffect(()));
@@ -530,7 +534,7 @@ impl crate::chrome_lives_auto::Player for AutoRuntimePlayer {
                     direct_chat = Some(chat);
                 }
                 page.register_direct_auto(scope.account, &channel.url, &view, direct_chat.as_ref());
-                chrome_lives::idleterino::start(&view, &target);
+                chrome_lives::idleterino::start(&page, scope.account, &channel.url, &view, &target);
             } else {
                 if channel.platform == Platform::Twitch {
                     crate::chrome_lives_media::Media::start_twitch_channel(&view, &target);
@@ -565,7 +569,8 @@ impl crate::chrome_lives_auto::Player for AutoRuntimePlayer {
         let account = handle.scope.account;
         handle.view.uri().as_deref() == Some(target.as_str())
             && page.direct_registered(account, &handle.channel.url, &handle.view)
-            && (handle.view.parent().as_ref() == Some(handle.stage.upcast_ref()) || page.direct_focused(account, &handle.view))
+            && (handle.view.parent().as_ref() == Some(handle.stage.upcast_ref()) || page.direct_focused(account, &handle.view)
+                || page.previewing(&handle.view))
             && match handle.channel.platform {
                 crate::chrome_lives_auto::Platform::Twitch => page.auto_twitch_confirmation(&self.dir, account).is_some(),
                 crate::chrome_lives_auto::Platform::Kick => auto_kick_admission(&handle.scope).is_some(),
@@ -579,6 +584,7 @@ impl crate::chrome_lives_auto::Player for AutoRuntimePlayer {
         let page = self.lives.upgrade();
         let focused = chrome_lives::idleterino::enabled() && page.as_ref()
             .is_some_and(|p| p.direct_focused(handle.scope.account, &handle.view));
+        if let Some(page) = &page { page.park_preview(&handle.view); }
         let owned = || std::iter::once(&handle.view).chain(handle.direct_chat.iter()).filter(|_| !focused);
         if owned().any(|v|
             v.parent().as_ref().is_some_and(|parent| parent != handle.stage.upcast_ref::<gtk::Widget>()))

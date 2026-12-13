@@ -36,6 +36,12 @@ fn idleterino_direct_switches_channels() {
     crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
     page.set_auto_scope(1, Some((&scope.character, &scope.session)));
     page.fixture_select_stream("twitch", "alpha");
+    let (switch, _) = page.fixture_preview_mode();
+    assert!(switch.is_visible());
+    assert_eq!(switch.label().as_deref(), Some("Ver vídeos"));
+    assert!(!switch.is_active());
+    switch.emit_clicked();
+    assert_eq!(switch.label().as_deref(), Some("Ver fotos"));
     let mut previous: Option<(webkit6::WebView, webkit6::WebView)> = None;
     for (slug, balance) in [("alpha", 731), ("beta", 521), ("alpha", 731)] {
         if previous.is_some() {
@@ -61,7 +67,7 @@ fn idleterino_direct_switches_channels() {
             });
         }
         let player_uri = format!("http://127.0.0.1:18765/player.html?stream=twitch/{slug}");
-        let chat_uri = format!("http://127.0.0.1:18766/popout/{slug}/chat.html?popout=");
+        let chat_uri = format!("http://127.0.0.1:18766/popout/{slug}/chat.html?darkpopout");
         fixture_wait("direct top-level player and popout", &|| {
             player.uri().as_deref() == Some(player_uri.as_str())
                 && chat.uri().as_deref() == Some(chat_uri.as_str())
@@ -106,6 +112,29 @@ fn idleterino_direct_switches_channels() {
         previous = Some((player, chat));
     }
     let (player, chat) = previous.unwrap();
+    let footer = &page.previews[0].footer;
+    fixture_wait("advancing video and authenticated initial balance", &|| {
+        footer.root.is_mapped() && footer.status.text().starts_with("Aquecendo") && footer.elapsed() > 0
+    });
+    assert_eq!(footer.caption.text(), "alpha");
+    page.watch_balance(2, &Channel::link("https://www.twitch.tv/alpha").unwrap(), 999);
+    page.watch_balance(1, &Channel::link("https://www.twitch.tv/beta").unwrap(), 999);
+    page.show_selection(false);
+    assert!(footer.status.text().starts_with("Aquecendo"));
+    chat.evaluate_javascript(
+        r#"document.querySelector('[data-test-selector="copo-balance-string"]').textContent='741'"#,
+        None, None, gtk::gio::Cancellable::NONE, |result| { result.unwrap(); },
+    );
+    fixture_wait("only an observed balance increase resets the ring", &|| {
+        page.fixture_balance() == Some(741) && footer.status.text() == "Ganho agora"
+    });
+    assert!(footer.elapsed() <= 2);
+    chat.evaluate_javascript(
+        r#"document.querySelector('[data-test-selector="copo-balance-string"]').textContent='731'"#,
+        None, None, gtk::gio::Cancellable::NONE, |result| { result.unwrap(); },
+    );
+    fixture_wait("balance decreased", &|| page.fixture_balance() == Some(731));
+    eprintln!("WATCH_BALANCE first=731 next=741 reset=true unrelated=ignored");
     let row = |i: usize| page.balance_rows.borrow()[i].0.text().to_string();
     assert_eq!(row(0), "731");
     assert_eq!(row(1), "521", "switching keeps the number without a prefix");
@@ -149,10 +178,49 @@ fn idleterino_direct_switches_channels() {
     fixture_wait("pause", &|| player.title().as_deref() == Some("paused"));
     fixture_quiet(1300);
     assert_eq!(player.title().as_deref(), Some("paused"));
+    fixture_wait("ring shows pause", &|| footer.status.text() == "Pausado");
+    let paused = footer.elapsed();
+    fixture_quiet(1150);
+    assert_eq!(footer.elapsed(), paused);
     page.video_resume.emit_clicked();
     fixture_wait("explicit resume", &|| {
         player.title().as_deref() == Some("moving")
     });
+    // In photo mode the tile owns the pointer, but the toolbar still controls the stream.
+    switch.emit_clicked();
+    assert!(!player.can_target() && page.previews[0].photo.is_mapped());
+    let loads = Rc::new(Cell::new(0));
+    let chat_loads = Rc::new(Cell::new(0));
+    for (view, count) in [(&player, loads.clone()), (&chat, chat_loads.clone())] {
+        view.connect_load_changed(move |_, event| {
+            if event == webkit6::LoadEvent::Started {
+                count.set(count.get() + 1);
+            }
+        });
+    }
+    player.evaluate_javascript(
+        "document.querySelector('video').remove(); document.title='missing'",
+        None, None, gtk::gio::Cancellable::NONE, |r| { r.unwrap(); },
+    );
+    fixture_wait("missing video behind photo", &|| player.title().as_deref() == Some("missing"));
+    page.video_resume.emit_clicked();
+    page.invalidate_video_visibility();
+    fixture_quiet(350);
+    assert_eq!(loads.get(), 0, "ignore a stale recovery result");
+    page.video_resume.emit_clicked();
+    fixture_wait("resume the current player behind its photo", &|| {
+        loads.get() == 1 && !player.is_loading() && player.title().as_deref() != Some("missing")
+    });
+    fixture_wait("frames after recovery", &|| {
+        footer.elapsed() > 0 && footer.status.text().starts_with("Aquecendo")
+    });
+    assert_eq!(chat_loads.get(), 0);
+    assert_eq!(loads.get(), 1);
+    assert_eq!(page.fixture_balance(), Some(731));
+    assert!(!switch.is_active() && !player.can_target());
+    switch.emit_clicked();
+    assert!(player.can_target());
+    eprintln!("DIRECT_PHOTO_RESUME stale=0 reloads=1 frames=true chat_loads=0");
     // The other chat is closed. A fresh row has to come from the account's reader.
     let beta = Channel::named(Platform::Twitch, "beta").unwrap();
     let urls = vec![
@@ -245,6 +313,8 @@ fn idleterino_direct_switches_channels() {
     assert!(!page.points.running());
     page.fixture_select_stream("twitch", "beta");
     page.fixture_deliver_chat_balance();
+    assert_eq!(footer.caption.text(), "beta");
+    assert_ne!(footer.status.text(), "Ganho agora", "stale gain leaked to another account");
     let (player_two, chat_two) = page.fixture_default_views().unwrap();
     assert_eq!(player_two.network_session(), Some(second.clone()));
     assert_eq!(chat_two.network_session(), Some(second));

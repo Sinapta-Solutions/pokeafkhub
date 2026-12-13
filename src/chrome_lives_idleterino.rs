@@ -27,7 +27,7 @@ impl Routes {
                 player: format!(
                     "https://player.twitch.tv/?channel={slug}&muted=true&parent=www.twitch.tv"
                 ),
-                chat: format!("https://www.twitch.tv/popout/{slug}/chat?popout="),
+                chat: Media::twitch_chat_url(slug),
             },
             Destination::Kick(slug) => Self {
                 player: format!("https://kick.com/{slug}"),
@@ -40,7 +40,7 @@ impl Routes {
         #[cfg(test)]
         if std::env::var_os("FIXTURE_LOCAL_LOADS").is_some() {
             let (slug, query) = match destination {
-                Destination::Twitch(s) => (s, "?popout="),
+                Destination::Twitch(s) => (s, "?darkpopout"),
                 Destination::Kick(s) => (s, ""),
             };
             return Self {
@@ -64,15 +64,28 @@ impl Channel {
     }
 }
 
-pub(crate) fn start(view: &WebView, target: &str) {
+pub(crate) fn start(page: &Rc<LivesPage>, account: u8, url: &str, view: &WebView, target: &str) {
+    page.track_video(view, account, url);
+    let page = Rc::downgrade(page);
     if let Some(settings) = WebViewExt::settings(view) {
         settings.set_media_playback_requires_user_gesture(false);
     }
     let expected = target.to_owned();
-    let script = include_str!("idleterino_watch.js").replace(
-        "__PK_URL__",
-        &serde_json::to_string(target).expect("player URL"),
-    );
+    let url = serde_json::to_string(target).expect("player URL");
+    if target.starts_with("https://player.twitch.tv/?channel=")
+        && let Some(manager) = view.user_content_manager()
+    {
+        // Atauan webview-preload.js:189, applied before the first load to avoid a reload.
+        manager.add_script(&webkit6::UserScript::for_world(
+            &include_str!("twitch_low_quality.js").replace("__PK_URL__", &url),
+            webkit6::UserContentInjectedFrames::TopFrame,
+            webkit6::UserScriptInjectionTime::Start,
+            "pokehub-direct-player",
+            &["https://player.twitch.tv/*"],
+            &[],
+        ));
+    }
+    let script = include_str!("idleterino_watch.js").replace("__PK_URL__", &url);
     let player = view.downgrade();
     let pending = Rc::new(Cell::new(false));
     let generation = Rc::new(Cell::new(0_u64));
@@ -81,8 +94,12 @@ pub(crate) fn start(view: &WebView, target: &str) {
     let previous_state = Rc::new(Cell::new(("", 0u32)));
     view.connect_load_changed({
         let (generation, sample, started) = (generation.clone(), sample.clone(), started.clone());
-        move |_, event| {
+        let page = page.clone();
+        move |view, event| {
             if event == webkit6::LoadEvent::Started {
+                if let Some(page) = page.upgrade() {
+                    page.sample_video(view, "reset");
+                }
                 generation.set(generation.get().wrapping_add(1));
                 sample.set(None);
                 started.set(false);
@@ -99,9 +116,14 @@ pub(crate) fn start(view: &WebView, target: &str) {
         let Some(view) = player.upgrade().filter(|v| v.parent().is_some()) else {
             return ControlFlow::Break;
         };
+        let Some(page) = page.upgrade() else {
+            return ControlFlow::Break;
+        };
         if view.uri().as_deref() != Some(expected.as_str()) || pending.replace(true) {
+            page.sample_video(&view, "waiting");
             return ControlFlow::Continue;
         }
+        let page = Rc::downgrade(&page);
         let (pending, previous_state, owner, url) = (
             pending.clone(),
             previous_state.clone(),
@@ -118,13 +140,13 @@ pub(crate) fn start(view: &WebView, target: &str) {
             gtk::gio::Cancellable::NONE,
             move |result| {
                 pending.set(false);
-                if generation.get() != revision
-                    || !owner
-                        .upgrade()
-                        .is_some_and(|v| v.parent().is_some() && v.uri().as_deref() == Some(&url))
-                {
+                let Some(view) = owner.upgrade().filter(|v| {
+                    generation.get() == revision
+                        && v.parent().is_some()
+                        && v.uri().as_deref() == Some(&url)
+                }) else {
                     return;
-                }
+                };
                 let raw = result.ok().filter(|v| v.is_string()).map(|v| v.to_str());
                 let reading = raw
                     .as_deref()
@@ -152,6 +174,9 @@ pub(crate) fn start(view: &WebView, target: &str) {
                     "error" => "error",
                     _ => "unavailable",
                 };
+                if let Some(page) = page.upgrade() {
+                    page.sample_video(&view, state);
+                }
                 let (previous, n) = previous_state.get();
                 #[cfg(feature = "dev-logs")]
                 if previous != state || n >= 29 {
@@ -178,9 +203,310 @@ pub(crate) fn start(view: &WebView, target: &str) {
 pub(super) struct Owner {
     pub(super) player: WebView,
     pub(super) chat: Option<WebView>,
+    committed: Rc<Cell<bool>>,
+}
+
+// Idleterino renderer/app.js: one central chat, with the watched channels at
+// its right. Reparent each WebView instead of starting another player.
+pub(super) struct Preview {
+    pub(super) footer: watch::Footer,
+    pub(super) photo: gtk::Button,
+    pub(super) image: gtk::Picture,
+    pub(super) button: gtk::Button,
+}
+
+impl Preview {
+    pub(super) fn new(slot: &gtk::Overlay) -> Self {
+        let button = gtk::Button::new();
+        button.set_cursor_from_name(Some("pointer"));
+        button.add_css_class("lives-preview");
+        button.set_visible(false);
+        slot.add_overlay(&button);
+        slot.set_clip_overlay(&button, true);
+        let photo = gtk::Button::new();
+        photo.add_css_class("lives-preview");
+        photo.set_cursor_from_name(Some("pointer"));
+        photo.set_visible(false);
+        let surface = gtk::Overlay::new();
+        let fallback = Platform::Twitch.icon();
+        fallback.set_pixel_size(36);
+        surface.set_child(Some(&fallback));
+        let image = gtk::Picture::new();
+        image.set_content_fit(gtk::ContentFit::Cover);
+        image.set_can_shrink(true);
+        surface.add_overlay(&image);
+        let badge = label("PRÉVIA", "lives-thumb-badge");
+        badge.set_halign(gtk::Align::Start);
+        badge.set_valign(gtk::Align::Start);
+        surface.add_overlay(&badge);
+        photo.set_child(Some(&surface));
+        Self {
+            photo,
+            image,
+            footer: watch::Footer::new(),
+            button,
+        }
+    }
+
+    fn present(
+        &self,
+        page: &LivesPage,
+        channel: &Channel,
+        player: Option<&WebView>,
+        photos: bool,
+        focused: bool,
+    ) {
+        self.footer.bind(page, &channel.name, player);
+        let Some(view) = player else {
+            self.photo.set_visible(false);
+            self.image.set_paintable(gtk::gdk::Paintable::NONE);
+            return;
+        };
+        let can_interact = focused
+            && !photos
+            && !page.video_cover.is_visible()
+            && view.parent().as_ref() == Some(page.player.root.upcast_ref());
+        view.set_can_target(can_interact);
+        view.set_can_focus(can_interact);
+        // Keep the WebView mapped and decoding. Skip compositing it under a static thumbnail.
+        view.set_opacity(if photos { 0.0 } else { 1.0 });
+        self.photo.set_visible(photos);
+        if photos {
+            let action = if focused { "Ver vídeos" } else { "Abrir chat" };
+            let title = format!(
+                "{action} · {} · Foto atualizada a cada 5 minutos",
+                channel.name
+            );
+            self.photo.set_tooltip_text(Some(&title));
+            self.photo
+                .update_property(&[gtk::accessible::Property::Label(&title)]);
+            page.refresh_thumbnail(self, view);
+        }
+    }
+
+    fn player(&self) -> Option<WebView> {
+        self.button.child().and_downcast::<WebView>()
+    }
+
+    fn release(&self, stage: &gtk::Overlay) {
+        if let Some(view) = self.player() {
+            self.button.set_child(gtk::Widget::NONE);
+            park(&view, stage, 320, 180);
+        }
+        self.button.set_visible(false);
+        self.photo.set_visible(false);
+        self.image.set_paintable(gtk::gdk::Paintable::NONE);
+        self.footer.root.set_visible(false);
+    }
+}
+
+fn park(view: &WebView, stage: &gtk::Overlay, width: i32, height: i32) {
+    view.set_can_focus(false);
+    view.set_can_target(false);
+    view.set_halign(gtk::Align::Start);
+    view.set_valign(gtk::Align::Start);
+    view.set_size_request(width, height);
+    stage.add_overlay(view);
+    stage.set_measure_overlay(view, false);
+}
+
+fn fill(view: &WebView) {
+    view.set_size_request(-1, -1);
+    view.set_halign(gtk::Align::Fill);
+    view.set_valign(gtk::Align::Fill);
 }
 
 impl LivesPage {
+    pub(crate) fn previewing(&self, view: &WebView) -> bool {
+        self.previews
+            .iter()
+            .any(|slot| slot.player().as_ref() == Some(view))
+    }
+
+    pub(crate) fn park_preview(&self, view: &WebView) {
+        if let Some(stage) = self.auto_video_parking.borrow().as_ref()
+            && let Some(slot) = self
+                .previews
+                .iter()
+                .find(|s| s.player().as_ref() == Some(view))
+        {
+            slot.release(stage);
+        }
+    }
+
+    pub(super) fn park_previews(&self) {
+        if let Some(stage) = self.auto_video_parking.borrow().as_ref() {
+            for slot in &self.previews {
+                slot.release(stage);
+            }
+        }
+    }
+
+    fn preview_current(&self, channel: &Channel, owner: &Owner) -> bool {
+        let account = self.shown_account.get();
+        account == self.account.get()
+            && owner.committed.get()
+            && owner.player.is_visible()
+            && (self.direct_chat_parked(&owner.player) || self.previewing(&owner.player))
+            && owner.player.uri().as_deref() == Some(channel.direct_routes().player.as_str())
+            && self.direct_registered(account, &channel.url(), &owner.player)
+    }
+
+    pub(super) fn refresh_previews(&self) {
+        if !enabled() {
+            return;
+        }
+        let stage = self.auto_video_parking.borrow();
+        let account = self.shown_account.get();
+        let active =
+            self.root.is_mapped() && account == self.account.get() && self.twitch_pair.get();
+        let selected = self.selected.borrow();
+        let focus = selected.as_ref().filter(|_| active);
+        let platform = focus
+            .map(|c| c.platform)
+            .or(self.filter.get())
+            .unwrap_or(Platform::Twitch);
+        let owners = self.direct_players.borrow();
+        let catalog = self.catalog.borrow();
+        let mut candidates = catalog.iter().filter_map(|channel| {
+            if !active
+                || platform != Platform::Twitch
+                || channel.platform != platform
+                || Some(channel) == focus
+            {
+                return None;
+            }
+            let owner = owners.get(&(account, channel.url()))?;
+            self.preview_current(channel, owner)
+                .then_some((channel, &owner.player))
+        });
+        let first = focus
+            .map(|c| (c, None))
+            .or_else(|| candidates.next().map(|(c, v)| (c, Some(v))));
+        let next = candidates
+            .find(|(c, _)| first.is_none_or(|(f, _)| *c != f))
+            .map(|(c, v)| (c, Some(v)));
+        let tiles = [first, next];
+        self.live_pictures.set_visible(active && first.is_some());
+        let photos = active && !self.live_pictures.is_active();
+        self.video_toggle.set_visible(selected.is_some() && !photos);
+        // Release both old positions before a swap. No page or URI is reloaded.
+        for (slot, target) in self.previews.iter().zip(tiles) {
+            if slot.player().as_ref() != target.and_then(|(_, v)| v)
+                && let Some(stage) = stage.as_ref()
+            {
+                slot.release(stage);
+            }
+        }
+        for (slot, target) in self.previews.iter().zip(tiles) {
+            let Some((channel, view)) = target else {
+                slot.photo.set_visible(false);
+                slot.image.set_paintable(gtk::gdk::Paintable::NONE);
+                slot.footer.root.set_visible(false);
+                continue;
+            };
+            if let Some(view) = view {
+                let Some(stage) = stage.as_ref() else {
+                    continue;
+                };
+                slot.present(self, channel, Some(view), photos, false);
+                slot.footer.caption.remove_css_class("selected");
+                if slot.player().is_none() {
+                    stage.remove_overlay(view);
+                    fill(view);
+                    slot.button.set_child(Some(view));
+                    let title = format!("Abrir chat de {}", channel.name);
+                    slot.button.set_tooltip_text(Some(&title));
+                    slot.button
+                        .update_property(&[gtk::accessible::Property::Label(&title)]);
+                    slot.button.set_visible(true);
+                }
+            } else {
+                let media = self.media.borrow();
+                let player = media
+                    .as_ref()
+                    .filter(|(a, _)| {
+                        *a == account && self.loaded_channel.borrow().as_ref() == Some(channel)
+                    })
+                    .map(|(_, media)| &media.player);
+                slot.present(
+                    self,
+                    channel,
+                    player,
+                    photos && !self.video_cover.is_visible(),
+                    true,
+                );
+                slot.footer.caption.add_css_class("selected");
+            }
+        }
+    }
+
+    pub(super) fn focus_preview(self: &Rc<Self>, button: &gtk::Button) {
+        let Some(view) = button.child().and_downcast::<WebView>() else {
+            return;
+        };
+        let account = self.shown_account.get();
+        let channel = self
+            .catalog
+            .borrow()
+            .iter()
+            .find(|channel| {
+                self.root.is_mapped()
+                    && channel.platform == Platform::Twitch
+                    && self
+                        .direct_players
+                        .borrow()
+                        .get(&(account, channel.url()))
+                        .is_some_and(|owner| {
+                            owner.player == view && self.preview_current(channel, owner)
+                        })
+            })
+            .cloned();
+        if let Some(channel) = channel {
+            self.select_channel(&channel);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_watching(&self) -> [(gtk::Button, Option<WebView>); 2] {
+        self.previews
+            .each_ref()
+            .map(|slot| (slot.button.clone(), slot.player()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_photos(&self) -> [Option<gtk::gdk::Paintable>; 2] {
+        self.previews.each_ref().map(|slot| slot.image.paintable())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_watch_info(&self) -> [(String, String, u64, gtk::graphene::Rect); 2] {
+        self.previews.each_ref().map(|slot| {
+            let footer = &slot.footer;
+            assert!(
+                footer.root.is_mapped()
+                    && !footer.caption.layout().is_ellipsized()
+                    && !footer.status.layout().is_ellipsized()
+            );
+            (
+                footer.caption.text().to_string(),
+                footer.status.text().to_string(),
+                footer.elapsed(),
+                footer.root.compute_bounds(&self.root).unwrap(),
+            )
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_watching_geometry(&self) -> [gtk::graphene::Rect; 3] {
+        [
+            self.chat.root.upcast_ref::<gtk::Widget>(),
+            self.player.root.upcast_ref(),
+            self.previews[1].button.upcast_ref(),
+        ]
+        .map(|widget| widget.compute_bounds(&self.root).unwrap())
+    }
+
     pub(crate) fn register_direct_auto(
         self: &Rc<Self>,
         account: u8,
@@ -188,13 +514,33 @@ impl LivesPage {
         view: &WebView,
         chat: Option<&WebView>,
     ) {
+        let committed = Rc::new(Cell::new(false));
         self.direct_players.borrow_mut().insert(
             (account, url.to_owned()),
             Owner {
                 player: view.clone(),
                 chat: chat.cloned(),
+                committed: committed.clone(),
             },
         );
+        let weak = Rc::downgrade(self);
+        view.connect_load_changed(move |_, event| {
+            if matches!(
+                event,
+                webkit6::LoadEvent::Started | webkit6::LoadEvent::Committed
+            ) {
+                committed.set(event == webkit6::LoadEvent::Committed);
+                if let Some(page) = weak.upgrade() {
+                    page.refresh_previews();
+                }
+            }
+        });
+        let weak = Rc::downgrade(self);
+        view.connect_uri_notify(move |_| {
+            if let Some(page) = weak.upgrade() {
+                page.refresh_previews();
+            }
+        });
         self.observe_media_errors(view, account, "video", "Não foi possível carregar o vídeo.");
         if let Some(chat) = chat {
             self.observe_media_errors(chat, account, "chat", "Não foi possível carregar o chat.");
@@ -234,6 +580,43 @@ impl LivesPage {
         self.direct_players
             .borrow_mut()
             .retain(|k, owner| *k != key || owner.player != *view);
+        self.refresh_previews();
+    }
+
+    // The same Auto chat supplies the balance and free chest on every Hub page.
+    pub(super) fn park_selected_chat(&self, account: u8, media: &Media) {
+        let Some(stage) = self.auto_video_parking.borrow().clone() else {
+            return;
+        };
+        let Some(channel) = self.loaded_channel.borrow().clone() else {
+            return;
+        };
+        if channel.platform != Platform::Twitch
+            || media.chat.parent().as_ref() != Some(self.chat.root.upcast_ref())
+            || !self.direct_registered(account, &channel.url(), &media.player)
+            || !self
+                .direct_players
+                .borrow()
+                .get(&(account, channel.url()))
+                .is_some_and(|owner| owner.chat.as_ref() == Some(&media.chat))
+            || media.player.network_session() != media.chat.network_session()
+        {
+            return;
+        }
+        self.chat.root.remove_overlay(&media.chat);
+        media.chat.set_zoom_level(1.0);
+        park(&media.chat, &stage, 360, 400);
+    }
+
+    pub(super) fn unpark_selected_chat(&self, view: &WebView) -> bool {
+        if let Some(stage) = self.auto_video_parking.borrow().as_ref()
+            && view.parent().as_ref() == Some(stage.upcast_ref())
+        {
+            stage.remove_overlay(view);
+            fill(view);
+            return true;
+        }
+        false
     }
 
     pub(super) fn park_direct_auto(&self, media: &Media) -> bool {
@@ -248,19 +631,16 @@ impl LivesPage {
         for view in
             std::iter::once(&media.player).chain(owner.chat.as_ref().filter(|v| **v == media.chat))
         {
-            view.set_can_target(false);
-            view.set_can_focus(false);
-            view.set_halign(gtk::Align::Start);
-            view.set_valign(gtk::Align::Start);
-            let (width, height) = if view == &media.player {
-                (480, 270)
+            if view == &media.player {
+                if owner.chat.is_some() {
+                    park(view, stage, 320, 180);
+                } else {
+                    park(view, stage, 480, 270);
+                }
             } else {
                 view.set_zoom_level(1.0);
-                (360, 400)
-            };
-            view.set_size_request(width, height);
-            stage.add_overlay(view);
-            stage.set_measure_overlay(view, false);
+                park(view, stage, 360, 400);
+            }
         }
         true
     }
@@ -328,6 +708,7 @@ impl LivesPage {
         let reused = existing.is_some();
         let reuse_chat = existing.as_ref().is_some_and(|owner| owner.chat.is_some());
         let media = if let Some(owner) = existing {
+            self.park_preview(&owner.player);
             let stage = self.auto_video_parking.borrow();
             let Some(stage) = stage.as_ref() else {
                 return false;
@@ -344,9 +725,7 @@ impl LivesPage {
             }
             for view in std::iter::once(&owner.player).chain(owner.chat.iter()) {
                 stage.remove_overlay(view);
-                view.set_size_request(-1, -1);
-                view.set_halign(gtk::Align::Fill);
-                view.set_valign(gtk::Align::Fill);
+                fill(view);
                 view.set_can_target(true);
                 view.set_can_focus(true);
             }
@@ -375,7 +754,7 @@ impl LivesPage {
         self.composer.set_visible(false);
         let routes = channel.direct_routes();
         if !reused {
-            start(&player, &routes.player);
+            start(self, account, &channel.url(), &player, &routes.player);
         }
         if !reuse_chat
             || !chat.is_visible()
@@ -442,6 +821,8 @@ impl LivesPage {
         "#
         );
         let owner = player.downgrade();
+        let page = Rc::downgrade(self);
+        let revision = self.video_recovery_revision.get();
         player.call_async_javascript_function(
             &js,
             None,
@@ -450,11 +831,19 @@ impl LivesPage {
             gtk::gio::Cancellable::NONE,
             move |result| {
                 if result.is_ok_and(|value| value.to_str() == "reload")
-                    && let Some(view) = owner.upgrade().filter(|v| {
-                        v.can_target()
-                            && v.is_mapped()
-                            && v.uri().as_deref() == Some(&routes.player)
-                    })
+                    && let Some(page) = page.upgrade()
+                    && page.video_recovery_revision.get() == revision
+                    && page.account.get() == account
+                    && page.shown_account.get() == account
+                    && !page.video_cover.is_visible()
+                    && let Some(view) = owner.upgrade()
+                    && page.direct_focused(account, &view)
+                    && view.is_mapped()
+                    && !view.is_loading()
+                    && view.uri().as_deref() == Some(&routes.player)
+                    && page
+                        .media_session(account)
+                        .is_some_and(|s| view.network_session().as_ref() == Some(&s))
                 {
                     view.reload();
                 }
@@ -471,7 +860,7 @@ fn idleterino_routes_match_the_reference() {
         t.player,
         "https://player.twitch.tv/?channel=alpha&muted=true&parent=www.twitch.tv"
     );
-    assert_eq!(t.chat, "https://www.twitch.tv/popout/alpha/chat?popout=");
+    assert_eq!(t.chat, "https://www.twitch.tv/popout/alpha/chat?darkpopout");
     let k = Routes::new(Destination::Kick("alpha"));
     assert_eq!(k.player, "https://kick.com/alpha");
     assert_eq!(k.chat, "https://kick.com/popout/alpha/chat");

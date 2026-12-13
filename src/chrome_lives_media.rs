@@ -683,6 +683,10 @@ impl Media {
         }
     }
 
+    pub(crate) fn twitch_chat_url(channel: &str) -> String {
+        format!("https://www.twitch.tv/popout/{channel}/chat?darkpopout")
+    }
+
     pub(crate) fn load_chat(&self, twitch: bool, channel: &str) {
         #[cfg(test)]
         if std::env::var_os("FIXTURE_LOCAL_LOADS").is_some() {
@@ -690,9 +694,7 @@ impl Media {
             return;
         }
         if twitch {
-            self.chat.load_uri(&format!(
-                "https://www.twitch.tv/popout/{channel}/chat?darkpopout"
-            ));
+            self.chat.load_uri(&Self::twitch_chat_url(channel));
         } else {
             self.chat
                 .load_uri(&format!("https://kick.com/popout/{channel}/chat"));

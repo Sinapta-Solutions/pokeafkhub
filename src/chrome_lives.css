@@ -172,6 +172,21 @@
 .lives-empty-title { color: #eff0f2; font: 700 19px 'Barlow Semi Condensed'; }
 .lives-empty-title.video { font-size: 23px; }
 .lives-panels.wide .lives-empty-title.video { font-size: 28px; }
+.lives-empty-video-icon { min-width: 56px; min-height: 56px; }
+.lives-watching .lives-empty-video-icon { min-width: 28px; min-height: 28px; }
+.lives-watching .lives-empty-title.video { font-size: 16px; }
+.lives-panels.wide .lives-watching .lives-empty-title.video { font-size: 19px; }
+.lives-watching { background-color: #111316; }
+.lives-watch-info { background: #282b30; padding: 8px 10px; }
+.lives-watch-goal { color: #eff0f2; font: 700 11px 'IBM Plex Mono'; }
+.lives-watch-state { color: #c8cbd1; font: 500 12px 'IBM Plex Sans'; }
+.lives-watch-state.warming { color: #91d2ff; }
+.lives-watch-state.earned { color: #cbff55; }
+.lives-watch-state.late { color: #ffa6a6; }
+.lives-watching .lives-stream { color: #eff0f2; font: 700 14px 'IBM Plex Sans'; }
+.lives-watching .lives-stream.selected { color: #cbff55; }
+.lives-preview { background: #111316; border: 0; border-radius: 0; padding: 0; box-shadow: none; }
+.lives-preview:hover, .lives-preview:focus-visible { outline: 2px solid #cbff55; outline-offset: -2px; }
 .lives-empty-hint { color: #c8cbd1; font-size: 11px; }
 .lives-media { background: #111316; }
 .lives-composer .lives-add:disabled { opacity: 0.62; background: #21242a; }
@@ -191,3 +206,7 @@
 .lives-balance-inline { color: #e5e7dc; font: 500 11px 'IBM Plex Mono'; }
 .lives-login.connected { background: #323e36; }
 .lives-login-check { color: #d9f5a6; }
+
+.lives-view-mode { padding: 0 10px; font: 600 12px 'IBM Plex Sans'; }
+.lives-view-mode:checked { background: #293735; color: #cbff55; border-bottom-color: #cbff55; }
+.lives-thumb-badge { margin: 8px; padding: 3px 6px; background: rgba(16,18,22,.88); color: #eff0f2; font: 600 10px 'IBM Plex Mono'; }

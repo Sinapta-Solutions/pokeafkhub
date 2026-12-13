@@ -74,3 +74,83 @@ test("provider notice prevents any fit", async () => {
 test("navigation during video-only check prevents publication", async () => {
     assert.equal((await run(target, { leave: true })).result, "wrong-document");
 });
+
+function lowQualityCase({ latency, unavailable = false, height = 720, ad = false, open = false, intervene } = {}) {
+    const file = name => fs.readFileSync(path.join(__dirname, "../src", name), "utf8");
+    const url = "https://player.twitch.tv/?channel=alpha&muted=true&parent=www.twitch.tv";
+    const actions = [], listeners = {}, storage = {};
+    if (latency !== undefined) storage.lowLatencyModeEnabled = latency;
+    const video = { isConnected: true, videoHeight: height, paused: false, currentTime: 5, readyState: 4 };
+    const radio = (textContent, flags) => ({
+        textContent,
+        querySelector: () => ({ ...flags, click: () => actions.push(textContent) }),
+    });
+    let list = false;
+    const panel = {
+        querySelector: () => ({ click() { actions.push("quality"); list = true; } }),
+        querySelectorAll: () => list ? [
+            radio("Auto"), radio("Audio only"), radio("1080p60"), radio("360p30"),
+            radio("160p", { disabled: true }), radio("720p60"),
+        ] : [],
+    };
+    const settings = {
+        isConnected: true,
+        click() { open = !open; actions.push(open ? "open" : "close"); },
+    };
+    const page = {
+        location: { href: url },
+        localStorage: {
+            getItem(k) { return Object.hasOwn(storage, k) ? JSON.stringify(storage[k]) : null; },
+            setItem(k, v) { if (unavailable) throw Error(); storage[k] = JSON.parse(v); } },
+        console: { warn() {} },
+        document: {
+            addEventListener(key, fn) { listeners[key] = fn; },
+            querySelector(selector) {
+                if (selector.includes("video-ad-label")) return ad ? {} : null;
+                if (selector.includes("player-settings-button")) return settings;
+                return open ? panel : null;
+            },
+        },
+        setTimeout(done) {
+            if (intervene === "user") listeners.pointerdown({ isTrusted: true });
+            if (intervene === "ad") ad = true;
+            if (intervene === "navigate") page.location.href += "#other";
+            if (intervene === "remove") video.isConnected = false;
+            done();
+        },
+    };
+    page.window = page.top = page;
+    vm.runInNewContext(file("twitch_low_quality.js").replace("__PK_URL__", JSON.stringify(url)), page);
+    return { actions, storage, apply: () => page.__pokehubLowQuality?.(video) };
+}
+
+test("Twitch asks for 160p and picks the smallest enabled video offered only once", async () => {
+    for (const unavailable of [false, true]) {
+        const { actions, storage, apply } = lowQualityCase({ unavailable });
+        if (!unavailable) assert.equal(storage["video-quality"].default, "160p30");
+        await Promise.all([apply(), apply()]);
+        await apply();
+        assert.deepEqual(actions, ["open", "quality", "360p30", "close"]);
+    }
+});
+
+test("normal latency is the default only for an unset player preference", () => {
+    assert.equal(lowQualityCase().storage.lowLatencyModeEnabled, false);
+    for (const latency of [true, false]) {
+        assert.equal(lowQualityCase({ latency }).storage.lowLatencyModeEnabled, latency);
+    }
+    assert.deepEqual(lowQualityCase({ unavailable: true }).storage, {});
+});
+
+test("no quality switch over an ad, manual settings or a replaced channel", async () => {
+    for (const options of [{ height: 160 }, { ad: true }, { open: true }]) {
+        const fixture = lowQualityCase(options);
+        await fixture.apply();
+        assert.deepEqual(fixture.actions, []);
+    }
+    for (const intervene of ["user", "ad", "navigate", "remove"]) {
+        const fixture = lowQualityCase({ intervene });
+        await fixture.apply();
+        assert.deepEqual(fixture.actions, ["user", "navigate"].includes(intervene) ? ["open"] : ["open", "close"]);
+    }
+});

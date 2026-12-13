@@ -119,7 +119,7 @@ fn runtime_auto_two_platforms_same_account() {
             document_token: status.document_token.clone().unwrap(),
         },
         platform: Platform::Kick,
-        valid_until: UNIX_EPOCH.elapsed().unwrap().as_millis() as u64 + 45000,
+        valid_until: UNIX_EPOCH.elapsed().unwrap().as_millis() as u64 + 90000,
     };
     TEST_KICK_CONFIRMATION.with(|entry| entry.replace(Some(proof.clone())));
     wait("Twitch and Kick simultaneously", &|| count(true, true) == 2);
@@ -271,19 +271,128 @@ fn runtime_auto_two_platforms_same_account() {
         nav("lives");
         wait("Lives ready to focus Auto", &|| h.lives.root.is_mapped());
         let mut first_chat = None;
+        let mut second_chat = None;
+        let (switch, photos) = h.lives.fixture_preview_mode();
+        assert!(!switch.is_active());
+        let mut captures = 0;
+        let snapshot = |frame: usize, tiles: [gtk::graphene::Rect; 2]| {
+            let snapshot = gtk::Snapshot::new();
+            let root = &h.lives.root;
+            root.parent().unwrap().snapshot_child(root, &snapshot);
+            let render = snapshot.to_node().unwrap();
+            let image = h.page.renderer().unwrap().render_texture(&render, None);
+            let path = PathBuf::from(std::env::var_os("FIXTURE_CAPTURE_DIR").unwrap());
+            image.save_to_png(path.join(format!("watch-{frame}.png"))).unwrap();
+            // A detached WebView can keep decoding while the slot stays black.
+            // Compare actual pixels from inside each tile, excluding its label.
+            tiles.map(|rect| {
+                let tile = h.page.renderer().unwrap().render_texture(&render, Some(&rect));
+                let stride = tile.width() as usize * 4;
+                let mut pixels = vec![0; stride * tile.height() as usize];
+                tile.download(&mut pixels, stride);
+                pixels
+            })
+        };
+        let mut elapsed = std::collections::BTreeMap::new();
+        let mut first_photos = None;
         for slug in ["alpha", "beta", "alpha"] {
             let url = format!("https://www.twitch.tv/{slug}");
             let old = &views[&url];
             let origin = sample(old)["origin"].clone();
-            h.lives.fixture_select_stream("twitch", slug);
+            if first_chat.is_none() {
+                h.lives.fixture_select_stream("twitch", slug);
+            } else {
+                let [_, (preview, source)] = h.lives.fixture_watching();
+                assert_eq!(source.as_ref(), Some(old));
+                assert!(preview.is_mapped());
+                if switch.is_active() {
+                    preview.emit_clicked();
+                } else {
+                    assert!(photos[1].is_mapped());
+                    photos[1].emit_clicked();
+                }
+            }
             let (player, chat) = h.lives.fixture_default_views().expect("Auto channel in focus");
             assert_eq!(&player, old);
             if slug == "alpha" { assert_eq!(first_chat.get_or_insert_with(|| chat.clone()), &chat); }
-            assert!(player.can_target() && chat.can_target());
+            else { second_chat = Some(chat.clone()); }
+            assert!(chat.can_target());
+            assert_eq!(player.can_target(), switch.is_active());
             wait("focused chat", &|| !chat.is_loading() && chat.uri().as_deref() == Some(
-                format!("http://127.0.0.1:18766/popout/{slug}/chat.html?popout=").as_str()));
+                format!("http://127.0.0.1:18766/popout/{slug}/chat.html?darkpopout").as_str()));
             let end = Instant::now() + Duration::from_millis(2200);
             while Instant::now() < end { step(); }
+            let other = if slug == "alpha" { "beta" } else { "alpha" };
+            let other_view = &views[&format!("https://www.twitch.tv/{other}")];
+            let [(first, primary), (second, secondary)] = h.lives.fixture_watching();
+            assert!(!first.is_visible() && primary.is_none());
+            assert_eq!(secondary.as_ref(), Some(other_view));
+            assert!(second.is_mapped());
+            let [center, top, bottom] = h.lives.fixture_watching_geometry();
+            let footers = h.lives.fixture_watch_info();
+            for ((name, state, seconds, rect), (expected, video)) in footers.iter().zip([(slug, top), (other, bottom)]) {
+                assert_eq!(name, expected);
+                assert!(state.starts_with("Aquecendo"), "{name} {state}");
+                assert!(*seconds > 0 && *seconds >= *elapsed.entry(expected).or_insert(0));
+                elapsed.insert(expected, *seconds);
+                assert!(rect.y() >= video.y() + video.height() - 1.);
+                assert!(rect.y() + rect.height() <= center.y() + center.height() + 1.);
+                assert!((rect.x() - video.x()).abs() <= 2.0);
+                eprintln!("WATCH_INFO channel={name} state={state} elapsed={seconds} caption={rect:?}");
+            }
+            assert!(footers[0].3.y() + footers[0].3.height() <= bottom.y() + 1.);
+            eprintln!("TWITCH_COLUMN chat={center:?} top={top:?} bottom={bottom:?}");
+            if !switch.is_active() {
+                assert!(switch.is_mapped() && photos.iter().all(|p| p.is_mapped()));
+                assert!([&player, other_view].iter().all(|v| v.is_mapped() && v.opacity() == 0.0 && !v.can_target()));
+                let [a, b] = h.lives.fixture_photos().map(|p| p.expect("photo for watched channel"));
+                assert_ne!(a, b);
+                if captures == 0 {
+                    first_photos = Some([a, b]);
+                } else {
+                    assert_eq!(first_photos, Some([b, a]), "photos follow the channel after a swap");
+                }
+                let initial = snapshot(10 + captures, [top, bottom]);
+                let readings = [sample(&player), sample(other_view)];
+                let end = Instant::now() + Duration::from_millis(700);
+                while Instant::now() < end { step(); }
+                let photos_now = snapshot(11 + captures, [top, bottom]);
+                for (index, (old, new)) in readings.iter().zip([sample(&player), sample(other_view)]).enumerate() {
+                    assert_eq!(old["origin"], new["origin"]);
+                    assert!(new["time"].as_f64().unwrap() > old["time"].as_f64().unwrap());
+                    assert!(new["frames"].as_u64().unwrap() > old["frames"].as_u64().unwrap());
+                    let changed = initial[index].iter().zip(&photos_now[index]).filter(|(a,b)| a != b).count();
+                    assert!(changed < 64, "photo changed while video ran: {changed}");
+                    eprintln!("TWITCH_PHOTO slot={index} changed_bytes={changed} frames={}..{}",old["frames"],new["frames"]);
+                }
+                switch.emit_clicked();
+                assert!(switch.is_active() && !photos.iter().any(|p| p.is_mapped()));
+                assert!(player.can_target() && !other_view.can_target());
+                let end = Instant::now() + Duration::from_millis(700);
+                while Instant::now() < end { step(); }
+            }
+            let previous = snapshot(captures, [top, bottom]);
+            assert!(top.width() > 100.0 && bottom.width() > 100.0);
+            assert!(center.width() > 1.75 * top.width().max(bottom.width()));
+            assert!(center.x() + center.width() < top.x().min(bottom.x()));
+            assert!((top.x() - bottom.x()).abs() <= 2.0);
+            assert!((top.width() - bottom.width()).abs() <= 2.0);
+            assert!(top.y() + top.height() <= bottom.y());
+            let before = [sample(&player), sample(other_view)];
+            let end = Instant::now() + Duration::from_millis(450);
+            while Instant::now() < end { step(); }
+            let current = snapshot(captures + 1, [top, bottom]);
+            for (index, (before, after)) in previous.iter().zip(&current).enumerate() {
+                let changes = before.iter().zip(after).filter(|(a,b)| a != b).count();
+                assert!(changes > 64, "visible Twitch tile {index} stayed still: {changes}");
+                eprintln!("TWITCH_PAINT slot={index} changed_bytes={changes}");
+            }
+            captures += 2;
+            for (old, new) in before.iter().zip([sample(&player), sample(other_view)]) {
+                assert_eq!(old["origin"], new["origin"]);
+                assert!(new["time"].as_f64().unwrap() > old["time"].as_f64().unwrap());
+                assert!(new["frames"].as_u64().unwrap() > old["frames"].as_u64().unwrap());
+            }
             let state = sample(&player);
             assert_eq!(state["origin"], origin);
             assert_eq!(state["paused"], false);
@@ -292,7 +401,79 @@ fn runtime_auto_two_platforms_same_account() {
             assert_eq!(count(false, false), 0);
             assert_eq!(views.values().filter(|v| v.can_target()).count(), 1);
             assert!(views.values().all(|v| v.parent().is_some()));
+            if captures == 2 {
+                switch.emit_clicked();
+                assert!(!switch.is_active() && photos.iter().all(|p| p.is_mapped()));
+            }
         }
+        h.lives.fixture_video_toggle().emit_clicked();
+        switch.emit_clicked();
+        assert!(!switch.is_active() && photos.iter().all(|p| p.is_mapped()));
+        // A selected Auto channel leaves the page with its peer. Test changes while
+        // each destination is still open. Returning to Lives must not produce the evidence.
+        let pair = [
+            ("alpha", first_chat.as_ref().unwrap(), 731),
+            ("beta", second_chat.as_ref().unwrap(), 521),
+        ];
+        for (_, chat, _) in pair {
+            let loads = loads.clone();
+            chat.connect_load_changed(move |_, event| {
+                if event == webkit6::LoadEvent::Started { loads.set(loads.get() + 1); }
+            });
+        }
+        for (i, route) in ["resumo", "alertas", "ajustes", "jogo"].into_iter().enumerate() {
+            nav(route);
+            wait("park both Twitch videos", &|| !h.lives.root.is_mapped()
+                && h.lives.fixture_watching().iter().all(|(_, v)| v.is_none())
+                && views.values().all(|v| v.is_mapped() && !v.can_target()));
+            let current_route = || if route == "jogo" { !h.page.is_mapped() && game.is_active() }
+                else { h.page.is_mapped() && h.pages.visible_child_name().as_deref() == Some(route) };
+            wait("background destination", &current_route);
+            let before = pair.map(|(slug, _, _)| sample(&views[&format!("https://www.twitch.tv/{slug}")]));
+            let gain = 10 * (i as u64 + 1);
+            for (_, chat, base) in pair {
+                chat.evaluate_javascript(
+                    &format!(r#"document.querySelector('[data-test-selector="copo-balance-string"]').textContent='{}'"#, base + gain),
+                    None, None, gtk::gio::Cancellable::NONE, |result| { result.unwrap(); });
+            }
+            let until = Instant::now() + Duration::from_millis(6200);
+            while Instant::now() < until
+                && pair.iter().any(|(slug, _, base)| h.lives.fixture_auto_twitch_balance(1, slug) != Some(base + gain)) {
+                step();
+            }
+            let until = Instant::now() + Duration::from_millis(650);
+            while Instant::now() < until { step(); }
+            assert!(current_route() && !h.lives.root.is_mapped());
+            for ((slug, chat, base), old) in pair.into_iter().zip(before) {
+                let player = &views[&format!("https://www.twitch.tv/{slug}")];
+                let new = sample(player);
+                let points = h.lives.fixture_auto_twitch_balance(1, slug);
+                eprintln!("TWITCH_BACKGROUND route={route} channel={slug} frames={}..{} t={}..{} same_doc={} chat_mapped={} points={points:?} loads={}",
+                    old["frames"], new["frames"], old["time"], new["time"], old["origin"] == new["origin"], chat.is_mapped(), loads.get());
+                assert_eq!(old["origin"], new["origin"]);
+                assert_eq!(new["paused"], false);
+                assert_eq!(old["stream"], new["stream"]);
+                assert!(new["frames"].as_u64().unwrap() > old["frames"].as_u64().unwrap());
+                assert_ne!(new["time"], old["time"]);
+                assert_eq!(points, Some(base + gain), "{slug} in {route}");
+                assert_eq!(h.lives.fixture_auto_twitch_balance(2, slug), None);
+                assert!(!chat.can_target() && !chat.can_focus() && chat.is_mapped());
+                assert_eq!(loads.get(), 0);
+            }
+        }
+        nav("lives");
+        wait("restore the two original Twitch players", &|| h.lives.root.is_mapped()
+            && h.lives.fixture_watching()[1].1.as_ref() == Some(&views["https://www.twitch.tv/beta"])
+            && h.lives.fixture_default_views().is_some_and(|(player, chat)|
+                player == views["https://www.twitch.tv/alpha"] && Some(chat) == first_chat));
+        let chat = first_chat.as_ref().unwrap();
+        assert!(chat.is_mapped() && chat.can_focus() && chat.can_target());
+        assert_eq!(loads.get(), 0, "navigation must preserve both players and chats");
+        assert!(!switch.is_active() && photos.iter().all(|p| p.is_mapped()));
+        assert_eq!(views.values().filter(|v| v.can_target()).count(), 0);
+        photos[0].emit_clicked();
+        assert!(switch.is_active() && views["https://www.twitch.tv/alpha"].can_target());
+        assert_eq!(loads.get(), 0);
         h.lives.fixture_clear_manual();
         assert!(views.values().all(|v| !v.can_target() && v.parent().is_some()));
         eprintln!("DIRECT_AUTO_FOCUS same_document=true loads=0 players=4");

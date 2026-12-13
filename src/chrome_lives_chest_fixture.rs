@@ -26,7 +26,7 @@ fn twitch_free_bonus_is_one_click_and_needs_receipt() {
     let channel = Channel::link("https://www.twitch.tv/alpha").unwrap();
     page.set_catalog(&[channel.url(), "https://www.twitch.tv/beta".into()], &[], true);
     let (_player, chat) = fixture_attach_media(&page, &channel);
-    let url = "https://www.twitch.tv/popout/alpha/chat?popout=";
+    let url = "https://www.twitch.tv/popout/alpha/chat?darkpopout";
     chat.load_html(
         r#"<title>ready</title>
         <div class="community-points-summary"><span hidden data-test-selector="copo-balance-string">1.2K</span>
@@ -127,7 +127,7 @@ fn twitch_free_bonus_is_one_click_and_needs_receipt() {
     let channel = Channel::link("https://www.twitch.tv/beta").unwrap();
     page.selected.replace(Some(channel.clone()));
     page.loaded_channel.replace(Some(channel));
-    let beta = "https://www.twitch.tv/popout/beta/chat?popout=";
+    let beta = "https://www.twitch.tv/popout/beta/chat?darkpopout";
     chat.load_html(r#"<title>beta</title><div data-test-selector="community-points-summary">
       <span data-test-selector="copo-balance-string">710</span><button aria-label="Resgatar bônus" data-cost="10"
       onclick="document.title='unsafe'">Bônus</button></div>"#, Some(beta));
@@ -172,7 +172,7 @@ fn twitch_free_bonus_is_one_click_and_needs_receipt() {
       onclick="document.title='background';this.hidden=true;document.querySelector('span').textContent='760';
       document.querySelector('[role=status]').textContent='You claimed 50 bonus points!'">
       <span class="claimable-bonus__icon">Collect</span></button><div role="status"></div></div>"#,
-        Some("https://www.twitch.tv/popout/gamma/chat?popout="),
+        Some("https://www.twitch.tv/popout/gamma/chat?darkpopout"),
     );
     fixture_wait("Auto chat parked", &|| {
         parked.chat.title().as_deref() == Some("parked") && !parked.chat.is_loading()
