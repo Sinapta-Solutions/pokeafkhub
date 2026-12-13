@@ -3,7 +3,7 @@
 use super::{
     options::{Profile, caption, row, section},
     program::{Account, HOURS, KINDS, Package, Preferences},
-    rewards::{Purchase, Resolution, now},
+    rewards::{Purchase, Resolution},
     *,
 };
 use std::time::Instant;
@@ -37,18 +37,7 @@ impl LivesPage {
         let states = self.program.borrow();
         let a = &states[self.account_index()];
         let prefs = &a.saved.prefs;
-        let t = now();
         section(body, "BÔNUS DE LIVE");
-        for k in KINDS {
-            let line = row(body, k.label());
-            let text = if let Some(end) = a.ends(k, t) {
-                let mins = (end - t).div_ceil(60);
-                format!("{} h {:02} min", mins / 60, mins % 60)
-            } else {
-                "Sem registro".into()
-            };
-            line.append(&label(&text, "tw-totals"));
-        }
         if !a.recent_redemptions.is_empty() {
             let line = row(body, "Últimos resgates");
             let owner = a.owner.clone();
@@ -162,7 +151,7 @@ impl LivesPage {
         }
         let at = Instant::now();
         let prices = a.all_offers(at);
-        self.next_twitch_bonuses(body, profile, a, &prices, at);
+        self.sleep_stores(body, profile, a, &prices, at);
         if prices.is_empty() {
             caption(body, "Aguardando os preços no chat dos canais parceiros.");
         } else {
@@ -220,7 +209,7 @@ impl LivesPage {
 
     // Idleterino 0.3.10 twitch.js:886–915,1286–1293. Advance through the
     // account's official popout catalogues in the Hub without opening extra players.
-    fn next_twitch_bonuses(
+    fn sleep_stores(
         self: &Rc<Self>,
         body: &gtk::Box,
         key: &Profile,
@@ -228,36 +217,15 @@ impl LivesPage {
         prices: &[Purchase],
         at: Instant,
     ) {
-        let (ready, coming): (Vec<_>, Vec<_>) = a
+        if !a.saved.prefs.sleep_mode {
+            return;
+        }
+        let ready: Vec<_> = a
             .next_bonuses(prices, at)
             .into_iter()
-            .partition(|(p, b)| *b >= p.offer.cost);
-        let mut estimates: Vec<_> = coming
-            .iter()
-            .filter(|(p, _)| self.advancing_twitch(key.account, &p.slug, at))
-            .map(|(p, b)| (a.channels[&p.slug].minutes_left(p.offer.cost - b), &p.slug))
+            .filter(|(p, b)| *b >= p.offer.cost)
             .collect();
-        estimates.sort_unstable();
-        section(body, "PRÓXIMOS BÔNUS");
-        if ready.is_empty() && estimates.is_empty() {
-            caption(body, "Ainda nenhum canal perto do bônus.");
-        }
-        for (p, b) in ready.iter().take(4) {
-            let line = row(body, &format!("{} · {} pts", p.slug, grouped_digits(*b)));
-            let owner = a.owner.clone();
-            let slug = p.slug.clone();
-            let panel = body.downgrade();
-            self.reward_button(&line, key, "Loja", move |page, key| {
-                if let Some(body) = panel.upgrade() {
-                    page.show_twitch_store(&body, key, &owner, std::slice::from_ref(&slug));
-                }
-            });
-        }
-        for (minutes, slug) in estimates.into_iter().take(3) {
-            let line = row(body, slug);
-            line.append(&label(&format!("≈ {minutes} min"), "tw-totals"));
-        }
-        if !a.saved.prefs.sleep_mode || ready.is_empty() {
+        if ready.is_empty() {
             return;
         }
         let total: u64 = ready.iter().map(|(p, b)| b / p.offer.cost).sum();

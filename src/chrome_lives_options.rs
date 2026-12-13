@@ -11,6 +11,121 @@ pub(super) struct Profile {
     selection: u64,
 }
 
+#[derive(Default)]
+pub(super) struct ChannelTools {
+    pub(super) bar: gtk::Box,
+    pub(super) search: gtk::Entry,
+    pub(super) restore: gtk::MenuButton,
+    pub(super) refresh: gtk::Button,
+    profile: RefCell<Option<Profile>>,
+    rows: RefCell<Vec<(String, gtk::Box)>>,
+}
+
+impl ChannelTools {
+    fn filter(&self) {
+        let query = self.search.text().trim().to_ascii_lowercase();
+        for (slug, item) in self.rows.borrow().iter() {
+            item.set_visible(slug.contains(&query));
+        }
+    }
+
+    pub(super) fn focused_action(&self) -> Option<(String, usize)> {
+        self.rows.borrow().iter().find_map(|(slug, item)| {
+            let mut child = item.last_child()?.last_child()?;
+            for index in 0..3 {
+                if child.has_focus() {
+                    return Some((slug.clone(), index));
+                }
+                child = child.prev_sibling()?;
+            }
+            None
+        })
+    }
+
+    pub(super) fn restore_focus(&self, focus: Option<(String, usize)>) {
+        self.filter();
+        let Some((slug, index)) = focus else { return };
+        let rows = self.rows.borrow();
+        let mut action = rows
+            .iter()
+            .find(|(name, _)| *name == slug)
+            .and_then(|(_, item)| item.last_child()?.last_child());
+        for _ in 0..index {
+            action = action.and_then(|w| w.prev_sibling());
+        }
+        if !action.is_some_and(|w| w.grab_focus()) {
+            self.search.grab_focus();
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ChannelIcon {
+    Pin,
+    Skip,
+    Remove,
+    Open,
+}
+
+pub(super) fn channel_icon(icon: ChannelIcon) -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::new();
+    area.set_content_width(16);
+    area.set_content_height(16);
+    area.set_halign(gtk::Align::Center);
+    area.set_valign(gtk::Align::Center);
+    area.set_draw_func(move |widget, cr, _, _| {
+        let c = widget.color();
+        cr.set_source_rgb(c.red().into(), c.green().into(), c.blue().into());
+        cr.scale(16.0 / 24.0, 16.0 / 24.0);
+        cr.set_line_cap(gtk::cairo::LineCap::Round);
+        cr.set_line_join(gtk::cairo::LineJoin::Round);
+        cr.set_line_width(1.9);
+        let path = |points: &[(f64, f64)]| {
+            cr.move_to(points[0].0, points[0].1);
+            for &(x, y) in &points[1..] {
+                cr.line_to(x, y);
+            }
+        };
+        match icon {
+            ChannelIcon::Pin => {
+                path(&[
+                    (13., 2.),
+                    (22., 11.),
+                    (18.7, 11.7),
+                    (14.6, 15.9),
+                    (13.9, 19.9),
+                    (4., 10.),
+                    (8., 9.4),
+                    (12.2, 5.3),
+                ]);
+                cr.close_path();
+                path(&[(9., 15.), (2., 22.)]);
+            }
+            ChannelIcon::Skip => {
+                cr.set_line_width(2.4);
+                path(&[(5., 4.7), (5., 19.3), (16., 12.)]);
+                cr.close_path();
+                path(&[(19.5, 4.5), (19.5, 19.5)]);
+            }
+            ChannelIcon::Remove => {
+                path(&[(2.8, 6.), (21.2, 6.)]);
+                path(&[(9., 6.), (9., 3.), (15., 3.), (15., 6.)]);
+                path(&[(5.2, 6.), (6.2, 21.), (17.8, 21.), (18.8, 6.)]);
+                path(&[(10., 10.), (10., 17.)]);
+                path(&[(14., 10.), (14., 17.)]);
+            }
+            ChannelIcon::Open => {
+                cr.set_line_width(2.1);
+                path(&[(13., 4.), (20., 4.), (20., 11.)]);
+                path(&[(20., 4.), (10., 14.)]);
+                path(&[(10., 5.), (4., 5.), (4., 20.), (19., 20.), (19., 14.)]);
+            }
+        }
+        let _ = cr.stroke();
+    });
+    area
+}
+
 pub(super) fn row(parent: &gtk::Box, title: &str) -> gtk::Box {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let text = label(title, "tw-text");
@@ -34,6 +149,7 @@ pub(super) fn tab(stack: &gtk::Stack, id: &str, title: &str) -> gtk::Box {
     body.set_margin_end(10);
     let scroll = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
+        .vscrollbar_policy(gtk::PolicyType::External)
         .vexpand(true)
         .child(&body)
         .build();
@@ -130,7 +246,8 @@ impl LivesPage {
                 a.channels.remove(name);
             }
         }
-        let sort = saved.favorites != a.saved.prefs.favorites;
+        let sort = saved.favorites != a.saved.prefs.favorites
+            || saved.excluded != a.saved.prefs.excluded;
         drop(states);
         if policy_changed && saved.automatic {
             self.twitch_menu.popdown();
@@ -153,6 +270,7 @@ impl LivesPage {
     }
 
     pub(super) fn setup_twitch_menu(self: &Rc<Self>, header: &gtk::Overlay) {
+        self.setup_channel_tools(header);
         let menu = &self.twitch_menu;
         menu.set_icon_name("emblem-system-symbolic");
         menu.set_halign(gtk::Align::End);
@@ -331,8 +449,6 @@ impl LivesPage {
         );
         self.trial_controls(&settings, &profile);
         self.profile_options(&settings, &profile, &prefs);
-        let channels = tab(&stack, "channels", "Canais");
-        self.channel_options(&channels, &profile, &prefs);
         let rewards = tab(&stack, "bonus", "Bônus");
         if let Some(target) = self
             .twitch_alert_store
@@ -349,8 +465,6 @@ impl LivesPage {
         } else {
             self.fill_twitch_rewards(&rewards, &profile);
         }
-        let history = tab(&stack, "history", "Histórico");
-        self.history_options(&history, &profile);
     }
 
     // Idleterino twitch.js:1142,1307,1336–1356. Removal is scoped as in
@@ -594,6 +708,11 @@ impl LivesPage {
         let Some(channel) = Channel::named(Platform::Twitch, name) else {
             return false;
         };
+        if self.shown_twitch_profile().as_ref() != Some(key)
+            || self.program.borrow()[self.account_index()].saved.prefs.removed.contains(name) != restore
+        {
+            return false;
+        }
         let focused = self.selected.borrow().as_ref() == Some(&channel);
         let partner = self.display_catalog.borrow().contains(&channel);
         if !self.set_twitch_option(key, |pref| {
@@ -620,132 +739,304 @@ impl LivesPage {
                 self.show_selection(false);
             }
         }
-        self.twitch_menu.popdown();
         true
     }
 
-    fn channel_options(self: &Rc<Self>, body: &gtk::Box, profile: &Profile, prefs: &Preferences) {
-        let search = gtk::SearchEntry::new();
+    fn setup_channel_tools(self: &Rc<Self>, header: &gtk::Overlay) {
+        let tools = &self.channel_tools;
+        let search = &tools.search;
+        tools.bar.set_spacing(6);
+        tools.bar.add_css_class("tw-channel-tools");
+        search.set_hexpand(true);
+        search.add_css_class("search");
+        search.set_icon_from_icon_name(gtk::EntryIconPosition::Primary, Some("system-search-symbolic"));
+        search.set_width_chars(3);
         search.set_placeholder_text(Some("Buscar canal"));
-        body.append(&search);
-        caption(
-            body,
-            "Pular tira o canal do rodízio. Remover também o tira da lista. Restaure aqui quando quiser.",
+        search.update_property(&[gtk::accessible::Property::Label("Buscar canal")]);
+        let weak = Rc::downgrade(self);
+        search.connect_changed(move |_| {
+            if let Some(page) = weak.upgrade() {
+                page.channel_tools.filter();
+            }
+        });
+        tools.bar.append(search);
+        let restore = &tools.restore;
+        let caption = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        caption.append(&gtk::Image::from_icon_name("edit-undo-symbolic"));
+        let text = label("Restaurar", "tw-restore-label");
+        text.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        caption.append(&text);
+        tools.bar.add_tick_callback(move |bar, _| {
+            let wide = bar.width() >= 245;
+            if text.is_visible() != wide { text.set_visible(wide); }
+            gtk::glib::ControlFlow::Continue
+        });
+        restore.set_child(Some(&caption));
+        restore.add_css_class("tw-restore");
+        restore.set_cursor_from_name(Some("pointer"));
+        restore.set_tooltip_text(Some("Restaurar canais removidos"));
+        restore.update_property(&[gtk::accessible::Property::Label(
+            "Restaurar canais removidos",
+        )]);
+        let pop = gtk::Popover::new();
+        pop.add_css_class("tw-panel");
+        pop.set_has_arrow(false);
+        let weak = Rc::downgrade(self);
+        pop.connect_show(move |pop| {
+            if let Some(page) = weak.upgrade() {
+                page.fill_removed_channels(pop);
+            }
+        });
+        pop.connect_closed(|pop| {
+            if !pop.is_visible() {
+                pop.set_child(gtk::Widget::NONE);
+            }
+        });
+        restore.set_popover(Some(&pop));
+        tools.bar.append(restore);
+
+        let refresh = &tools.refresh;
+        refresh.set_icon_name("view-refresh-symbolic");
+        refresh.add_css_class("tw-channel-refresh");
+        refresh.set_cursor_from_name(Some("pointer"));
+        refresh.set_tooltip_text(Some("Atualizar saldos"));
+        refresh.update_property(&[gtk::accessible::Property::Label("Atualizar saldos")]);
+        refresh.set_halign(gtk::Align::End);
+        refresh.set_valign(gtk::Align::Center);
+        refresh.set_margin_end(50);
+        let weak = Rc::downgrade(self);
+        refresh.connect_clicked(move |b| {
+            if let Some(page) = weak.upgrade()
+                && b.is_mapped()
+                && let Some(key) = page.shown_twitch_profile()
+                && page.channel_tools.profile.borrow().as_ref() == Some(&key)
+            {
+                page.points.request_refresh();
+            }
+        });
+        header.add_overlay(refresh);
+    }
+
+    pub(super) fn sync_channel_tools(&self) {
+        let tools = &self.channel_tools;
+        tools.rows.borrow_mut().clear();
+        let visible = idleterino::enabled() && self.filter.get() != Some(Platform::Kick);
+        tools.bar.set_visible(visible);
+        tools.refresh.set_visible(visible);
+        self.twitch_menu.set_visible(visible);
+        let profile = self.shown_twitch_profile();
+        if tools.profile.replace(profile.clone()) != profile {
+            tools.restore.popdown();
+            tools.search.set_text("");
+        }
+        tools.refresh.set_sensitive(profile.is_some());
+        tools.restore.set_sensitive(
+            profile.is_some()
+                && !self.program.borrow()[self.account_index()]
+                    .saved
+                    .prefs
+                    .removed
+                    .is_empty(),
         );
-        let list = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        body.append(&list);
-        let mut names: Vec<_> = self
-            .selection_buttons
-            .borrow()
-            .iter()
-            .filter(|(c, _)| c.platform == Platform::Twitch)
-            .map(|(c, _)| c.name.clone())
-            .collect();
-        for c in self
-            .display_catalog
-            .borrow()
-            .iter()
-            .chain(&self.manual.borrow()[self.account_index()])
-            .filter(|c| c.platform == Platform::Twitch)
-        {
-            if !names.contains(&c.name) {
-                names.push(c.name.clone());
-            }
-        }
-        for name in prefs
-            .excluded
-            .iter()
-            .chain(&prefs.favorites)
-            .chain(&prefs.added)
-            .chain(&prefs.removed)
-        {
-            if !names.contains(name) {
-                names.push(name.clone());
-            }
-        }
-        let mut rows = vec![];
-        for slug in names {
-            let item = row(&list, &slug);
-            let removed = prefs.removed.contains(&slug);
-            let button = gtk::Button::from_icon_name(if removed {
-                "edit-undo-symbolic"
-            } else {
-                "user-trash-symbolic"
+    }
+
+    fn fill_removed_channels(self: &Rc<Self>, pop: &gtk::Popover) {
+        let Some(key) = self
+            .shown_twitch_profile()
+            .filter(|p| self.channel_tools.profile.borrow().as_ref() == Some(p))
+        else {
+            pop.popdown();
+            return;
+        };
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vscrollbar_policy(gtk::PolicyType::External)
+            .min_content_width(190)
+            .max_content_height(230)
+            .propagate_natural_height(true)
+            .child(&list)
+            .build();
+        let removed = &self.program.borrow()[self.account_index()]
+            .saved
+            .prefs
+            .removed;
+        if removed.len() > 1 {
+            let search = gtk::SearchEntry::new();
+            search.set_placeholder_text(Some("Buscar canal removido"));
+            search.update_property(&[gtk::accessible::Property::Label("Buscar canal removido")]);
+            let list = list.clone();
+            search.connect_changed(move |entry| {
+                let query = entry.text().trim().to_ascii_lowercase();
+                let mut child = list.first_child();
+                while let Some(widget) = child {
+                    child = widget.next_sibling();
+                    if let Some(button) = widget.downcast_ref::<gtk::Button>() {
+                        button
+                            .set_visible(button.label().is_some_and(|text| text.contains(&query)));
+                    }
+                }
             });
-            let title = if removed { "Restaurar" } else { "Remover" };
+            body.append(&search);
+        }
+        body.append(&scroll);
+        pop.set_child(Some(&body));
+        for name in removed {
+            let button = gtk::Button::with_label(name);
+            let title = format!("Restaurar {name}");
+            button.set_tooltip_text(Some(&title));
+            button.update_property(&[gtk::accessible::Property::Label(&title)]);
+            let name = name.clone();
+            let key = key.clone();
+            let weak = Rc::downgrade(self);
+            button.connect_clicked(move |b| {
+                if let Some(page) = weak.upgrade()
+                    && b.is_mapped()
+                    && page.channel_tools.restore.is_active()
+                    && page.change_channel(&key, &name, true)
+                {
+                    page.channel_tools.restore.popdown();
+                }
+            });
+            list.append(&button);
+        }
+    }
+
+    fn channel_actions(self: &Rc<Self>, line: &gtk::Box, slug: &str) {
+        let Some(profile) = self.channel_tools.profile.borrow().clone() else {
+            return;
+        };
+        let accounts = self.program.borrow();
+        let prefs = &accounts[self.account_index()].saved.prefs;
+        for (icon, title, class, favorite, active) in [
+            (
+                ChannelIcon::Pin,
+                "Fixar",
+                "tw-pin",
+                true,
+                prefs.favorites.contains(slug),
+            ),
+            (
+                ChannelIcon::Skip,
+                "Pular",
+                "tw-skip",
+                false,
+                prefs.excluded.contains(slug),
+            ),
+        ] {
+            let button = gtk::ToggleButton::new();
+            button.set_active(active);
+            button.set_child(Some(&channel_icon(icon)));
+            button.add_css_class("tw-channel-action");
+            button.add_css_class(class);
+            button.set_valign(gtk::Align::Center);
+            button.set_cursor_from_name(Some("pointer"));
             let action = format!("{title} {slug}");
             button.set_tooltip_text(Some(&action));
             button.update_property(&[gtk::accessible::Property::Label(&action)]);
             let weak = Rc::downgrade(self);
-            let k = profile.clone();
-            let name = slug.clone();
-            button.connect_clicked(move |b| {
-                if let Some(page) = weak
-                    .upgrade()
-                    .filter(|p| b.is_mapped() && p.twitch_menu.is_active())
-                {
-                    page.change_channel(&k, &name, removed);
+            let key = profile.clone();
+            let name = slug.to_owned();
+            button.connect_toggled(move |b| {
+                // Either preference rebuilds the rows on success. A rollback also emits toggled.
+                if b.is_active() == active {
+                    return;
+                }
+                let saved = weak.upgrade().is_some_and(|page| {
+                    b.is_mapped()
+                        && b.is_ancestor(&page.list)
+                        && page.set_twitch_option(&key, |prefs| {
+                            let set = if favorite {
+                                &mut prefs.favorites
+                            } else {
+                                &mut prefs.excluded
+                            };
+                            if active {
+                                set.remove(&name);
+                            } else {
+                                set.insert(name.clone());
+                            }
+                        })
+                });
+                if !saved {
+                    b.set_active(active);
                 }
             });
-            if removed {
-                item.append(&label("Removido", "tw-caption"));
-                item.append(&button);
-                rows.push((slug, item));
-                continue;
-            }
-            item.append(&button);
-            for (title, favorite, active) in [
-                ("Fixar", true, prefs.favorites.contains(&slug)),
-                ("Pular", false, prefs.excluded.contains(&slug)),
-            ] {
-                let b = gtk::ToggleButton::with_label(title);
-                b.set_active(active);
-                b.update_property(&[gtk::accessible::Property::Label(&format!("{title} {slug}"))]);
-                let weak = Rc::downgrade(self);
-                let k = profile.clone();
-                let name = slug.clone();
-                b.connect_toggled(move |btn| {
-                    if let Some(p) = weak
-                        .upgrade()
-                        .filter(|p| btn.is_mapped() && p.twitch_menu.is_active())
-                    {
-                        p.set_twitch_option(&k, |pref| {
-                            let keys = if favorite {
-                                &mut pref.favorites
-                            } else {
-                                &mut pref.excluded
-                            };
-                            if btn.is_active() {
-                                keys.insert(name.clone());
-                            } else {
-                                keys.remove(&name);
-                            }
-                        });
-                    }
-                });
-                item.append(&b);
-            }
-            rows.push((slug, item));
+            line.append(&button);
         }
-        search.connect_search_changed(move |input| {
-            let query = input.text().trim().to_ascii_lowercase();
-            for (slug, row) in &rows {
-                row.set_visible(slug.contains(&query));
-            }
-        });
-        let refresh = gtk::Button::with_label("Atualizar saldos");
+        let remove = gtk::Button::new();
+        remove.set_child(Some(&channel_icon(ChannelIcon::Remove)));
+        remove.set_valign(gtk::Align::Center);
+        remove.add_css_class("tw-channel-action");
+        remove.add_css_class("tw-remove");
+        remove.set_cursor_from_name(Some("pointer"));
+        let action = format!("Remover {slug}");
+        remove.set_tooltip_text(Some(&action));
+        remove.update_property(&[gtk::accessible::Property::Label(&action)]);
         let weak = Rc::downgrade(self);
-        let key = profile.clone();
-        refresh.connect_clicked(move |b| {
+        let name = slug.to_owned();
+        remove.connect_clicked(move |b| {
             if let Some(page) = weak
                 .upgrade()
-                .filter(|p| b.is_mapped() && p.shown_twitch_profile().as_ref() == Some(&key))
+                .filter(|p| b.is_mapped() && b.is_ancestor(&p.list))
             {
-                page.points.request_refresh();
-                page.twitch_menu.popdown();
+                page.change_channel(&profile, &name, false);
             }
         });
-        body.append(&refresh);
+        line.append(&remove);
+    }
+
+    pub(super) fn append_twitch_line(
+        self: &Rc<Self>,
+        item: &gtk::Box,
+        slug: &str,
+        reading: &gtk::Box,
+    ) {
+        item.add_css_class("tw-channel");
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        line.add_css_class("tw-channel-line");
+        let info = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        info.set_hexpand(true);
+        info.append(reading);
+        line.append(&info);
+        let detail = label("", "twitch-channel-detail");
+        detail.set_hexpand(true);
+        detail.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        info.append(&detail);
+        self.twitch_details
+            .borrow_mut()
+            .insert(slug.to_owned(), detail);
+        self.update_twitch_detail(slug);
+        self.channel_actions(&line, slug);
+        item.append(&line);
+        self.channel_tools
+            .rows
+            .borrow_mut()
+            .push((slug.to_owned(), item.clone()));
+    }
+
+    pub(super) fn append_saved_twitch_channels(self: &Rc<Self>) {
+        if self.channel_tools.profile.borrow().is_none() {
+            return;
+        }
+        let accounts = self.program.borrow();
+        let prefs = &accounts[self.account_index()].saved.prefs;
+        for slug in prefs.favorites.union(&prefs.excluded) {
+            if prefs.removed.contains(slug) || self.twitch_details.borrow().contains_key(slug) {
+                continue;
+            }
+            let item = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let name = label(slug, "lives-name");
+            name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            item.append(&name);
+            let status = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            let caption = label("Fora da lista", "lives-caption");
+            caption.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            status.append(&caption);
+            self.append_twitch_line(&item, slug, &status);
+            self.list.append(&item);
+        }
     }
 
     fn watching_twitch(&self, slug: &str) -> bool {
@@ -801,9 +1092,6 @@ impl LivesPage {
 fn channel_detail(a: &Account, slug: &str, watching: bool, now: Instant) -> String {
     let prefs = &a.saved.prefs;
     let mut parts = vec![];
-    if prefs.favorites.contains(slug) {
-        parts.push("★".to_owned());
-    }
     if prefs.excluded.contains(slug) {
         parts.push("Fora do Auto".into());
     }
@@ -836,17 +1124,23 @@ fn channel_detail(a: &Account, slug: &str, watching: bool, now: Instant) -> Stri
             ));
         }
         if watching && ch.balance.is_some() && !ch.points_disabled {
-            let (_, left) = ch.goal(prefs.target(), now);
-            parts.push(format!(
-                "Meta em {} pts{} · ~{} min",
-                grouped_digits(left),
-                if ch.current_offers(now).is_empty() {
-                    " (est.)"
-                } else {
-                    ""
-                },
-                ch.minutes_left(left)
-            ));
+            // goal() falls back to estimates for missing prices. Only display confirmed offers.
+            let offers = ch.current_offers(now);
+            let target = prefs.target();
+            let priced = match target {
+                Some(package) => offers.iter().any(|o| o.available && o.package == package),
+                None => KINDS.iter().all(|kind| {
+                    offers.iter().any(|o| o.available && o.package.kind == *kind)
+                }),
+            };
+            if priced {
+                let (_, left) = ch.goal(target, now);
+                parts.push(format!(
+                    "Meta em {} pts · ~{} min",
+                    grouped_digits(left),
+                    ch.minutes_left(left)
+                ));
+            }
         }
         let minutes = ch.watched.as_secs() / 60;
         if minutes > 0 {
@@ -945,6 +1239,7 @@ impl LivesPage {
             .child(&self.twitch_feed)
             .vexpand(true)
             .hscrollbar_policy(gtk::PolicyType::Never)
+            .vscrollbar_policy(gtk::PolicyType::External)
             .build();
         alerts.append(&scroll);
         self.refresh_twitch_feed();

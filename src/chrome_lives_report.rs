@@ -23,17 +23,17 @@ impl Day {
     }
 }
 const PERIODS: [&str; 3] = ["Madrugada", "Dia", "Noite"];
-struct Report {
+pub(super) struct Report {
     days: Vec<Date>,
-    sums: Day,
-    hours: [u64; 3],
+    pub(super) sums: Day,
+    pub(super) hours: [u64; 3],
     channels: usize,
     minutes: u64,
     periods: [u64; 3],
     timeline: [bool; 48],
 }
 impl Report {
-    fn week(a: &Account, time: u64) -> Option<Self> {
+    pub(super) fn week(a: &Account, time: u64) -> Option<Self> {
         let since = time.checked_sub(7 * 86400)?;
         let today = glib::DateTime::from_unix_local(time.try_into().ok()?).ok()?;
         let mut sums = Day::default();
@@ -128,7 +128,7 @@ impl Report {
             timeline,
         })
     }
-    fn duration(&self) -> String {
+    pub(super) fn duration(&self) -> String {
         format!(
             "{} h {:02} min · {}%",
             self.minutes / 60,
@@ -290,7 +290,93 @@ impl Report {
 }
 
 impl LivesPage {
-    pub(super) fn history_options(self: &Rc<Self>, body: &gtk::Box, profile: &Profile) {
+    pub(super) fn setup_report_button(self: &Rc<Self>, button: &gtk::MenuButton) {
+        let pop = gtk::Popover::new();
+        pop.add_css_class("tw-panel");
+        pop.set_has_arrow(false);
+        let page = Rc::downgrade(self);
+        let menu = button.downgrade();
+        pop.connect_show(move |pop| {
+            let (Some(page), Some(menu)) = (page.upgrade(), menu.upgrade()) else {
+                return;
+            };
+            let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
+            let scroll = gtk::ScrolledWindow::builder()
+                .hscrollbar_policy(gtk::PolicyType::Never)
+                .vscrollbar_policy(gtk::PolicyType::External)
+                .width_request(354)
+                .max_content_height((page.root.height() - 160).clamp(200, 390))
+                .propagate_natural_height(true)
+                .child(&body)
+                .build();
+            pop.set_child(Some(&scroll));
+            let Some(profile) = page.shown_twitch_profile() else {
+                caption(&body, "Conecte a Twitch à conta atual para ajustar as horas.");
+                return;
+            };
+            page.fill_report(&body, &menu, &profile);
+            let page = Rc::downgrade(&page);
+            let menu = menu.downgrade();
+            let scroll = scroll.downgrade();
+            glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
+                let (Some(page), Some(menu)) = (page.upgrade(), menu.upgrade()) else {
+                    return glib::ControlFlow::Break;
+                };
+                if !scroll.upgrade().is_some_and(|s| s.is_mapped()) {
+                    return glib::ControlFlow::Break;
+                }
+                if !menu.is_mapped() || page.shown_twitch_profile().as_ref() != Some(&profile) {
+                    menu.popdown();
+                    return glib::ControlFlow::Break;
+                }
+                glib::ControlFlow::Continue
+            });
+        });
+        pop.connect_closed(|pop| {
+            if !pop.is_visible() {
+                pop.set_child(gtk::Widget::NONE);
+            }
+        });
+        button.set_popover(Some(&pop));
+    }
+
+    fn report_button(
+        self: &Rc<Self>,
+        body: &gtk::Box,
+        menu: &gtk::MenuButton,
+        profile: &Profile,
+        title: &str,
+        action: impl Fn(&Rc<Self>, &Profile, &gtk::MenuButton) + 'static,
+    ) -> gtk::Button {
+        let button = gtk::Button::with_label(title);
+        let page = Rc::downgrade(self);
+        let menu = menu.downgrade();
+        let key = profile.clone();
+        button.connect_clicked(move |button| {
+            let (Some(page), Some(menu)) = (page.upgrade(), menu.upgrade()) else {
+                return;
+            };
+            if !button.is_mapped() || !button.is_sensitive() || !menu.is_active() {
+                return;
+            }
+            if !menu.is_mapped() || page.shown_twitch_profile().as_ref() != Some(&key) {
+                menu.popdown();
+                return;
+            }
+            action(&page, &key, &menu);
+        });
+        body.append(&button);
+        button
+    }
+
+    fn can_adjust_hours(&self, a: &Account) -> bool {
+        !a.saved.prefs.automatic
+            && a.saved.ledger.pending.is_none()
+            && !self.rewards.busy.get()
+            && self.rewards.waiting.borrow().is_empty()
+    }
+
+    fn fill_report(self: &Rc<Self>, body: &gtk::Box, menu: &gtk::MenuButton, profile: &Profile) {
         let accounts = self.program.borrow();
         let a = &accounts[self.account_index()];
         let t = now();
@@ -298,23 +384,47 @@ impl LivesPage {
             caption(body, "Relatório indisponível.");
             return;
         };
-        section(body, "ÚLTIMOS 7 DIAS");
-        let gains = &week.sums;
-        row(body, "Ganhos e gastos").append(&label(
-            &format!(
-                "+{}    −{}",
-                grouped_digits(gains.earned),
-                grouped_digits(gains.spent)
-            ),
-            "tw-totals",
-        ));
-        row(body, "Baús acionados").append(&label(&gains.chests.to_string(), "tw-totals"));
-        row(body, "Tempo com bônus").append(&label(&week.duration(), "tw-totals"));
-        let [xp, capture, drop_hours] = week.hours;
+        section(body, &format!("AJUSTES MANUAIS · CONTA {}", profile.account));
         caption(
             body,
-            &format!("XP {xp} h    ·    Captura {capture} h    ·    Drop {drop_hours} h"),
+            "O ajuste só muda o histórico local do Hub. Não altera o jogo nem gasta pontos.",
         );
+        let editable = self.can_adjust_hours(a);
+        if editable {
+            let line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            for kind in KINDS {
+                let package = Package { kind, hours: 1 };
+                let add = self.report_button(
+                    &line,
+                    menu,
+                    profile,
+                    &format!("{} +1 h", kind.label()),
+                    move |p, _, menu| {
+                        let when = now();
+                        p.change_twitch_record(menu, |a| {
+                            a.room(package, when)
+                                && a.record_bonus(Entry {
+                                    time: when,
+                                    package,
+                                    source: None,
+                                })
+                        });
+                    },
+                );
+                add.set_hexpand(true);
+                if !a.room(package, t) {
+                    add.set_sensitive(false);
+                    add.set_tooltip_text(Some("A reserva não pode passar de 48 h."));
+                }
+            }
+            body.append(&line);
+        } else {
+            caption(
+                body,
+                "Pause a renovação e conclua os pedidos antes de ajustar horas.",
+            );
+        }
+        section(body, "BÔNUS NAS ÚLTIMAS 24 H");
         let bar = gtk::DrawingArea::new();
         bar.set_content_height(18);
         let timeline = week.timeline;
@@ -337,7 +447,7 @@ impl LivesPage {
         bar.set_tooltip_text(Some(&info));
         bar.update_property(&[gtk::accessible::Property::Label(&info)]);
         body.append(&bar);
-        caption(body, "Últimas 24 h · Cada barra representa meia hora.");
+        caption(body, "Cada barra representa meia hora.");
         let path = label("", "tw-caption");
         path.set_wrap(true);
         path.set_wrap_mode(gtk::pango::WrapMode::Char);
@@ -345,7 +455,7 @@ impl LivesPage {
         path.set_max_width_chars(36);
         path.set_visible(false);
         let hint = path.clone();
-        self.reward_button(body, profile, "Salvar resumo em PNG", move |page, key| {
+        self.report_button(body, menu, profile, "Salvar resumo em PNG", move |page, key, _| {
             let saved = (|| {
                 let dir = key.file.parent()?.join("relatorios");
                 crate::private_dir(&dir).ok()?;
@@ -382,7 +492,7 @@ impl LivesPage {
             section(body, "POSSÍVEIS RESGATES FORA DO HUB");
             caption(
                 body,
-                "Estimativas pelo preço da loja. Confira antes de ajustar as horas abaixo.",
+                "Estimativas pelo preço da loja. Confira antes de ajustar as horas.",
             );
             for change in a.outside.iter().filter(|s| s.current(t)) {
                 let packages = change
@@ -401,41 +511,10 @@ impl LivesPage {
                 );
             }
         }
-        section(body, "REGISTROS DE BÔNUS");
-        caption(
-            body,
-            "Ajuste aqui o tempo de bônus obtido fora do Hub. O ajuste não gasta pontos.",
-        );
-        if a.saved.prefs.automatic || a.saved.ledger.pending.is_some() || self.rewards.busy.get() {
-            caption(
-                body,
-                "Pause a renovação e conclua os pedidos antes de ajustar horas.",
-            );
-        } else {
-            let line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            for kind in KINDS {
-                let add = self.reward_button(
-                    &line,
-                    profile,
-                    &format!("{} +1 h", kind.label()),
-                    move |p, _| {
-                        let when = now();
-                        let package = Package { kind, hours: 1 };
-                        p.change_twitch_record(|a| {
-                            a.room(package, when)
-                                && a.record_bonus(Entry {
-                                    time: when,
-                                    package,
-                                    source: None,
-                                })
-                        });
-                    },
-                );
-                add.set_hexpand(true);
-            }
-            body.append(&line);
+        if !editable {
+            return;
         }
-        for (i, entry) in a
+        let mut corrections = a
             .saved
             .ledger
             .entries
@@ -444,17 +523,17 @@ impl LivesPage {
             .rev()
             .filter(|(_, e)| e.time <= t && t - e.time <= 7 * 86400)
             .take(100)
-        {
+            .filter(|(_, e)| e.source.is_none())
+            .peekable();
+        if corrections.peek().is_some() {
+            section(body, "AJUSTES DOS ÚLTIMOS 7 DIAS");
+        }
+        for (i, entry) in corrections {
             let Ok(date) = glib::DateTime::from_unix_local(entry.time as i64) else {
                 continue;
             };
             let Ok(stamp) = date.format("%d/%m %H:%M") else {
                 continue;
-            };
-            let origin = if let Some((slug, cost)) = &entry.source {
-                format!("{slug} · {} pts", grouped_digits(*cost))
-            } else {
-                "Registro manual".into()
             };
             let line = row(
                 body,
@@ -464,67 +543,47 @@ impl LivesPage {
                     entry.package.hours
                 ),
             );
-            if entry.source.is_none() && !a.saved.prefs.automatic {
-                let check = entry.clone();
-                self.reward_button(&line, profile, "Desfazer", move |p, _| {
-                    p.change_twitch_record(|a| {
-                        let entries = &mut a.saved.ledger.entries;
-                        if entries.get(i) != Some(&check) {
-                            return false;
-                        }
-                        let e = entries.remove(i);
-                        if a.save() {
-                            true
-                        } else {
-                            a.saved.ledger.entries.insert(i, e);
-                            false
-                        }
-                    })
-                });
-            }
-            caption(body, &origin);
+            let check = entry.clone();
+            let undo = self.report_button(&line, menu, profile, "Desfazer", move |p, _, menu| {
+                p.change_twitch_record(menu, |a| {
+                    let entries = &mut a.saved.ledger.entries;
+                    let t = now();
+                    if entries.get(i) != Some(&check) || check.time > t || t - check.time > 7 * 86400 {
+                        return false;
+                    }
+                    let e = entries.remove(i);
+                    if a.save() {
+                        true
+                    } else {
+                        a.saved.ledger.entries.insert(i, e);
+                        false
+                    }
+                })
+            });
+            undo.update_property(&[gtk::accessible::Property::Label(&format!(
+                "Desfazer ajuste de {} h de {} em {stamp}",
+                entry.package.hours,
+                entry.package.kind.label()
+            ))]);
         }
-        section(body, "GANHOS DE HOJE");
-        let mut total = 0u64;
-        for (slug, channel) in &a.channels {
-            if a.partners.contains(slug) {
-                total = total.saturating_add(channel.balance.unwrap_or(0));
-            }
-            if let Some(d) = a.today(slug) {
-                row(body, slug).append(&label(
-                    &format!(
-                        "+{}    −{}",
-                        grouped_digits(d.earned),
-                        grouped_digits(d.spent)
-                    ),
-                    "tw-totals",
-                ));
-            }
-        }
-        row(body, "Saldo conhecido dos parceiros").append(&label(
-            &format!("{} pts", grouped_digits(total)),
-            "tw-totals",
-        ));
-        caption(
-            body,
-            "Baús contam cliques no bônus grátis. Ganhos e gastos vêm do saldo da Twitch.",
-        );
     }
 
-    fn change_twitch_record(&self, change: impl FnOnce(&mut Account) -> bool) {
+    fn change_twitch_record(
+        self: &Rc<Self>,
+        menu: &gtk::MenuButton,
+        change: impl FnOnce(&mut Account) -> bool,
+    ) {
+        let account = self.account.get();
         let saved = {
             let mut states = self.program.borrow_mut();
             let a = &mut states[self.account_index()];
-            !a.saved.prefs.automatic
-                && a.saved.ledger.pending.is_none()
-                && !self.rewards.busy.get()
-                && self.rewards.waiting.borrow().is_empty()
-                && change(a)
+            self.can_adjust_hours(a) && change(a)
         };
-        self.twitch_menu.popdown();
+        menu.popdown();
         if saved {
+            self.refresh_dashboard();
             self.twitch_notice(
-                self.account.get(),
+                account,
                 "Histórico",
                 "Tempo de bônus atualizado sem gastar pontos.",
             )

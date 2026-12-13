@@ -40,7 +40,7 @@ if [[ ${1:-} != --inside ]]; then
     exit "$result"
   fi
   expected=1
-  if [[ ",$features," == *,dev-logs,* ]]; then expected=12; fi
+  if [[ ",$features," == *,dev-logs,* ]]; then expected=15; fi
   [[ $(grep -Ec '^test result: ok\. 1 passed; 0 failed;' "$scratch/test.log") == "$expected" ]]
   exit
 fi
@@ -220,6 +220,15 @@ if [[ ",$features," == *,dev-logs,* ]]; then
   FIXTURE_FOCUS_GAME="$(command -v swaymsg)" FIXTURE_CAPTURE_DIR="$scratch/auto" FIXTURE_TOOLBAR_LIVES=1 FIXTURE_ALLOW_CATALOG_TICK=1 \
     FIXTURE_LOCAL_LOADS=1 FIXTURE_AUTO_LOCAL=1 FIXTURE_AUTO_STREAM_ID=1 FIXTURE_IDLETERINO=1 \
     "$test_bin" chrome_toolbar::fixture_background_lives::runtime_auto_two_platforms_same_account \
+    --exact --ignored --nocapture --test-threads=1
+  env -u FIXTURE_LOCAL_LOADS FIXTURE_IDLETERINO=1 \
+    "$test_bin" chrome_lives::tests::idleterino_direct_dashboard_five_rows \
+    --exact --ignored --nocapture --test-threads=1
+  FIXTURE_IDLETERINO=1 FIXTURE_LOCAL_LOADS=1 \
+    "$test_bin" chrome_lives::tests::idleterino_direct_first_chat_without_manual \
+    --exact --ignored --nocapture --test-threads=1
+  FIXTURE_IDLETERINO=1 FIXTURE_LOCAL_LOADS=1 \
+    "$test_bin" chrome_lives::tests::idleterino_direct_repeat_releases_rotation \
     --exact --ignored --nocapture --test-threads=1
   # The Auto test counts every request on this server. Run manual A/B/A afterwards.
   FIXTURE_IDLETERINO=1 FIXTURE_LOCAL_LOADS=1 \

@@ -518,19 +518,7 @@ impl crate::chrome_lives_auto::Player for AutoRuntimePlayer {
                         stage.remove_overlay(&view);
                         return Err(Unavailable(()));
                     };
-                    let chat = crate::chrome_lives_media::Media::new_view(&session);
-                    chat.set_can_focus(false);
-                    chat.set_can_target(false);
-                    chat.set_size_request(360, 400);
-                    chat.set_halign(gtk::Align::Start);
-                    chat.set_valign(gtk::Align::Start);
-                    chat.connect_create(|_, _| None);
-                    chat.connect_permission_request(|_, request| { request.deny(); true });
-                    chat.connect_authenticate(|_, request| { request.cancel(); true });
-                    chat.connect_script_dialog(|_, _| true);
-                    stage.add_overlay(&chat);
-                    stage.set_measure_overlay(&chat, false);
-                    chat.load_uri(&routes.chat);
+                    let chat = page.prepare_auto_chat(scope.account, &session, &stage, &routes.chat);
                     direct_chat = Some(chat);
                 }
                 page.register_direct_auto(scope.account, &channel.url, &view, direct_chat.as_ref());
@@ -3299,6 +3287,7 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
             lives.update_twitch_rewards();
             lives.refresh_twitch_shop();
             lives.refresh_twitch_overview();
+            if lives_selected { lives.refresh_dashboard(); }
         }
         gtk::glib::ControlFlow::Continue
     });

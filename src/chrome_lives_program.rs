@@ -744,6 +744,7 @@ impl LivesPage {
             return;
         }
         let prior = a.file.is_some();
+        let changed_viewer = !a.viewer.is_empty() && a.viewer != viewer;
         *a = match Account::load(dir, account, character, session, &viewer) {
             Ok(state) => state,
             Err(_) => {
@@ -761,6 +762,9 @@ impl LivesPage {
             }
         };
         drop(accounts);
+        if changed_viewer {
+            self.refresh_profile_chats(account);
+        }
         if self.shown_account.get() == account {
             self.twitch_menu.popdown();
             self.points.list_changed.set(true);

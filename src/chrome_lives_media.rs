@@ -637,6 +637,18 @@ impl Media {
 
     pub(crate) fn new_view(session: &NetworkSession) -> WebView {
         let manager = webkit6::UserContentManager::new();
+        // Only the embedded Twitch chat. Keep scrolling and the native controls.
+        manager.add_style_sheet(&webkit6::UserStyleSheet::new(
+            "* { scrollbar-width: none !important; } *::-webkit-scrollbar { display: none !important; }",
+            webkit6::UserContentInjectedFrames::TopFrame,
+            webkit6::UserStyleLevel::User,
+            &[
+                "https://www.twitch.tv/popout/*/chat*",
+                #[cfg(test)]
+                "http://127.0.0.1/popout/*/chat*",
+            ],
+            &[],
+        ));
         WebView::builder()
             .user_content_manager(&manager)
             .network_session(session)

@@ -58,6 +58,7 @@ impl LivesPage {
         }
         let previous = self.points.viewer.replace(Some(viewer.clone()));
         if previous.as_ref() != Some(&viewer) {
+            self.clear_default_chat();
             self.points.request_refresh();
             self.points.list_changed.set(true);
         }

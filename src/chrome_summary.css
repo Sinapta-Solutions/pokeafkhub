@@ -136,7 +136,7 @@
 .resumo-tier:not(:checked) { opacity: .58; }
 .resumo-tier:not(:checked):hover { opacity: .82; }
 .resumo-tier:not(:checked) .resumo-protection-text { color: #232323; }
-.resumo-record-header { color: #14200e; background: @resumo_violet; font-weight: 700; min-height: 24px; padding-right: 8px; }
+.resumo-record-header { color: #14200e; background: @resumo_violet; font-weight: 700; min-height: 24px; }
 .resumo-record { border-bottom: 1px solid #454f47; min-height: 23px; }
 .resumo-record-cell { padding: 1px 4px; font-size: 12px; font-weight: 500; }
 .resumo-record-cell .resumo-record-title { font-weight: 700; }
@@ -144,8 +144,6 @@
 .resumo-record-scroll { background: #202824; }
 .resumo-record-list,
 .resumo-record-list > row { color: @resumo_text; background: transparent; padding: 0; }
-.hub-summary scrollbar.vertical { background: #242e26; }
-.hub-summary scrollbar.vertical slider { background: #6a7d6d; min-width: 6px; border: 0; border-radius: 0; }
 .hub-summary button:focus-visible { outline: 1px solid @resumo_violet; outline-offset: -2px; }
 .resumo-effect.resumo-narrow { padding-left: 3px; padding-right: 3px; border-left: 0; }
 .resumo-effect-last.resumo-narrow { padding-right: 0; }

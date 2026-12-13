@@ -1,0 +1,165 @@
+#[test]
+#[ignore = "isolated GTK with an ephemeral account"]
+fn idleterino_direct_dashboard_five_rows() {
+    gtk::init().unwrap();
+    let _drain = DrainWebKit;
+    let css = gtk::CssProvider::new();
+    css.load_from_data(STYLE);
+    gtk::style_context_add_provider_for_display(
+        &gtk::gdk::Display::default().unwrap(), &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+    let dir = std::env::temp_dir().join(format!("pk-dashboard-{}/automacao", std::process::id()));
+    crate::private_dir(&dir).unwrap();
+    let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), Some(&dir));
+    page.enable_media(&dir);
+    page.fixture_account_session(1, webkit6::NetworkSession::new_ephemeral());
+    let size = |key, default| std::env::var(key).ok().and_then(|s|s.parse().ok()).unwrap_or(default);
+    let width = size("FIXTURE_LOGIN_WIDTH",1024);
+    let height = size("FIXTURE_LOGIN_HEIGHT",820);
+    let window = gtk::Window::builder().default_width(width).default_height(height).child(&page.root).build();
+    window.present();
+    fixture_wait("dashboard mapped", &||page.root.is_mapped() && page.root.width()>0 && window.is_active());
+    page.fixture_auto_mark_confirmed(1);
+    page.set_auto_scope(1, Some(("Demo", "test-ui")));
+    page.points_viewer("tester");
+    let names = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "um_canal_com_nome_grande"];
+    let urls = names.map(|n| format!("https://www.twitch.tv/{n}"));
+    let viewers = [(urls[0].clone(),327), (urls[1].clone(),1_205)].into_iter().collect();
+    let day = gtk::glib::DateTime::now_local().unwrap().format("%F").unwrap().to_string();
+    let t = rewards::now();
+    {
+        let mut accounts = page.program.borrow_mut();
+        let saved = &mut accounts[0].saved;
+        saved.daily.insert(day, names.iter().enumerate().map(|(i, n)| {
+            (n.to_string(), program::Day{ earned:10*(i+1) as u64, spent:40, chests:1 })
+        }).collect());
+        saved.ledger.entries = names.iter().enumerate().map(|(i,n)| rewards::Entry{
+            time: t-(7-i as u64)*120,
+            package:program::Package { kind: program::KINDS[i%3],hours:1 },
+            source:Some((n.to_string(),40)),
+        }).collect();
+        saved.serial += 1;
+    }
+    page.update_catalog(&urls,&[],&viewers,true);
+    page.tabs[1].emit_clicked();
+    page.refresh_dashboard();
+    fixture_quiet(350);
+    let capture = |name: &str| {
+        if let Some(dest)=std::env::var_os("FIXTURE_CAPTURE_DIR") {
+            let file = std::path::PathBuf::from(dest).join(format!("dashboard-{name}.png"));
+            assert!(std::process::Command::new("/usr/bin/grim").arg(file).status().unwrap().success());
+        }
+    };
+    let outer = page.root.child().unwrap().downcast::<gtk::ScrolledWindow>().unwrap();
+    let no_bars = |v: &gtk::ScrolledWindow| {
+        assert_eq!(v.vscrollbar_policy(), gtk::PolicyType::External);
+        assert!(!v.vscrollbar().is_mapped() && !v.hscrollbar().is_mapped());
+    };
+    no_bars(&outer);
+    no_bars(&page.list_scroll);
+    assert!(page.input.tooltip_text().unwrap().contains("vírgula"));
+    assert!(page.channel_tools.refresh.is_sensitive());
+    assert!(page.dashboard.manual.is_sensitive());
+    let button = twitch_action(&page.list, "Remover alpha");
+    let samples = [
+        ("channels", button.clone()),
+        ("pin", twitch_action(&page.list, "Fixar alpha")),
+        ("skip", twitch_action(&page.list, "Pular alpha")),
+        ("link", twitch_action(&button.parent().unwrap().parent().unwrap(), "Abrir no canal oficial")),
+    ];
+    for (name, action) in samples {
+        action.set_state_flags(gtk::StateFlags::PRELIGHT, false);
+        fixture_quiet(170);
+        capture(name);
+        assert!(action.child().unwrap().color().green() < 0.3);
+        action.unset_state_flags(gtk::StateFlags::PRELIGHT);
+    }
+    let bounds = |w:&gtk::Widget| w.compute_bounds(&page.root).unwrap();
+    eprintln!("DASHBOARD window={}x{} inner={}x{} outer_width={}/{}",window.width(),window.height(),
+        page.root.width(),page.root.height(),outer.hadjustment().page_size(),outer.hadjustment().upper());
+    let center = page.chat.root.width();
+    let video = page.player.root.width();
+    eprintln!("TWITCH_SIZE chat={center} video={video} directory={} search={} restore={}", page.list.width(),page.channel_tools.search.width(),page.channel_tools.restore.width());
+    assert!(center as f64 > 1.75 * video as f64);
+    for slug in names {
+        let trash = twitch_action(&page.list, &format!("Remover {slug}"));
+        let row = trash.parent().unwrap().parent().unwrap();
+        let link = twitch_action(&row,"Abrir no canal oficial");
+        let a = bounds(link.upcast_ref());
+        let b = bounds(trash.upcast_ref());
+        eprintln!("ROW {slug} link={a:?} trash={b:?}");
+        assert_eq!((a.width(),a.height()),(24.,24.));
+        assert_eq!((b.width(),b.height()),(24.,24.));
+        assert_eq!(a.x(),b.x());
+        assert!(a.y()<b.y());
+        for action in ["Fixar", "Pular"] {
+            let control=twitch_action(&row,&format!("{action} {slug}"));
+            let r=bounds(control.upcast_ref());
+            assert_eq!((r.width(),r.height()),(24.,24.));
+            assert_eq!(b.y(),r.y());
+        }
+    }
+    page.channel_tools.search.set_text("alp");
+    fixture_quiet(100);
+    assert!(!twitch_action(&page.list,"Remover beta").is_mapped());
+    assert!(button.is_mapped());
+    page.channel_tools.search.set_text("");
+    fixture_quiet(90);
+    assert!(twitch_action(&page.list,"Remover beta").is_mapped());
+    assert!(outer.hadjustment().upper()<=outer.hadjustment().page_size()+1.);
+    let vertical = outer.vadjustment();
+    vertical.set_value(vertical.upper());
+    fixture_quiet(240);
+    capture("tables");
+    let [a,b]=&page.dashboard.scrolls;
+    no_bars(a);
+    no_bars(b);
+    let rects = [a,b].map(|s| bounds(&s.parent().unwrap().parent().unwrap()));
+    let [l,r]=rects;
+    let [left,right] = [a,b].map(|s|s.vadjustment());
+    eprintln!("TABLES {l:?} {r:?} left={}/{} right={}/{}",left.page_size(),left.upper(),right.page_size(),right.upper());
+    assert_eq!((l.width(),l.height()),(r.width(),r.height()));
+    for value in [&left, &right] {
+        assert_eq!(value.page_size(),5.*33.);
+        assert_eq!(value.upper(),7.*33.);
+    }
+    assert!(a.emit_by_name::<bool>("scroll-child",&[&gtk::ScrollType::PageForward,&false]));
+    fixture_quiet(280);
+    assert_eq!(left.value(),left.upper()-left.page_size());
+    assert_eq!(right.value(),0.);
+    page.refresh_dashboard();
+    fixture_quiet(120);
+    assert_eq!(left.value(),66.);
+    assert!(b.emit_by_name::<bool>("scroll-child",&[&gtk::ScrollType::PageForward,&false]));
+    fixture_quiet(280);
+    assert_eq!(right.value(),66.);
+    assert!(a.emit_by_name::<bool>("scroll-child",&[&gtk::ScrollType::PageBackward,&false]));
+    fixture_quiet(240);
+    assert_eq!((left.value(),right.value()),(0.,66.));
+    capture("scrolled");
+    let manual = &page.dashboard.manual;
+    assert!(manual.grab_focus());
+    fixture_quiet(120);
+    manual.popup();
+    fixture_quiet(210);
+    let pop=manual.popover().unwrap();
+    eprintln!("MANUAL mapped={} size={}x{}",pop.is_mapped(),pop.width(),pop.height());
+    capture("manual");
+    assert!(pop.is_mapped() && pop.width()>=300);
+    // A partner leaving invalidates shop callbacks, not this profile or its report.
+    assert!(a.emit_by_name::<bool>("scroll-child",&[&gtk::ScrollType::PageForward,&false]));
+    fixture_quiet(260);
+    assert_eq!((left.value(),right.value()),(66.,66.));
+    page.program.borrow_mut()[0].owner = Rc::new(());
+    page.refresh_dashboard();
+    fixture_quiet(120);
+    assert!(pop.is_mapped());
+    assert_eq!((left.value(),right.value()),(66.,66.));
+    page.select_account(2);
+    page.refresh_dashboard();
+    fixture_quiet(200);
+    assert!(!pop.is_mapped() && !manual.is_sensitive() && !a.is_mapped() && !b.is_mapped());
+    assert_eq!(page.rewards.sends.get(),0);
+    eprintln!("DASHBOARD five full rows on each side, independent scroll, no stale account, no purchases");
+    window.close();
+}

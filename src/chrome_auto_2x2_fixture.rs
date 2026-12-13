@@ -439,6 +439,25 @@ fn runtime_auto_two_platforms_same_account() {
                 assert!(!switch.is_active() && photos.iter().all(|p| p.is_mapped()));
             }
         }
+        // A second click releases only the manually selected channel. The other
+        // Auto document must keep playing in place without another navigation.
+        let selected_row = h.lives.fixture_existing_stream_button("twitch", "alpha");
+        let other = &views["https://www.twitch.tv/beta"];
+        let before_release = sample(other);
+        assert!(h.lives.auto_manual_url(1).is_some());
+        selected_row.emit_clicked();
+        assert!(h.lives.auto_manual_url(1).is_none());
+        assert!(h.lives.fixture_current_channel().is_none());
+        wait("peer still decoding after release", &|| {
+            sample(other)["frames"].as_u64().unwrap() > before_release["frames"].as_u64().unwrap()
+        });
+        assert_eq!(sample(other)["origin"], before_release["origin"]);
+        assert_eq!((loads.get(), count(true, false), count(false, false)), (0, 2, 0));
+        h.lives.fixture_existing_stream_button("twitch", "alpha").emit_clicked();
+        let (refocused, same_chat) = h.lives.fixture_default_views().unwrap();
+        assert_eq!(refocused, views["https://www.twitch.tv/alpha"]);
+        assert_eq!(Some(&same_chat), first_chat.as_ref());
+        eprintln!("TWITCH_RELEASE manual=none peer_frames=advanced player_loads=0 same_chat=true");
         h.lives.fixture_video_toggle().emit_clicked();
         switch.emit_clicked();
         assert!(!switch.is_active() && photos.iter().all(|p| p.is_mapped()));

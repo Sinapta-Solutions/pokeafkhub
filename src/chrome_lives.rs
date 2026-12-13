@@ -1,6 +1,9 @@
 #[cfg(feature = "lives-media")]
 #[path = "chrome_lives_idleterino.rs"]
 pub(crate) mod idleterino;
+#[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+#[path = "chrome_lives_default_chat.rs"]
+mod default_chat;
 #[cfg(feature = "lives-media")]
 #[path = "chrome_lives_watch.rs"]
 mod watch;
@@ -30,6 +33,9 @@ mod rewards_ui;
 #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
 #[path = "chrome_lives_report.rs"]
 mod report;
+#[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+#[path = "chrome_lives_dashboard.rs"]
+mod dashboard;
 #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
 #[path = "chrome_lives_control.rs"]
 mod control;
@@ -82,7 +88,11 @@ mod channel_surface {
     }
 }
 
-pub(crate) const STYLE: &str = include_str!("chrome_lives.css");
+pub(crate) const STYLE: &str = concat!(
+    include_str!("chrome_lives.css"), "\n",
+    include_str!("chrome_lives_channels.css"), "\n",
+    include_str!("chrome_lives_dashboard.css"),
+);
 
 #[cfg(all(test, feature = "lives-media"))]
 thread_local! {
@@ -788,144 +798,6 @@ impl EmptySlot {
     }
 }
 
-fn bonuses() -> (gtk::Box, gtk::Box) {
-    let section = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let context = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    context.set_hexpand(true);
-    context.append(&label("Bônus de live", "lives-section-title"));
-    context.append(&label("Pontos do canal", "lives-caption"));
-    header.append(&context);
-    let reserve = gtk::Overlay::new();
-    reserve.set_valign(gtk::Align::Center);
-    let plate = gtk::DrawingArea::new();
-    plate.set_draw_func(|_, cr, width, height| {
-        let (w, h) = (f64::from(width), f64::from(height));
-        cr.set_source_rgb(48.0 / 255.0, 55.0 / 255.0, 59.0 / 255.0);
-        cr.move_to(0.0, 0.0);
-        for (x, y) in [(w - 7.0, 0.0), (w, 7.0), (w, h), (7.0, h), (0.0, h - 7.0)] {
-            cr.line_to(x, y);
-        }
-        cr.close_path();
-        let _ = cr.fill();
-    });
-    reserve.set_child(Some(&plate));
-    let limit = gtk::Box::new(gtk::Orientation::Vertical, 1);
-    limit.add_css_class("lives-limit");
-    limit.set_width_request(115);
-    limit.append(&label("Reserva por bônus", "lives-limit-title"));
-    let duration = label("", "lives-caption");
-    duration.set_markup("Até <span size='13500' weight='bold' foreground='#eff0f2'>48 h</span> guardadas");
-    limit.append(&duration);
-    reserve.add_overlay(&limit);
-    reserve.set_measure_overlay(&limit, true);
-    header.append(&reserve);
-    section.append(&header);
-
-    let modules = gtk::Box::new(gtk::Orientation::Horizontal, 7);
-    modules.set_homogeneous(true);
-    for (title, class, icon, prices) in [
-        (
-            "Drop +10%",
-            "drop",
-            ["..##..", ".#..#.", "######", ".####.", "..##..", "..##.."],
-            [["200", "550", "900", "1.700"], ["110", "300", "500", "950"]],
-        ),
-        (
-            "XP +10%",
-            "xp",
-            ["...##.", "..##..", ".####.", "..###.", "..##..", ".#...."],
-            [
-                ["300", "800", "1.300", "2.500"],
-                ["170", "450", "700", "1.400"],
-            ],
-        ),
-        (
-            "Captura +10%",
-            "capture",
-            ["##..##", "#....#", "..##..", "..##..", "#....#", "##..##"],
-            [
-                ["450", "1.250", "2.000", "3.800"],
-                ["250", "700", "1.100", "2.100"],
-            ],
-        ),
-    ] {
-        let module = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        module.add_css_class("lives-module");
-        module.add_css_class(class);
-        let band = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        band.add_css_class("lives-module-title");
-        let pixel = gtk::DrawingArea::new();
-        pixel.set_content_width(18);
-        pixel.set_content_height(18);
-        pixel.set_valign(gtk::Align::Center);
-        pixel.set_draw_func(move |widget, cr, _, _| {
-            let color = widget.color();
-            cr.set_source_rgb(
-                color.red().into(),
-                color.green().into(),
-                color.blue().into(),
-            );
-            for (y, line) in icon.iter().enumerate() {
-                for (x, ch) in line.bytes().enumerate() {
-                    if ch == b'#' {
-                        cr.rectangle((x * 3) as f64, (y * 3) as f64, 3.0, 3.0);
-                    }
-                }
-            }
-            let _ = cr.fill();
-        });
-        band.append(&pixel);
-        band.append(&label(title, "lives-module-name"));
-        let band_overlay = gtk::Overlay::new();
-        band_overlay.set_child(Some(&band));
-        let stripe = gtk::DrawingArea::new();
-        stripe.set_can_target(false);
-        stripe.set_draw_func(|_, cr, width, height| {
-            let (x, h) = (f64::from(width) * 0.81, f64::from(height - 2));
-            cr.set_source_rgb(0.212, 0.239, 0.255);
-            cr.move_to(x, 0.0);
-            cr.line_to(x + 9.0, 0.0);
-            cr.line_to(x + 9.0 - h * 0.57, h);
-            cr.line_to(x - h * 0.57, h);
-            cr.close_path();
-            let _ = cr.fill();
-        });
-        band_overlay.add_overlay(&stripe);
-        module.append(&band_overlay);
-        let grid = gtk::Grid::new();
-        for (column, value) in ["Plataforma", "1h", "3h", "5h", "10h"]
-            .into_iter()
-            .enumerate()
-        {
-            let cell = label(value, "lives-cost-heading");
-            cell.set_xalign(if column == 0 { 0.0 } else { 1.0 });
-            grid.attach(&cell, column as i32, 0, 1, 1);
-        }
-        for (row, (p, prices)) in Platform::ALL.into_iter().zip(prices).enumerate() {
-            let brand = gtk::Box::new(gtk::Orientation::Horizontal, 5);
-            brand.add_css_class("lives-cost-platform");
-            brand.add_css_class(p.class());
-            brand.append(&p.icon());
-            brand.append(&label(p.title(), "lives-brand-name"));
-            grid.attach(&brand, 0, row as i32 + 1, 1, 1);
-            for (column, price) in prices.into_iter().enumerate() {
-                let value = label(price, "lives-cost");
-                value.set_xalign(1.0);
-                value.set_hexpand(true);
-                if column % 2 == 0 {
-                    value.add_css_class("stripe");
-                }
-                grid.attach(&value, column as i32 + 1, row as i32 + 1, 1, 1);
-            }
-        }
-        module.append(&grid);
-        modules.append(&module);
-    }
-    section.append(&modules);
-    (section, modules)
-}
-
 fn checklist() -> gtk::Box {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
     row.set_homogeneous(true);
@@ -1136,6 +1008,8 @@ pub(crate) struct LivesPage {
     #[cfg(feature = "lives-media")]
     watches: RefCell<Vec<watch::Watch>>,
     chat: EmptySlot,
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    default_chat: default_chat::DefaultChat,
     video_toggle: gtk::Button,
     #[cfg(feature = "lives-media")]
     video_resume: gtk::Button,
@@ -1153,6 +1027,10 @@ pub(crate) struct LivesPage {
     program: RefCell<[program::Account; 4]>,
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
     twitch_menu: gtk::MenuButton,
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    channel_tools: options::ChannelTools,
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    dashboard: dashboard::Dashboard,
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
     pub(crate) twitch_overview: gtk::Label,
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
@@ -2196,6 +2074,8 @@ impl LivesPage {
     }
 
     fn clear_view(self: &Rc<Self>, account: u8) {
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        self.clear_default_chat();
         #[cfg(feature = "lives-media")]
         self.silence_twitch();
         #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
@@ -2303,8 +2183,12 @@ impl LivesPage {
         let filter = self.filter.get();
         let same_visible = self.display_catalog.borrow().iter().filter(|channel| filter.is_none_or(|p| channel.platform == p))
             .eq(display.iter().filter(|channel| filter.is_none_or(|p| channel.platform == p)));
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        let live_changed = same_visible && *self.catalog.borrow() != catalog;
         self.catalog.replace(catalog);
         self.display_catalog.replace(display);
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        if live_changed && !restored { self.refresh_previews(); }
         if same_catalog && !restored && *self.viewers.borrow() == *viewers && self.complete.get() == complete {
             let (catalog,manual) = self.listed_channels();
             self.refresh_empty(&catalog,&manual);
@@ -2419,6 +2303,35 @@ impl LivesPage {
         };
         self.auto.set_tooltip_text(Some(label));
         self.auto.update_property(&[gtk::accessible::Property::Label(label)]);
+        #[cfg(feature = "lives-media")]
+        self.sync_selected_hint();
+    }
+
+    #[cfg(feature = "lives-media")]
+    fn sync_selected_hint(&self) {
+        if let Some(channel) = self.selected.borrow().as_ref()
+            && let Some((_, button)) = self.selection_buttons.borrow().iter().find(|(c, _)| c == channel)
+        {
+            button.set_tooltip_text(Some(self.channel_selection_hint(channel)));
+        }
+    }
+
+    #[cfg(feature = "lives-media")]
+    fn can_release_to_auto(&self, channel: &Channel) -> bool {
+        channel.platform == Platform::Twitch && self.auto.is_active()
+            && self.loaded_channel.borrow().as_ref() == Some(channel)
+            && self.shown_account.get() == self.account.get() && self.auto_scope.borrow().is_some()
+    }
+
+    #[cfg(feature = "lives-media")]
+    fn channel_selection_hint(&self, channel: &Channel) -> &'static str {
+        if self.can_release_to_auto(channel) {
+            "Liberar este canal para o rodízio"
+        } else if channel.platform == Platform::Twitch {
+            "Tentar retomar vídeo do canal"
+        } else {
+            "Recarregar vídeo do canal"
+        }
     }
 
     fn show_selection(self: &Rc<Self>, _recover: bool) {
@@ -2435,17 +2348,19 @@ impl LivesPage {
         }
         for (channel, button) in self.selection_buttons.borrow().iter() {
             let selected = selection.as_ref() == Some(channel);
+            #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+            if channel.platform == Platform::Twitch && idleterino::enabled()
+                && let Some(item) = button.parent().and_then(|row| row.parent())
+            {
+                if selected { item.add_css_class("selected"); } else { item.remove_css_class("selected"); }
+            }
             if selected {
                 button.add_css_class("selected");
             } else {
                 button.remove_css_class("selected");
             }
             #[cfg(feature = "lives-media")]
-            button.set_tooltip_text(selected.then_some(if channel.platform == Platform::Twitch {
-                "Tentar retomar vídeo do canal"
-            } else {
-                "Recarregar vídeo do canal"
-            }));
+            if !selected { button.set_tooltip_text(None); }
             button.update_state(&[gtk::accessible::State::Pressed(if selected {
                 gtk::AccessibleTristate::True
             } else {
@@ -2460,6 +2375,7 @@ impl LivesPage {
                 self.channel_fallback_deferred.set(false);
             }
             let ready = self.update_media(selection.as_ref(), _recover);
+            self.sync_selected_hint();
             self.refresh_previews();
             self.sync_video_resume();
             if ready { return; }
@@ -2603,6 +2519,10 @@ impl LivesPage {
     #[cfg(feature = "lives-media")]
     fn close_login(&self) {
         let window = self.login_window.borrow_mut().take();
+        #[cfg(feature = "dev-logs")]
+        if self.login_owner.get().is_some_and(|(_, p)| p == Platform::Twitch) {
+            self.points.list_changed.set(true);
+        }
         self.login_owner.set(None);
         if let Some(window) = window {
             self.login_generation.set(self.login_generation.get().wrapping_add(1));
@@ -2640,6 +2560,8 @@ impl LivesPage {
             return;
         };
         self.close_login();
+        #[cfg(feature = "dev-logs")]
+        if platform == Platform::Twitch { self.clear_default_chat(); }
         self.suspend_balance_for_login(platform);
         #[cfg(feature = "dev-logs")]
         if platform == Platform::Kick {
@@ -2796,6 +2718,8 @@ impl LivesPage {
                     if page.login_window.borrow().as_ref() == Some(window) {
                         page.login_window.borrow_mut().take();
                         page.login_owner.set(None);
+                        #[cfg(feature = "dev-logs")]
+                        if platform == Platform::Twitch { page.refresh_previews(); }
                     }
                 }
                 gtk::glib::Propagation::Proceed
@@ -3311,6 +3235,8 @@ impl LivesPage {
             return;
         }
         #[cfg(feature = "dev-logs")]
+        self.clear_default_chat();
+        #[cfg(feature = "dev-logs")]
         self.points.viewer.take();
         #[cfg(feature = "dev-logs")]
         { self.points.list_changed.set(true); self.twitch_menu.popdown(); self.refresh_twitch_feed(); self.update_twitch_details(); }
@@ -3568,6 +3494,9 @@ impl LivesPage {
         let description = points.map(|p| if historical { format!("Último saldo observado: {} pontos; pode ter mudado", grouped_digits(p)) } else { format!("Saldo: {} pontos", grouped_digits(p)) })
             .unwrap_or_else(|| "Saldo indisponível".to_owned());
         inline.set_text(&text);
+        if inline.has_css_class("tw-points") {
+            if let Some(reading) = inline.parent() { reading.set_tooltip_text(Some(&description)); }
+        }
         if let Some(coin) = inline.prev_sibling() { coin.set_visible(points.is_some()); }
         inline.set_tooltip_text(Some(&description));
         inline.update_property(&[gtk::accessible::Property::Label(&description)]);
@@ -3725,7 +3654,11 @@ impl LivesPage {
         resume[index] = None;
         self.balance_resume_revision.set(resume);
         #[cfg(feature = "dev-logs")]
-        if channel.platform == Platform::Twitch { self.bind_current_twitch_program(); }
+        if channel.platform == Platform::Twitch {
+            self.bind_current_twitch_program();
+            // The list may already have refreshed while login suspended its controls.
+            self.points.list_changed.set(true);
+        }
     }
 
     #[cfg(feature = "lives-media")]
@@ -4744,6 +4677,13 @@ impl LivesPage {
             .iter()
             .chain(manual)
             .any(|c| filter.is_none_or(|platform| c.platform == platform));
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        let has_channels = has_channels || (filter != Some(Platform::Kick)
+            && self.shown_twitch_profile().is_some() && {
+                let accounts = self.program.borrow();
+                let prefs = &accounts[self.account_index()].saved.prefs;
+                prefs.favorites.union(&prefs.excluded).any(|name| !prefs.removed.contains(name))
+            });
         let empty = self.complete.get() && !has_channels;
         self.empty.root.set_visible(empty);
         self.list_scroll.set_visible(!empty);
@@ -4785,6 +4725,9 @@ impl LivesPage {
     fn refresh(self: &Rc<Self>) {
         #[cfg(test)]
         self.fixture_list_builds.set(self.fixture_list_builds.get() + 1);
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        let action_focus = self.channel_tools.focused_action();
+        let scroll = self.list_scroll.vadjustment().value();
         while let Some(child) = self.list.first_child() {
             self.list.remove(&child);
         }
@@ -4793,7 +4736,10 @@ impl LivesPage {
         #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
         {
             self.twitch_details.borrow_mut().clear();
-            self.twitch_menu.set_visible(self.filter.get()!=Some(Platform::Kick));
+            self.sync_channel_tools();
+            if idleterino::enabled() {
+                self.refresh_dashboard();
+            }
         }
         self.audience_rows.borrow_mut().clear();
         #[cfg(all(feature="lives-media",feature="dev-logs"))]
@@ -4803,6 +4749,8 @@ impl LivesPage {
         self.update_tabs(&catalog);
 
         if self.refresh_empty(&catalog,&manual) {
+            #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+            self.channel_tools.restore_focus(action_focus);
             self.show_selection(false);
             return;
         }
@@ -4857,10 +4805,14 @@ impl LivesPage {
                 let mut items:Vec<_>=rows.collect();
                 self.sort_twitch_rows(&mut items);
                 for (channel,live) in items { self.append_channel(channel,live); }
+                self.append_saved_twitch_channels();
                 continue;
             }
             for (channel,live) in rows {self.append_channel(channel,live);}
         }
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        self.channel_tools.restore_focus(action_focus);
+        self.list_scroll.vadjustment().set_value(scroll);
         self.show_selection(false);
     }
 
@@ -4872,6 +4824,13 @@ impl LivesPage {
         if reselecting {
             #[cfg(feature = "lives-media")]
             {
+                if self.can_release_to_auto(item) {
+                    self.cancel_selection_resume();
+                    self.selected.take();
+                    // The other player keeps its current rotation deadline.
+                    self.show_selection(false);
+                    return;
+                }
                 if self.loaded_channel.borrow().as_ref() == Some(item) {
                     self.video_crash_retried.set(false);
                     self.resume_video(item, None);
@@ -4983,53 +4942,67 @@ impl LivesPage {
         #[cfg(feature = "lives-media")]
         let points = points.or_else(|| self.historical_balance(channel));
         let inline_balance = label(&grouped_digits(points.unwrap_or_default()), "lives-balance-inline");
-        let inline_group = gtk::CenterBox::new();
-        inline_group.set_width_request(74);
-        inline_group.set_valign(gtk::Align::Center);
         let reading = gtk::Box::new(gtk::Orientation::Horizontal, 3);
         let coin = balance_coin();
         coin.set_visible(points.is_some());
         reading.append(&coin);
         reading.append(&inline_balance);
-        inline_group.set_center_widget(Some(&reading));
         let description = points.map(|p| if historical { format!("Último saldo observado: {} pontos; pode ter mudado", grouped_digits(p)) } else { format!("Saldo: {} pontos", grouped_digits(p)) })
             .unwrap_or_else(|| "Saldo indisponível".to_owned());
         inline_balance.set_tooltip_text(Some(&description));
         inline_balance.update_property(&[gtk::accessible::Property::Label(&description)]);
         select.update_property(&[gtk::accessible::Property::Description(&description)]);
-        row.append(&inline_group);
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        let twitch_row = channel.platform == Platform::Twitch && idleterino::enabled();
+        #[cfg(not(all(feature = "lives-media", feature = "dev-logs")))]
+        let twitch_row = false;
+        if !twitch_row {
+            let inline_group = gtk::CenterBox::new();
+            inline_group.set_width_request(74);
+            inline_group.set_valign(gtk::Align::Center);
+            inline_group.set_center_widget(Some(&reading));
+            inline_group.set_visible(self.balance_inline.get());
+            row.append(&inline_group);
+        }
 
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         actions.set_hexpand(false);
         actions.set_halign(gtk::Align::Fill);
         let open = gtk::Button::new();
         open.set_valign(gtk::Align::Center);
-        let arrow = gtk::DrawingArea::new();
-        arrow.set_content_width(13);
-        arrow.set_content_height(13);
-        arrow.set_halign(gtk::Align::Center);
-        arrow.set_valign(gtk::Align::Center);
-        arrow.set_draw_func(|widget, cr, _, _| {
-            let color = widget.color();
-            cr.set_source_rgb(
-                color.red().into(),
-                color.green().into(),
-                color.blue().into(),
-            );
-            cr.set_line_width(1.3);
-            cr.move_to(6.0, 3.0);
-            cr.line_to(2.0, 3.0);
-            cr.line_to(2.0, 11.0);
-            cr.line_to(10.0, 11.0);
-            cr.line_to(10.0, 7.0);
-            cr.move_to(6.5, 1.5);
-            cr.line_to(11.5, 1.5);
-            cr.line_to(11.5, 6.5);
-            cr.move_to(11.5, 1.5);
-            cr.line_to(6.0, 7.0);
-            let _ = cr.stroke();
-        });
-        open.set_child(Some(&arrow));
+        if !twitch_row {
+            let arrow = gtk::DrawingArea::new();
+            arrow.set_content_width(13);
+            arrow.set_content_height(13);
+            arrow.set_halign(gtk::Align::Center);
+            arrow.set_valign(gtk::Align::Center);
+            arrow.set_draw_func(|widget, cr, _, _| {
+                let color = widget.color();
+                cr.set_source_rgb(
+                    color.red().into(),
+                    color.green().into(),
+                    color.blue().into(),
+                );
+                cr.set_line_width(1.3);
+                cr.move_to(6.0, 3.0);
+                cr.line_to(2.0, 3.0);
+                cr.line_to(2.0, 11.0);
+                cr.line_to(10.0, 11.0);
+                cr.line_to(10.0, 7.0);
+                cr.move_to(6.5, 1.5);
+                cr.line_to(11.5, 1.5);
+                cr.line_to(11.5, 6.5);
+                cr.move_to(11.5, 1.5);
+                cr.line_to(6.0, 7.0);
+                let _ = cr.stroke();
+            });
+            open.set_child(Some(&arrow));
+        }
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        if twitch_row {
+            open.set_child(Some(&options::channel_icon(options::ChannelIcon::Open)));
+            open.add_css_class("tw-channel-action");
+        }
         open.add_css_class("lives-official");
         open.set_cursor_from_name(Some("pointer"));
         open.set_tooltip_text(Some("Abrir no canal oficial"));
@@ -5075,27 +5048,30 @@ impl LivesPage {
             self.audience_rows.borrow_mut().push((channel.clone(), metric, value, open.clone()));
         }
         open.set_halign(gtk::Align::End);
+        if twitch_row { open.set_valign(gtk::Align::Center); }
         open.set_hexpand(viewers.is_none());
         actions.append(&open);
-        self.channel_actions_width.add_widget(&actions);
+        if !twitch_row {
+            self.channel_actions_width.add_widget(&actions);
+        }
         row.append(&actions);
         item_root.append(&row);
         let compact_balance = balance_strip_state(points);
-        item_root.append(&compact_balance.root);
-        let wide = self.balance_inline.get();
-        inline_balance.set_visible(wide);
-        inline_group.set_visible(wide);
-        compact_balance.root.set_visible(!wide);
-        self.balance_rows.borrow_mut().push((inline_balance, compact_balance));
-        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
-        if idleterino::enabled() && channel.platform==Platform::Twitch {
-            let detail=label("", "twitch-channel-detail");
-            detail.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            detail.set_visible(false);
-            item_root.append(&detail);
-            self.twitch_details.borrow_mut().insert(channel.name.clone(),detail);
-            self.update_twitch_detail(&channel.name);
+        if !twitch_row {
+            item_root.append(&compact_balance.root);
+            let wide = self.balance_inline.get();
+            inline_balance.set_visible(wide);
+            compact_balance.root.set_visible(!wide);
         }
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        if twitch_row {
+            inline_balance.add_css_class("tw-points");
+            inline_balance.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            reading.append(&label("pts", "tw-unit"));
+            reading.set_tooltip_text(Some(&description));
+            self.append_twitch_line(&item_root, &channel.name, &reading);
+        }
+        self.balance_rows.borrow_mut().push((inline_balance, compact_balance));
         self.list.append(&item_root);
     }
 
@@ -5156,6 +5132,7 @@ pub(crate) fn build(
         .hexpand(true)
         .vexpand(true)
         .hscrollbar_policy(gtk::PolicyType::External)
+        .vscrollbar_policy(gtk::PolicyType::External)
         .build();
     root.set_child(Some(&scroll));
     let error = ErrorToast::new();
@@ -5266,7 +5243,7 @@ pub(crate) fn build(
     let panels = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     panels.add_css_class("lives-panels");
     panels.set_vexpand_set(true);
-    let (directory, _directory_header, _) = panel("// CANAIS AO VIVO", false, true);
+    let (directory, _directory_header, _directory_title) = panel("// CANAIS AO VIVO", false, true);
     directory.set_hexpand_set(true);
     let directory_body = gtk::Box::new(gtk::Orientation::Vertical, 5);
     directory_body.add_css_class("lives-directory");
@@ -5291,6 +5268,21 @@ pub(crate) fn build(
         tab
     });
     directory_body.append(&filters);
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    let channel_tools = {
+        let tools = options::ChannelTools::default();
+        if idleterino::enabled() {
+            _directory_title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            _directory_title.set_margin_end(88);
+            let title = _directory_title.clone();
+            tools.bar.connect_visible_notify(move |bar| {
+                title.set_margin_end(if bar.is_visible() { 88 } else { 0 });
+            });
+            directory_body.set_spacing(8);
+            directory_body.append(&tools.bar);
+        }
+        tools
+    };
     let list_scroll = gtk::ScrolledWindow::builder()
         .propagate_natural_width(false)
         .vexpand(true)
@@ -5315,6 +5307,7 @@ pub(crate) fn build(
     input.set_width_chars(5);
     input.set_max_length(220);
     input.set_placeholder_text(Some("Adicionar canal"));
+    input.set_tooltip_text(Some("Até 2 por plataforma, separados por vírgula."));
     input.update_property(&[gtk::accessible::Property::Label("Adicionar canal")]);
     form.append(&input);
     let add = gtk::Button::with_label("+");
@@ -5323,10 +5316,6 @@ pub(crate) fn build(
     add.update_property(&[gtk::accessible::Property::Label("Adicionar canal à lista")]);
     form.append(&add);
     directory_body.append(&form);
-    let hint = note("Até 2 por plataforma, separados por vírgula.");
-    hint.set_max_width_chars(34);
-    hint.add_css_class("lives-caption");
-    directory_body.append(&hint);
     directory.append(&directory_body);
 
     let (middle, middle_header, middle_title) = panel("// AO VIVO", true, true);
@@ -5497,9 +5486,13 @@ pub(crate) fn build(
     };
     #[cfg(not(all(feature = "lives-media", feature = "dev-logs")))]
     content.append(&panels);
-    let (bonuses, modules) = bonuses();
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    let dashboard = dashboard::Dashboard::new();
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    if idleterino::enabled() {
+        content.append(&dashboard.root);
+    }
     let checklist = checklist();
-    content.append(&bonuses);
     content.append(&checklist);
 
     let layout = twitch_pair.clone();
@@ -5574,7 +5567,6 @@ pub(crate) fn build(
         middle.set_height_request(height);
         directory.set_height_request(if narrow { 278 } else { height });
         side_panel.set_height_request(if narrow && pair { video_height } else if narrow { 278 } else { height });
-        modules.set_orientation(direction);
         checklist.set_orientation(direction);
         for widget in [checklist.upcast_ref::<gtk::Widget>(), panels.upcast_ref()] {
             if width < 1181 {
@@ -5604,6 +5596,8 @@ pub(crate) fn build(
         #[cfg(feature = "lives-media")]
         watches: RefCell::new(Vec::new()),
         chat,
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        default_chat: Default::default(),
         video_toggle,
         #[cfg(feature = "lives-media")]
         video_resume,
@@ -5629,6 +5623,10 @@ pub(crate) fn build(
         twitch_feed: gtk::ListBox::new(),
         #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
         twitch_alert_store: Cell::default(),
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        channel_tools,
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        dashboard,
         #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
         twitch_details: RefCell::default(),
         #[cfg(feature = "lives-media")]
@@ -5782,13 +5780,20 @@ pub(crate) fn build(
         audience_rows: RefCell::new(Vec::new()),
     });
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
-    if idleterino::enabled() {page.setup_twitch_menu(&_directory_header);}
+    if idleterino::enabled() {
+        page.setup_twitch_menu(&_directory_header);
+        page.bind_dashboard();
+    }
     page.set_video_hidden(false);
     page.show_auto_preference(false);
     {
         let weak = Rc::downgrade(&page);
         page.root.add_tick_callback(move |_, _| {
             if let Some((page, directory)) = weak.upgrade().zip(directory_layout.upgrade()) {
+                #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+                if page.dashboard.root.is_mapped() {
+                    page.dashboard.layout(page.dashboard.root.width().min(page.root.width()));
+                }
                 let wide = page.root.width() >= 1180 && directory.width() >= 300;
                 if page.balance_inline.replace(wide) != wide {
                     page.channel_actions_width.set_mode(if wide {
@@ -5797,6 +5802,7 @@ pub(crate) fn build(
                         gtk::SizeGroupMode::None
                     });
                     for (inline, compact) in page.balance_rows.borrow().iter() {
+                        if inline.has_css_class("tw-points") { continue; }
                         inline.set_visible(wide);
                         if let Some(group) = inline.parent().and_then(|reading| reading.parent()) { group.set_visible(wide); }
                         compact.root.set_visible(!wide);
@@ -5865,6 +5871,8 @@ pub(crate) fn build(
         let weak = Rc::downgrade(&page);
         move |_| if let Some(page) = weak.upgrade() {
             page.refresh_previews();
+            #[cfg(feature = "dev-logs")]
+            if idleterino::enabled() { page.refresh_dashboard(); }
             page.reset_twitch_observation();
             page.resume_automatic_pause();
             page.recheck_twitch_profile();
@@ -6085,6 +6093,12 @@ mod tests {
 
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
     include!("idleterino_fixture.rs");
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    include!("chrome_lives_default_chat_fixture.rs");
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    include!("chrome_lives_dashboard_fixture.rs");
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    include!("chrome_lives_rotation_fixture.rs");
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
     include!("chrome_lives_chest_fixture.rs");
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]

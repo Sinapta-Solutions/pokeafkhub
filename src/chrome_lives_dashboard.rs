@@ -1,0 +1,629 @@
+// Idleterino renderer/app.js:327–378. Bind the store and history to the displayed account.
+use super::{
+    options::Profile,
+    program::{Account, Kind},
+    report::Report,
+    rewards::{Entry, now},
+    *,
+};
+use gtk::{Orientation::{Horizontal, Vertical}, gio, glib};
+use std::{cmp::Reverse, time::Instant};
+
+const ORDER: [Kind; 3] = [Kind::Drop, Kind::Xp, Kind::Capture];
+const ROW_HEIGHT: i32 = 33;
+
+pub(super) struct Dashboard {
+    pub(super) root: gtk::Box,
+    pub(super) manual: gtk::MenuButton,
+    disconnected: gtk::Label,
+    deck: gtk::Box,
+    cards: gtk::Box,
+    week: gtk::Box,
+    tables: gtk::Box,
+    timers: [(gtk::Label, Meter); 3],
+    bars: [(gtk::Label, Meter); 3],
+    totals: [gtk::Label; 4],
+    today: gtk::Label,
+    channels: gtk::Box,
+    rows: RefCell<BTreeMap<String, ChannelRow>>,
+    records: gio::ListStore,
+    empty_records: gtk::Label,
+    empty_channels: gtk::Label,
+    pub(super) scrolls: [gtk::ScrolledWindow; 2],
+    profile: RefCell<Option<(Profile, Rc<()>)>>,
+    updated: Cell<Option<(u64, u64, usize, bool)>>,
+    width: Cell<i32>,
+}
+
+fn tone(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Drop => "tw-drop",
+        Kind::Xp => "tw-xp",
+        Kind::Capture => "tw-capture",
+    }
+}
+
+fn cell(text: &str, class: &str) -> gtk::Label {
+    let l = label(text, class);
+    l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    l.set_hexpand(true);
+    l
+}
+
+// The same 18 px marks as the approved cards, scaled for the watermark and the ledger.
+fn symbol(kind: Kind, size: i32) -> gtk::DrawingArea {
+    let icon = gtk::DrawingArea::new();
+    icon.set_size_request(size, size);
+    icon.set_valign(gtk::Align::Center);
+    icon.set_can_target(false);
+    icon.add_css_class(tone(kind));
+    icon.set_draw_func(move |w, cr, _, _| {
+        let c = w.color();
+        cr.set_source_rgb(c.red().into(), c.green().into(), c.blue().into());
+        cr.scale(size as f64 / 18., size as f64 / 18.);
+        cr.set_antialias(gtk::cairo::Antialias::None);
+        let blocks: &[(i32, i32, i32, i32)] = match kind {
+            Kind::Drop => &[(6,0,6,3),(3,3,3,3),(12,3,3,3),(0,6,18,3),(3,9,12,3),(6,12,6,3),(6,15,3,3)],
+            Kind::Xp => &[(8,0,6,4),(8,4,3,1),(2,5,9,2),(2,7,13,2),(5,9,10,2),(5,11,6,4),(5,15,3,3)],
+            Kind::Capture => &[(0,0,6,3),(0,3,3,3),(12,0,6,3),(15,3,3,3),(6,6,6,6),(0,12,3,3),(0,15,6,3),(15,12,3,3),(12,15,6,3)],
+        };
+        for &(x, y, width, height) in blocks {
+            cr.rectangle(x.into(), y.into(), width.into(), height.into());
+        }
+        let _ = cr.fill();
+    });
+    icon
+}
+
+struct Meter {
+    area: gtk::DrawingArea,
+    fraction: Rc<Cell<f64>>,
+}
+impl Meter {
+    fn new(kind: Kind, weekly: bool) -> Self {
+        let area = gtk::DrawingArea::new();
+        area.add_css_class(tone(kind));
+        area.set_hexpand(true);
+        area.set_valign(gtk::Align::Center);
+        area.set_content_height(if weekly { 14 } else { 6 });
+        let fraction = Rc::new(Cell::new(0.0_f64));
+        let value = fraction.clone();
+        area.set_draw_func(move |w, cr, width, height| {
+            let color = w.color();
+            let count = if weekly { 24 } else { 1 };
+            let gap = if weekly { (width as f64 / 48.).min(3.) } else { 0.0 };
+            let step = (width as f64 + gap) / count as f64;
+            for i in 0..count {
+                let x = (i as f64 * step).round();
+                let size = ((i + 1) as f64 * step).round() - x - gap;
+                let part = (value.get() * count as f64 - i as f64).clamp(0., 1.);
+                cr.set_source_rgb(0.27, 0.295, 0.315);
+                cr.rectangle(x, 0., size, height as f64);
+                let _ = cr.fill();
+                cr.set_source_rgb(color.red().into(), color.green().into(), color.blue().into());
+                cr.rectangle(x, 0., size * part, height as f64);
+                let _ = cr.fill();
+            }
+        });
+        Self { area, fraction }
+    }
+
+    fn set(&self, amount: u64, max: u64) {
+        let value = amount.min(max) as f64 / max.max(1) as f64;
+        if self.fraction.replace(value) != value {
+            self.area.queue_draw();
+        }
+    }
+}
+
+fn timer(cards: &gtk::Box, kind: Kind) -> (gtk::Label, Meter) {
+    let card = gtk::Box::new(Vertical, 0);
+    card.add_css_class("tw-card");
+    let title = gtk::Box::new(Horizontal, 8);
+    title.add_css_class("tw-card-title");
+    title.add_css_class(tone(kind));
+    title.append(&symbol(kind, 18));
+    title.append(&label(&format!("{} +10%", kind.label()), "tw-kind"));
+    card.append(&title);
+
+    let core = gtk::Overlay::new();
+    let watermark = symbol(kind, 90);
+    watermark.set_halign(gtk::Align::End);
+    watermark.set_margin_end(10);
+    watermark.set_opacity(0.07);
+    core.set_child(Some(&watermark));
+    let body = gtk::Box::new(Vertical, 6);
+    body.set_valign(gtk::Align::Center);
+    body.set_margin_start(14);
+    body.append(&label("Tempo restante", "tw-time-caption"));
+    let time = label("—", "tw-time");
+    body.append(&time);
+    core.add_overlay(&body);
+    core.set_measure_overlay(&body, true);
+    core.set_vexpand(true);
+    card.append(&core);
+
+    let capacity = gtk::Box::new(Vertical, 6);
+    capacity.add_css_class("tw-capacity");
+    let meter = Meter::new(kind, false);
+    capacity.append(&meter.area);
+    let limit = gtk::Box::new(Horizontal, 6);
+    limit.append(&cell("Limite da reserva", "tw-unit"));
+    limit.append(&label("48 h", "tw-unit"));
+    capacity.append(&limit);
+    card.append(&capacity);
+    cards.append(&card);
+    (time, meter)
+}
+
+fn table(parent: &gtk::Box, header: &gtk::Box, list: &impl IsA<gtk::Widget>, empty: &gtk::Label, name: &str) -> gtk::ScrolledWindow {
+    let panel = gtk::Box::new(Vertical, 2);
+    panel.add_css_class("tw-table");
+    header.add_css_class("tw-table-heading");
+    header.set_height_request(42);
+    panel.append(header);
+    let scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vscrollbar_policy(gtk::PolicyType::External)
+        .min_content_height(5 * ROW_HEIGHT)
+        .max_content_height(5 * ROW_HEIGHT)
+        .valign(gtk::Align::Start)
+        .focusable(true)
+        .child(list)
+        .build();
+    scroll.update_property(&[gtk::accessible::Property::Label(name)]);
+    let view = gtk::Overlay::new();
+    view.set_child(Some(&scroll));
+    empty.set_can_target(false);
+    empty.set_valign(gtk::Align::Start);
+    empty.set_height_request(ROW_HEIGHT);
+    view.add_overlay(empty);
+    panel.append(&view);
+    parent.append(&panel);
+    scroll
+}
+
+fn channel_line(name: &gtk::Label, gains: &impl IsA<gtk::Widget>, next: &gtk::Label) -> gtk::Box {
+    let line = gtk::Box::new(Horizontal, 0);
+    let grid = gtk::Grid::new();
+    grid.set_column_homogeneous(true);
+    grid.set_hexpand(true);
+    grid.set_valign(gtk::Align::Center);
+    grid.attach(name, 0, 0, 10, 1);
+    grid.attach(gains, 10, 0, 14, 1);
+    grid.attach(next, 24, 0, 9, 1);
+    line.append(&grid);
+    line
+}
+
+fn history_list(records: &gio::ListStore) -> gtk::ListView {
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_bind(|_, item| {
+        let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+        let record = item.item().and_downcast::<glib::BoxedAnyObject>().unwrap();
+        let e = record.borrow::<Entry>();
+        let date = glib::DateTime::from_unix_local(e.time as i64).ok();
+        let clock = date.as_ref().and_then(|d| d.format("%H:%M").ok());
+        let origin = e.source.as_ref().map_or("Registro manual", |(name, _)| name);
+        let line = gtk::Box::new(Horizontal, 7);
+        line.set_height_request(ROW_HEIGHT);
+        line.add_css_class("tw-data-row");
+        let time = label(clock.as_deref().unwrap_or("—"), "tw-stamp");
+        time.set_width_request(76);
+        line.append(&time);
+        line.append(&cell(origin, "tw-origin"));
+        let kind = e.package.kind;
+        line.append(&symbol(kind, 15));
+        let bonus = label(&format!("{} +{} h", kind.label(), e.package.hours), "tw-record");
+        bonus.add_css_class(tone(kind));
+        line.append(&bonus);
+        if let Some(stamp) = date.and_then(|d| d.format("%d/%m/%Y %H:%M").ok()) {
+            let cost = e.source.as_ref().map(|(_, n)| format!(" · {} pts", grouped_digits(*n))).unwrap_or_default();
+            line.set_tooltip_text(Some(&format!("{stamp} · {origin}{cost}")));
+        }
+        item.set_child(Some(&line));
+    });
+    let list = gtk::ListView::new(Some(gtk::NoSelection::new(Some(records.clone()))), Some(factory));
+    list.add_css_class("tw-history");
+    list
+}
+
+impl Dashboard {
+    pub(super) fn new() -> Self {
+        let root = gtk::Box::new(Vertical, 0);
+        root.add_css_class("tw-dashboard");
+        let header = gtk::Box::new(Horizontal, 10);
+        header.set_height_request(55);
+        header.append(&cell("Bônus de live", "lives-section-title"));
+        let manual = gtk::MenuButton::new();
+        manual.add_css_class("tw-manual");
+        manual.set_valign(gtk::Align::Center);
+        manual.set_cursor_from_name(Some("pointer"));
+        let controls = gtk::Box::new(Horizontal, 9);
+        let sliders = gtk::DrawingArea::new();
+        sliders.set_size_request(16, 16);
+        sliders.set_valign(gtk::Align::Center);
+        sliders.set_draw_func(|w, cr, _, _| {
+            let c = w.color();
+            cr.set_source_rgb(c.red().into(), c.green().into(), c.blue().into());
+            for (x, y) in [(4., 3.), (9., 8.), (3., 13.)] {
+                cr.rectangle(0., y - 0.75, 16., 1.5);
+                cr.rectangle(x, y - 2., 4., 4.);
+            }
+            let _ = cr.fill();
+        });
+        controls.append(&sliders);
+        controls.append(&label("Ajustes manuais", "tw-adjust"));
+        manual.set_child(Some(&controls));
+        manual.update_property(&[gtk::accessible::Property::Label("Ajustes manuais")]);
+        header.append(&manual);
+        root.append(&header);
+        let disconnected = label("Conecte a Twitch à conta atual para ver os bônus.", "tw-time-caption");
+        disconnected.set_wrap(true);
+        root.append(&disconnected);
+
+        let deck = gtk::Box::new(Horizontal, 9);
+        let cards = gtk::Box::new(Horizontal, 9);
+        cards.set_homogeneous(true);
+        cards.set_hexpand(true);
+        let timers = ORDER.map(|kind| timer(&cards, kind));
+        deck.append(&cards);
+        let (week, strip, _) = panel("// ÚLTIMOS 7 DIAS", false, true);
+        week.add_css_class("tw-week");
+        week.set_hexpand(false);
+        if let Some(plate) = strip.child().and_downcast::<gtk::DrawingArea>() {
+            plate.set_content_height(35);
+        }
+        let chart = gtk::Box::new(Vertical, 0);
+        chart.add_css_class("tw-chart");
+        chart.set_vexpand(true);
+        let bars = ORDER.map(|kind| {
+            let row = gtk::Box::new(Horizontal, 0);
+            row.set_height_request(25);
+            row.set_vexpand(true);
+            let name = label(kind.label(), tone(kind));
+            name.set_width_request(66);
+            row.append(&name);
+            let bar = Meter::new(kind, true);
+            row.append(&bar.area);
+            let hours = label("—", "tw-hours");
+            hours.set_width_request(55);
+            hours.set_xalign(1.);
+            row.append(&hours);
+            chart.append(&row);
+            (hours, bar)
+        });
+        week.append(&chart);
+        let metrics = gtk::Grid::new();
+        metrics.set_column_homogeneous(true);
+        metrics.set_height_request(58);
+        metrics.add_css_class("tw-metrics");
+        let totals = [("Tempo com bônus", 0, 12), ("Pontos ganhos", 12, 11), ("Pontos gastos", 23, 11), ("Baús", 34, 6)].map(|(title, x, width)| {
+            let block = gtk::Box::new(Vertical, 4);
+            block.set_valign(gtk::Align::Center);
+            block.add_css_class("tw-metric");
+            block.append(&cell(title, "tw-unit"));
+            let value = cell("—", "tw-value");
+            block.append(&value);
+            metrics.attach(&block, x, 0, width, 1);
+            value
+        });
+        week.append(&metrics);
+        deck.append(&week);
+        root.append(&deck);
+
+        let tables = gtk::Box::new(Horizontal, 9);
+        tables.set_margin_top(11);
+        tables.set_homogeneous(true);
+        let gains = gtk::Box::new(Horizontal, 10);
+        let title = cell("Ganhos de hoje", "tw-heading");
+        title.set_hexpand(false);
+        gains.append(&title);
+        let today = cell("—", "tw-today");
+        today.set_margin_end(9);
+        gains.append(&today);
+        let headings = channel_line(&cell("Canal", "tw-heading"), &gains, &cell("Próximo bônus", "tw-heading"));
+        let slot = gtk::Box::new(Horizontal, 0);
+        slot.set_width_request(76);
+        headings.append(&slot);
+        let channels = gtk::Box::new(Vertical, 0);
+        channels.set_valign(gtk::Align::Start);
+        let empty_channels = label("Sem ganhos ou próximos bônus.", "tw-time-caption");
+        let left = table(&tables, &headings, &channels, &empty_channels, "Ganhos de hoje e próximos bônus");
+        let records = gio::ListStore::new::<glib::BoxedAnyObject>();
+        let history = history_list(&records);
+        let title = gtk::Box::new(Horizontal, 0);
+        title.append(&label("Registros de bônus", "tw-heading"));
+        let empty_records = label("Nenhum bônus registrado nos últimos 7 dias.", "tw-time-caption");
+        let right = table(&tables, &title, &history, &empty_records, "Registros de bônus");
+        root.append(&tables);
+        deck.set_visible(false);
+        tables.set_visible(false);
+        manual.set_sensitive(false);
+        Self {
+            root, manual, disconnected, deck, cards, week, tables, timers, bars, totals, today,
+            channels, rows: RefCell::default(), records, empty_records, empty_channels,
+            scrolls: [left, right], profile: RefCell::default(), updated: Cell::new(None), width: Cell::new(0),
+        }
+    }
+
+    pub(super) fn layout(&self, width: i32) {
+        if width <= 0 || self.width.replace(width) == width {
+            return;
+        }
+        let wide = width >= 1110;
+        self.week.set_width_request(if wide { 526 } else { -1 });
+        self.deck.set_orientation(if wide { Horizontal } else { Vertical });
+        self.cards.set_orientation(if width >= 600 { Horizontal } else { Vertical });
+        self.tables.set_orientation(if wide { Horizontal } else { Vertical });
+        // Spend the odd pixel in the gap so that both scrollports stay identical.
+        self.tables.set_spacing(if wide && width % 2 == 0 { 10 } else { 9 });
+    }
+
+    fn refresh_week(&self, a: &Account, t: u64) {
+        let week = if a.saved.daily.is_empty() && a.saved.ledger.entries.is_empty() {
+            None
+        } else {
+            Report::week(a, t)
+        };
+        let peak = week.as_ref().and_then(|w| w.hours.iter().max()).copied().unwrap_or(0);
+        for (kind, (label, bar)) in ORDER.into_iter().zip(&self.bars) {
+            let hours = week.as_ref().map(|w| w.hours[kind as usize]);
+            label.set_text(&hours.map_or_else(|| "—".into(), |h| format!("{h} h")));
+            bar.set(hours.unwrap_or(0), peak);
+        }
+        let values = week.map(|w| {
+            let duration = w.duration();
+            [
+                duration.split(" · ").next().unwrap_or(&duration).to_owned(),
+                format!("+{} pts", grouped_digits(w.sums.earned)),
+                format!("−{} pts", grouped_digits(w.sums.spent)),
+                grouped_digits(w.sums.chests),
+            ]
+        }).unwrap_or_else(|| std::array::from_fn(|_| "—".into()));
+        for (label, value) in self.totals.iter().zip(values) {
+            label.set_text(&value);
+            label.set_tooltip_text(Some(&value));
+        }
+
+        let entries = &a.saved.ledger.entries;
+        let first = entries.partition_point(|e| e.time < t.saturating_sub(7 * 86400));
+        let end = entries.partition_point(|e| e.time <= t);
+        let visible = &entries[first..end];
+        self.empty_records.set_visible(visible.is_empty());
+        // Keep unchanged list items (including the focused row) when a record arrives or expires.
+        let old = self.records.n_items() as usize;
+        let same = |i: usize, entry: &Entry| {
+            self.records.item(i as u32).and_downcast::<glib::BoxedAnyObject>()
+                .is_some_and(|v| *v.borrow::<Entry>() == *entry)
+        };
+        let head = visible.iter().rev().take(old).enumerate().take_while(|(i, e)| same(*i, e)).count();
+        if head == old && head == visible.len() {
+            return;
+        }
+        let tail = visible.iter().take(old.min(visible.len()) - head).enumerate()
+            .take_while(|(i, e)| same(old - 1 - i, e)).count();
+        let items: Vec<_> = visible[tail..visible.len() - head].iter().rev().cloned()
+            .map(glib::BoxedAnyObject::new).collect();
+        self.records.splice(head as u32, (old - head - tail) as u32, &items);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Next {
+    Ready(Reverse<u64>),
+    Soon(u64),
+    Unknown,
+}
+
+struct ChannelRow {
+    line: gtk::Box,
+    gains: gtk::Label,
+    next: gtk::Label,
+    shop: gtk::Button,
+}
+
+impl ChannelRow {
+    fn new(page: &Rc<LivesPage>, profile: &Profile, owner: &Rc<()>, slug: &str) -> Self {
+        let name = cell(slug, "tw-origin");
+        name.set_tooltip_text(Some(slug));
+        let gains = cell("—", "tw-gains");
+        let next = cell("—", "tw-next");
+        let line = channel_line(&name, &gains, &next);
+        line.add_css_class("tw-data-row");
+        line.set_height_request(ROW_HEIGHT);
+        let slot = gtk::Box::new(Horizontal, 0);
+        slot.set_width_request(76);
+        let shop = gtk::Button::with_label("Loja  ↗");
+        shop.add_css_class("tw-shop");
+        shop.set_valign(gtk::Align::Center);
+        shop.set_halign(gtk::Align::End);
+        shop.set_hexpand(true);
+        shop.set_cursor_from_name(Some("pointer"));
+        shop.update_property(&[gtk::accessible::Property::Label(&format!("Loja de {slug}"))]);
+        let page = Rc::downgrade(page);
+        let profile = profile.clone();
+        let owner = owner.clone();
+        let channel = slug.to_owned();
+        shop.connect_clicked(move |button| {
+            let Some(page) = page.upgrade() else { return };
+            if !button.is_mapped() || !button.is_sensitive()
+                || page.shown_twitch_profile().as_ref() != Some(&profile)
+                || !page.twitch_menu.is_mapped() || !page.twitch_menu.is_sensitive()
+                || page.rewards.busy.get() || !page.rewards.waiting.borrow().is_empty()
+            {
+                return;
+            }
+            {
+                let accounts = page.program.borrow();
+                let a = &accounts[page.account_index()];
+                if a.write_failed || a.saved.ledger.pending.is_some() {
+                    return;
+                }
+            }
+            let Some(target) = page.store_target(profile.account, &channel)
+                .filter(|t| Rc::ptr_eq(&t.owner, &owner) && t.checked(&page, || ()).is_some())
+            else { return };
+            // Same validated destination as the channel-store link in Twitch alerts.
+            page.twitch_alert_store.set(Some(target));
+            page.twitch_menu.popup();
+            page.twitch_alert_store.take();
+        });
+        slot.append(&shop);
+        line.append(&slot);
+        Self { line, gains, next, shop }
+    }
+
+    fn update(&self, earned: Option<u64>, next: Next, enabled: bool) {
+        let gains = earned.map_or_else(|| "—".into(), |n| format!("+{} pts", grouped_digits(n)));
+        if self.gains.text().as_str() != gains {
+            self.gains.set_text(&gains);
+            self.gains.set_tooltip_text(Some(&gains));
+        }
+        let ready = matches!(next, Next::Ready(_));
+        let text = match next {
+            Next::Ready(_) => "Disponível".to_owned(),
+            Next::Soon(minutes) => format!("◷ ≈ {minutes} min"),
+            Next::Unknown => "—".to_owned(),
+        };
+        if self.next.text().as_str() != text {
+            self.next.set_text(&text);
+            self.next.set_tooltip_text(Some(&text));
+            if ready {
+                self.next.add_css_class("tw-ready");
+            } else {
+                self.next.remove_css_class("tw-ready");
+            }
+        }
+        self.shop.set_visible(ready);
+        self.shop.set_sensitive(enabled);
+    }
+}
+
+impl LivesPage {
+    pub(super) fn bind_dashboard(self: &Rc<Self>) {
+        self.setup_report_button(&self.dashboard.manual);
+        self.refresh_dashboard();
+    }
+
+    pub(crate) fn refresh_dashboard(self: &Rc<Self>) {
+        let d = &self.dashboard;
+        d.root.set_visible(self.filter.get() != Some(Platform::Kick));
+        let profile = self.shown_twitch_profile();
+        let states = self.program.try_borrow().ok();
+        let active = profile.and_then(|key| {
+            let a = states.as_ref()?.get(self.account_index())?;
+            Some((key, a))
+        });
+        let (changed, new_offers) = match (&*d.profile.borrow(), &active) {
+            (Some((old, owner)), Some((key, a))) => (old != key, !Rc::ptr_eq(owner, &a.owner)),
+            (None, None) => (false, false),
+            _ => (true, true),
+        };
+        if changed || new_offers {
+            // Store buttons capture the current offers. Only a profile change resets history.
+            for row in d.rows.take().into_values() {
+                d.channels.remove(&row.line);
+            }
+            d.profile.replace(active.as_ref().map(|(key, a)| (key.clone(), a.owner.clone())));
+        }
+        if changed {
+            d.manual.popdown();
+            d.updated.set(None);
+            d.records.remove_all();
+            for scroll in &d.scrolls {
+                scroll.vadjustment().set_value(0.);
+            }
+            d.manual.set_sensitive(active.is_some());
+            d.disconnected.set_visible(active.is_none());
+            d.deck.set_visible(active.is_some());
+            d.tables.set_visible(active.is_some());
+        }
+        let Some((profile, a)) = active else { return };
+        let available = self.root.width();
+        let width = d.root.width();
+        d.layout(if width > 0 { width.min(available) } else { available });
+        let t = now();
+        let stamp = (t / 60, a.saved.serial, a.saved.ledger.entries.len(), a.write_failed);
+        if d.updated.replace(Some(stamp)) != Some(stamp) {
+            d.refresh_week(a, t);
+        }
+        for (kind, (label, bar)) in ORDER.into_iter().zip(&d.timers) {
+            let seconds = a.ends(kind, t).unwrap_or(t).saturating_sub(t);
+            let minutes = seconds.div_ceil(60);
+            let text = if minutes == 0 {
+                if a.game_sample.is_some_and(|s| s <= t && t - s < 600) ||
+                    a.saved.ledger.entries.iter().any(|e| e.time <= t && e.package.kind == kind)
+                {
+                    "Inativo".into()
+                } else {
+                    "Sem registro".into()
+                }
+            } else {
+                format!("{} h {:02} min", minutes / 60, minutes % 60)
+            };
+            if label.text().as_str() != text {
+                label.set_text(&text);
+                if minutes == 0 {
+                    label.add_css_class("tw-inactive");
+                } else {
+                    label.remove_css_class("tw-inactive");
+                }
+            }
+            bar.set(seconds, 48 * 3600);
+        }
+        self.refresh_bonus_channels(a, &profile, t);
+    }
+
+    fn refresh_bonus_channels(self: &Rc<Self>, a: &Account, profile: &Profile, t: u64) {
+        let d = &self.dashboard;
+        let day = glib::DateTime::from_unix_local(t as i64).ok().and_then(|d| d.format("%F").ok());
+        let daily = day.as_ref().and_then(|key| a.saved.daily.get(key.as_str()));
+        let total = daily.and_then(|_| a.earned_today())
+            .map_or_else(|| "—".into(), |n| format!("+{} pts", grouped_digits(n)));
+        if d.today.text().as_str() != total {
+            d.today.set_text(&total);
+            d.today.set_tooltip_text(Some(&total));
+        }
+        let mut data = BTreeMap::new();
+        for (slug, day) in daily.into_iter().flatten() {
+            data.insert(slug.as_str(), (Some(day.earned), Next::Unknown));
+        }
+        let at = Instant::now();
+        let offers = a.all_offers(at);
+        for (p, balance) in a.next_bonuses(&offers, at) {
+            let next = if balance >= p.offer.cost {
+                Next::Ready(Reverse(balance))
+            } else if self.advancing_twitch(profile.account, &p.slug, at) {
+                Next::Soon(a.channels[&p.slug].minutes_left(p.offer.cost - balance))
+            } else {
+                continue;
+            };
+            data.entry(p.slug.as_str()).or_insert((None, Next::Unknown)).1 = next;
+        }
+        d.empty_channels.set_visible(data.is_empty());
+        let mut rows = d.rows.borrow_mut();
+        rows.retain(|slug, row| {
+            let keep = data.contains_key(slug.as_str());
+            if !keep { d.channels.remove(&row.line); }
+            keep
+        });
+        let enabled = !self.rewards.busy.get() && self.rewards.waiting.borrow().is_empty()
+            && a.saved.ledger.pending.is_none() && !a.write_failed;
+        let mut ordered: Vec<_> = data.into_iter().collect();
+        ordered.sort_by_key(|(_, (earned, next))| (*next, Reverse(*earned)));
+        let mut previous: Option<gtk::Widget> = None;
+        for (slug, (earned, next)) in ordered {
+            let row = rows.entry(slug.to_owned()).or_insert_with(|| {
+                let row = ChannelRow::new(self, profile, &a.owner, slug);
+                d.channels.append(&row.line);
+                row
+            });
+            row.update(earned, next, enabled);
+            if row.line.prev_sibling() != previous {
+                d.channels.reorder_child_after(&row.line, previous.as_ref());
+            }
+            previous = Some(row.line.clone().upcast());
+        }
+    }
+}

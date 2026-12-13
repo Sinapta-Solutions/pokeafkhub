@@ -1,3 +1,18 @@
+fn twitch_action(root: &impl IsA<gtk::Widget>, title: &str) -> gtk::Button {
+    let mut pending = vec![root.as_ref().clone()];
+    while let Some(w) = pending.pop() {
+        if let Some(b) = w.downcast_ref::<gtk::Button>().filter(|b| b.tooltip_text().as_deref() == Some(title)) {
+            return b.clone();
+        }
+        let mut child = w.first_child();
+        while let Some(c) = child {
+            child = c.next_sibling();
+            pending.push(c);
+        }
+    }
+    panic!("Missing action {title}")
+}
+
 #[test]
 #[ignore = "private GTK/WebKit, two loopback origins"]
 fn idleterino_direct_switches_channels() {
@@ -73,7 +88,7 @@ fn idleterino_direct_switches_channels() {
             "legacy player loaded"
         );
         assert!(page.selection_resume_timer.borrow().is_none());
-        if let Some(old) = previous {
+        if let Some(old) = &previous {
             assert!(old.0.parent().is_none() && old.1.parent().is_none());
             fixture_wait("old documents released", &|| {
                 [&old.0, &old.1]
@@ -118,6 +133,21 @@ fn idleterino_direct_switches_channels() {
             page.fixture_balance() == Some(balance)
         });
         assert_eq!(page.fixture_channel_pilot_load_starts.get(), 0);
+        if previous.is_none() && slug == "alpha" {
+            let i = Platform::Twitch.index();
+            let mut suspended = page.balance_login_suspended.get();
+            suspended[i] = true;
+            page.balance_login_suspended.set(suspended);
+            page.refresh();
+            assert!(!page.channel_tools.refresh.is_sensitive());
+            let mut pending = page.balance_resume_revision.get();
+            pending[i] = Some((1, page.chat_balance_revision.get().wrapping_sub(1)));
+            page.balance_resume_revision.set(pending);
+            page.resume_balance_after_chat_load(1, &chat);
+            page.sync_twitch_list();
+            assert!(page.channel_tools.refresh.is_sensitive());
+            assert!(twitch_action(&page.list, "Fixar alpha").is_mapped());
+        }
         page.show_selection(true);
         assert_eq!(
             page.fixture_default_views(),
@@ -466,12 +496,8 @@ fn idleterino_direct_switches_channels() {
         }
     };
     save_menu("auto");
-    save_menu("channels");
-    let names=child("channels").first_child().unwrap().next_sibling().unwrap().next_sibling().unwrap();
-    let pin=names.first_child().unwrap().last_child().unwrap().prev_sibling().unwrap().downcast::<gtk::ToggleButton>().unwrap();
-    pin.set_active(true);
-    assert!(page.program.borrow()[0].saved.prefs.favorites.contains("alpha"));
-    assert_eq!(page.fixture_default_views(),Some((player.clone(), chat.clone())));
+    assert!(stack.child_by_name("channels").is_none());
+    assert!(stack.child_by_name("history").is_none());
     let menu_button=|pane:&gtk::Box,name:&str| {
         let mut stack=vec![pane.clone().upcast::<gtk::Widget>()];
         while let Some(widget)=stack.pop() {
@@ -513,8 +539,33 @@ fn idleterino_direct_switches_channels() {
     assert!(page.program.borrow()[0].all_offers(std::time::Instant::now()).len()==2);
     assert!(page.program.borrow()[0].saved.prefs.authorized.is_empty());
     assert!(!page.program.borrow()[0].saved.prefs.automatic);
-    save_menu("history");
-    let history=child("history");
+    page.twitch_menu.popdown();
+    fixture_wait("Twitch menu closed", &||!pop.is_mapped());
+    page.refresh();
+    fixture_quiet(120);
+    let pin = twitch_action(&page.list, "Fixar alpha");
+    assert!(pin.grab_focus());
+    pin.emit_clicked();
+    assert!(page.program.borrow()[0].saved.prefs.favorites.contains("alpha"));
+    assert_eq!(page.fixture_default_views(),Some((player.clone(),chat.clone())));
+    let outer=page.root.child().unwrap().downcast::<gtk::ScrolledWindow>().unwrap().vadjustment();
+    outer.set_value(outer.upper());
+    fixture_quiet(180);
+    let manual = &page.dashboard.manual;
+    let report = manual.popover().unwrap();
+    let open_report = || {
+        assert!(manual.is_sensitive() && manual.is_mapped());
+        assert!(manual.grab_focus());
+        fixture_quiet(120);
+        manual.popup();
+        fixture_quiet(190);
+        eprintln!("TWITCH_MANUAL active={} mapped={} width={} height={}",manual.is_active(),report.is_mapped(),report.width(),report.height());
+        assert!(report.is_mapped() && report.width() >= 300);
+        let pane=report.child().unwrap().downcast::<gtk::ScrolledWindow>().unwrap();
+        let body=pane.child().unwrap().first_child().unwrap().downcast::<gtk::Box>().unwrap();
+        (pane,body)
+    };
+    let (pane, history)=open_report();
     let button=|name:&str|menu_button(&history,name);
     button("Salvar resumo em PNG").emit_clicked();
     let folder=profile.file.parent().unwrap().join("relatorios");
@@ -534,7 +585,6 @@ fn idleterino_direct_switches_channels() {
         while let Some(c)=child {child=c.next_sibling();labels.push(c)}
     }
     assert!(estimate && page.program.borrow()[0].saved.ledger.entries.is_empty());
-    let pane=stack.child_by_name("history").unwrap().downcast::<gtk::ScrolledWindow>().unwrap();
     let adjust=pane.vadjustment();
     adjust.set_value((adjust.page_size()-58.0).max(0.0));
     fixture_quiet(180);
@@ -547,9 +597,17 @@ fn idleterino_direct_switches_channels() {
     assert_eq!(page.program.borrow()[0].saved.ledger.entries.len(),1);
     assert!(page.program.borrow()[0].saved.ledger.entries[0].source.is_none());
     assert_eq!(page.rewards.sends.get(),0);
-    eprintln!("TWITCH_REPORT png=true mode=600 manual=1h spend=0");
-    page.twitch_menu.popdown();
-    fixture_wait("Twitch menu closed", &||!pop.is_mapped());
+    fixture_wait("adjustment applied", &||!report.is_mapped());
+    let (_,updated)=open_report();
+    button("XP +1 h").emit_clicked();
+    assert_eq!(page.program.borrow()[0].saved.ledger.entries.len(),1);
+    menu_button(&updated,"Desfazer").emit_clicked();
+    fixture_wait("manual adjustment undone", &||!report.is_mapped());
+    assert!(page.program.borrow()[0].saved.ledger.entries.is_empty());
+    assert_eq!(page.rewards.sends.get(),0);
+    outer.set_value(0.);
+    fixture_quiet(200);
+    eprintln!("TWITCH_REPORT png=true mode=600 manual=1h undone=true stale_ignored=true spend=0");
     assert_eq!(page.program.borrow()[0].saved.prefs.limit,2);
     eprintln!("TWITCH_OPTIONS viewer=bound limit=1..2 favorite=alpha unchanged_media=true");
     let listed = |slug:&str| page.selection_buttons.borrow().iter().any(|(c,_)| c.platform==Platform::Twitch && c.name == slug);
@@ -557,25 +615,8 @@ fn idleterino_direct_switches_channels() {
     page.add();
     assert!(listed("extra"));
     assert!(!page.program.borrow()[0].partners.contains("extra"));
-    let modify_channel = |action:&str| {
-        page.twitch_menu.popup();
-        fixture_wait("channel preferences", &|| pop.is_mapped());
-        let opts=pop.child().unwrap().last_child().unwrap().downcast::<gtk::Stack>().unwrap();
-        opts.set_visible_child_name("channels");
-        let mut children=vec![opts.visible_child().unwrap()];
-        while let Some(w)=children.pop() {
-            if let Some(b)=w.downcast_ref::<gtk::Button>().filter(|b|b.tooltip_text().as_deref()==Some(action)) {
-                fixture_wait("remove or restore button", &|| b.is_mapped());
-                b.emit_clicked();
-                fixture_wait("channel preference applied",&||!pop.is_mapped());
-                return;
-            }
-            let mut child = w.first_child();
-            while let Some(c)=child {child=c.next_sibling();children.push(c);}
-        }
-        panic!("action not found: {action}");
-    };
-    modify_channel("Remover beta");
+    fixture_quiet(120);
+    twitch_action(&page.list, "Remover beta").emit_clicked();
     assert!(!listed("beta") && listed("extra"));
     let live=["alpha","beta"].map(|slug|format!("https://www.twitch.tv/{slug}"));
     page.set_catalog(&live, &[], true);
@@ -583,7 +624,14 @@ fn idleterino_direct_switches_channels() {
     assert!(!listed("beta") && !page.program.borrow()[0].partners.contains("beta"));
     assert_eq!(page.counts[1].label(), "1");
     assert_eq!(page.fixture_default_views(),Some((player.clone(),chat.clone())));
-    modify_channel("Restaurar beta");
+    let restore = |title: &str| {
+        page.channel_tools.restore.popup();
+        let removed=page.channel_tools.restore.popover().unwrap();
+        fixture_wait("restore list", &||removed.is_mapped());
+        twitch_action(&removed,title).emit_clicked();
+        fixture_wait("restored from list", &||!removed.is_mapped());
+    };
+    restore("Restaurar beta");
     assert!(listed("beta") && listed("extra"));
     let restored=program::Account::load(&dir,1,&scope.character,&scope.session,"fixture_viewer").unwrap();
     assert!(restored.saved.prefs.added.contains("extra") && !restored.saved.prefs.removed.contains("beta"));
@@ -670,11 +718,11 @@ fn idleterino_direct_switches_channels() {
         && page.shown_twitch_profile().as_ref()==Some(&rebound));
     assert!(listed("extra"));
     eprintln!("TWITCH_WAKE visible=confirmed manual_list=preserved");
-    modify_channel("Remover extra");
+    twitch_action(&page.list, "Remover extra").emit_clicked();
     assert!(!listed("extra"));
-    modify_channel("Restaurar extra");
+    restore("Restaurar extra");
     assert!(listed("extra") && !page.program.borrow()[0].partners.contains("extra"));
-    modify_channel("Remover extra");
+    twitch_action(&page.list, "Remover extra").emit_clicked();
     assert!(!listed("extra"));
     assert!(!page.set_twitch_option(&profile,|p|p.limit=1),"retired account selection");
     page.remember_points(&empty, 521);

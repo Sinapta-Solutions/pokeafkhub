@@ -320,7 +320,7 @@ impl Preview {
     }
 }
 
-fn park(view: &WebView, stage: &gtk::Overlay, width: i32, height: i32) {
+pub(super) fn park(view: &WebView, stage: &gtk::Overlay, width: i32, height: i32) {
     view.set_can_focus(false);
     view.set_can_target(false);
     view.set_halign(gtk::Align::Start);
@@ -344,6 +344,8 @@ impl LivesPage {
     }
 
     pub(crate) fn park_preview(&self, view: &WebView) {
+        #[cfg(feature = "dev-logs")]
+        self.release_preview_chat(view);
         if let Some(stage) = self.auto_video_parking.borrow().as_ref()
             && let Some(slot) = self
                 .previews
@@ -355,6 +357,8 @@ impl LivesPage {
     }
 
     pub(super) fn park_previews(&self) {
+        #[cfg(feature = "dev-logs")]
+        self.clear_default_chat();
         if let Some(stage) = self.auto_video_parking.borrow().as_ref() {
             for slot in &self.previews {
                 slot.release(stage);
@@ -372,7 +376,7 @@ impl LivesPage {
             && self.direct_registered(account, &channel.url(), &owner.player)
     }
 
-    pub(super) fn refresh_previews(&self) {
+    pub(super) fn refresh_previews(self: &Rc<Self>) {
         if !enabled() {
             return;
         }
@@ -462,6 +466,8 @@ impl LivesPage {
                 slot.footer.caption.add_css_class("selected");
             }
         }
+        #[cfg(feature = "dev-logs")]
+        self.sync_default_chat(first.map(|(channel, _)| channel));
     }
 
     pub(super) fn focus_preview(self: &Rc<Self>, button: &gtk::Button) {
@@ -537,6 +543,44 @@ impl LivesPage {
         .map(|widget| widget.compute_bounds(&self.root).unwrap())
     }
 
+    pub(super) fn new_direct_chat(
+        self: &Rc<Self>,
+        account: u8,
+        session: &webkit6::NetworkSession,
+    ) -> WebView {
+        let chat = Media::new_view(session);
+        chat.connect_create(|_, _| None);
+        chat.connect_permission_request(|_, request| {
+            request.deny();
+            true
+        });
+        chat.connect_authenticate(|_, request| {
+            request.cancel();
+            true
+        });
+        chat.connect_script_dialog(|_, _| true);
+        self.observe_media_errors(&chat, account, "chat", "Não foi possível carregar o chat.");
+        chat
+    }
+
+    pub(crate) fn prepare_auto_chat(
+        self: &Rc<Self>,
+        account: u8,
+        session: &webkit6::NetworkSession,
+        stage: &gtk::Overlay,
+        uri: &str,
+    ) -> WebView {
+        #[cfg(feature = "dev-logs")]
+        if let Some(chat) = self.take_standalone_chat(account, session, uri) {
+            park(&chat, stage, 360, 400);
+            return chat;
+        }
+        let chat = self.new_direct_chat(account, session);
+        park(&chat, stage, 360, 400);
+        chat.load_uri(uri);
+        chat
+    }
+
     pub(crate) fn register_direct_auto(
         self: &Rc<Self>,
         account: u8,
@@ -553,6 +597,10 @@ impl LivesPage {
                 committed: committed.clone(),
             },
         );
+        #[cfg(feature = "dev-logs")]
+        if account == self.shown_account.get() && chat.is_some() {
+            self.points.list_changed.set(true);
+        }
         let weak = Rc::downgrade(self);
         view.connect_load_changed(move |_, event| {
             if matches!(
@@ -573,12 +621,25 @@ impl LivesPage {
         });
         self.observe_media_errors(view, account, "video", "Não foi possível carregar o vídeo.");
         if let Some(chat) = chat {
-            self.observe_media_errors(chat, account, "chat", "Não foi possível carregar o chat.");
             self.observe_chat_balance(chat, account);
+            #[cfg(feature = "dev-logs")]
+            {
+                let weak = Rc::downgrade(self);
+                chat.connect_uri_notify(move |_| {
+                    if let Some(page) = weak.upgrade() {
+                        page.refresh_previews();
+                    }
+                });
+                self.refresh_previews();
+            }
         }
     }
 
     pub(crate) fn direct_chat_parked(&self, chat: &WebView) -> bool {
+        #[cfg(feature = "dev-logs")]
+        if self.borrowed_auto_chat(chat) {
+            return true;
+        }
         self.auto_video_parking
             .borrow()
             .as_ref()
@@ -605,11 +666,18 @@ impl LivesPage {
             .is_some_and(|(slot, media)| *slot == account && media.player == *view)
     }
 
-    pub(crate) fn unregister_direct_auto(&self, account: u8, url: &str, view: &WebView) {
+    pub(crate) fn unregister_direct_auto(self: &Rc<Self>, account: u8, url: &str, view: &WebView) {
+        #[cfg(feature = "dev-logs")]
+        self.release_preview_chat(view);
         let key = (account, url.to_owned());
-        self.direct_players
-            .borrow_mut()
-            .retain(|k, owner| *k != key || owner.player != *view);
+        self.direct_players.borrow_mut().retain(|k, owner| {
+            let remove = *k == key && owner.player == *view;
+            #[cfg(feature = "dev-logs")]
+            if remove && account == self.shown_account.get() && owner.chat.is_some() {
+                self.points.list_changed.set(true);
+            }
+            !remove
+        });
         self.refresh_previews();
     }
 
@@ -735,6 +803,10 @@ impl LivesPage {
         recover: bool,
     ) -> bool {
         let account = self.shown_account.get();
+        #[cfg(feature = "dev-logs")]
+        if self.account.get() != account {
+            self.clear_default_chat();
+        }
         let selected = selected.filter(|_| self.account.get() == account);
         let current = selected.is_some()
             && self.loaded_channel.borrow().as_ref() == selected
@@ -789,8 +861,22 @@ impl LivesPage {
             .borrow()
             .get(&(account, channel.url()))
             .cloned();
+        let routes = channel.direct_routes();
+        #[cfg(feature = "dev-logs")]
+        let standalone = {
+            let chat = if existing.is_none() && channel.platform == Platform::Twitch {
+                self.take_standalone_chat(account, &session, &routes.chat)
+            } else {
+                None
+            };
+            self.clear_default_chat();
+            chat
+        };
+        #[cfg(not(feature = "dev-logs"))]
+        let standalone = None;
         let reused = existing.is_some();
-        let reuse_chat = existing.as_ref().is_some_and(|owner| owner.chat.is_some());
+        let auto_chat = existing.as_ref().is_some_and(|owner| owner.chat.is_some());
+        let reuse_chat = auto_chat || standalone.is_some();
         let media = if let Some(owner) = existing {
             self.park_preview(&owner.player);
             let stage = self.auto_video_parking.borrow();
@@ -817,6 +903,8 @@ impl LivesPage {
                 player: owner.player,
                 chat: owner.chat.unwrap_or_else(|| Media::new_view(&session)),
             }
+        } else if let Some(chat) = standalone {
+            Media { player: Media::new_view(&session), chat }
         } else {
             Media::with_session(&session)
         };
@@ -829,6 +917,8 @@ impl LivesPage {
                 "chat",
                 "Não foi possível carregar o chat.",
             );
+        }
+        if !auto_chat {
             self.observe_chat_balance(&media.chat, account);
         }
         let (player, chat) = (media.player.clone(), media.chat.clone());
@@ -836,7 +926,6 @@ impl LivesPage {
         self.loaded_channel.replace(Some(channel.clone()));
         self.video_crash_retried.set(false);
         self.composer.set_visible(false);
-        let routes = channel.direct_routes();
         if !reused {
             start(self, account, &channel.url(), &player, &routes.player);
         }

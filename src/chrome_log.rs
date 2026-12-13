@@ -86,7 +86,7 @@ impl ActivityPanel {
         contents.append(&empty);
         contents.append(&list);
         let scroll = gtk::ScrolledWindow::new();
-        scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::External);
         scroll.set_vexpand(true);
         scroll.set_child(Some(&contents));
         root.append(&scroll);
@@ -350,6 +350,7 @@ mod capture_panel_tests {
         let dir = std::env::var_os("POKEHUB_CAPTURE_TEST_DIR").map(std::path::PathBuf::from)
             .expect("diretório descartável do teste");
         let panel = ActivityPanel::new(&gtk::Button::with_label("Fechar"), &dir);
+        assert_eq!(panel.scroll.vscrollbar_policy(), gtk::PolicyType::External);
         assert!(!panel.capture_button.is_sensitive());
         let row = panel.root.first_child().unwrap().next_sibling().unwrap().next_sibling().unwrap();
         let first_account = row.first_child().unwrap().next_sibling().unwrap().next_sibling().unwrap()

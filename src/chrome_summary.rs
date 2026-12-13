@@ -278,8 +278,7 @@ fn flow(max: u32, spacing: u32) -> gtk::FlowBox {
 
 fn scroller(child: &impl IsA<gtk::Widget>, rows: i32) -> gtk::ScrolledWindow {
     let scroll = gtk::ScrolledWindow::new();
-    scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-    scroll.set_overlay_scrolling(false);
+    scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::External);
     scroll.set_propagate_natural_height(false);
     scroll.set_size_request(-1, ROW_HEIGHT * rows);
     scroll.set_child(Some(child));
@@ -2068,7 +2067,7 @@ pub(crate) fn build(
     content.set_margin_start(10);
     content.set_margin_end(10);
     let page_scroll = gtk::ScrolledWindow::new();
-    page_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    page_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::External);
     page_scroll.set_vexpand(true);
     page_scroll.set_child(Some(&content));
     page_scroll.add_css_class("resumo-page-scroll");
@@ -2542,6 +2541,8 @@ mod tests {
         eprintln!("713 sales: open={opening:?}, clear={clearing:?}, mounted rows={row_count}");
         assert!(row_count <= 256, "the general view mounted {row_count} rows at once");
         assert_eq!(panel.record_model.n_items(), 713);
+        assert!(!panel.scroll.vscrollbar().is_mapped());
+        assert_eq!(panel.scroll.vscrollbar_policy(), gtk::PolicyType::External);
         let scroll = panel.scroll.vadjustment();
         scroll.set_value(scroll.upper() - scroll.page_size());
         let frames = gtk::glib::MainLoop::new(None, false);
@@ -3024,15 +3025,16 @@ mod tests {
             let collection = find_class(view.upcast_ref(), "resumo-collection-cards").unwrap();
             let bounds = |widget: &gtk::Widget| widget.compute_bounds(&view).unwrap();
             assert!(bounds(&panel).width() <= width as f32);
-            let scrollbar = bounds(&record_scroll.vscrollbar());
+            assert!(!record_scroll.vscrollbar().is_mapped());
+            let list_bounds = bounds(record_scroll.upcast_ref());
             let price_header = record_header.last_child().unwrap().last_child().unwrap();
             let record = find_class(record_scroll.upcast_ref(), "resumo-record").unwrap();
             let price = record.last_child().unwrap().last_child().unwrap();
             for label in [price_header, price] {
                 let label_bounds = bounds(&label);
                 assert!(
-                    scrollbar.x() - label_bounds.x() - label_bounds.width() >= 10.0,
-                    "price at {width}x{height}: label {label_bounds:?}, scrollbar {scrollbar:?}"
+                    list_bounds.x() + list_bounds.width() - label_bounds.x() - label_bounds.width() >= 10.0,
+                    "price at {width}x{height}: label {label_bounds:?}, list {list_bounds:?}"
                 );
             }
             if width >= 690 {
