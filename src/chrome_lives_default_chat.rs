@@ -13,6 +13,33 @@ pub(super) struct Mounted {
 }
 
 impl LivesPage {
+    pub(super) fn prepare_twitch_chat(&self, view: &WebView) {
+        view.set_background_color(&gtk::gdk::RGBA::new(0.157, 0.169, 0.188, 1.0));
+        let loading = gtk::Label::new(Some("Carregando chat…"));
+        loading.add_css_class("lives-chat");
+        loading.add_css_class("lives-empty-title");
+        loading.set_wrap(true);
+        loading.set_justify(gtk::Justification::Center);
+
+        // Each document owns its cover, so a late finish cannot uncover another chat.
+        let panel = self.chat.root.downgrade();
+        let sync = move |view: &WebView| {
+            let Some(panel) = panel.upgrade() else { return };
+            let pending = view.parent().as_ref() == Some(panel.upcast_ref())
+                && view.get_visible()
+                && (view.is_loading() || view.uri().is_none());
+            if pending && loading.parent().is_none() {
+                panel.add_overlay(&loading);
+            } else if !pending && loading.parent().is_some() {
+                panel.remove_overlay(&loading);
+            }
+        };
+        sync(view);
+        view.connect_parent_notify(sync.clone());
+        view.connect_visible_notify(sync.clone());
+        view.connect_is_loading_notify(sync);
+    }
+
     pub(super) fn refresh_profile_chats(&self, account: u8) {
         if account == self.shown_account.get() {
             self.clear_default_chat();
@@ -116,7 +143,17 @@ impl LivesPage {
         }
         let catalog = self.catalog.borrow();
         let rows = self.selection_buttons.borrow();
-        let Some(channel) = preview.or_else(|| {
+        // Rotation can reorder two live previews without replacing either document.
+        let retained = self.default_chat.borrow().as_ref().and_then(|chat| {
+            (chat.account == account
+                && chat.auto_player.as_ref().is_some_and(|player| self.previewing(player))
+                && self.borrowed_auto_chat(&chat.view)
+                && chat.view.is_visible()
+                && chat.view.uri().as_deref() == Some(chat.channel.direct_routes().chat.as_str())
+                && catalog.contains(&chat.channel))
+                .then(|| chat.channel.clone())
+        });
+        let Some(channel) = retained.as_ref().or(preview).or_else(|| {
             rows.iter()
                 .map(|(channel, _)| channel)
                 .find(|c| c.platform == Platform::Twitch && catalog.contains(c))
@@ -145,6 +182,7 @@ impl LivesPage {
                 && chat.channel == *channel
                 && chat.view.network_session().as_ref() == Some(&session)
                 && chat.view.parent().as_ref() == Some(self.chat.root.upcast_ref())
+                && (owner.is_none() || auto.is_some())
                 && chat.auto_player.as_ref() == auto.map(|(player, _)| player)
                 && auto.is_none_or(|(_, view)| chat.view == *view)
         }) {
@@ -161,7 +199,7 @@ impl LivesPage {
             chat.clone()
         } else {
             // Never race a registered chat with a second popout while it starts.
-            if owner.is_some_and(|owner| owner.chat.is_some()) {
+            if owner.is_some() {
                 return;
             }
             #[cfg(test)]

@@ -66,6 +66,18 @@ impl Channel {
 
 pub(crate) fn start(page: &Rc<LivesPage>, account: u8, url: &str, view: &WebView, target: &str) {
     page.track_video(view, account, url);
+    if url.starts_with("https://www.twitch.tv/") {
+        view.set_background_color(&gtk::gdk::RGBA::new(0.098, 0.110, 0.129, 1.0));
+        let weak = Rc::downgrade(page);
+        view.connect_load_changed(move |view, event| {
+            if matches!(event, webkit6::LoadEvent::Started | webkit6::LoadEvent::Finished)
+                && let Some(page) = weak.upgrade()
+                && page.direct_focused(account, view)
+            {
+                page.refresh_previews();
+            }
+        });
+    }
     #[cfg(feature = "dev-logs")]
     let minimum = page
         .program
@@ -229,6 +241,8 @@ pub(super) struct Owner {
 // Idleterino renderer/app.js: one central chat, with the watched channels at
 // its right. Reparent each WebView instead of starting another player.
 pub(super) struct Preview {
+    pub(super) tile: gtk::Box,
+    pub(super) loading: gtk::Label,
     pub(super) footer: watch::Footer,
     pub(super) photo: gtk::Button,
     pub(super) image: gtk::Picture,
@@ -260,7 +274,16 @@ impl Preview {
         badge.set_valign(gtk::Align::Start);
         surface.add_overlay(&badge);
         photo.set_child(Some(&surface));
+        let loading = label("", "lives-video-cover");
+        loading.add_css_class("lives-empty-title");
+        loading.add_css_class("video");
+        loading.set_can_target(false);
+        loading.set_xalign(0.5);
+        loading.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        loading.set_visible(false);
         Self {
+            tile: gtk::Box::new(gtk::Orientation::Vertical, 0),
+            loading,
             photo,
             image,
             footer: watch::Footer::new(),
@@ -304,6 +327,13 @@ impl Preview {
         }
     }
 
+    fn loading_channel(&self, channel: Option<&Channel>) {
+        if let Some(channel) = channel {
+            self.loading.set_text(&format!("Carregando {}…", channel.name));
+        }
+        self.loading.set_visible(channel.is_some());
+    }
+
     fn player(&self) -> Option<WebView> {
         self.button.child().and_downcast::<WebView>()
     }
@@ -314,6 +344,7 @@ impl Preview {
             park(&view, stage, 320, 180);
         }
         self.button.set_visible(false);
+        self.loading.set_visible(false);
         self.photo.set_visible(false);
         self.image.set_paintable(gtk::gdk::Paintable::NONE);
         self.footer.root.set_visible(false);
@@ -404,34 +435,52 @@ impl LivesPage {
                 return None;
             }
             let owner = owners.get(&(account, channel.url()))?;
-            self.preview_current(channel, owner)
-                .then_some((channel, &owner.player))
+            if self.preview_current(channel, owner) {
+                return Some((channel, Some(&owner.player), false));
+            }
+            // Reserve the tile only. A pending document must stay in parking.
+            (!owner.committed.get()
+                && owner.player.is_visible()
+                && self.direct_chat_parked(&owner.player)
+                && self.direct_registered(account, &channel.url(), &owner.player)
+                && owner.player.uri().is_none_or(|uri| uri.as_str() == channel.direct_routes().player))
+                .then_some((channel, None, true))
         });
-        let first = focus
-            .map(|c| (c, None))
-            .or_else(|| candidates.next().map(|(c, v)| (c, Some(v))));
-        let next = candidates
-            .find(|(c, _)| first.is_none_or(|(f, _)| *c != f))
-            .map(|(c, v)| (c, Some(v)));
-        let tiles = [first, next];
+        let first = focus.map(|c| (c, None, false)).or_else(|| candidates.next());
+        let next = candidates.find(|(c, _, _)| first.is_none_or(|(f, _, _)| *c != f));
+        let mut tiles = [first, next];
+        // A catalog reorder alone must not move a running video to the other tile.
+        if focus.is_none() && next.is_some()
+            && (first.and_then(|(_, v, _)| v).is_some_and(|v| self.previews[1].player().as_ref() == Some(v))
+                || next.and_then(|(_, v, _)| v).is_some_and(|v| self.previews[0].player().as_ref() == Some(v)))
+        {
+            tiles.swap(0, 1);
+        }
+        self.previews[1].tile.set_visible(next.is_some());
         self.live_pictures.set_visible(active && first.is_some());
         let photos = active && !self.live_pictures.is_active();
         self.video_toggle.set_visible(selected.is_some() && !photos);
         // Release both old positions before a swap. No page or URI is reloaded.
         for (slot, target) in self.previews.iter().zip(tiles) {
-            if slot.player().as_ref() != target.and_then(|(_, v)| v)
+            if slot.player().as_ref() != target.and_then(|(_, v, _)| v)
                 && let Some(stage) = stage.as_ref()
             {
                 slot.release(stage);
             }
         }
         for (slot, target) in self.previews.iter().zip(tiles) {
-            let Some((channel, view)) = target else {
+            let Some((channel, view, pending)) = target else {
+                slot.loading_channel(None);
                 slot.photo.set_visible(false);
                 slot.image.set_paintable(gtk::gdk::Paintable::NONE);
                 slot.footer.root.set_visible(false);
                 continue;
             };
+            slot.loading_channel(pending.then_some(channel));
+            if pending {
+                slot.present(self, channel, None, false, false);
+                continue;
+            }
             if let Some(view) = view {
                 let Some(stage) = stage.as_ref() else {
                     continue;
@@ -463,11 +512,16 @@ impl LivesPage {
                     photos && !self.video_cover.is_visible(),
                     true,
                 );
+                if !self.video_cover.is_visible()
+                    && player.is_some_and(|view| view.is_visible() && view.is_loading())
+                {
+                    slot.loading_channel(Some(channel));
+                }
                 slot.footer.caption.add_css_class("selected");
             }
         }
         #[cfg(feature = "dev-logs")]
-        self.sync_default_chat(first.map(|(channel, _)| channel));
+        self.sync_default_chat(tiles[0].map(|(channel, _, _)| channel));
     }
 
     pub(super) fn focus_preview(self: &Rc<Self>, button: &gtk::Button) {
@@ -559,6 +613,8 @@ impl LivesPage {
             true
         });
         chat.connect_script_dialog(|_, _| true);
+        #[cfg(feature = "dev-logs")]
+        self.prepare_twitch_chat(&chat);
         self.observe_media_errors(&chat, account, "chat", "Não foi possível carregar o chat.");
         chat
     }
@@ -911,6 +967,10 @@ impl LivesPage {
         self.attach_video(&media.player, account);
         self.chat.root.add_overlay(&media.chat);
         if !reuse_chat {
+            #[cfg(feature = "dev-logs")]
+            if channel.platform == Platform::Twitch {
+                self.prepare_twitch_chat(&media.chat);
+            }
             self.observe_media_errors(
                 &media.chat,
                 account,

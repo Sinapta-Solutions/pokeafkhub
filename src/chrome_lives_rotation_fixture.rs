@@ -32,6 +32,17 @@ fn idleterino_direct_repeat_releases_rotation() {
     window.present();
     fixture_wait("Lives mapped", &|| page.root.is_mapped());
     page.set_auto_scope(1, Some((&scope.character, &scope.session)));
+    page.auto.set_active(true);
+    assert_eq!(page.player.title.text(), "Carregando canais…");
+    page.set_catalog(&[], &[], true);
+    assert_eq!(page.player.title.text(), "Sem canais ao vivo");
+    page.auto.set_active(false);
+    assert_eq!(page.player.title.text(), "Nenhuma live selecionada");
+    page.auto.set_active(true);
+    assert_eq!(page.player.title.text(), "Sem canais ao vivo");
+    page.set_catalog(&[], &[], false);
+    assert_eq!(page.player.title.text(), "Carregando canais…");
+    page.auto.set_active(false);
     page.fixture_auto_mark_confirmed(1);
     page.points_viewer("fixture_viewer");
     let profile = page.shown_twitch_profile().unwrap();

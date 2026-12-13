@@ -27,9 +27,24 @@ fn idleterino_direct_dashboard_five_rows() {
     let viewers = [(urls[0].clone(),327), (urls[1].clone(),1_205)].into_iter().collect();
     let day = gtk::glib::DateTime::now_local().unwrap().format("%F").unwrap().to_string();
     let t = rewards::now();
+    let ready = [names[0], names[6]];
     {
         let mut accounts = page.program.borrow_mut();
-        let saved = &mut accounts[0].saved;
+        let account = &mut accounts[0];
+        let at = std::time::Instant::now();
+        for slug in names {
+            account.partners.insert(slug.into());
+            let live = account.channels.entry(slug.into()).or_default();
+            live.balance = Some(if ready.contains(&slug) { 300 } else { 299 });
+            live.balance_at = Some(at);
+            live.replace_offers(vec![program::Offer {
+                package: program::Package { kind: program::Kind::Xp, hours: 1 },
+                title: "pokeAFK +10% XP · 1h".into(),
+                cost: 300,
+                available: true,
+            }], at);
+        }
+        let saved = &mut account.saved;
         saved.daily.insert(day, names.iter().enumerate().map(|(i, n)| {
             (n.to_string(), program::Day{ earned:10*(i+1) as u64, spent:40, chests:1 })
         }).collect());
@@ -59,7 +74,6 @@ fn idleterino_direct_dashboard_five_rows() {
     no_bars(&page.list_scroll);
     assert!(page.input.tooltip_text().unwrap().contains("vírgula"));
     assert!(page.channel_tools.refresh.is_sensitive());
-    assert!(page.dashboard.manual.is_sensitive());
     let button = twitch_action(&page.list, "Remover alpha");
     let samples = [
         ("channels", button.clone()),
@@ -123,6 +137,68 @@ fn idleterino_direct_dashboard_five_rows() {
         assert_eq!(value.page_size(),5.*33.);
         assert_eq!(value.upper(),7.*33.);
     }
+    fn widgets(root: &gtk::Widget) -> impl Iterator<Item = gtk::Widget> {
+        let mut pending = vec![root.clone()];
+        std::iter::from_fn(move || {
+            let w = pending.pop()?;
+            pending.extend(std::iter::successors(w.first_child(), |c| c.next_sibling()));
+            Some(w)
+        })
+    }
+    assert!(!widgets(page.dashboard.root.upcast_ref()).any(|w| {
+        w.has_css_class("tw-manual")
+            || w.downcast_ref::<gtk::Label>().is_some_and(|l| l.text() == "Ajustes manuais")
+    }));
+    let heading_x = |title: &str| {
+        let heading = widgets(page.dashboard.root.upcast_ref()).find(|w| {
+            w.has_css_class("tw-heading")
+                && w.downcast_ref::<gtk::Label>().is_some_and(|l| l.text() == title)
+        }).unwrap();
+        bounds(&heading).x()
+    };
+    let name_x = heading_x("Canal");
+    let store_x = heading_x("Loja");
+    let gains_x = heading_x("Ganhos de hoje");
+    let next_x = heading_x("Próximo bônus");
+    let mut expected = std::collections::BTreeSet::from(names);
+    for row in widgets(a.upcast_ref()).filter(|w| w.has_css_class("tw-data-row")) {
+        let cell = |class: &str| widgets(&row).find(|w| w.has_css_class(class)).unwrap();
+        let slug = cell("tw-origin").downcast::<gtk::Label>().unwrap().text();
+        assert!(expected.remove(slug.as_str()), "Canal inesperado ou repetido: {slug}");
+        let next = cell("tw-next").downcast::<gtk::Label>().unwrap();
+        let available = ready.contains(&slug.as_str());
+        assert_eq!(next.text() == "Disponível", available, "{slug}");
+        let shop = cell("tw-shop");
+        assert_eq!(shop.is_mapped(), available, "Loja · {slug}");
+        let slot = bounds(&shop.parent().unwrap());
+        assert_eq!(bounds(&cell("tw-origin")).x(), name_x, "Canal · {slug}");
+        assert_eq!(slot.x(), store_x, "Loja · {slug}");
+        eprintln!("BONUS_COLUMNS {slug} name={name_x} gains={} next={} store={store_x} ready={available}",
+            bounds(&cell("tw-gains")).x(),bounds(next.upcast_ref()).x());
+        assert_eq!(bounds(&cell("tw-gains")).x(), gains_x, "Ganhos de hoje · {slug}");
+        assert_eq!(bounds(next.upcast_ref()).x(), next_x, "Próximo bônus · {slug}");
+    }
+    assert!(expected.is_empty(), "Canais ausentes: {expected:?}");
+    // A balance crossing the shop threshold must not move this row's columns.
+    let get_alpha = || widgets(a.upcast_ref()).find(|w| {
+        w.has_css_class("tw-origin") && w.downcast_ref::<gtk::Label>().is_some_and(|l| l.text() == "alpha")
+    }).unwrap();
+    let original = get_alpha();
+    for value in [299, 300] {
+        page.program.borrow_mut()[0].channels.get_mut("alpha").unwrap().balance = Some(value);
+        page.refresh_dashboard();
+        fixture_quiet(100);
+        let name = get_alpha();
+        assert_eq!(name, original);
+        let line = name.parent().unwrap().parent().unwrap();
+        let cell = |class: &str| widgets(&line).find(|w| w.has_css_class(class)).unwrap();
+        let shop = cell("tw-shop");
+        assert_eq!(shop.is_mapped(), value == 300);
+        assert_eq!(bounds(&name).x(), name_x);
+        assert_eq!(bounds(&cell("tw-gains")).x(), gains_x);
+        assert_eq!(bounds(&cell("tw-next")).x(), next_x);
+        assert_eq!(bounds(&shop.parent().unwrap()).x(), store_x);
+    }
     assert!(a.emit_by_name::<bool>("scroll-child",&[&gtk::ScrollType::PageForward,&false]));
     fixture_quiet(280);
     assert_eq!(left.value(),left.upper()-left.page_size());
@@ -137,28 +213,19 @@ fn idleterino_direct_dashboard_five_rows() {
     fixture_quiet(240);
     assert_eq!((left.value(),right.value()),(0.,66.));
     capture("scrolled");
-    let manual = &page.dashboard.manual;
-    assert!(manual.grab_focus());
-    fixture_quiet(120);
-    manual.popup();
-    fixture_quiet(210);
-    let pop=manual.popover().unwrap();
-    eprintln!("MANUAL mapped={} size={}x{}",pop.is_mapped(),pop.width(),pop.height());
-    capture("manual");
-    assert!(pop.is_mapped() && pop.width()>=300);
-    // A partner leaving invalidates shop callbacks, not this profile or its report.
+    // A partner leaving invalidates shop callbacks but preserves both scroll offsets.
     assert!(a.emit_by_name::<bool>("scroll-child",&[&gtk::ScrollType::PageForward,&false]));
     fixture_quiet(260);
     assert_eq!((left.value(),right.value()),(66.,66.));
     page.program.borrow_mut()[0].owner = Rc::new(());
     page.refresh_dashboard();
     fixture_quiet(120);
-    assert!(pop.is_mapped());
     assert_eq!((left.value(),right.value()),(66.,66.));
     page.select_account(2);
     page.refresh_dashboard();
     fixture_quiet(200);
-    assert!(!pop.is_mapped() && !manual.is_sensitive() && !a.is_mapped() && !b.is_mapped());
+    assert!(!a.is_mapped() && !b.is_mapped());
+    assert_eq!((left.value(),right.value()),(0.,0.));
     assert_eq!(page.rewards.sends.get(),0);
     eprintln!("DASHBOARD five full rows on each side, independent scroll, no stale account, no purchases");
     window.close();

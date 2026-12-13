@@ -3241,6 +3241,10 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
                 }
                 if let Some(presentation) = presentation { presentation.publish(&lives); }
             }
+            #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+            if scope_missing {
+                lives.show_game_wait(statuses[focused].connected);
+            }
             let mut notice = |message| {
                 if last_catalog_notice.replace(message) != Some(message) && !lives.error.root.is_visible() {
                     lives.error.inform(message);

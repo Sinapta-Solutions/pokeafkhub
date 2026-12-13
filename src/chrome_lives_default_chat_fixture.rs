@@ -5,6 +5,17 @@ fn idleterino_direct_first_chat_without_manual() {
     assert!(idleterino::enabled() && std::env::var_os("FIXTURE_LOCAL_LOADS").is_some());
     gtk::init().unwrap();
     let _drain = DrainWebKit;
+    let css = gtk::CssProvider::new();
+    css.load_from_data(STYLE);
+    gtk::style_context_add_provider_for_display(
+        &gtk::gdk::Display::default().unwrap(), &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+    let capture = |name: &str| {
+        if let Some(dest) = std::env::var_os("FIXTURE_CAPTURE_DIR") {
+            let file = std::path::PathBuf::from(dest).join(format!("chat-{name}.png"));
+            assert!(std::process::Command::new("/usr/bin/grim").arg(file).status().unwrap().success());
+        }
+    };
     let dir = std::env::temp_dir().join(format!("pk-chat-{}", gtk::glib::uuid_string_random()));
     crate::private_dir(&dir).unwrap();
     let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| panic!("official link")), Some(&dir));
@@ -24,11 +35,19 @@ fn idleterino_direct_first_chat_without_manual() {
         .child(&root)
         .build();
     let visible = || page.chat.root.last_child().and_downcast::<WebView>();
+    let loading = || {
+        let cover = page.chat.root.last_child().and_downcast::<gtk::Label>().unwrap();
+        assert_eq!(cover.text(), "Carregando chat…");
+        assert!(cover.is_visible() && cover.has_css_class("lives-chat"));
+        let view = cover.prev_sibling().and_downcast::<WebView>().unwrap();
+        assert!(view.is_visible() && view.is_loading());
+        (cover, view)
+    };
     let expect_chat = |slug: &str, session: &NetworkSession| {
         let uri = format!("http://127.0.0.1:18766/popout/{slug}/chat.html?darkpopout");
         fixture_wait("only the first chat", &|| {
             visible().is_some_and(|v| {
-                v.is_mapped() && !v.is_loading() && v.uri().as_deref() == Some(uri.as_str())
+                v.is_mapped() && v.is_visible() && !v.is_loading() && v.uri().as_deref() == Some(uri.as_str())
             })
         });
         let chat = visible().unwrap();
@@ -42,8 +61,56 @@ fn idleterino_direct_first_chat_without_manual() {
     window.present();
     fixture_wait("Lives before catalog", &|| page.root.is_mapped());
     assert!(visible().is_none() && !page.auto.is_active());
+    page.show_game_wait(false);
+    assert_eq!(page.player.title.text(), "Jogo desconectado");
+    assert_eq!(page.auto_state.text(), "Em espera");
+    fixture_quiet(120);
+    capture("disconnected");
+    page.show_game_wait(true);
+    assert_eq!(page.player.title.text(), "Confirmando conta…");
+    page.set_auto_scope(1, Some(("Demo", "doc-chat")));
+    assert_eq!(page.auto_state.text(), "Desligado");
+    let empty = page.chat.root.last_child();
+    let waiting = Media::new_view(&one);
+    stage.add_overlay(&waiting);
+    page.register_direct_auto(1, &live[1], &waiting, None);
+    page.set_catalog(&live[1..], &[], true);
+    assert_eq!(page.chat.root.last_child(), empty, "no competing popout during Auto startup");
+    assert!(page.previews[0].loading.is_mapped());
+    assert!(page.previews[0].loading.text().contains("beta"));
+    assert!(!page.previewing(&waiting));
+    let other = Media::new_view(&one);
+    stage.add_overlay(&other);
+    page.register_direct_auto(1, &live[0], &other, None);
     page.set_catalog(&live, &[], true);
+    fixture_quiet(120);
+    for (slot, slug) in page.previews.iter().zip(["alpha","beta"]) {
+        assert!(slot.loading.is_mapped() && slot.loading.text().contains(slug));
+        assert!(!slot.button.is_visible() && !slot.photo.is_visible());
+    }
+    // Show the real waiting cover before the chat's first document arrives.
+    let pending_chat = page.new_direct_chat(1, &one);
+    page.chat.root.add_overlay(&pending_chat);
+    fixture_quiet(120);
+    assert_eq!(page.chat.root.last_child().and_downcast::<gtk::Label>().unwrap().text(), "Carregando chat…");
+    capture("pending");
+    page.chat.root.remove_overlay(&pending_chat);
+    assert_eq!(page.chat.root.last_child(), empty);
+    page.set_catalog(&live[1..], &[], true);
+    page.unregister_direct_auto(1, &live[0], &other);
+    stage.remove_overlay(&other);
+    assert!(!page.previews[1].tile.is_visible());
+    page.unregister_direct_auto(1, &live[1], &waiting);
+    stage.remove_overlay(&waiting);
+    let (stale_cover, stale) = loading();
+    page.set_catalog(&live, &[], true);
+    let (cover, pending) = loading();
+    assert!(stale_cover.parent().is_none() && stale.parent().is_none());
+    stale.notify("is-loading");
+    assert_eq!(loading().0, cover, "an old chat cannot dismiss the new cover");
     let provisional = expect_chat("alpha", &one);
+    assert_eq!(pending, provisional);
+    assert!(cover.parent().is_none());
     page.set_auto_scope(1, Some(("Demo", "doc-chat")));
     page.fixture_auto_mark_confirmed(1);
     page.points_viewer("first_viewer");
@@ -104,6 +171,11 @@ fn idleterino_direct_first_chat_without_manual() {
     assert!(first.parent().is_none());
     page.fixture_existing_stream_button("twitch", "beta").emit_clicked();
     let manual = page.fixture_default_views().unwrap();
+    assert!(page.previews[0].loading.is_visible());
+    assert!(page.previews[0].loading.text().contains("beta"));
+    fixture_wait("manual video uncovers after navigation", &|| {
+        !manual.0.is_loading() && !page.previews[0].loading.is_visible()
+    });
     assert_eq!(manual.1, second, "manual focus reuses the default chat");
     page.set_catalog(&live[..1], &[], true);
     assert_eq!(page.auto_manual_url(1).as_ref(), Some(&live[1]));
@@ -138,7 +210,22 @@ fn idleterino_direct_first_chat_without_manual() {
     fixture_wait("first watched preview", &|| page.previewing(&player));
     page.set_catalog(&live, &[], true);
     assert_eq!(expect_chat("beta", &one), chat);
+    assert!(!page.previews[0].loading.is_visible());
+    let pending_player = Media::new_view(&one);
+    stage.add_overlay(&pending_player);
+    page.register_direct_auto(1, &live[0], &pending_player, None);
+    page.refresh_previews();
+    fixture_quiet(100);
+    assert_eq!(page.fixture_watching()[0].1.as_ref(), Some(&player));
+    assert!(page.previews[1].loading.is_mapped());
+    assert!(!page.previewing(&pending_player));
+    assert_eq!(expect_chat("beta", &one), chat);
+    capture("one-ready");
+    page.unregister_direct_auto(1, &live[0], &pending_player);
+    stage.remove_overlay(&pending_player);
     assert!(page.direct_chat_parked(&chat) && !page.direct_focused(1, &player));
+    page.sync_default_chat(Some(&Channel::link(&live[0]).unwrap()));
+    assert_eq!(visible().as_ref(), Some(&chat), "a new first preview preserves the watched chat");
     page.root.set_visible(false);
     assert_eq!(chat.parent().as_ref(), Some(stage.upcast_ref()));
     assert!(!chat.can_target());
@@ -153,6 +240,7 @@ fn idleterino_direct_first_chat_without_manual() {
     });
     page.points_viewer("third_viewer");
     page.sync_twitch_list();
+    assert_eq!(loading().1, chat, "cover the previous viewer until reload completes");
     fixture_wait("fresh chat after identity change", &|| reloads.get() == 1 && !chat.is_loading());
     assert_eq!(expect_chat("beta", &one), chat);
     assert_eq!(player_starts.get(), 0);
@@ -172,6 +260,11 @@ fn idleterino_direct_first_chat_without_manual() {
     assert!(old.parent().is_none() && visible().is_none());
     page.set_catalog(&live, &[], true);
     let current = expect_chat("alpha", &two);
+    current.reload();
+    let (failed_cover, _) = loading();
+    let error = gtk::glib::Error::new(webkit6::NetworkError::Transport, "fixture");
+    current.emit_by_name::<bool>("load-failed", &[&webkit6::LoadEvent::Started, &current.uri().unwrap(), &error]);
+    assert!(!current.is_visible() && failed_cover.parent().is_none());
     page.twitch_logged_out.set([false, true, false, false]);
     page.forget_twitch_confirmation(2);
     page.refresh();

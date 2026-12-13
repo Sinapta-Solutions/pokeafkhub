@@ -3408,9 +3408,11 @@ impl<W: Write> Bridge<'_, W> {
             let response = self
                 .replies
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .map_err(
-                    |_| "O painel não respondeu. Confira o resultado no jogo antes de repetir.",
-                )?;
+                .map_err(|error| match error {
+                    RecvTimeoutError::Disconnected if request["action"] == "live_discovery" =>
+                        "A extensão foi desconectada.",
+                    _ => "O painel não respondeu. Confira o resultado no jogo antes de repetir.",
+                })?;
             if response.id == id {
                 self.require_identity()?;
                 return response.ok.ok_or_else(|| {
@@ -6988,6 +6990,25 @@ mod tests {
     #[cfg(feature = "toolbar")]
     #[test]
     fn live_discovery_diagnostics_are_fixed_and_quiet_for_busy() {
+        let identity = Mutex::new(LiveIdentity {
+            revision: 1,
+            profile: Some(serde_json::from_value(json!({"character": "fixture"})).unwrap()),
+            manual: None,
+        });
+        let (sender, replies) = mpsc::channel();
+        drop(sender);
+        let mut bridge = Bridge {
+            identity: &identity, revision: 1, character: "fixture".into(),
+            output: Vec::new(), replies, sequence: 0,
+            #[cfg(feature = "dev-logs")] failure: None,
+            #[cfg(feature = "dev-logs")] last_stage: None,
+            #[cfg(feature = "dev-logs")] failure_evidence: None,
+        };
+        let disconnected = bridge.exchange(&json!({"action":"live_discovery"})).unwrap_err();
+        assert_eq!(live_discovery_bridge_code(&disconnected), "live_discovery.bridge.disconnected");
+        // Losing a reply to a transaction is still an uncertain outcome.
+        let uncertain = bridge.exchange(&json!({"action":"sale"})).unwrap_err();
+        assert!(uncertain.contains("Confira o resultado no jogo antes de repetir"));
         assert_eq!(
             live_discovery_bridge_code(
                 "O painel não respondeu. Confira o resultado no jogo antes de repetir."

@@ -304,6 +304,7 @@ async function prepareContent(tab) {
     }
     const documentId = await currentDocumentId(current);
     if (!unchanged()) throw new Error("A página do PokéAFK mudou.");
+    let profile = revision.profile;
     let ready = await pingContent(current, documentId);
     if (!ready) {
         const claimed = await chrome.scripting.executeScript({
@@ -327,14 +328,24 @@ async function prepareContent(tab) {
         if (!unchanged() || current.id !== tab.id || current.url !== tab.url) {
             throw new Error("A aba do PokéAFK mudou durante a preparação.");
         }
+        profile = revision.profile;
         ready = await pingContent(current, documentId);
     }
-    if (!ready || !unchanged() || await currentDocumentId(current) !== documentId || !unchanged()) {
-        throw new Error("A extensão não conseguiu preparar a página do PokéAFK.");
-    }
-    current = await uniqueGameTab();
-    if (!unchanged() || current.id !== tab.id || current.url !== tab.url) {
-        throw new Error("A página do PokéAFK mudou durante a preparação.");
+    // A character can change in the same document before its first identity is accepted.
+    for (let retry = false; ; retry = true) {
+        if (!ready || !unchanged() || await currentDocumentId(current) !== documentId || !unchanged()) {
+            throw new Error("A extensão não conseguiu preparar a página do PokéAFK.");
+        }
+        current = await uniqueGameTab();
+        if (!unchanged() || current.id !== tab.id || current.url !== tab.url) {
+            throw new Error("A página do PokéAFK mudou durante a preparação.");
+        }
+        if (profile === revision.profile) break;
+        if (retry) throw new Error("A conta mudou durante a preparação.");
+        profile = revision.profile;
+        const fresh = await pingContent(current, documentId);
+        if (!fresh || fresh.token !== ready.token) throw new Error("A página do PokéAFK mudou.");
+        ready = fresh;
     }
     rememberDocument(current.id, ready.token, ready.href, documentId);
     updateIdentity(current.id, ready.token, ready.href, ready.identity);
@@ -353,6 +364,7 @@ async function prepareExistingTab() {
     try {
         const tab = await uniqueGameTab();
         await ensureContent(tab);
+        connectNative();
     } catch {
         // No target tab or an incomplete install leaves requests fail-closed until the page is ready.
     }
@@ -380,17 +392,22 @@ async function registerReadyDocument(message, sender) {
 
 async function acceptIdentity(message, sender) {
     const tabId = sender.tab.id;
+    if (!validDocumentId(sender.documentId)) return false;
     const session = documentSessions.get(tabId);
-    if (!session || session.token !== message.token || session.href !== message.href
-        || sender.documentId !== session.documentId) return false;
+    if (session && (session.token !== message.token || session.href !== message.href
+        || sender.documentId !== session.documentId)) return false;
+    const revision = revisionFor(tabId);
+    const profile = {};
+    revision.profile = profile;
+    if (!session) return false;
     try {
         const tab = await uniqueGameTab();
-        if (tab.id !== tabId || tab.url !== session.href
+        if (tab.id !== tabId || tab.url !== session.href || revision.profile !== profile
             || documentSessions.get(tabId) !== session) return false;
         updateIdentity(tabId, session.token, session.href, message);
         return true;
     } catch {
-        clearIdentity(tabId);
+        if (revision.profile === profile && documentSessions.get(tabId) === session) clearIdentity(tabId);
         return false;
     }
 }
@@ -878,3 +895,6 @@ chrome.tabs.onRemoved.addListener(tabId => {
     documentRevisions.delete(tabId);
     injections.delete(tabId);
 });
+
+// MV3 can wake with a game page already open and no new startup or READY event.
+void prepareExistingTab();

@@ -11,10 +11,10 @@ use std::{cmp::Reverse, time::Instant};
 
 const ORDER: [Kind; 3] = [Kind::Drop, Kind::Xp, Kind::Capture];
 const ROW_HEIGHT: i32 = 33;
+const STORE_WIDTH: i32 = 76;
 
 pub(super) struct Dashboard {
     pub(super) root: gtk::Box,
-    pub(super) manual: gtk::MenuButton,
     disconnected: gtk::Label,
     deck: gtk::Box,
     cards: gtk::Box,
@@ -189,6 +189,8 @@ fn channel_line(name: &gtk::Label, gains: &impl IsA<gtk::Widget>, next: &gtk::La
     grid.set_column_homogeneous(true);
     grid.set_hexpand(true);
     grid.set_valign(gtk::Align::Center);
+    name.set_margin_end(8);
+    gains.set_margin_end(8);
     grid.attach(name, 0, 0, 10, 1);
     grid.attach(gains, 10, 0, 14, 1);
     grid.attach(next, 24, 0, 9, 1);
@@ -232,31 +234,8 @@ impl Dashboard {
     pub(super) fn new() -> Self {
         let root = gtk::Box::new(Vertical, 0);
         root.add_css_class("tw-dashboard");
-        let header = gtk::Box::new(Horizontal, 10);
+        let header = cell("Bônus de live", "lives-section-title");
         header.set_height_request(55);
-        header.append(&cell("Bônus de live", "lives-section-title"));
-        let manual = gtk::MenuButton::new();
-        manual.add_css_class("tw-manual");
-        manual.set_valign(gtk::Align::Center);
-        manual.set_cursor_from_name(Some("pointer"));
-        let controls = gtk::Box::new(Horizontal, 9);
-        let sliders = gtk::DrawingArea::new();
-        sliders.set_size_request(16, 16);
-        sliders.set_valign(gtk::Align::Center);
-        sliders.set_draw_func(|w, cr, _, _| {
-            let c = w.color();
-            cr.set_source_rgb(c.red().into(), c.green().into(), c.blue().into());
-            for (x, y) in [(4., 3.), (9., 8.), (3., 13.)] {
-                cr.rectangle(0., y - 0.75, 16., 1.5);
-                cr.rectangle(x, y - 2., 4., 4.);
-            }
-            let _ = cr.fill();
-        });
-        controls.append(&sliders);
-        controls.append(&label("Ajustes manuais", "tw-adjust"));
-        manual.set_child(Some(&controls));
-        manual.update_property(&[gtk::accessible::Property::Label("Ajustes manuais")]);
-        header.append(&manual);
         root.append(&header);
         let disconnected = label("Conecte a Twitch à conta atual para ver os bônus.", "tw-time-caption");
         disconnected.set_wrap(true);
@@ -323,9 +302,10 @@ impl Dashboard {
         today.set_margin_end(9);
         gains.append(&today);
         let headings = channel_line(&cell("Canal", "tw-heading"), &gains, &cell("Próximo bônus", "tw-heading"));
-        let slot = gtk::Box::new(Horizontal, 0);
-        slot.set_width_request(76);
-        headings.append(&slot);
+        let store = label("Loja", "tw-heading");
+        store.set_xalign(0.5);
+        store.set_width_request(STORE_WIDTH);
+        headings.append(&store);
         let channels = gtk::Box::new(Vertical, 0);
         channels.set_valign(gtk::Align::Start);
         let empty_channels = label("Sem ganhos ou próximos bônus.", "tw-time-caption");
@@ -339,9 +319,8 @@ impl Dashboard {
         root.append(&tables);
         deck.set_visible(false);
         tables.set_visible(false);
-        manual.set_sensitive(false);
         Self {
-            root, manual, disconnected, deck, cards, week, tables, timers, bars, totals, today,
+            root, disconnected, deck, cards, week, tables, timers, bars, totals, today,
             channels, rows: RefCell::default(), records, empty_records, empty_channels,
             scrolls: [left, right], profile: RefCell::default(), updated: Cell::new(None), width: Cell::new(0),
         }
@@ -433,11 +412,13 @@ impl ChannelRow {
         line.add_css_class("tw-data-row");
         line.set_height_request(ROW_HEIGHT);
         let slot = gtk::Box::new(Horizontal, 0);
-        slot.set_width_request(76);
+        slot.set_width_request(STORE_WIDTH);
+        // Keep this column fixed even when the expanding button appears.
+        slot.set_hexpand(false);
         let shop = gtk::Button::with_label("Loja  ↗");
         shop.add_css_class("tw-shop");
         shop.set_valign(gtk::Align::Center);
-        shop.set_halign(gtk::Align::End);
+        shop.set_halign(gtk::Align::Center);
         shop.set_hexpand(true);
         shop.set_cursor_from_name(Some("pointer"));
         shop.update_property(&[gtk::accessible::Property::Label(&format!("Loja de {slug}"))]);
@@ -501,11 +482,6 @@ impl ChannelRow {
 }
 
 impl LivesPage {
-    pub(super) fn bind_dashboard(self: &Rc<Self>) {
-        self.setup_report_button(&self.dashboard.manual);
-        self.refresh_dashboard();
-    }
-
     pub(crate) fn refresh_dashboard(self: &Rc<Self>) {
         let d = &self.dashboard;
         d.root.set_visible(self.filter.get() != Some(Platform::Kick));
@@ -528,13 +504,11 @@ impl LivesPage {
             d.profile.replace(active.as_ref().map(|(key, a)| (key.clone(), a.owner.clone())));
         }
         if changed {
-            d.manual.popdown();
             d.updated.set(None);
             d.records.remove_all();
             for scroll in &d.scrolls {
                 scroll.vadjustment().set_value(0.);
             }
-            d.manual.set_sensitive(active.is_some());
             d.disconnected.set_visible(active.is_none());
             d.deck.set_visible(active.is_some());
             d.tables.set_visible(active.is_some());

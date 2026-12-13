@@ -548,66 +548,15 @@ fn idleterino_direct_switches_channels() {
     pin.emit_clicked();
     assert!(page.program.borrow()[0].saved.prefs.favorites.contains("alpha"));
     assert_eq!(page.fixture_default_views(),Some((player.clone(),chat.clone())));
-    let outer=page.root.child().unwrap().downcast::<gtk::ScrolledWindow>().unwrap().vadjustment();
-    outer.set_value(outer.upper());
-    fixture_quiet(180);
-    let manual = &page.dashboard.manual;
-    let report = manual.popover().unwrap();
-    let open_report = || {
-        assert!(manual.is_sensitive() && manual.is_mapped());
-        assert!(manual.grab_focus());
-        fixture_quiet(120);
-        manual.popup();
-        fixture_quiet(190);
-        eprintln!("TWITCH_MANUAL active={} mapped={} width={} height={}",manual.is_active(),report.is_mapped(),report.width(),report.height());
-        assert!(report.is_mapped() && report.width() >= 300);
-        let pane=report.child().unwrap().downcast::<gtk::ScrolledWindow>().unwrap();
-        let body=pane.child().unwrap().first_child().unwrap().downcast::<gtk::Box>().unwrap();
-        (pane,body)
-    };
-    let (pane, history)=open_report();
-    let button=|name:&str|menu_button(&history,name);
-    button("Salvar resumo em PNG").emit_clicked();
-    let folder=profile.file.parent().unwrap().join("relatorios");
-    let export=std::fs::read_dir(folder).unwrap().next().unwrap().unwrap().path();
-    let png=std::fs::read(&export).unwrap();
-    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
-    use std::os::unix::fs::PermissionsExt;
-    assert_eq!(std::fs::metadata(export).unwrap().permissions().mode()&0o777,0o600);
-    if let Some(dest)=std::env::var_os("FIXTURE_CAPTURE_DIR"){
-        std::fs::write(std::path::PathBuf::from(dest).join("weekly.png"),png).unwrap();
+    {
+        let states=page.program.borrow();
+        let estimate=&states[0].outside[0];
+        assert_eq!((estimate.slug.as_str(),estimate.spent),("alpha",340));
+        assert_eq!(estimate.packages,[program::Package { kind: program::Kind::Xp, hours: 1 }]);
+        assert!(states[0].saved.ledger.entries.is_empty());
     }
-    let mut labels=vec![history.clone().upcast::<gtk::Widget>()];
-    let mut estimate=false;
-    while let Some(w)=labels.pop() {
-        if w.downcast_ref::<gtk::Label>().is_some_and(|l| l.text().contains("alpha · −340 pts · XP 1 h")) { estimate=true; break }
-        let mut child=w.first_child();
-        while let Some(c)=child {child=c.next_sibling();labels.push(c)}
-    }
-    assert!(estimate && page.program.borrow()[0].saved.ledger.entries.is_empty());
-    let adjust=pane.vadjustment();
-    adjust.set_value((adjust.page_size()-58.0).max(0.0));
-    fixture_quiet(180);
-    if let Some(dest)=std::env::var_os("FIXTURE_CAPTURE_DIR") {
-        let file=std::path::PathBuf::from(dest).join("outside.png");
-        assert!(std::process::Command::new("/usr/bin/grim").arg(file).status().unwrap().success());
-    }
+    assert_eq!(page.rewards.sends.get(),0);
     eprintln!("TWITCH_OUTSIDE account=1 price=350 drop=340 hint=xp1 confirmed=0 sends=0");
-    button("XP +1 h").emit_clicked();
-    assert_eq!(page.program.borrow()[0].saved.ledger.entries.len(),1);
-    assert!(page.program.borrow()[0].saved.ledger.entries[0].source.is_none());
-    assert_eq!(page.rewards.sends.get(),0);
-    fixture_wait("adjustment applied", &||!report.is_mapped());
-    let (_,updated)=open_report();
-    button("XP +1 h").emit_clicked();
-    assert_eq!(page.program.borrow()[0].saved.ledger.entries.len(),1);
-    menu_button(&updated,"Desfazer").emit_clicked();
-    fixture_wait("manual adjustment undone", &||!report.is_mapped());
-    assert!(page.program.borrow()[0].saved.ledger.entries.is_empty());
-    assert_eq!(page.rewards.sends.get(),0);
-    outer.set_value(0.);
-    fixture_quiet(200);
-    eprintln!("TWITCH_REPORT png=true mode=600 manual=1h undone=true stale_ignored=true spend=0");
     assert_eq!(page.program.borrow()[0].saved.prefs.limit,2);
     eprintln!("TWITCH_OPTIONS viewer=bound limit=1..2 favorite=alpha unchanged_media=true");
     let listed = |slug:&str| page.selection_buttons.borrow().iter().any(|(c,_)| c.platform==Platform::Twitch && c.name == slug);

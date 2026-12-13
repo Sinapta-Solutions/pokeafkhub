@@ -2207,6 +2207,10 @@ impl LivesPage {
                 open.set_hexpand(count.is_none());
             }
             if restored { self.show_selection(false); }
+            #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+            if self.twitch_pair.get() && self.auto.is_active() && self.selected.borrow().is_none() {
+                self.show_empty_selection();
+            }
             return;
         }
         let current = self.root.root().and_then(|root| root.downcast::<gtk::Window>().ok())
@@ -2287,6 +2291,23 @@ impl LivesPage {
         self.auto.set_sensitive(self.auto_dir.is_some() && scope.is_some());
     }
 
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    pub(crate) fn show_game_wait(&self, connected: bool) {
+        if !self.twitch_pair.get() || self.selected.borrow().is_some()
+            || self.auto_scope.borrow().is_some() || !self.catalog.borrow().is_empty()
+        {
+            return;
+        }
+        let (title, hint) = if connected {
+            ("Confirmando conta…", "Aguardando o Jogo para carregar as lives.")
+        } else {
+            ("Jogo desconectado", "Aguardando a reconexão da conta.")
+        };
+        self.player.set(title, hint);
+        self.chat.set("Chat em espera", hint);
+        self.auto_state.set_text("Em espera");
+    }
+
     fn show_auto_preference(&self, enabled: bool) {
         self.updating_auto.set(true);
         self.auto.set_active(enabled);
@@ -2303,6 +2324,10 @@ impl LivesPage {
         };
         self.auto.set_tooltip_text(Some(label));
         self.auto.update_property(&[gtk::accessible::Property::Label(label)]);
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        if self.twitch_pair.get() && self.selected.borrow().is_none() {
+            self.show_empty_selection();
+        }
         #[cfg(feature = "lives-media")]
         self.sync_selected_hint();
     }
@@ -2390,13 +2415,29 @@ impl LivesPage {
                 "O chat não pôde ser carregado.",
             );
         } else {
-            self.player.set(
-                "Nenhuma live selecionada",
-                "O vídeo aparece ao selecionar um canal.",
-            );
-            self.chat
-                .set("Chat em espera", "O chat aparece ao selecionar um canal.");
+            self.show_empty_selection();
         }
+    }
+
+    fn show_empty_selection(&self) {
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        if self.twitch_pair.get() && self.auto.is_active() {
+            if self.catalog.borrow().iter().any(|c| c.platform == Platform::Twitch) {
+                self.player.set("Auto em espera", "Aguardando um canal disponível.");
+            } else if self.complete.get() {
+                self.player.set("Sem canais ao vivo", "O Auto aguarda a próxima live.");
+            } else {
+                self.player.set("Carregando canais…", "Aguardando a lista do Jogo.");
+            }
+            self.chat.set("Chat em espera", "O chat abre junto com o canal.");
+            return;
+        }
+        self.player.set(
+            "Nenhuma live selecionada",
+            "O vídeo aparece ao selecionar um canal.",
+        );
+        self.chat
+            .set("Chat em espera", "O chat aparece ao selecionar um canal.");
     }
 
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
@@ -5406,17 +5447,17 @@ pub(crate) fn build(
         let next = idleterino::Preview::new(&second);
         videos.set_homogeneous(true);
         for (preview, frame) in [(&first, &media), (&next, &video_frame(&second))] {
-            let tile = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let tile = &preview.tile;
             let picture = gtk::Overlay::new();
             picture.set_child(Some(frame));
             picture.add_overlay(&preview.photo);
             picture.set_clip_overlay(&preview.photo, true);
+            picture.add_overlay(&preview.loading);
+            picture.set_clip_overlay(&preview.loading, true);
             tile.append(&picture);
             tile.append(&preview.footer.root);
-            if preview.button == next.button {
-                next.button.bind_property("visible", &tile, "visible").sync_create().build();
-            }
-            videos.append(&tile);
+            tile.set_visible(preview.button == first.button);
+            videos.append(tile);
         }
         [first, next]
     };
@@ -5782,7 +5823,7 @@ pub(crate) fn build(
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
     if idleterino::enabled() {
         page.setup_twitch_menu(&_directory_header);
-        page.bind_dashboard();
+        page.refresh_dashboard();
     }
     page.set_video_hidden(false);
     page.show_auto_preference(false);
