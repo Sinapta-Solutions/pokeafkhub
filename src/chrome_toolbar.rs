@@ -569,6 +569,10 @@ impl crate::chrome_lives_auto::Player for AutoRuntimePlayer {
     fn failed(&self, handle: &Self::Handle) -> bool {
         handle.failed.get()
     }
+    fn focused(&self, handle: &Self::Handle) -> bool {
+        chrome_lives::idleterino::enabled() && self.lives.upgrade()
+            .is_some_and(|page| page.direct_focused(handle.scope.account, &handle.view))
+    }
     fn can_focus(&self, handle: &Self::Handle) -> bool {
         if !chrome_lives::idleterino::enabled() || handle.failed.get() || !handle.view.is_visible() { return false; }
         let Some(page) = self.lives.upgrade() else { return false };
@@ -590,8 +594,7 @@ impl crate::chrome_lives_auto::Player for AutoRuntimePlayer {
         #[cfg(test)]
         if self.fail_close.get() { return Err(()); }
         let page = self.lives.upgrade();
-        let focused = chrome_lives::idleterino::enabled() && page.as_ref()
-            .is_some_and(|p| p.direct_focused(handle.scope.account, &handle.view));
+        let focused = self.focused(handle);
         if let Some(page) = &page { page.park_preview(&handle.view); }
         let owned = || std::iter::once(&handle.view).chain(handle.direct_chat.iter()).filter(|_| !focused);
         if owned().any(|v|

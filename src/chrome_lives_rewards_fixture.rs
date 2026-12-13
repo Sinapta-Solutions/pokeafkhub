@@ -202,6 +202,13 @@ fn twitch_store_checks_receipts_and_never_retries_an_uncertain_charge() {
     std::fs::write(&guard, "hold").unwrap();
     assert!(!page.submit_rewards(&profile, vec![item.clone()]));
     assert_eq!(page.rewards.sends.get(), 0);
+    std::fs::write(&guard, "1 free-only").unwrap();
+    assert!(!page.submit_rewards(&profile, vec![item.clone()]));
+    assert_eq!(
+        page.rewards.sends.get(),
+        0,
+        "free-only never permits a spend"
+    );
     std::fs::remove_file(guard).unwrap();
     status.busy = true;
     crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();

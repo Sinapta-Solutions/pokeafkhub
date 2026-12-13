@@ -359,7 +359,15 @@ fn runtime_auto_two_platforms_same_account() {
             if !switch.is_active() {
                 assert!(switch.is_mapped() && photos.iter().all(|p| p.is_mapped()));
                 assert!([&player, other_view].iter().all(|v| v.is_mapped() && v.opacity() == 0.0 && !v.can_target()));
-                let [a, b] = h.lives.fixture_photos().map(|p| p.expect("photo for watched channel"));
+                // The 5-minute CDN bucket can change during a swap. Compare the
+                // channel-specific pixels, not the addresses of refreshed textures.
+                let [a, b] = h.lives.fixture_photos().map(|p| {
+                    let texture = p.expect("photo for watched channel").downcast::<gtk::gdk::Texture>().unwrap();
+                    assert_eq!((texture.width(), texture.height()), (1, 1));
+                    let mut pixel = [0u8; 4];
+                    texture.download(&mut pixel, 4);
+                    pixel
+                });
                 assert_ne!(a, b);
                 if captures == 0 {
                     first_photos = Some([a, b]);
@@ -527,7 +535,9 @@ fn runtime_auto_two_platforms_same_account() {
                 assert!(!details().contains("Kick"));
                 assert!(status.text().contains("+20 hoje"), "{}", status.text());
                 assert!(details().contains("Renovação de bônus desligada"));
-                assert!(status.text().contains("1.272 pts"), "{}", status.text());
+                // The same reader now sees the third, unopened channel (417).
+                wait("all three balances including the unopened chat", &|| status.text().contains("1.689 pts"));
+                assert!(details().contains("Saldos atuais 3/3"));
                 let open = status.parent().unwrap().downcast::<gtk::Button>().unwrap();
                 open.emit_clicked();
                 wait("Twitch activity opens Lives", &|| h.lives.root.is_mapped());
@@ -715,9 +725,53 @@ fn runtime_auto_two_platforms_same_account() {
             .all(|(url, view)| view.parent().is_some() != url.starts_with("https://kick.com/"))
     );
 
-    let failed_twitch = &views["https://www.twitch.tv/alpha"];
+    let mut failed_twitch = views["https://www.twitch.tv/alpha"].clone();
+    if direct {
+        nav("lives");
+        wait("Lives visible before the third manual pick", &|| h.lives.root.is_mapped());
+        let click = |slug| h.lives.fixture_existing_stream_button("twitch", slug).emit_clicked();
+        click("alpha");
+        assert_eq!(h.lives.fixture_default_views().unwrap().0, failed_twitch);
+        let beta = &views["https://www.twitch.tv/beta"];
+        let before = sample(beta);
+        click("gamma");
+        let gamma = h.lives.fixture_default_views().unwrap().0;
+        assert_eq!(h.lives.auto_manual_url(1).as_deref(), Some("https://www.twitch.tv/gamma"));
+        assert!(beta.parent().is_some(), "clicking gamma retired the unfocused Twitch video");
+        assert!(failed_twitch.parent().is_none());
+        wait("new manual video loaded", &|| gamma.title().as_deref() == Some("video-neutral"));
+        let end = Instant::now() + Duration::from_millis(2200);
+        while Instant::now() < end { step(); }
+        assert_eq!(beta.uri().as_deref(),Some("http://127.0.0.1:18765/player.html?stream=twitch/beta"));
+        let after = sample(beta);
+        assert_eq!(before["origin"], after["origin"]);
+        assert_ne!(before["time"], after["time"]);
+        assert_eq!(h.lives.fixture_watching()[1].1.as_ref(), Some(beta));
+        assert_eq!(count(true,false), 2);
+        assert_eq!(count(false,false), 1);
+        assert!(crate::chrome_restock::live_playback_preference(&dir, 1, "Alpha"));
+        assert!(sample(&gamma)["frames"].as_u64().unwrap_or(0)>0);
+        h.lives.fixture_clear_manual();
+        wait("Auto fills the released manual slot", &|| count(true,false)==3);
+        // The priority list, not the old focus, chooses who takes the vacancy.
+        let (url, replacement) = TEST_RUNTIME_MEDIA.with(|events| {
+            let events = events.borrow();
+            let start = events.iter().rev().find(|e| e.0 && e.2.starts_with("https://www.twitch.tv/")).unwrap();
+            (start.2.clone(), start.3.upgrade().unwrap())
+        });
+        assert!(matches!(url.as_str(), "https://www.twitch.tv/alpha" | "https://www.twitch.tv/gamma"));
+        assert_ne!(replacement, failed_twitch);
+        assert_ne!(replacement, gamma);
+        failed_twitch = replacement;
+        wait("new Auto player ready", &|| failed_twitch.title().as_deref()==Some("video-neutral"));
+        let expected = format!("twitch/{}", url.rsplit('/').next().unwrap());
+        assert_eq!(sample(&failed_twitch)["stream"], expected);
+        assert!(beta.parent().is_some());
+        eprintln!("TWITCH_THIRD_PICK auto=true beta_continues=true gamma_moving=true slot_refilled=true");
+    }
+    let retired = usize::from(direct);
     failed_twitch.load_uri("about:blank");
-    wait("changed Twitch document retires Auto view", &|| count(false, false) == 1);
+    wait("changed Twitch document retires Auto view", &|| count(false, false) == retired + 1);
     assert!(failed_twitch.parent().is_none());
     #[cfg(feature = "dev-logs")]
     {
@@ -734,7 +788,7 @@ fn runtime_auto_two_platforms_same_account() {
     status.document_token = Some("doc-2".into());
     crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
     TEST_KICK_CONFIRMATION.with(|entry| entry.replace(Some(proof)));
-    wait("old Twitch scope retired", &|| count(false, false) == 2);
+    wait("old Twitch scope retired", &|| count(false, false) == retired + 2);
     let until = Instant::now() + Duration::from_millis(2300);
     while Instant::now() < until {
         step();
@@ -744,7 +798,7 @@ fn runtime_auto_two_platforms_same_account() {
         2,
         "late old-document proof cannot restart Kick"
     );
-    assert_eq!(count(true, false), 2, "old catalog cannot restart Twitch");
+    assert_eq!(count(true, false), retired + 2, "old catalog cannot restart Twitch");
     #[cfg(feature = "dev-logs")]
     if direct {
         let tab = &h.nav.iter().find(|(name,_)| *name == "lives").unwrap().1;

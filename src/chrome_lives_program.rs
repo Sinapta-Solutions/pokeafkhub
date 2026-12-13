@@ -206,6 +206,7 @@ pub(super) struct Account {
     pub revision: u64,
     pub owner: Rc<()>,
     pub trial: Option<Trial>,
+    pub rotate_after: Option<Instant>,
     pub chat_notices: BTreeMap<(String, u8), Instant>,
     pub notices: std::collections::VecDeque<options::Notice>,
     pub recent_redemptions: std::collections::VecDeque<String>,
@@ -694,7 +695,9 @@ impl Account {
         kept.truncate(limit);
         let mut waiting = waiting.into_iter();
         kept.extend(waiting.by_ref().take(limit - kept.len()));
-        if rotate {
+        // Idleterino rotates at the points poll, not on every UI tick. Filling
+        // vacancies and removing unavailable channels must remain immediate.
+        if rotate && self.rotate_after.is_none_or(|deadline| now >= deadline) {
             kept.sort_by_key(|v| std::cmp::Reverse(v.0));
             for slot in &mut kept {
                 let Some(candidate) = waiting.next() else {
@@ -885,6 +888,9 @@ impl LivesPage {
         }
         // A single empty turn retires an expired player even if no alternative is live.
         let mut chosen = a.choose(eligible, running, manual, now);
+        if a.rotate_after.is_none_or(|deadline| now >= deadline) {
+            a.rotate_after = Some(now + points::INTERVAL);
+        }
         chosen.retain(|c| !recycle.contains(c));
         drop(accounts);
         for slug in idle {
@@ -966,6 +972,22 @@ mod tests {
         );
         state.channels.insert("c".into(), data(101));
         assert_eq!(chosen(&state), BTreeSet::from([b.clone(), c.clone()]));
+        state.rotate_after = Some(now + points::INTERVAL);
+        let peer = BTreeSet::from([&a]);
+        let rest = BTreeSet::from([&a, &c]);
+        assert_eq!(
+            state.choose(&rest, &peer, true, now),
+            BTreeSet::from([a.clone()])
+        );
+        assert_eq!(
+            state.choose(&rest, &peer, true, now + points::INTERVAL),
+            BTreeSet::from([c.clone()])
+        );
+        assert_eq!(
+            state.choose(&rest, &BTreeSet::new(), true, now),
+            BTreeSet::from([c.clone()])
+        );
+        state.rotate_after = None;
         state.trial = Some(Trial::new(
             [("a".to_owned(), now), ("b".to_owned(), now)],
             now,

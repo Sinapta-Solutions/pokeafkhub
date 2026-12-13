@@ -137,6 +137,7 @@ pub(crate) trait Player {
     fn twitch_limit(&self, _scope:&Scope) -> usize { 2 }
     fn twitch_plan(&self, _scope:&Scope, _eligible:&BTreeSet<&Channel>, _running:&BTreeSet<&Channel>, _manual:bool) -> Option<BTreeSet<Channel>> { None }
     fn failed(&self, _: &Self::Handle) -> bool { false }
+    fn focused(&self, _: &Self::Handle) -> bool { false }
     fn can_focus(&self, _: &Self::Handle) -> bool { false }
     // An error means the handle may still be alive; it must remain tracked and retried.
     fn close(&mut self, handle: &mut Self::Handle) -> Result<(), Self::Error>;
@@ -211,7 +212,16 @@ impl<P: Player> Auto<P> {
             if matching.is_some_and(|i| self.player.can_focus(&running[i].handle)) {
                 return Ok(());
             }
-            let close = matching.or_else(|| (same_platform.len() >= limit).then(|| *same_platform.last().unwrap()));
+            // Changing the focused Twitch channel must leave its Auto companion running.
+            let close = matching.or_else(|| {
+                if same_platform.len() < limit { return None; }
+                if channel.platform == Platform::Twitch
+                    && let Some(i) = same_platform.iter().copied().find(|&i| self.player.focused(&running[i].handle))
+                {
+                    return Some(i);
+                }
+                same_platform.last().copied()
+            });
             let Some(index) = close else { break };
             running[index].closing = true;
             match self.player.close(&mut running[index].handle) {

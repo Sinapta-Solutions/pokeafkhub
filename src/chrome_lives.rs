@@ -4882,6 +4882,11 @@ impl LivesPage {
         } else {
             #[cfg(feature = "lives-media")]
             if !self.prepare_manual_admission(item) { return; }
+            #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+            if item.platform == Platform::Twitch && idleterino::enabled() {
+                self.program.borrow_mut()[self.account_index()].rotate_after =
+                    Some(std::time::Instant::now() + points::INTERVAL);
+            }
             #[cfg(feature = "lives-media")]
             let previous = self.selected.borrow().clone();
             #[cfg(feature = "lives-media")]

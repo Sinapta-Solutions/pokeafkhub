@@ -64,6 +64,8 @@ struct Target {
     session: String,
     profile: PathBuf,
     document: Option<(String, String)>,
+    // A one-shot list reader is never a player or a mounted chat.
+    reader_owner: Option<Rc<()>>,
 }
 
 impl LivesPage {
@@ -123,7 +125,78 @@ impl LivesPage {
             return None;
         }
         let profile = state.file.clone()?;
-        Some(Target { channel, href, account, revision, parked, selection, character, session, document, profile })
+        Some(Target { channel, href, account, revision, parked, selection, character, session, document, profile, reader_owner: None })
+    }
+
+    fn bonus_current(&self, view: &WebView, target: &Target, revision: u64) -> bool {
+        let Some(owner) = &target.reader_owner else {
+            return self.bonus_target(target.account, view, revision).as_ref() == Some(target);
+        };
+        let Some(check) = self.store_target(target.account, &target.channel.name) else { return false };
+        let scope = &check.scope;
+        Rc::ptr_eq(owner, &check.owner) && check.account_file == target.profile
+            && scope.character == target.character && scope.session == target.session
+            && target.document.as_ref().is_some_and(|(href, token)| {
+                *href == scope.document_href && *token == scope.document_token
+            })
+            && target.revision == revision && self.points_current(scope, &check.session)
+            && self.points.viewer.borrow().as_deref() == Some(self.program.borrow()[self.account_index()].viewer.as_str())
+            && self.catalog.borrow().contains(&target.channel)
+            && self.open_points_chat(target.account, &target.channel).is_none()
+            && view.parent().is_none() && !view.is_loading()
+            && view.network_session().as_ref() == Some(&check.session)
+            && view.uri().as_deref() == Some(target.href.as_str())
+    }
+
+    // Idleterino checks every partner, not just the two players. Reuse the
+    // account's serialized, video-free reader until the claim has settled.
+    pub(super) async fn check_list_bonus(
+        self: &Rc<Self>, view: &WebView, scope: &Scope, channel: &Channel,
+    ) {
+        let account = scope.account;
+        let Some(dir) = self.auto_dir.as_deref() else { return };
+        let Some(check) = self.store_target(account, &channel.name) else { return };
+        if check.scope != *scope || self.bonus.busy.get() || self.rewards.busy.get() { return }
+        let href = channel.direct_routes().chat;
+        let Some(script) = chest::observe_script(&channel.name, &href) else { return };
+        let revision = Rc::new(Cell::new(0u64));
+        let changed = view.connect_load_changed({
+            let revision = revision.clone();
+            move |_, event| if event == webkit6::LoadEvent::Started {
+                revision.set(revision.get().wrapping_add(1));
+            }
+        });
+        let target = Target {
+            channel: channel.clone(), href, account, revision: 0, parked: true, selection: None,
+            character: scope.character.clone(), session: scope.session.clone(),
+            document: Some((scope.document_href.clone(), scope.document_token.clone())),
+            profile: check.account_file, reader_owner: Some(check.owner),
+        };
+        let check_offer = async {
+            if !self.bonus_current(view, &target, revision.get()) { return }
+            let read = view.evaluate_javascript_future(&script, Some("pokehub-free-bonus"), None);
+            let Ok(Ok(sample)) = gtk::glib::future_with_timeout(Duration::from_secs(2), read).await else { return };
+            if !sample.is_string() || !self.bonus_current(view, &target, revision.get()) { return }
+            let observer = Rc::new(RefCell::new(Observer::default()));
+            let result = observer.borrow_mut().observe(account, &channel.name, &target.href, 0, &sample.to_str());
+            let path = attempt_path(dir, account, &channel.name);
+            match result {
+                Observation::Absent => self.chest_available(&target, false),
+                Observation::Found(offer) if !path.exists() => {
+                    self.chest_available(&target, true);
+                    if !self.allows_bonus(view, &target) { return }
+                    let before = channel_points(view).await;
+                    if self.dispatch_bonus(view, &target, &offer, revision.clone(), &path, observer, before) {
+                        while self.bonus.busy.get() {
+                            gtk::glib::timeout_future(Duration::from_millis(100)).await;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        };
+        check_offer.await;
+        view.disconnect(changed);
     }
 
     pub(super) fn watch_bonus(self: &Rc<Self>, chat: &WebView, account: u8) {
@@ -283,7 +356,10 @@ impl LivesPage {
         // During a supervised dev run the operator may restrict which otherwise
         // eligible chat can proceed. The restriction never grants authorization.
         match std::fs::read_to_string(dir.join("twitch-bonus/validation-only")) {
+            // A free-only run keeps the existing spend interlock in place.
+            Ok(rule) if rule.trim() == format!("{account} free-only") => {}
             Ok(rule) => {
+                if target.reader_owner.is_some() { return false; }
                 let screen = if self.root.is_mapped() && view.is_mapped() && !target.parked {
                     "visible"
                 } else if !self.root.is_mapped() {
@@ -341,7 +417,7 @@ impl LivesPage {
         };
         let Some(script) = chest::claim_script(offer) else { return false };
         crate::chrome_restock::with_live_document(dir, &scope, || {
-            if self.bonus_target(account, view, revision.get()).as_ref() != Some(target) {
+            if !self.bonus_current(view, target, revision.get()) {
                 return false;
             }
             if let Err(error) = reserve(path) {
@@ -417,7 +493,7 @@ impl LivesPage {
                                 gtk::glib::timeout_future(std::time::Duration::from_millis(delay)).await;
                             }
                             let Some(view) = owner.upgrade() else { break };
-                            if page.bonus_target(account, &view, revision.get()).as_ref() != Some(&target) {
+                            if !page.bonus_current(&view, &target, revision.get()) {
                                 break;
                             }
                             after = channel_points(&view).await;
@@ -427,9 +503,7 @@ impl LivesPage {
                         }
                         page.bonus.busy.set(false);
                         let Some(dir) = page.auto_dir.as_deref() else { return };
-                        let current =
-                            owner.upgrade().and_then(|view| page.bonus_target(account, &view, revision.get()));
-                        let same_channel = current.as_ref() == Some(&target)
+                        let same_channel = owner.upgrade().is_some_and(|view| page.bonus_current(&view, &target, revision.get()))
                                 && crate::chrome_restock::with_live_document(dir, &scope, || {
                                     crate::chrome_restock::live_playback_preference(
                                         dir,

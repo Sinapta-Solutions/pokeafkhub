@@ -1,13 +1,13 @@
 // Idleterino d98ba6bb, platforms/twitch.js:524–584, 1172–1195, 1377–1387.
 // Refresh account rows independently of selection. Borrow a chat if available;
-// never extract browser credentials, play a video or claim a bonus here.
+// an unopened partner can share this reader with the dedicated free-bonus queue.
 use super::*;
 use crate::chrome_lives_auto::Scope;
 use crate::chrome_restock::with_live_document;
 use std::time::{Duration, Instant};
 use webkit6::{NetworkSession, WebView, prelude::*};
 
-const INTERVAL: Duration = Duration::from_secs(60);
+pub(super) const INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 pub(super) struct Refresh {
@@ -148,7 +148,7 @@ impl LivesPage {
         let weak = Rc::downgrade(self);
         let scope = scope.clone();
         let task = gtk::glib::spawn_future_local(async move {
-            // One disposable reader at a time, with no player, input or bonus observer.
+            // One disposable reader at a time. No player or recurring observer.
             let mut spare = None;
             for part in channels.chunks(10) {
                 for channel in part {
@@ -218,6 +218,9 @@ impl LivesPage {
                     .is_none()
                     {
                         return;
+                    }
+                    if existing.is_none() && matches!(reading, Reading::Amount(..)) {
+                        page.check_list_bonus(&view, &scope, channel).await;
                     }
                     if matches!(reading, Reading::SignIn) {
                         page.recheck_twitch_profile();

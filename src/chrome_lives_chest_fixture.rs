@@ -110,7 +110,11 @@ fn twitch_free_bonus_is_one_click_and_needs_receipt() {
     assert_eq!(chat.title().as_deref(), Some("ready"),"disabled must not click");
     assert!(page.program.borrow()[0].channels["alpha"].chest);
     assert!(!dir.join("twitch-bonus/1-alpha.pending").exists());
+    std::fs::write(&restriction, "2 free-only").unwrap();
     assert!(page.set_twitch_option(&profile,|p|p.auto_chest=true));
+    fixture_quiet(1100);
+    assert_eq!(chat.title().as_deref(), Some("ready"), "another account is not authorized");
+    std::fs::write(&restriction, "1 free-only\n").unwrap();
     fixture_wait("Auto clicks the free chest without a user gesture", &|| {
         chat.title().as_deref() == Some("clicked")
     });
@@ -211,12 +215,52 @@ fn twitch_free_bonus_is_one_click_and_needs_receipt() {
     fixture_quiet(850);
     assert_eq!(parked.chat.title().as_deref(), Some("parked"));
     page.root.set_visible(false);
+    std::fs::write(&restriction, "1 free-only").unwrap();
     fixture_wait("Auto while Lives is unmapped", &|| parked.chat.title().as_deref() == Some("background"));
     assert!(!page.root.is_mapped());
     page.fixture_auto_expire(1);
     fixture_wait("stale result after losing proof", &|| !page.bonus.busy.get());
     assert_eq!(page.bonus.credits.borrow().len(), 1);
     eprintln!("CHEST_AUTO background_clicks=1 wrong_page_clicks=0 expired_receipt_rejected=true");
+    // No video or mounted chat for the fourth partner. The reader used by
+    // the account refresh must be sufficient, even while Lives is hidden.
+    let scope = crate::chrome_lives_auto::Scope {
+        account: 1, character: status.character.clone().unwrap(), session: status.session.clone().unwrap(),
+        document_href: status.document_href.clone().unwrap(), document_token: status.document_token.clone().unwrap(),
+    };
+    let closed = Channel::link("https://www.twitch.tv/delta").unwrap();
+    let list = [closed.url(), "https://www.twitch.tv/beta".to_owned()];
+    page.set_catalog(&list, &[], true);
+    page.twitch_partners(1, Some((scope.clone(), &list)));
+    assert!(page.open_points_chat(1, &closed).is_none());
+    let reader = points::Reader::new(&chat.network_session().unwrap());
+    let uri = closed.direct_routes().chat;
+    reader.local(&uri, r#"<title>closed</title><div class="community-points-summary">
+        <span data-test-selector="copo-balance-string">460</span>
+        <button aria-label="Claim Bonus" onclick="
+            document.title=document.title==='closed'?'collected':'duplicate';this.hidden=true;
+            document.querySelector('span').textContent='510';
+            document.querySelector('[role=status]').textContent='You claimed 50 bonus points!'">
+            <span class="claimable-bonus__icon">Collect</span></button><div role="status"></div></div>"#);
+    fixture_wait("closed reader loaded", &|| reader.view.title().as_deref()==Some("closed") && !reader.view.is_loading());
+    let sweep = |scope: &crate::chrome_lives_auto::Scope| {
+        gtk::glib::MainContext::default().block_on(page.check_list_bonus(&reader.view, scope, &closed));
+    };
+    let mut stale = scope.clone();
+    stale.document_token.push('x');
+    sweep(&stale);
+    assert_eq!(reader.view.title().as_deref(), Some("closed"));
+    assert!(!dir.join("twitch-bonus/1-delta.pending").exists());
+    assert_eq!(gtk::glib::MainContext::default().block_on(points::read(&reader.view, &uri)), Some(points::Reading::Amount(460, 0)));
+    sweep(&scope);
+    assert_eq!(reader.view.title().as_deref(), Some("collected"));
+    assert_eq!(page.bonus.credits.borrow().last(), Some(&(1,"delta".to_owned(),50)));
+    assert_eq!(page.bonus.credits.borrow().len(), 2);
+    assert_eq!(std::fs::read(dir.join("twitch-bonus/1-delta.pending")).unwrap(), b"confirmed");
+    assert_eq!(chat.title().as_deref(), Some("uncertain"));
+    assert!(page.open_points_chat(1, &closed).is_none());
+    eprintln!("CHEST_LIST account=1 hidden=true video=false stale_clicks=0 clicks=1 before=460 after=510 receipt=50 other_chat_unchanged=true");
+    drop(reader);
     background.close();
     window.close();
 }

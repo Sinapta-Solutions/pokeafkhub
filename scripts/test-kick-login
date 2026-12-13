@@ -122,8 +122,8 @@ class Document(BaseHTTPRequestHandler):
                 print(f"DOCUMENT {stream} -> {stream}", flush=True)
             else:
                 body = b"<title>Player fixture</title>"
-        elif path in ("/popout/alpha/chat.html", "/popout/beta/chat.html") and self.server.server_port == 18766:
-            points = 731 if path == "/popout/alpha/chat.html" else 521
+        elif path in ("/popout/alpha/chat.html", "/popout/beta/chat.html", "/popout/gamma/chat.html") and self.server.server_port == 18766:
+            points = {"alpha": 731, "beta": 521, "gamma": 417}[path.split("/")[2]]
             body = (f'<div class="community-points-summary"><span data-test-selector="copo-balance-string">'
                     f'{points}</span></div><textarea></textarea>').encode()
         elif path == "/popout/empty/chat.html" and self.server.server_port == 18766:

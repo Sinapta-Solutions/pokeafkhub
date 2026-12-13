@@ -3,6 +3,7 @@ use super::*;
 #[derive(Default)]
 struct Fake {
     twitch_limit: Option<usize>,
+    focus: Option<(u8, String)>,
     starts: Vec<(u8, String, String)>,
     attempts: Vec<(u8, String, String)>,
     closes: Vec<(u8, String)>,
@@ -23,6 +24,7 @@ impl Player for Fake {
         Ok((scope.account, channel.url.clone()))
     }
     fn twitch_limit(&self,_:&Scope)->usize{ self.twitch_limit.unwrap_or(2) }
+    fn focused(&self, handle: &Self::Handle) -> bool { self.focus.as_ref() == Some(handle) }
     fn failed(&self, handle: &Self::Handle) -> bool {
         self.failed.as_ref() == Some(handle)
     }
@@ -371,6 +373,26 @@ fn catalog_additions_fill_vacancies_without_restarting_eligible_channels() {
     assert_eq!(auto.player.starts.len(), 6);
     assert!(auto.player.starts[4..].iter().all(|(_, _, url)| url.ends_with("/a")));
     assert_eq!(auto.running[&1].len(), 4);
+}
+
+#[test]
+fn a_third_twitch_pick_replaces_the_focused_slot_and_keeps_the_auto_companion() {
+    for previous in ["a", "b"] {
+        let mut auto = Auto::new(Fake::default());
+        let mut a = snapshot(1);
+        auto.reconcile(1, Some(&a), 1).unwrap();
+        auto.reconcile(2, Some(&snapshot(2)), 1).unwrap();
+        let old = (1, format!("https://www.twitch.tv/{previous}"));
+        auto.player.focus = Some(old.clone());
+        let manual = Channel { platform: Platform::Twitch, url: "https://www.twitch.tv/c".into() };
+        auto.prepare_manual(1, Some(&a.current), &manual).unwrap();
+        a.manual = Some(manual);
+        for now in 2..5 { auto.reconcile(1, Some(&a), now).unwrap(); }
+        assert_eq!(auto.player.closes, [old]);
+        assert_eq!(auto.player.starts.len(), 8);
+        assert_eq!(auto.running[&1].len(), 3);
+        assert_eq!(auto.running[&2].len(), 4);
+    }
 }
 
 #[test]
