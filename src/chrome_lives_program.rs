@@ -1,7 +1,7 @@
 // Idleterino d98ba6bb platforms/twitch.js:248–358,524–598,981–1063.
 // The installed 0.3.90 adds package targets and the 50-point switching margin.
 use super::*;
-use crate::chrome_lives_auto::{Channel as Stream, Destination, Scope};
+use crate::chrome_lives_auto::{Channel as Stream, Destination, Scope, TwitchOwner};
 use gtk::glib;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -59,7 +59,7 @@ pub(super) enum Gains {
     Never,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Preferences {
     pub intro_version: String,
@@ -211,6 +211,10 @@ impl Day {
             self.debits.remove(0);
         }
     }
+    fn outside_shop(&self) -> u64 {
+        self.spent
+            .saturating_sub(self.shop_spent.unwrap_or_default())
+    }
     fn valid(&self) -> bool {
         self.debits.len() <= 256
             && self.debits.iter().chain(&self.held).all(|d| {
@@ -224,15 +228,23 @@ impl Day {
                 .chain(&self.held)
                 .map(|d| d.amount)
                 .sum::<u64>()
-                <= self
-                    .spent
-                    .saturating_sub(self.shop_spent.unwrap_or_default())
+                <= self.outside_shop()
             && self.shop_spent.unwrap_or_default() <= self.spent
     }
 }
 #[derive(Default, Serialize, Deserialize)]
+pub(super) enum LegacyOrigin {
+    #[default]
+    Unknown,
+    ViewerOnly,
+    Imported(String),
+}
+
+#[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Saved {
+    pub legacy_origin: LegacyOrigin,
+    pub game_key: Option<String>,
     pub prefs: Preferences,
     pub daily: BTreeMap<String, BTreeMap<String, Day>>,
     pub ledger: super::rewards::Ledger,
@@ -266,7 +278,9 @@ pub(super) struct Live {
 #[derive(Default)]
 pub(super) struct Account {
     pub file: Option<PathBuf>,
+    new_file: bool,
     pub viewer: String,
+    pub generation: u64,
     pub character: String,
     pub session: String,
     pub saved: Saved,
@@ -434,6 +448,156 @@ fn local_day() -> Option<String> {
 }
 
 impl Account {
+    fn profile_file(
+        dir: &Path,
+        account: u8,
+        viewer: &str,
+        legacy_character: Option<&str>,
+    ) -> io::Result<PathBuf> {
+        let key = match legacy_character {
+            Some(character) => format!("{account}:{}:{character}:{viewer}", character.len()),
+            None => format!("{account}:viewer:{viewer}"),
+        };
+        let checksum = glib::compute_checksum_for_string(glib::ChecksumType::Sha256, key)
+            .ok_or_else(|| io::Error::other("hash do perfil"))?;
+        let folder = dir.join("twitch");
+        crate::private_dir(&folder)?;
+        Ok(folder.join(format!("c{account}-{checksum}.json")))
+    }
+
+    fn load_owner(
+        dir: &Path,
+        account: u8,
+        viewer: &str,
+        game: Option<(&str, &str)>,
+    ) -> io::Result<Self> {
+        let file = Self::profile_file(dir, account, viewer, None)?;
+        let (character, session) = game.unwrap_or_default();
+        let mut state = Self::read(file.clone(), character, session, viewer)?;
+        let Some((character, session)) = game else {
+            if state.new_file {
+                state.saved.legacy_origin = LegacyOrigin::ViewerOnly;
+            }
+            return Ok(state);
+        };
+        let old = Self::profile_file(dir, account, viewer, Some(character))?;
+        let key = old
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| io::Error::other("chave do personagem"))?;
+        let imported = matches!(&state.saved.legacy_origin, LegacyOrigin::Imported(k) if k == key);
+        if !imported && old.try_exists()? {
+            let _legacy_lock = Self::lock(&old)?;
+            let legacy = Self::read(old.clone(), character, session, viewer)?;
+            if legacy.new_file || legacy.saved.game_key.as_deref().is_some_and(|k| k != key) {
+                return Err(io::Error::other("origem do histórico da Twitch alterada"));
+            }
+            // Prior versions linked the two names until the first atomic save.
+            use std::os::unix::fs::MetadataExt;
+            let same_file =
+                if !state.new_file && matches!(state.saved.legacy_origin, LegacyOrigin::Unknown) {
+                    let a = std::fs::metadata(&file)?;
+                    let b = std::fs::metadata(&old)?;
+                    a.dev() == b.dev() && a.ino() == b.ino()
+                } else {
+                    false
+                };
+            if !same_file
+                && !state.new_file
+                && matches!(state.saved.legacy_origin, LegacyOrigin::Unknown)
+            {
+                // Atomic writes break the old hard link. Keep a verified superset once, never add the two copies.
+                let current = &mut state.saved;
+                let prior = &legacy.saved;
+                let preserved = current.game_key.is_none()
+                    && current.serial > prior.serial
+                    && current.ledger.pending == prior.ledger.pending
+                    && current.ledger.entries.starts_with(&prior.ledger.entries)
+                    && prior.daily.iter().all(|(date, rows)| {
+                        rows.iter().all(|(slug, before)| {
+                            current
+                                .daily
+                                .get(date)
+                                .and_then(|day| day.get(slug))
+                                .is_some_and(|after| {
+                                    after.earned >= before.earned
+                                        && after.chests >= before.chests
+                                        && after.outside_shop() >= before.outside_shop()
+                                        && after.shop_spent.unwrap_or_default()
+                                            >= before.shop_spent.unwrap_or_default()
+                                        && after.held == before.held
+                                        && after.debits.starts_with(&before.debits)
+                                })
+                        })
+                    });
+                if !preserved {
+                    return Err(io::Error::other("históricos da Twitch em conflito"));
+                }
+                // The old viewer-only format cannot prove who granted a paid renewal.
+                current.prefs.automatic = false;
+                current.prefs.authorized.clear();
+            } else if !same_file {
+                state.adopt_legacy(legacy.saved)?;
+            }
+            state.saved.legacy_origin = LegacyOrigin::Imported(key.to_owned());
+            state.saved.game_key = Some(key.to_owned());
+            // Persist the marker and pending hold together, under the viewer revision check.
+            if !state.save() {
+                return Err(io::Error::other("migração do perfil da Twitch"));
+            }
+        } else if state.saved.game_key.as_deref() != Some(key) {
+            state.saved.game_key = Some(key.to_owned());
+            let prefs = &mut state.saved.prefs;
+            if prefs.automatic || !prefs.authorized.is_empty() {
+                prefs.automatic = false;
+                prefs.authorized.clear();
+                if !state.save() {
+                    return Err(io::Error::other("revogação da renovação da Twitch"));
+                }
+            }
+        }
+        Ok(state)
+    }
+
+    fn adopt_legacy(&mut self, mut legacy: Saved) -> io::Result<()> {
+        let current = &mut self.saved;
+        // Only a never-bound viewer can contribute observations. Never combine payment journals.
+        if !self.new_file
+            && (!matches!(current.legacy_origin, LegacyOrigin::ViewerOnly)
+                || current.game_key.is_some()
+                || current.ledger.pending.is_some()
+                || !current.ledger.entries.is_empty()
+                || current.prefs.automatic
+                || !current.prefs.authorized.is_empty())
+        {
+            return Err(io::Error::other("históricos da Twitch em conflito"));
+        }
+        for (date, rows) in std::mem::take(&mut current.daily) {
+            let days = legacy.daily.entry(date).or_default();
+            for (slug, fresh) in rows {
+                let day = days.entry(slug).or_default();
+                day.earned = day.earned.saturating_add(fresh.earned);
+                day.chests = day.chests.saturating_add(fresh.chests);
+                day.spent = day.spent.saturating_add(fresh.spent);
+                for debit in fresh.debits {
+                    day.push_debit(debit, false);
+                }
+                if fresh.shop_spent.unwrap_or_default() != 0 || !day.valid() {
+                    return Err(io::Error::other("histórico de pontos em conflito"));
+                }
+            }
+        }
+        if current.prefs == Preferences::default() {
+            current.prefs = legacy.prefs;
+        }
+        if current.measurement.is_none() {
+            current.measurement = legacy.measurement;
+        }
+        current.daily = legacy.daily;
+        current.ledger = legacy.ledger;
+        Ok(())
+    }
+
     pub(super) fn load(
         dir: &Path,
         account: u8,
@@ -441,18 +605,18 @@ impl Account {
         session: &str,
         viewer: &str,
     ) -> io::Result<Self> {
-        let checksum = glib::compute_checksum_for_string(
-            glib::ChecksumType::Sha256,
-            format!("{account}:{}:{character}:{viewer}", character.len()),
-        )
-        .ok_or_else(|| io::Error::other("hash do perfil"))?;
-        let folder = dir.join("twitch");
-        crate::private_dir(&folder)?;
-        let file = folder.join(format!("c{account}-{checksum}.json"));
-        let saved: Saved = match std::fs::read(&file) {
-            Ok(bytes) if bytes.len() <= 2 * 1024 * 1024 => serde_json::from_slice(&bytes)?,
+        if Self::profile_file(dir, account, viewer, None)?.try_exists()? {
+            return Self::load_owner(dir, account, viewer, Some((character, session)));
+        }
+        let file = Self::profile_file(dir, account, viewer, Some(character))?;
+        Self::read(file, character, session, viewer)
+    }
+
+    fn read(file: PathBuf, character: &str, session: &str, viewer: &str) -> io::Result<Self> {
+        let (saved, new_file): (Saved, _) = match std::fs::read(&file) {
+            Ok(bytes) if bytes.len() <= 2 * 1024 * 1024 => (serde_json::from_slice(&bytes)?, false),
             Ok(_) => return Err(io::Error::other("histórico acima do limite")),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Saved::default(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (Saved::default(), true),
             Err(e) => return Err(e),
         };
         let mut held = saved
@@ -480,6 +644,7 @@ impl Account {
         }
         Ok(Self {
             file: Some(file),
+            new_file,
             viewer: viewer.into(),
             character: character.into(),
             session: session.into(),
@@ -487,6 +652,19 @@ impl Account {
             ..Self::default()
         })
     }
+    fn lock(file: &Path) -> io::Result<std::fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let guard = std::fs::File::options()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(file.with_extension("lock"))?;
+        guard.try_lock().map_err(io::Error::other)?;
+        Ok(guard)
+    }
+
     pub(super) fn save(&mut self) -> bool {
         let was = self.saved.serial;
         let result = (|| -> io::Result<()> {
@@ -495,20 +673,13 @@ impl Account {
                 .as_ref()
                 .ok_or_else(|| io::Error::other("perfil indisponível"))?;
             // A stale toolbar must never erase a pending redemption written by another one.
-            use std::os::unix::fs::OpenOptionsExt;
-            let guard = std::fs::File::options()
-                .create(true)
-                .read(true)
-                .write(true)
-                .truncate(false)
-                .mode(0o600)
-                .open(file.with_extension("lock"))?;
-            guard.try_lock().map_err(io::Error::other)?;
+            let _guard = Self::lock(file)?;
+            // Legacy journals may already contain a pending charge at serial zero.
             let serial = match std::fs::read(file) {
-                Ok(bytes) if bytes.len() <= 2 * 1024 * 1024 => {
+                Ok(bytes) if !self.new_file && bytes.len() <= 2 * 1024 * 1024 => {
                     serde_json::from_slice::<Saved>(&bytes)?.serial
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+                Err(e) if self.new_file && e.kind() == io::ErrorKind::NotFound => 0,
                 _ => return Err(io::Error::other("histórico indisponível")),
             };
             if self.saved.serial != serial {
@@ -531,6 +702,8 @@ impl Account {
         })();
         if result.is_err() {
             self.saved.serial = was;
+        } else {
+            self.new_file = false;
         }
         self.write_failed = result.is_err();
         result.is_ok()
@@ -1161,6 +1334,10 @@ impl Live {
 }
 
 impl Account {
+    pub(super) fn matches_owner(&self, owner: &TwitchOwner) -> bool {
+        self.file.is_some() && self.viewer == owner.viewer && self.generation == owner.generation
+    }
+
     // Only remove or reorder already authorized partners. Manual and the other provider stay outside this selection.
     fn choose(
         &self,
@@ -1217,6 +1394,26 @@ impl Account {
 }
 
 impl LivesPage {
+    pub(crate) fn sync_twitch_owner(&self, account: u8) {
+        if !idleterino::enabled() || !(1..=4).contains(&account) {
+            return;
+        }
+        let Some(owner) = self.twitch_owner(account) else {
+            self.program.borrow_mut()[usize::from(account - 1)] = Account::default();
+            self.twitch_profile_changed(account);
+            return;
+        };
+        let game = (self.account.get() == account && self.shown_account.get() == account)
+            .then(|| self.auto_scope.borrow().clone())
+            .flatten();
+        self.bind_twitch_profile(
+            account,
+            &owner.viewer,
+            owner.generation,
+            game.as_ref().map(|(c, s)| (c.as_str(), s.as_str())),
+        );
+    }
+
     pub(super) fn bind_current_twitch_program(&self) {
         if self.direct_points_session().is_some()
             && let Some((character, session)) = self.auto_scope.borrow().clone()
@@ -1225,6 +1422,7 @@ impl LivesPage {
             self.bind_program(self.account.get(), &character, &session, &viewer);
         }
     }
+
     pub(super) fn bind_program(&self, account: u8, character: &str, session: &str, name: &str) {
         if !idleterino::enabled()
             || !(1..=4).contains(&account)
@@ -1234,58 +1432,93 @@ impl LivesPage {
             return;
         }
         let viewer = name.to_ascii_lowercase();
-        if !valid_slug(&viewer) {
+        let owner = self.twitch_owner(account);
+        if owner.as_ref().is_some_and(|o| o.viewer != viewer)
+            || (owner.is_none() && self.program.borrow()[usize::from(account - 1)].generation != 0)
+        {
             return;
         }
-        let Some(dir) = self.auto_dir.as_deref() else {
+        self.bind_twitch_profile(
+            account,
+            &viewer,
+            owner.map_or(0, |o| o.generation),
+            Some((character, session)),
+        );
+    }
+
+    fn bind_twitch_profile(
+        &self,
+        account: u8,
+        viewer: &str,
+        generation: u64,
+        game: Option<(&str, &str)>,
+    ) {
+        let Some(dir) = self.auto_dir.as_deref().filter(|_| valid_slug(viewer)) else {
             return;
         };
         let i = usize::from(account - 1);
         let mut accounts = self.program.borrow_mut();
         let a = &mut accounts[i];
-        if a.character == character && a.viewer == viewer && a.session == session {
+        let same = a.viewer == viewer && a.generation == generation;
+        if same && game.is_none_or(|(c, s)| a.character == c && a.session == s) {
             return;
         }
-        let prior = a.file.is_some();
         let changed_viewer = !a.viewer.is_empty() && a.viewer != viewer;
-        *a = match Account::load(dir, account, character, session, &viewer) {
-            Ok(state) => state,
+        let prior = a.file.is_some();
+        let result = if generation != 0 {
+            Account::load_owner(dir, account, viewer, game)
+        } else {
+            let Some((character, session)) = game else {
+                return;
+            };
+            Account::load(dir, account, character, session, viewer)
+        };
+        match result {
+            Ok(mut next) => {
+                next.generation = generation;
+                if same && a.file == next.file {
+                    // A new game document must not interrupt a verified Twitch observation.
+                    a.character = next.character;
+                    a.session = next.session;
+                    a.saved = next.saved;
+                    a.new_file = next.new_file;
+                    a.reset_game_scope(None);
+                } else {
+                    *a = next;
+                }
+            }
             Err(_) => {
                 self.error.show(
                     "Não foi possível ler as preferências da Twitch.",
                     "O histórico salvo foi preservado.",
                 );
-                Account {
-                    viewer,
+                let (character, session) = game.unwrap_or_default();
+                *a = Account {
+                    viewer: viewer.into(),
+                    generation,
                     character: character.into(),
                     session: session.into(),
                     write_failed: true,
                     ..Default::default()
-                }
+                };
             }
-        };
+        }
         drop(accounts);
         if changed_viewer {
             self.refresh_profile_chats(account);
         }
+        // Verified login changes already clear the slot's balances in publish_twitch_profile.
+        if generation == 0 && prior && !same {
+            self.clear_twitch_owner_balances(account);
+        }
+        self.twitch_profile_changed(account);
+    }
+
+    fn twitch_profile_changed(&self, account: u8) {
         if self.shown_account.get() == account {
             self.twitch_menu.popdown();
             self.points.list_changed.set(true);
             self.refresh_twitch_feed();
-        }
-        if prior {
-            self.clear_auto_balance_history(account, Platform::Twitch);
-            if self.shown_account.get() == account && self.account.get() == account {
-                self.clear_platform_balance_history(Platform::Twitch);
-                if self
-                    .selected
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|c| c.platform == Platform::Twitch)
-                {
-                    self.invalidate_chat_balance()
-                }
-            }
         }
     }
 
@@ -1310,18 +1543,22 @@ impl LivesPage {
         if state.file.is_none() {
             return;
         }
-        let scoped = self
-            .current_auto_balance_scope(account)
-            .is_some_and(|s| s.character == state.character && s.session == state.session)
-            || (self.account.get() == account
-                && self.shown_account.get() == account
-                && self.direct_points_session().is_some()
-                && self
-                    .auto_scope
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|(c, s)| *c == state.character && *s == state.session)
-                && self.points.viewer.borrow().as_deref() == Some(state.viewer.as_str()));
+        let scoped = if state.generation != 0 {
+            self.twitch_owner(account)
+                .is_some_and(|owner| state.matches_owner(&owner))
+        } else {
+            self.current_auto_balance_scope(account)
+                .is_some_and(|s| s.character == state.character && s.session == state.session)
+                || (self.account.get() == account
+                    && self.shown_account.get() == account
+                    && self.direct_points_session().is_some()
+                    && self
+                        .auto_scope
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|(c, s)| *c == state.character && *s == state.session)
+                    && self.points.viewer.borrow().as_deref() == Some(state.viewer.as_str()))
+        };
         if !scoped {
             return;
         }
@@ -1352,6 +1589,38 @@ impl LivesPage {
         }
     }
 
+    pub(crate) fn twitch_owner_limit(&self, owner: &TwitchOwner) -> usize {
+        if self.twitch_owner(owner.account).as_ref() != Some(owner) {
+            return 2;
+        }
+        let accounts = self.program.borrow();
+        let a = &accounts[usize::from(owner.account - 1)];
+        if a.matches_owner(owner) {
+            a.saved.prefs.limit
+        } else {
+            2
+        }
+    }
+
+    pub(crate) fn choose_twitch_for_owner(
+        &self,
+        owner: &TwitchOwner,
+        eligible: &BTreeSet<&Stream>,
+        running: &BTreeSet<&Stream>,
+        manual: bool,
+    ) -> Option<BTreeSet<Stream>> {
+        if self.twitch_owner(owner.account).as_ref() != Some(owner) {
+            return None;
+        }
+        self.plan_twitch(
+            owner.account,
+            |a| a.matches_owner(owner),
+            eligible,
+            running,
+            manual,
+        )
+    }
+
     pub(crate) fn twitch_limit(&self, scope: &Scope) -> usize {
         let accounts = self.program.borrow();
         let Some(a) = accounts.get(usize::from(scope.account.saturating_sub(1))) else {
@@ -1371,10 +1640,27 @@ impl LivesPage {
         running: &BTreeSet<&Stream>,
         manual: bool,
     ) -> Option<BTreeSet<Stream>> {
+        self.plan_twitch(
+            scope.account,
+            |a| a.file.is_some() && a.character == scope.character && a.session == scope.session,
+            eligible,
+            running,
+            manual,
+        )
+    }
+
+    fn plan_twitch(
+        &self,
+        account: u8,
+        matches: impl FnOnce(&Account) -> bool,
+        eligible: &BTreeSet<&Stream>,
+        running: &BTreeSet<&Stream>,
+        manual: bool,
+    ) -> Option<BTreeSet<Stream>> {
         let now = Instant::now();
         let mut accounts = self.program.borrow_mut();
-        let a = accounts.get_mut(usize::from(scope.account.checked_sub(1)?))?;
-        if a.file.is_none() || a.character != scope.character || a.session != scope.session {
+        let a = accounts.get_mut(usize::from(account.checked_sub(1)?))?;
+        if !matches(a) {
             return None;
         }
         let mut recycle = BTreeSet::new();
@@ -1387,10 +1673,10 @@ impl LivesPage {
             let Some(Destination::Twitch(slug)) = stream.destination() else {
                 continue;
             };
-            if self.recycle_twitch(scope.account, &stream.url, now) {
+            if self.recycle_twitch(account, &stream.url, now) {
                 recycle.insert((*stream).clone());
             }
-            if self.stalled_twitch(scope.account, &stream.url)
+            if self.stalled_twitch(account, &stream.url)
                 && let Some(live) = a.channels.get_mut(slug)
                 && live.cooling.is_none_or(|until| until <= now)
                 && live
@@ -1411,7 +1697,7 @@ impl LivesPage {
         drop(accounts);
         for slug in idle {
             self.twitch_notice(
-                scope.account,
+                account,
                 &slug,
                 "Sem novos pontos há 13 min. Pausa de 30 min no rodízio.",
             );
@@ -2622,6 +2908,289 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn verified_viewer_adopts_only_the_exact_legacy_hold_after_cold_login() {
+        let dir = std::env::temp_dir().join(format!("twitch-owner-{}", glib::uuid_string_random()));
+        let mut old = Account::load(&dir, 1, "trainer", "before", "alpha").unwrap();
+        old.saved.prefs.limit = 1;
+        old.saved.ledger.pending = Some(rewards::Attempt {
+            order: chat_test_order(),
+            time: rewards::now(),
+            before: 1500,
+        });
+        let now = Instant::now();
+        old.record("alpha", 1500, now);
+        old.record("alpha", 1050, now);
+        let original = old.file.unwrap();
+        let bytes = serde_json::to_vec(&old.saved).unwrap();
+        std::fs::write(&original, &bytes).unwrap();
+        let load =
+            |slot, viewer: &str, game| Account::load_owner(&dir, slot, viewer, game).unwrap();
+        let mut cold = load(1, "alpha", None);
+        assert!(!cold.file.as_ref().unwrap().exists());
+        assert!(cold.character.is_empty() && cold.session.is_empty() && cold.scope.is_none());
+        for (slot, viewer, character) in [
+            (2, "alpha", "trainer"),
+            (1, "beta", "trainer"),
+            (1, "alpha", "other"),
+        ] {
+            let state = load(slot, viewer, Some((character, "new")));
+            assert!(state.saved.ledger.pending.is_none() && state.saved.daily.is_empty());
+        }
+        let mut bound = load(1, "alpha", Some(("trainer", "new")));
+        assert_eq!(bound.file, cold.file);
+        assert!(
+            !cold.save(),
+            "the cold login cannot replace a migrated hold"
+        );
+        assert_eq!(bound.saved.prefs.limit, 1);
+        assert_eq!(bound.saved.ledger.pending, old.saved.ledger.pending);
+        assert_eq!(
+            bound.today("alpha").unwrap().held.as_ref().unwrap().amount,
+            450
+        );
+        bound.saved.prefs.favorites.insert("live".into());
+        assert!(bound.save());
+        let restored = load(1, "alpha", None);
+        assert!(restored.saved.prefs.favorites.contains("live"));
+        assert_eq!(restored.saved.ledger.pending, old.saved.ledger.pending);
+        assert_eq!(std::fs::read(original).unwrap(), bytes);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn verified_profiles_survive_game_changes_and_never_merge() {
+        let dir = std::env::temp_dir().join(format!("twitch-owner-{}", glib::uuid_string_random()));
+        let mut legacy = Account::load(&dir, 1, "other", "before", "viewer").unwrap();
+        legacy.saved.prefs.favorites.insert("other".into());
+        assert!(legacy.save());
+        let mut new = Account::load_owner(&dir, 1, "viewer", None).unwrap();
+        let mut owner = TwitchOwner {
+            account: 1,
+            viewer: "viewer".into(),
+            generation: 1,
+        };
+        new.generation = owner.generation;
+        assert!(new.matches_owner(&owner));
+        owner.generation += 1;
+        assert!(!new.matches_owner(&owner));
+        new.saved.prefs.limit = 1;
+        assert!(new.save());
+        let restored = Account::load_owner(&dir, 1, "viewer", Some(("other", "new"))).unwrap();
+        assert_eq!(restored.file, new.file);
+        assert_eq!(restored.saved.prefs.limit, 1);
+        assert!(restored.saved.prefs.favorites.is_empty());
+        for (slot, viewer) in [(1, "another"), (2, "viewer")] {
+            let other = Account::load_owner(&dir, slot, viewer, None).unwrap();
+            assert_ne!(other.file, new.file);
+            assert_eq!(other.saved.prefs.limit, 2);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn disconnected_writes_preserve_legacy_hold_and_fresh_activity_once() {
+        let dir = std::env::temp_dir().join(format!("twitch-cold-{}", glib::uuid_string_random()));
+        let mut old = Account::load(&dir, 1, "trainer", "before", "alpha").unwrap();
+        let attempt = rewards::Attempt {
+            order: chat_test_order(),
+            time: rewards::now(),
+            before: 1500,
+        };
+        let now = Instant::now();
+        old.saved.ledger.pending = Some(attempt.clone());
+        old.record("alpha", 1500, now);
+        old.record("alpha", 1200, now);
+        old.record("alpha", 1210, now);
+        assert!(old.save());
+        let old_path = old.file.unwrap();
+        let bytes = std::fs::read(&old_path).unwrap();
+        let load = |game| Account::load_owner(&dir, 1, "alpha", game).unwrap();
+        let mut cold = load(None);
+        cold.saved.prefs.limit = 1;
+        assert!(cold.record_chest_click("alpha"));
+        cold.record("alpha", 1210, now);
+        cold.record("alpha", 1230, now);
+        assert!(cold.save());
+        let mut active = load(Some(("trainer", "first")));
+        assert_eq!(active.saved.ledger.pending.as_ref(), Some(&attempt));
+        assert_eq!(
+            active.today("alpha").unwrap().held.as_ref().unwrap().amount,
+            300
+        );
+        assert!(active.resolve(&attempt, rewards::Resolution::Cancelled));
+        for game in [
+            None,
+            Some(("trainer", "again")),
+            Some(("other", "second")),
+            Some(("trainer", "return")),
+        ] {
+            let state = load(game);
+            let day = state.today("alpha").unwrap();
+            assert_eq!((day.earned, day.spent, day.chests), (30, 300, 1));
+            assert!(day.held.is_none() && state.saved.ledger.pending.is_none());
+            assert_eq!(state.saved.prefs.limit, 1);
+        }
+        assert_eq!(std::fs::read(old_path).unwrap(), bytes);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn paid_consent_does_not_cross_characters_even_after_reopen() {
+        let dir = std::env::temp_dir().join(format!("twitch-paid-{}", glib::uuid_string_random()));
+        let load = |game| Account::load_owner(&dir, 1, "alpha", game).unwrap();
+        let mut a = load(Some(("trainer", "first")));
+        a.saved.prefs.automatic = true;
+        a.saved.prefs.authorized = vec![chat_test_order()];
+        a.saved.prefs.limit = 1;
+        assert!(a.save());
+        assert!(load(None).saved.prefs.automatic);
+        assert!(load(Some(("trainer", "again"))).saved.prefs.automatic);
+        let other = Account::load(&dir, 1, "other", "second", "alpha").unwrap();
+        assert!(!other.saved.prefs.automatic && other.saved.prefs.authorized.is_empty());
+        for game in [None, Some(("other", "again")), Some(("trainer", "return"))] {
+            let state = load(game);
+            assert!(!state.saved.prefs.automatic && state.saved.prefs.authorized.is_empty());
+            assert_eq!(state.saved.prefs.limit, 1);
+            assert!(state.saved.prefs.rotation && state.saved.prefs.auto_chest);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn previously_linked_legacy_profile_is_not_counted_twice() {
+        let dir =
+            std::env::temp_dir().join(format!("twitch-linked-{}", glib::uuid_string_random()));
+        let mut old = Account::load(&dir, 1, "trainer", "before", "alpha").unwrap();
+        assert!(old.record_chest_click("alpha"));
+        let viewer = Account::profile_file(&dir, 1, "alpha", None).unwrap();
+        std::fs::hard_link(old.file.unwrap(), viewer).unwrap();
+        for _ in 0..2 {
+            let bound = Account::load_owner(&dir, 1, "alpha", Some(("trainer", "new"))).unwrap();
+            assert_eq!(bound.today("alpha").unwrap().chests, 1);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn atomic_save_after_legacy_link_keeps_the_newer_profile_once() {
+        let dir =
+            std::env::temp_dir().join(format!("twitch-atomic-{}", glib::uuid_string_random()));
+        let mut old = Account::load(&dir, 1, "trainer", "before", "alpha").unwrap();
+        old.saved.prefs.automatic = true;
+        old.saved.prefs.authorized = vec![chat_test_order()];
+        assert!(old.record_chest_click("alpha"));
+        let legacy = old.file.unwrap();
+        let viewer = Account::profile_file(&dir, 1, "alpha", None).unwrap();
+        std::fs::hard_link(&legacy, &viewer).unwrap();
+        let mut unbound = Account::load_owner(&dir, 1, "alpha", None).unwrap();
+        assert!(unbound.record_chest_click("alpha"));
+        let original = std::fs::read(&legacy).unwrap();
+        for _ in 0..2 {
+            let bound = Account::load_owner(&dir, 1, "alpha", Some(("trainer", "new"))).unwrap();
+            assert_eq!(bound.today("alpha").unwrap().chests, 2);
+            assert!(!bound.saved.prefs.automatic && bound.saved.prefs.authorized.is_empty());
+        }
+        assert_eq!(original, std::fs::read(legacy).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn detached_legacy_hold_cannot_be_silently_discarded() {
+        let dir = std::env::temp_dir().join(format!("twitch-hold-{}", glib::uuid_string_random()));
+        let mut old = Account::load(&dir, 1, "trainer", "before", "alpha").unwrap();
+        old.saved.ledger.pending = Some(rewards::Attempt {
+            order: chat_test_order(),
+            time: rewards::now(),
+            before: 1500,
+        });
+        assert!(old.save());
+        let legacy = old.file.unwrap();
+        let viewer = Account::profile_file(&dir, 1, "alpha", None).unwrap();
+        std::fs::hard_link(&legacy, &viewer).unwrap();
+        let mut copy = Account::load_owner(&dir, 1, "alpha", None).unwrap();
+        copy.saved.ledger.pending = None;
+        assert!(copy.record_chest_click("alpha"));
+        let files = || [&legacy, &viewer].map(|p| std::fs::read(p).unwrap());
+        let before = files();
+        assert!(Account::load_owner(&dir, 1, "alpha", Some(("trainer", "new"))).is_err());
+        assert_eq!(files(), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn detached_profile_must_preserve_unitemized_spend_outside_the_shop() {
+        let dir =
+            std::env::temp_dir().join(format!("twitch-totals-{}", glib::uuid_string_random()));
+        let mut old = Account::load(&dir, 1, "trainer", "before", "alpha").unwrap();
+        let date = local_day().unwrap();
+        let day = old.day(date.clone(), "alpha");
+        day.debits = vec![
+            Debit {
+                time: rewards::now(),
+                amount: 10,
+                estimate: None,
+                observed_at: None
+            };
+            256
+        ];
+        day.spent = 2860;
+        day.shop_spent = Some(0);
+        assert!(old.save());
+        let legacy = old.file.unwrap();
+        let viewer = Account::profile_file(&dir, 1, "alpha", None).unwrap();
+        std::fs::hard_link(&legacy, &viewer).unwrap();
+        let mut copy = Account::load_owner(&dir, 1, "alpha", None).unwrap();
+        copy.day(date, "alpha").shop_spent = Some(300);
+        assert!(copy.save());
+        let files = || [&legacy, &viewer].map(|p| std::fs::read(p).unwrap());
+        let before = files();
+        assert!(Account::load_owner(&dir, 1, "alpha", Some(("trainer", "new"))).is_err());
+        assert_eq!(files(), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn conflicting_payment_journals_are_never_overwritten() {
+        let dir =
+            std::env::temp_dir().join(format!("twitch-conflict-{}", glib::uuid_string_random()));
+        let mut old = Account::load(&dir, 1, "trainer", "old", "alpha").unwrap();
+        let mut viewer = Account::load_owner(&dir, 1, "alpha", None).unwrap();
+        for (state, before) in [(&mut old, 1500), (&mut viewer, 1200)] {
+            state.saved.ledger.pending = Some(rewards::Attempt {
+                order: chat_test_order(),
+                time: rewards::now(),
+                before,
+            });
+            assert!(state.save());
+        }
+        let read = || [&old, &viewer].map(|a| std::fs::read(a.file.as_ref().unwrap()).unwrap());
+        let before = read();
+        assert!(Account::load_owner(&dir, 1, "alpha", Some(("trainer", "new"))).is_err());
+        assert_eq!(before, read());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn game_scope_loss_revokes_quotes_but_keeps_verified_readings() {
+        let mut a = Account::default();
+        a.generation = 1;
+        let old = a.owner.clone();
+        let now = Instant::now();
+        let live = a.channels.entry("alpha".into()).or_default();
+        live.balance = Some(500);
+        live.balance_at = Some(now);
+        live.tier = 2;
+        live.replace_offers(vec![chat_test_order().offer], now);
+        a.game_until[0] = Some(500);
+        a.reset_game_scope(None);
+        assert!(!Rc::ptr_eq(&old, &a.owner));
+        assert!(a.scope.is_none() && a.game_until[0].is_none());
+        assert!(a.channels["alpha"].current_offers(now).is_empty());
+        assert_eq!(a.channels["alpha"].recent_balance(now), Some(500));
+        assert_eq!(a.channels["alpha"].tier, 2);
     }
 
     #[test]

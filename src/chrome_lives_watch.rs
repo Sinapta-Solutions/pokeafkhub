@@ -266,20 +266,14 @@ impl LivesPage {
     pub(super) fn twitch_inhibit_requested(&self, now: Instant) -> bool {
         let accounts = self.program.borrow();
         accounts.iter().enumerate().any(|(i, a)| {
-            if !a.saved.prefs.keep_awake || a.file.is_none() {
+            if !a.saved.prefs.keep_awake {
                 return false;
             }
             let slot = (i + 1) as u8;
-            let Some(proof) = self.current_auto_balance_scope(slot) else {
+            let Some(owner) = self.twitch_owner(slot) else {
                 return false;
             };
-            if !a.scope.as_ref().is_some_and(|s| {
-                s.account == slot
-                    && s.character == proof.character
-                    && s.session == proof.session
-                    && s.document_href == proof.href
-                    && s.document_token == proof.token
-            }) {
+            if !a.matches_owner(&owner) {
                 return false;
             }
             self.watches.borrow().iter().any(|w| {
@@ -291,16 +285,9 @@ impl LivesPage {
                     && w.url
                         .strip_prefix("https://www.twitch.tv/")
                         .is_some_and(|slug| a.partners.contains(slug))
-                    && w.player.upgrade().is_some_and(|view| {
-                        view.parent().is_some()
-                            && (self.direct_registered(slot, &w.url, &view)
-                                || (self.direct_focused(slot, &view)
-                                    && self
-                                        .loaded_channel
-                                        .borrow()
-                                        .as_ref()
-                                        .is_some_and(|c| c.url() == w.url)))
-                    })
+                    && w.player
+                        .upgrade()
+                        .is_some_and(|view| self.current_player(w, &view))
             })
         })
     }
@@ -315,7 +302,9 @@ impl LivesPage {
             || self.profile_recheck.borrow().is_some();
         self.cancel_profile_recheck();
         self.cancel_auto_twitch_work();
-        self.auto_twitch_proofs.replace(Default::default());
+        for slot in 1..=4 {
+            self.revoke_twitch_profile(slot);
+        }
         self.auto_twitch_next.replace(Default::default());
         self.twitch_menu.popdown();
         for (i, a) in self.program.borrow_mut().iter_mut().enumerate() {
@@ -514,16 +503,35 @@ impl LivesPage {
         }
     }
 
+    fn current_player(&self, watch: &Watch, view: &WebView) -> bool {
+        let Some(channel) = Channel::link(&watch.url) else {
+            return false;
+        };
+        let account = watch.account;
+        channel.platform == Platform::Twitch
+            && channel.url() == watch.url
+            && view.parent().is_some()
+            && view.uri().as_deref() == Some(channel.direct_routes().player.as_str())
+            && (self.direct_registered(account, &watch.url, view)
+                || (self.account.get() == account
+                    && self.shown_account.get() == account
+                    && self.direct_focused(account, view)
+                    && self.loaded_channel.borrow().as_ref() == Some(&channel)
+                    && self.media_sessions.borrow()[usize::from(account - 1)]
+                        .as_ref()
+                        .is_some_and(|s| view.network_session().as_ref() == Some(s))))
+    }
+
     pub(super) fn sample_video(&self, view: &WebView, state: &'static str) {
         let mut watches = self.watches.borrow_mut();
-        let Some(index) = watches
-            .iter()
-            .position(|w| w.player.upgrade().as_ref() == Some(view))
+        let Some(watch) = watches
+            .iter_mut()
+            .find(|w| w.player.upgrade().as_ref() == Some(view))
         else {
             return;
         };
-        let watch = &mut watches[index];
-        if state == "reset" {
+        let owner = self.twitch_owner(watch.account);
+        if state == "reset" || owner.is_none() || !self.current_player(watch, view) {
             watch.progress = Progress::default();
         } else {
             #[cfg(feature = "dev-logs")]
@@ -537,7 +545,7 @@ impl LivesPage {
                 && let Some(slug) = watch.url.strip_prefix("https://www.twitch.tv/")
                 && let Ok(mut accounts) = self.program.try_borrow_mut()
                 && let Some(a) = accounts.get_mut(usize::from(watch.account.saturating_sub(1)))
-                && a.scope.is_some()
+                && owner.as_ref().is_some_and(|o| a.matches_owner(o))
                 && a.partners.contains(slug)
                 && let Some(data) = a.channels.get_mut(slug)
             {
@@ -560,52 +568,13 @@ impl LivesPage {
         {
             return;
         }
-        let account = watch.account;
-        let Some(channel) = Channel::link(&watch.url) else {
-            return;
-        };
-        if channel.platform != Platform::Twitch
-            || view.uri().as_deref() != Some(channel.direct_routes().player.as_str())
-            || !self.direct_registered(account, &watch.url, view)
-                && !(self.account.get() == account
-                    && self.shown_account.get() == account
-                    && self.direct_focused(account, view)
-                    && self.loaded_channel.borrow().as_ref() == Some(&channel))
-        {
+        if !self.twitch_candidates(watch.account).contains(&watch.url) {
             return;
         }
-        let (Some(dir), Some(proof)) = (
-            self.auto_dir.as_deref(),
-            self.current_auto_balance_scope(account),
-        ) else {
-            return;
-        };
-        if self.media_sessions.borrow()[usize::from(account - 1)].as_ref()
-            != view.network_session().as_ref()
-        {
-            return;
-        }
-        let scope = crate::chrome_lives_auto::Scope {
-            account,
-            character: proof.character.clone(),
-            session: proof.session.clone(),
-            document_href: proof.href.clone(),
-            document_token: proof.token.clone(),
-        };
-        crate::chrome_restock::with_live_document(dir, &scope, || {
-            let status = crate::chrome_restock::load_lives_status(dir, account);
-            if status.paused
-                || status.failed
-                || status.busy
-                || auto_twitch_scope(dir, account, &status).as_ref() != Some(&proof)
-            {
-                return;
-            }
-            // A new load resets Progress but must not grant another retry before playback.
-            watches[index].retried = true;
-            drop(watches);
-            view.reload();
-        });
+        // A new load resets Progress but must not grant another retry before playback.
+        watch.retried = true;
+        drop(watches);
+        view.reload();
     }
 
     #[cfg(all(test, feature = "dev-logs"))]
@@ -623,7 +592,10 @@ impl LivesPage {
     }
 
     pub(super) fn watch_balance(&self, account: u8, channel: &Channel, value: u64) {
-        if channel.platform != Platform::Twitch || !idleterino::enabled() {
+        if channel.platform != Platform::Twitch
+            || !idleterino::enabled()
+            || self.twitch_owner(account).is_none()
+        {
             return;
         }
         #[cfg(feature = "dev-logs")]
@@ -635,14 +607,7 @@ impl LivesPage {
             .iter_mut()
             .find(|w| w.account == account && w.url == url)
             && let Some(view) = watch.player.upgrade()
-            && view.parent().is_some()
-            && view.uri().as_deref() == Some(channel.direct_routes().player.as_str())
-            && self
-                .media_sessions
-                .borrow()
-                .get(usize::from(account.saturating_sub(1)))
-                .and_then(Option::as_ref)
-                .is_some_and(|s| view.network_session().as_ref() == Some(s))
+            && self.current_player(watch, &view)
         {
             watch.progress.balance(value, Instant::now());
         }
@@ -661,6 +626,9 @@ impl LivesPage {
         at: Instant,
         need_points: bool,
     ) -> bool {
+        if self.twitch_owner(account).is_none() {
+            return false;
+        }
         let Some(c) = Channel::named(Platform::Twitch, slug) else {
             return false;
         };
@@ -674,29 +642,19 @@ impl LivesPage {
                 && w.progress.last.is_some_and(|last| {
                     at.saturating_duration_since(last) <= Duration::from_secs(3)
                 })
-                && w.player.upgrade().is_some_and(|v| {
-                    v.parent().is_some()
-                        && v.uri().as_deref() == Some(c.direct_routes().player.as_str())
-                        && ((self.direct_focused(account, &v)
-                            && self.loaded_channel.borrow().as_ref() == Some(&c))
-                            || self.direct_registered(account, &url, &v))
-                })
+                && w.player
+                    .upgrade()
+                    .is_some_and(|v| self.current_player(w, &v))
         })
     }
 
     #[cfg(feature = "dev-logs")]
     pub(crate) fn playing_pair(&self, slot: u8, starting: bool) -> Option<program::Pair> {
         let i = usize::from(slot.checked_sub(1)?);
-        let proof = self.current_auto_balance_scope(slot)?;
+        let owner = self.twitch_owner(slot)?;
         let states = self.program.borrow();
         let a = states.get(i)?;
-        let scope = a.scope.as_ref()?;
-        if proof.character != a.character
-            || proof.session != a.session
-            || scope.document_token != proof.token
-            || scope.document_href != proof.href
-            || a.saved.prefs.limit != 2
-        {
+        if !a.matches_owner(&owner) || a.saved.prefs.limit != 2 {
             return None;
         }
         let sessions = self.media_sessions.borrow();
@@ -735,6 +693,9 @@ impl LivesPage {
 
     #[cfg(feature = "dev-logs")]
     pub(super) fn recycle_twitch(&self, account: u8, url: &str, now: Instant) -> bool {
+        if self.twitch_owner(account).is_none() {
+            return false;
+        }
         self.watches.borrow().iter().any(|watch| {
             watch.account == account
                 && watch.url == url
@@ -742,23 +703,21 @@ impl LivesPage {
                     .progress
                     .needs_recycle(now.saturating_duration_since(watch.opened))
                 && watch.player.upgrade().is_some_and(|v| {
-                    v.parent().is_some()
-                        && !self.direct_focused(account, &v)
-                        && self.direct_registered(account, url, &v)
-                        && Channel::link(url).is_some_and(|c| {
-                            v.uri().as_deref() == Some(c.direct_routes().player.as_str())
-                        })
+                    !self.direct_focused(account, &v) && self.current_player(watch, &v)
                 })
         })
     }
     #[cfg(feature = "dev-logs")]
     pub(super) fn stalled_twitch(&self, account: u8, url: &str) -> bool {
+        if self.twitch_owner(account).is_none() {
+            return false;
+        }
         self.watches.borrow().iter().any(|w| {
             w.account == account
                 && w.url == url
                 && w.player
                     .upgrade()
-                    .is_some_and(|view| view.parent().is_some())
+                    .is_some_and(|view| self.current_player(w, &view))
                 && w.progress.amount.is_some()
                 && w.progress.state == "advancing"
                 && w.progress.played.as_secs() >= IDLE

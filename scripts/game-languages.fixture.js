@@ -353,6 +353,82 @@ const confirmInDocument = (documentToken, character,
     response => setTimeout(() => resolve(response), 0));
 });
 
+async function verifyAwayRecovery() {
+    const counters = [boughtCount, soldCount, restoreCount];
+    const clicks = [];
+    const request = (action, desktop, character = "Évoli训练") =>
+        confirmInDocument(currentToken(), character, { action, desktop, origin: location.origin,
+            ...(action === "open" ? { items: [] } : { resume: "hunt", return_to: null }) });
+    const probe = () => request("leave", "verify");
+    const dismiss = () => request("leave", "after_close");
+    const style = document.createElement("style");
+    style.textContent = ".hud.world-hud.hf-pane.hf-pane .scene>.hud-quick { visibility:hidden }";
+    root.append(style);
+    const show = (restore = true) => {
+        renderHud();
+        hud.className = "hud world-hud hunting hf-pane hf-aw";
+        const scene = document.createElement("div");
+        scene.className = "scene";
+        hud.append(scene);
+        scene.append($(".hud-quick"));
+        hud.insertAdjacentHTML("beforeend", '<div class="ha-widget aw-widget">' +
+            '<section class="ha-pane aw-pane" data-win="away" role="dialog" aria-label="Enquanto você estava fora">' +
+            '<header class="ha-head"><button type="button" class="ha-close aw-close" data-away="close">×</button></header>' +
+            '<div class="ha-body">Offline</div><footer class="ha-actions"><button data-away="bag">Bolsa</button>' +
+            '<button class="ha-action" data-away="ok">OK</button></footer></section></div>');
+        const pane = $(".aw-pane");
+        pane.onclick = event => {
+            clicks.push(event.target.dataset.away);
+            if (event.target.dataset.away !== "close") return;
+            pane.hidden = true;
+            if (restore) hud.classList.remove("hf-pane", "hf-aw");
+        };
+        return pane;
+    };
+    const offer = async () => equal((await probe()).error, "away_report_blocking", "only offer a close");
+    const refused = (reply, label) => equal(reply.error, "A tela do jogo tem um painel que precisa ser conferido.", label);
+    let pane = show();
+    hud.classList.remove("hf-pane");
+    expect((await probe()).ok?.restored && !pane.hidden, "visible Hunt must leave report alone");
+    pane = show();
+    pane.classList.add("aw-back");
+    refused(await probe(), "returned-hunt report offered");
+    pane.classList.remove("aw-back");
+    pane.querySelector('[data-away="ok"]').dataset.away = "receive";
+    refused(await request("open", "locate"), "receive offered");
+    pane = show();
+    pane.querySelector(".aw-close").classList.remove("aw-close");
+    refused(await probe(), "unknown X offered");
+    pane = show();
+    pane.after(pane.cloneNode(true));
+    refused(await probe(), "ambiguous report offered");
+    pane = show();
+    openModal('<div role="alertdialog" class="mart-confirm">Confirmar</div>');
+    refused(await probe(), "confirmation ignored");
+    close();
+    await offer();
+    pane.querySelector(".aw-close").replaceWith(pane.querySelector(".aw-close").cloneNode(true));
+    expect((await dismiss()).error, "replaced close button accepted");
+    await offer();
+    expect((await request("leave", "after_close", "Outra Conta")).error, "other account accepted");
+    equal(clicks, [], "a probe or rejected handoff clicked the report");
+    await offer();
+    equal((await dismiss()).ok, { restored: false }, "report closure is not Hunt proof");
+    expect((await probe()).ok?.restored, "fresh Hunt proof after closing the report");
+    equal(clicks, ["close"], "only the ordinary X was clicked");
+    show();
+    equal((await request("open", "locate")).error, "away_report_blocking", "blocked Mart offered");
+    at((await request("open", "locate_after_panel_close")).ok, "[data-act=shop]");
+    show(false);
+    equal((await request("open", "locate")).error, "away_report_blocking", "second blocked Mart");
+    expect((await request("open", "locate_after_panel_close")).error, "hidden Mart accepted after close");
+    equal(clicks, ["close", "close", "close"], "no reward, OK, bag or second dismissal");
+    equal([boughtCount, soldCount, restoreCount], counters, "report recovery performed another action");
+    style.remove();
+    hud.className = "";
+    renderHud();
+}
+
 (async () => {
     for (const row of locales) {
         current = row;
@@ -406,6 +482,7 @@ const confirmInDocument = (documentToken, character,
 
         if (locale === "pt-BR") {
             equal(summary.missing_calculator, null, "closed Capture panel");
+            await verifyAwayRecovery();
             openModal(`<div class="mc"><div class="mc-main"><div class="mc-hero" data-section="capture"></div>
                 <div class="mc-page"><div class="mc-stats"><div class="mc-stat is-text has-art">
                 <span class="mc-stat-art"><svg class="mc-calc-ic" aria-label="Calculadora Simples"></svg></span>
@@ -628,15 +705,28 @@ const confirmInDocument = (documentToken, character,
 
         activity = "hunt";
         renderHud();
-        const recoveryProbe = { resume: "hunt", return_to: null, desktop: "verify" };
-        equal(await ok("leave", recoveryProbe), {
+        const unknownProbe = { resume: "hunt", return_to: null, desktop: "verify" };
+        const recoveryProbe = { ...unknownProbe, return_to: observed.return_to };
+        equal(await ok("leave", unknownProbe), {
             restored: true, activity: "hunt", market_open: false, return_visible: false,
         }, "reconnect probe confirms Hunt without clicking");
         const returnsBeforeProbe = restoreCount;
         activity = "return";
         renderHud();
-        expect((await ask("leave", recoveryProbe)).error, "Hunt probe accepted a visible return button");
+        const unknown = await ask("leave", unknownProbe);
+        expect(unknown.error && unknown.error !== "hunt_return_available", "legacy pending adopted a new route");
+        equal((await ask("leave", recoveryProbe)).error, "hunt_return_available",
+            "an available return is not an active Hunt, even with a target");
         equal(restoreCount, returnsBeforeProbe, "Hunt probe did not click the return button");
+        const resumeHunt = { ...recoveryProbe, desktop: "after_close" };
+        $(".hunt.back").title = current[7] + "Route B";
+        expect((await ask("leave", resumeHunt)).error, "changed destination accepted after probe");
+        const retry = await ask("leave", recoveryProbe);
+        expect(retry.error && retry.error !== "hunt_return_available", "second probe accepted Route B");
+        const untitledRetry = await ask("leave", unknownProbe);
+        expect(untitledRetry.error && untitledRetry.error !== "hunt_return_available", "null retry adopted Route B");
+        expect((await ask("leave", resumeHunt)).error, "a consumed offer was reused");
+        equal(restoreCount, returnsBeforeProbe, "changed destination was clicked");
         activity = "hunt";
         renderHud();
         $("[data-act=shop]").click();
@@ -644,6 +734,49 @@ const confirmInDocument = (documentToken, character,
         expect(heading(), "Hunt probe did not close the Mart");
         equal(restoreCount, returnsBeforeProbe, "Hunt probe did not click while the Mart was open");
         $("button.close").click();
+        const transactions = [boughtCount, soldCount];
+        if (locale === "pt-BR") {
+            equal((await ask("leave", recoveryProbe)).error, "hunt_return_available", "return before HUD change");
+            $(".hunt.back").classList.remove("back");
+            expect((await ask("leave", resumeHunt)).error, "ordinary Hunt toggle accepted as a return");
+            renderHud();
+            equal((await ask("leave", recoveryProbe)).error, "hunt_return_available", "return before modal");
+            openModal('<div class="mart-confirm"><button>Confirmar</button></div>');
+            expect((await ask("leave", resumeHunt)).error, "return accepted after a confirmation appeared");
+            expect($(".mart-confirm"), "recovery dismissed a confirmation");
+            close();
+        }
+        equal((await ask("leave", recoveryProbe)).error, "hunt_return_available", "return ready");
+        if (locale === "pt-BR") {
+            // Summary blocked native delivery after the pointer was located.
+            at(await ok("leave", resumeHunt), ".hunt.back");
+            $(".hunt.back").title = current[7] + "Route B";
+            const otherRoute = await ask("leave", recoveryProbe);
+            expect(otherRoute.error && otherRoute.error !== "hunt_return_available",
+                "a blocked pointer authorized a different route");
+            $(".hunt.back").title = current[7] + "Route A";
+            equal((await ask("leave", recoveryProbe)).error, "hunt_return_available", "original route available");
+            at(await ok("leave", resumeHunt), ".hunt.back");
+            equal((await ask("leave", recoveryProbe)).error, "hunt_return_available",
+                "same destination must be offered again before dispatch");
+            equal(restoreCount, returnsBeforeProbe, "locating a blocked return clicked it");
+        }
+        at(await ok("leave", resumeHunt), ".hunt.back").click();
+        const proof = await ok("leave", recoveryProbe);
+        equal(proof, {
+            restored: true, activity: "hunt", market_open: false, return_visible: false,
+        }, "only the fresh post-return probe confirms Hunt");
+        equal(await ok("leave", recoveryProbe), proof, "lost verification reply must be repeatable");
+        expect((await ask("leave", resumeHunt)).error, "read-only proof yielded a second pointer");
+        equal(restoreCount, returnsBeforeProbe + 1, "one explicit return");
+        equal([boughtCount, soldCount], transactions, "Hunt recovery repeated a transaction");
+        if (locale === "pt-BR") {
+            renderHud();
+            expect((await ask("leave", recoveryProbe)).error, "a replacement HUD reused an earlier Hunt proof");
+            $("[data-act=shop]").hidden = true;
+            $("[data-act=shop]").disabled = true;
+            expect((await ask("leave", unknownProbe)).error, "raid or guild war accepted as a Hunt");
+        }
         activity = "hunt";
         renderHud();
         expect((await ask("sale", { phase: "pc_locate" })).error.includes("saída da caça"),

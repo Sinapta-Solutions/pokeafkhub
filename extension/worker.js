@@ -6,11 +6,13 @@ const GAME_ORIGIN = "https://pokeafk.io";
 const GAME_MATCH = "https://pokeafk.io/*";
 const NATIVE_HOST = "io.pokeafk.hub";
 const READY_TYPE = "pokeafk.hub.content.ready";
+const STARTUP_TIMEOUT_TYPE = "pokeafk.hub.content.startup_timeout";
 const PING_TYPE = "pokeafk.hub.content.ping";
 const PONG_TYPE = "pokeafk.hub.content.pong";
 const REQUEST_TYPE = "pokeafk.hub.shop.request";
 const IDENTITY_TYPE = "pokeafk.hub.account.identity";
 const SUMMARY_TYPE = "pokeafk.hub.account.summary";
+const PARTNERS_TYPE = "pokeafk.hub.twitch.partners";
 const CONTROL_TYPE = "pokeafk.hub.control";
 const DEV_ACTIVITY_TYPE = "pokeafk.hub.dev.activity";
 const WINDOWS_TYPE = "pokeafk.hub.dev.windows";
@@ -76,6 +78,8 @@ function invalidateDocument(tabId) {
 const validDocumentId = value => typeof value === "string" && value.length > 0 && value.length <= 128;
 const injections = new Map();
 const pendingControls = new Map();
+const pendingDrawerAction = () => [...pendingControls.values()].some(({ request }) =>
+    !["state", "asset"].includes(request.action));
 const pendingWindows = new Map();
 
 const isRecord = value => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -647,7 +651,7 @@ function handleNativeMessage(port, message) {
     const request = message.request;
     const waiting = request.action === "open" && request.desktop === "wait";
     if (waiting && identity?.character === message.character
-        && ![...pendingControls.values()].some(({ request }) => !["state", "asset"].includes(request.action))) {
+        && !pendingDrawerAction()) {
         gameLoad = { identity, session: documentSessions.get(identity.tabId), stalled: false };
     }
     if (request.action === "recover_game") {
@@ -800,8 +804,65 @@ async function requestDrawer(message, sender) {
     });
 }
 
+async function allowStartupRetry(message, sender) {
+    if (!hasExactKeys(message, ["type", "href", "token"]) || !isContentSender(sender, message.href)
+        || ![GAME_ORIGIN + "/", GAME_ORIGIN + "/#play"].includes(message.href)) return false;
+    const tabId = sender.tab.id;
+    const session = documentSessions.get(tabId);
+    const profile = identity;
+    const port = nativePort;
+    if (!port || !session || session.documentId !== sender.documentId || session.token !== message.token
+        || session.href !== message.href || profile?.tabId !== tabId || profile.token !== session.token
+        || profile.href !== session.href || profile.character !== null) return false;
+    const idle = () => nativePort === port && identity === profile && documentSessions.get(tabId) === session
+        && activeRequestId === null && !gameLoad && seenRequestIds.size === 0
+        && !pendingDrawerAction();
+    if (!idle() || sender.tab.active !== true) return false;
+    await new Promise(resolve => setTimeout(resolve, 20000));
+    if (!idle()) return false;
+    const tab = await uniqueGameTab();
+    return tab.id === tabId && tab.url === session.href && tab.active === true
+        && await currentDocumentId(tab) === session.documentId && idle();
+}
+
+async function forwardObservation(message, sender) {
+    const { type, token, href, character, at, channels } = message;
+    const keys = ["type", "token", "href", "character"];
+    const session = documentSessions.get(sender.tab?.id);
+    const port = nativePort;
+    if (!port || !isContentSender(sender, href) || !session || session.documentId !== sender.documentId
+        || (sender.documentLifecycle !== undefined && sender.documentLifecycle !== "active")
+        || session.token !== token || session.href !== href || !character || !validHudText(character)) return false;
+    if (type === PARTNERS_TYPE) {
+        if (!hasExactKeys(message, [...keys, "at", "channels"]) || !validId(at)
+            || !Array.isArray(channels) || !channels.length || channels.length > 64
+            || new Set(channels).size !== channels.length
+            || !channels.every(name => typeof name === "string" && /^[a-z0-9_]{1,25}$/u.test(name))) return false;
+    } else if (!hasExactKeys(message, [...keys, "summary"]) || !isRecord(message.summary)
+        || JSON.stringify(message.summary).length > 16_384) return false;
+
+    const profile = revisionFor(sender.tab.id).profile;
+    const tab = await uniqueGameTab();
+    if (tab.id !== sender.tab.id || tab.url !== href || await currentDocumentId(tab) !== session.documentId
+        || nativePort !== port || documentSessions.get(tab.id) !== session || revisionFor(tab.id).profile !== profile
+        || identity?.tabId !== tab.id || identity.token !== token || identity.href !== href
+        || identity.character !== character) return false;
+    if (type === PARTNERS_TYPE) {
+        const age = Date.now() - at;
+        if (age < 0 || age >= 180_000 || at <= (session.partnersAt ?? 0)) return false;
+        session.partnersAt = at;
+    }
+    port.postMessage(message);
+    return true;
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!isRecord(message)) return false;
+    if (message.type === STARTUP_TIMEOUT_TYPE) {
+        void allowStartupRetry(message, sender).then(retry => sendResponse({ retry }))
+            .catch(() => sendResponse({ retry: false }));
+        return true;
+    }
     if (message.type === WINDOWS_TYPE) {
         const status = hasExactKeys(message, ["type", "op"]) && message.op === "status";
         const batch = (hasExactKeys(message, ["type", "op", "run", "sequence", "events"])
@@ -848,23 +909,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         void acceptDrawerLocalError(message, sender);
         return false;
     }
-    if (message.type === SUMMARY_TYPE) {
-        const session = documentSessions.get(sender.tab?.id);
-        if (!isContentSender(sender, message.href) || !session || session.token !== message.token
-            || session.href !== message.href
-            || session.documentId !== sender.documentId
-            || !isRecord(message.summary) || JSON.stringify(message.summary).length > 16_384) {
-            sendResponse({ error: "Leitura do Resumo não autorizada." });
-            return false;
-        }
-        try {
-            if (!nativePort) throw new Error("Hub desconectado.");
-            nativePort.postMessage({ type: SUMMARY_TYPE, summary: message.summary });
-            sendResponse({ ok: true });
-        } catch (error) {
-            sendResponse({ error: error.message });
-        }
-        return false;
+    if (message.type === SUMMARY_TYPE || message.type === PARTNERS_TYPE) {
+        void forwardObservation(message, sender).then(ok => sendResponse({ ok }))
+            .catch(() => sendResponse({ ok: false }));
+        return true;
     }
     if (message.type === CONTROL_TYPE) {
         void requestDrawer(message, sender).then(ok => {

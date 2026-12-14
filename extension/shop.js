@@ -205,6 +205,9 @@ const protectedGame = '.battle-overlay, .evo, .arp-back, iframe[title="Survival"
 const screenPanels = () => textElements('.modal.open, .hud-settings-panel.open, dialog[open], [aria-modal="true"], ' + protectedGame);
 let marketClosedForPc = false;
 let returnTransition = null;
+let huntReturnOffer = null;
+let awayOffer = null;
+const dismissedAway = new WeakSet();
 
 async function observeScreen(check, failure, milliseconds = 1800) {
     const listener = new AbortController();
@@ -292,6 +295,65 @@ const pointAfterNotice = (element, origin) => {
 
 const screenDidNotClose = "O painel do jogo continuou aberto após clicar em Fechar.";
 
+const awayPane = '.ha-widget.aw-widget > section.ha-pane.aw-pane[data-win="away"][role="dialog"]';
+const awayBlockers = '.ha-pane, [role="dialog"], [role="alertdialog"], .mk-ask, .mart-confirm, '
+    + '.mart-buy-confirm, .mart-batch-confirm, .mart-special, .pcx-sale-note, .mart-run, .mart-result';
+
+function ordinaryAwayClose() {
+    const pane = exactly(textElements(awayPane), screenPanel);
+    const world = pane.closest(".hud.world-hud.hf-pane.hf-aw");
+    const quick = world?.querySelectorAll(".scene > .hud-quick");
+    if (!world || quick.length !== 1 || document.querySelectorAll(".hud-quick").length !== 1
+        || getComputedStyle(quick[0]).visibility !== "hidden"
+        || dismissedAway.has(pane) || pane.matches(".aw-back, [hidden]")
+        || pane.querySelector('.aw-back, [data-away="receive"], [data-away]:not([data-away="close"], [data-away="ok"], [data-away="bag"])')
+        || pane.querySelectorAll('[data-away="close"]').length !== 1
+        || pane.querySelectorAll(':scope > .ha-actions > button[data-away="ok"]').length !== 1
+        || marketHasPending() || heading() || screenPanels().length
+        || textElements(awayBlockers).some(other => other !== pane)) throw new Error(screenPanel);
+    return exactly(textElements(':scope > .ha-head > button.ha-close.aw-close[data-away="close"]',
+        enabled, pane), screenPanel);
+}
+
+async function offerAwayClose(action, title) {
+    if (!checkHubCharacter || marketClosedForPc) throw new Error(screenPanel);
+    const button = ordinaryAwayClose();
+    await observeStableScreen(() => {
+        if (ordinaryAwayClose() !== button) throw new Error(screenChanged);
+        return true;
+    }, screenChanged, 360);
+    const offer = { action, title, button, check: checkHubCharacter, at: performance.now() };
+    awayOffer = offer;
+    const cancel = event => {
+        if (event.isTrusted) offer.interrupted = true;
+    };
+    const options = { capture: true, signal: AbortSignal.timeout(1000) };
+    window.addEventListener("pointerdown", cancel, options);
+    window.addEventListener("keydown", cancel, options);
+    throw new Error("away_report_blocking");
+}
+
+async function closeAwayReport(offer, request) {
+    offer.check();
+    if (!checkHubCharacter || offer.interrupted || performance.now() - offer.at > 1000
+        || ordinaryAwayClose() !== offer.button) throw new Error(screenChanged);
+    const pane = offer.button.closest(awayPane);
+    // Bind the click to the verified X. A replacement report may put a reward under the same point.
+    pointFor(offer.button, request.origin);
+    dismissedAway.add(pane);
+    offer.button.click();
+    await observeScreen(() => {
+        requireNoPendingMarket();
+        if (screenPanels().length || textElements(awayBlockers).some(other => other !== pane)) {
+            throw new Error(screenChanged);
+        }
+        return (!pane.isConnected || pane.hidden) && textElements(marketControl, enabled).length === 1;
+    }, screenDidNotClose);
+    if (request.action === "leave") return { restored: false };
+    const target = exactly(textElements(marketControl, enabled), screenChanged);
+    return { pointer: pointFor(target, request.origin), resume: activeActivity(), return_to: returnToGame() };
+}
+
 async function prepareMarketScreen({ origin, desktop }) {
     if (desktop === "locate_after_panel_close") {
         await observeScreen(() => {
@@ -360,6 +422,7 @@ async function marketEntry(origin) {
 
 async function openMart(request) {
     requireNoPendingMarket();
+    if (request.desktop === "locate") returnTransition = null;
     if (request.desktop === "stock") {
         requireMarketIdle();
         return readMartStock(request.items);
@@ -380,6 +443,10 @@ async function openMart(request) {
         await observeScreen(marketOpen, marketUnavailable, 18000);
         await until(() => marketOpen() && marketIdle(), marketActivityError);
         return { return_to: returnToGame(), stock: {} };
+    }
+    if (textElements(".aw-pane, [data-win=away]").length) {
+        if (request.desktop === "locate") await offerAwayClose("open");
+        throw new Error(screenPanel);
     }
     const preparation = await prepareMarketScreen(request);
     if (preparation) return preparation;
@@ -636,6 +703,8 @@ async function finishPendingMarket(request) {
 }
 
 async function leaveMart(request) {
+    const offer = huntReturnOffer;
+    huntReturnOffer = null;
     const resume = request.resume ?? request.return_to?.name;
     const returning = Object.hasOwn(request, "return_to") || Object.hasOwn(request, "resume");
     if (resume && request.return_to && request.return_to.name !== resume) {
@@ -650,23 +719,86 @@ async function leaveMart(request) {
         }
         return button && enabled(button) && button;
     };
-    const expectedActivity = resume;
-    const returned = () => !heading() && !returnToGame() && activeActivity() === expectedActivity
-        && (!request.return_to || (returnTransition?.name === resume
-            && returnTransition.title === request.return_to.title));
+    const hunt = resume === "hunt";
+    const returned = () => {
+        if (heading()) return false;
+        const offered = returnToGame();
+        if (offered && request.return_to
+            && (offered.name !== resume || offered.title !== request.return_to.title)) {
+            returnTransition = null;
+            throw new Error("O destino de retorno à atividade mudou.");
+        }
+        // Raids and guild wars also set .hunt.on, but hide and disable the Mart.
+        return !offered && activeActivity() === resume
+            && (!hunt || textElements(marketControl, enabled).length === 1)
+            && (!request.return_to || (returnTransition?.name === resume
+                && returnTransition.title === request.return_to.title));
+    };
+    // Only the game's own Mart return identifies the destination after a reload.
+    const canReturn = (button, title) => marketIdle() && !screenPanels().length && !marketHasPending()
+        && !textElements('[role="dialog"], [role="alertdialog"], .mk-ask, .mart-confirm, .pcx-sale-note').length
+        && returnToGame()?.name === "hunt" && resumeButton() === button
+        && !button.classList.contains("wait") && returnDestination(button) === title;
     if (request.desktop === "probe") {
         return { ready: Boolean(heading()) && !marketHasPending() };
     }
-    if (request.desktop === "locate" && returning) returnTransition = null;
+    if (request.desktop === "locate" && returning) {
+        returnTransition = null;
+        if (hunt) huntReturnOffer = { closing: true, title: request.return_to?.title };
+    }
     if (request.desktop === "verify") {
         if (!resume) throw new Error("A atividade que deve ser retomada não foi identificada.");
-        if (request.return_to && (returnTransition?.name !== resume
-            || returnTransition.title !== request.return_to.title)) {
+        if (returnTransition && request.return_to && (returnTransition.name !== resume
+            || returnTransition.title !== request.return_to.title)) throw new Error(screenChanged);
+        returnTransition?.check?.();
+        if (hunt && !heading()) {
+            const active = returned();
+            if (!active && textElements(awayPane).length) await offerAwayClose("leave", request.return_to?.title);
+            if (!active && returnTransition?.active) throw new Error(screenChanged);
+            const button = resumeButton();
+            const title = request.return_to?.title;
+            if (button && !title) throw new Error("O destino original da Hunt não foi identificado.");
+            // A pointer is only a location. The host alone records whether it was dispatched.
+            if (button && canReturn(button, title)) {
+                const leavingMart = returnTransition?.leavingMart;
+                const readyAt = performance.now() + (leavingMart ? 6000 : 360);
+                const result = await observeScreen(() => {
+                    if (returnTransition && returned()) return "restored";
+                    if (leavingMart && !returnToGame()) return false;
+                    if (!canReturn(button, title)) throw new Error(screenChanged);
+                    return performance.now() >= readyAt && "available";
+                }, screenChanged, 6500);
+                if (result === "available") {
+                    huntReturnOffer = { button, title, check: checkHubCharacter, at: performance.now() };
+                    throw new Error("hunt_return_available");
+                }
+            }
+        }
+        if (request.return_to && !returnTransition) {
             throw new Error("O destino não foi validado antes do retorno à atividade.");
         }
         await until(returned, "O retorno à atividade não foi confirmado.");
-        returnTransition = null;
+        // A lost reply can be verified again only against the same live Hunt control.
+        if (hunt && request.return_to) {
+            const active = exactly(textElements(huntControl + ".on"), screenChanged);
+            if (returnTransition.active && returnTransition.active !== active) throw new Error(screenChanged);
+            returnTransition.active = active;
+        } else {
+            returnTransition = null;
+        }
         return { restored: true, activity: resume, market_open: false, return_visible: false };
+    }
+    if (request.desktop === "after_close" && hunt && (!offer || offer.title !== request.return_to?.title)) {
+        throw new Error(screenChanged);
+    }
+    if (request.desktop === "after_close" && hunt && !offer.closing) {
+        offer.check?.();
+        if (performance.now() - offer.at > 1000 || !canReturn(offer.button, offer.title)) {
+            throw new Error(screenChanged);
+        }
+        const pointer = pointFor(offer.button, request.origin);
+        returnTransition = { ...request.return_to, check: checkHubCharacter };
+        return { pointer };
     }
     const title = heading();
     if (title && request.desktop !== "after_close") {
@@ -687,9 +819,12 @@ async function leaveMart(request) {
             if (resume && activity === resume && !request.return_to) return { restored: true };
             throw new Error("Uma atividade já estava ativa antes do retorno.");
         }
+        if (hunt && !request.return_to) throw new Error("O destino original da Hunt não foi identificado.");
         const button = await until(resumeButton, "O botão de retorno à atividade ficou indisponível.", 16000);
-        returnTransition = request.return_to ?? { name: resume, title: returnDestination(button) };
-        return { pointer: await pointAfterNotice(button, request.origin) };
+        const pointer = await pointAfterNotice(button, request.origin);
+        returnTransition = { name: resume, title: request.return_to?.title ?? returnDestination(button),
+            check: checkHubCharacter, leavingMart: hunt };
+        return { pointer };
     }
     if (resume) {
         const back = await until(resumeButton, "O botão de retorno não reapareceu.");
@@ -731,7 +866,16 @@ async function openVote(request) {
 
 async function run(request) {
     try {
+        const offer = awayOffer;
+        awayOffer = null;
         sameOrigin(request.origin);
+        if (request.action !== "leave") huntReturnOffer = null;
+        if (offer && offer.action === request.action
+            && ((request.action === "open" && request.desktop === "locate_after_panel_close")
+                || (request.action === "leave" && request.desktop === "after_close"
+                    && request.resume === "hunt" && offer.title === request.return_to?.title))) {
+            return JSON.stringify({ ok: await closeAwayReport(offer, request) });
+        }
         if (request.action === "sale") {
             return JSON.stringify({ ok: await runSales(request) });
         }

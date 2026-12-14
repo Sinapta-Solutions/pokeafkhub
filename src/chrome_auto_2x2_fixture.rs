@@ -96,16 +96,44 @@ fn runtime_auto_two_platforms_same_account() {
                 .count()
         })
     };
+    let nav = |name| {
+        h.nav
+            .iter()
+            .find(|(route, _)| *route == name)
+            .unwrap()
+            .1
+            .emit_clicked()
+    };
+    nav("jogo");
+    wait("game visible before initial discovery", &|| game.is_mapped() && !h.page.is_mapped());
+    if let Some(swaymsg) = std::env::var_os("FIXTURE_FOCUS_GAME") {
+        // GTK can report a mapped window before Sway receives its first buffer.
+        wait("game accepted by Sway", &|| {
+            let tree = Command::new(&swaymsg).args(["-r", "-t", "get_tree"]).output().unwrap();
+            tree.status.success() && String::from_utf8_lossy(&tree.stdout).contains("neutral-auto-game")
+        });
+        let command = Command::new(swaymsg).args(["-r", "[title=neutral-auto-game] focus"]).output().unwrap();
+        assert!(command.status.success(), "could not focus the synthetic game");
+    }
+    wait("game initially focused", &|| game.is_active());
     wait("two Twitch approved", &|| count(true, false) == 2);
     wait("Twitch documents before Kick confirmation", &|| {
         let log = request_log();
         log.contains("DOCUMENT twitch/alpha -> twitch/alpha")
             && log.contains("DOCUMENT twitch/beta -> twitch/beta")
     });
+    let verified = h.lives.twitch_owner(1).unwrap();
+    status.busy = true;
+    crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
     let until = Instant::now() + Duration::from_millis(2300);
     while Instant::now() < until {
         step();
     }
+    assert!(!h.lives.root.is_mapped() && !h.page.is_mapped() && game.is_active());
+    assert_eq!(h.lives.twitch_owner(1), Some(verified));
+    assert_eq!((count(true, false), count(false, false)), (2, 0));
+    status.busy = false;
+    crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
     assert_eq!(count(true, true), 0, "catalog cannot authorize Kick");
     let before_kick_confirmation = request_log();
     assert!(!before_kick_confirmation.contains("DOCUMENT kick/"), "Kick must not be requested before session confirmation");
@@ -193,17 +221,11 @@ fn runtime_auto_two_platforms_same_account() {
     });
     let samples = || views.values().map(sample).collect::<Vec<_>>();
     let initial = samples();
-    let nav = |name| {
-        h.nav
-            .iter()
-            .find(|(route, _)| *route == name)
-            .unwrap()
-            .1
-            .emit_clicked()
-    };
     #[cfg(feature = "dev-logs")]
     if crate::chrome_lives::idleterino::enabled() {
         // A persisted Auto account must publish in Summary before the user ever opens Lives.
+        nav("resumo");
+        wait("summary before Lives", &|| h.page.is_mapped() && h.pages.visible_child_name().as_deref() == Some("resumo"));
         assert!(!h.lives.root.is_mapped());
         let status = &h.lives.twitch_overview;
         wait("Auto scope in Summary before opening Lives", &|| {
@@ -215,11 +237,6 @@ fn runtime_auto_two_platforms_same_account() {
         assert!(!h.lives.root.is_mapped());
         eprintln!("TWITCH_STARTUP before_lives=true status={:?} loads=0",status.text());
     }
-    if let Some(swaymsg) = std::env::var_os("FIXTURE_FOCUS_GAME") {
-        let command = Command::new(swaymsg).args(["-r", "[title=neutral-auto-game] focus"]).output().unwrap();
-        assert!(command.status.success(), "could not focus the synthetic game");
-    }
-    wait("game initially focused", &|| game.is_active());
     for name in ["lives", "alertas", "ajustes", "resumo", "jogo"] {
         nav(name);
         if name == "jogo" {
@@ -763,6 +780,7 @@ fn runtime_auto_two_platforms_same_account() {
         assert!(views.iter().filter(|(url, _)| url.as_str() != alpha).all(|(_, view)| view.parent().is_some()));
         eprintln!("AUTO_MANUAL_MOUNT_RETRY passed=true no_duplicate=true other_players_preserved=true");
         set_enabled(false);
+        assert!(h.lives.set_twitch_auto_enabled(1, false));
         wait("Auto disabled before fixture cleanup", &|| count(false, false) == 3 && count(false, true) == 2);
         super::fixture_stop_auto_tick();
         wait("fixture timer stopped", &super::fixture_auto_tick_stopped);
@@ -845,28 +863,30 @@ fn runtime_auto_two_platforms_same_account() {
     }
     assert_eq!(count(true, false), starts_after_failure, "failed Twitch route must not be restarted immediately");
 
-    status.document_token = Some("doc-2".into());
+    nav("jogo");
+    wait("game foreground before outage", &|| !h.page.is_mapped() && game.is_active());
+    let owner = h.lives.twitch_owner(1).unwrap();
+    let beta = &views["https://www.twitch.tv/beta"];
+    let before = sample(beta);
+    status.connected = false;
     crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
+    h.lives.fixture_twitch_live(1, &["https://www.twitch.tv/beta".into()]);
     TEST_KICK_CONFIRMATION.with(|entry| entry.replace(Some(proof)));
-    wait("old Twitch scope retired", &|| count(false, false) == retired + 2);
-    let until = Instant::now() + Duration::from_millis(2300);
-    while Instant::now() < until {
-        step();
-    }
-    assert_eq!(
-        count(true, true),
-        2,
-        "late old-document proof cannot restart Kick"
-    );
-    assert_eq!(count(true, false), retired + 2, "old catalog cannot restart Twitch");
-    #[cfg(feature = "dev-logs")]
-    if direct {
-        let tab = &h.nav.iter().find(|(name,_)| *name == "lives").unwrap().1;
-        assert!(h.lives.twitch_overview.text().is_empty());
-        assert!(!h.lives.twitch_overview.is_visible() && tab.tooltip_text().is_none());
-        eprintln!("TWITCH_HOME old_document_cleared=true");
-    }
-    eprintln!("AUTO_SAME_ACCOUNT_REVOCATION kick_only=true old_document_revoked=true new_starts=0");
+    let until = Instant::now() + Duration::from_millis(3200);
+    while Instant::now() < until { step(); }
+    let after = sample(beta);
+    assert_eq!(h.lives.twitch_owner(1), Some(owner));
+    assert_eq!(before["origin"], after["origin"]);
+    assert!(after["frames"].as_u64().unwrap() > before["frames"].as_u64().unwrap());
+    assert!(after["time"].as_f64().unwrap() > before["time"].as_f64().unwrap());
+    assert_eq!(count(false, false), retired + 1);
+    assert_eq!(count(true, true), 2, "late game proof cannot restart Kick");
+    assert!(game.is_active() && !h.lives.root.is_mapped());
+    h.lives.fixture_twitch_live(1, &[]);
+    wait("confirmed offline retires beta", &|| count(false, false) == retired + 2);
+    assert!(beta.parent().is_none());
+    assert_eq!(count(true, false), starts_after_failure);
+    eprintln!("AUTO_SAME_ACCOUNT_REVOCATION kick_only=true game_outage=preserved offline=retired new_starts=0");
     super::fixture_stop_auto_tick();
     wait("fixture timer stopped", &super::fixture_auto_tick_stopped);
     TEST_KICK_CONFIRMATION.with(|entry| entry.replace(None));

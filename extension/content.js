@@ -8,11 +8,14 @@
     const PREVIOUS_WORKER_URL = chrome.runtime.getURL("worker.js");
     const STATE_KEY = "__pokeafkHubContentState";
     const READY_TYPE = "pokeafk.hub.content.ready";
+    const STARTUP_TIMEOUT_TYPE = "pokeafk.hub.content.startup_timeout";
+    const STARTUP_CLOSED_KEY = "pokeafk.hub.startup.524";
     const PING_TYPE = "pokeafk.hub.content.ping";
     const PONG_TYPE = "pokeafk.hub.content.pong";
     const REQUEST_TYPE = "pokeafk.hub.shop.request";
     const IDENTITY_TYPE = "pokeafk.hub.account.identity";
     const SUMMARY_TYPE = "pokeafk.hub.account.summary";
+    const PARTNERS_TYPE = "pokeafk.hub.twitch.partners";
     const CONTROL_TYPE = "pokeafk.hub.control";
     const DEV_ACTIVITY_TYPE = "pokeafk.hub.dev.activity";
 
@@ -21,17 +24,20 @@
     globalThis[STATE_KEY] = "ready";
     let documentHref = location.href;
     let documentToken = crypto.randomUUID();
+    const startupToken = documentToken;
     let handlingRequest = false;
     let reconnect = null;
     let visibilityRevision = 0;
     let reloading = false;
     let localWorkerFailureActive = false;
     let drawer = null;
+    let hadCharacter = false;
     let lastIdentity = null;
     let workerSupportsLives = false;
     let publishingIdentity = false;
     let portrait = null;
     let lastSummary = null;
+    let lastPartnersAt = 0;
     let reportedMissingCalculator = false;
     let publishedSummaryAt = 0;
     const liveDiscovery = globalThis.PokeafkLiveDiscovery?.create() ?? null;
@@ -76,6 +82,7 @@
             documentToken = crypto.randomUUID();
             lastIdentity = null;
             lastSummary = null;
+            lastPartnersAt = Date.now();
             announcePage();
         }
         return true;
@@ -176,6 +183,14 @@
     };
     const announcedIdentity = () => {
         const identity = readIdentity();
+        if (identity.character && !hadCharacter) {
+            hadCharacter = true;
+            try {
+                sessionStorage.setItem(STARTUP_CLOSED_KEY, "1");
+            } catch {
+                // Unavailable tab storage already prevents retryStartup. Keep publishing the HUD.
+            }
+        }
         if (workerSupportsLives) {
             observeLiveCatalog(identity.character);
             identity.lives = identity.character && liveDiscovery
@@ -184,6 +199,47 @@
         }
         return identity;
     };
+    const transactionPanels = '[role="alertdialog"], [role="dialog"], .mk-ask, .mart-buy-confirm, '
+        + '.mart-batch-confirm, .mart-special, .mart-confirm, .pcx-sale-note, .mart-run, .mart-result';
+    function startupTimeout() {
+        if (hadCharacter || window.top !== window || documentToken !== startupToken || location.href !== documentHref
+            || ![ORIGIN + "/", ORIGIN + "/#play"].includes(documentHref)
+            || document.readyState !== "complete" || document.visibilityState !== "visible"
+            || handlingRequest || reloading || drawer?.isOpen?.()
+            || normalize(document.title) !== "pokeafk.io | 524: A timeout occurred"
+            || document.querySelector("form, input, textarea, select, iframe, canvas, .hud-player, .hud-topbar, "
+                + ".hud-quick, .reconnect, .modal.open, dialog[open], .mart-mw, .pcx-sale, .cf-turnstile, "
+                + "#challenge-running, " + transactionPanels)) {
+            return false;
+        }
+        const status = performance.getEntriesByType("navigation")[0]?.responseStatus;
+        if (status !== undefined && status !== 0) return status === 524;
+        const heading = normalize(document.querySelector("#cf-error-details h1")?.textContent);
+        const code = normalize(document.querySelector(
+            "#cf-error-details .cf-error-code, #cf-error-details .code-label",
+        )?.textContent);
+        return ["524", "Error code 524"].includes(code)
+            && (heading === "A timeout occurred" || heading === "A timeout occurred " + code);
+    }
+    async function retryStartup() {
+        const visibility = visibilityRevision;
+        try {
+            if (!startupTimeout() || sessionStorage.getItem(STARTUP_CLOSED_KEY) !== null) return;
+            const reply = await chrome.runtime.sendMessage({
+                type: STARTUP_TIMEOUT_TYPE, href: documentHref, token: startupToken,
+            });
+            if (reply?.retry !== true || visibility !== visibilityRevision || !startupTimeout()
+                || sessionStorage.getItem(STARTUP_CLOSED_KEY) !== null) return;
+            sessionStorage.setItem(STARTUP_CLOSED_KEY, "1");
+            if (sessionStorage.getItem(STARTUP_CLOSED_KEY) !== "1") return;
+            // An empty query requests a new document while #play resumes the game.
+            location.replace(ORIGIN + "/?#play");
+            reloading = true;
+        } catch {
+            // Fail closed on lost authorization or storage. A refused GET still consumes the attempt.
+            return;
+        }
+    }
     const publishIdentity = () => {
         if (!isCurrentDocument()) return;
         const identity = announcedIdentity();
@@ -202,6 +258,7 @@
             if (accepted && token === documentToken) {
                 workerSupportsLives = reply.liveHud === true;
                 retry = JSON.stringify(announcedIdentity()) !== serialized;
+                if (!retry && lastIdentity === null && !identity.character) void retryStartup();
                 if (!retry) lastIdentity = serialized;
             }
             retry ||= token !== documentToken;
@@ -231,8 +288,45 @@
         return isVisible(title) && isVisible(value) && normalize(title.textContent) === "Sua calculadora"
             && normalize(value.textContent) === "Nenhuma" ? scope : null;
     };
-    const publishSummary = () => {
+    const publishPartners = async character => {
+        const raw = document.documentElement?.getAttribute?.("data-pokehub-twitch-partners");
+        if (!raw || raw.length > 4096) return;
+        let feed;
+        try {
+            feed = JSON.parse(raw);
+        } catch {
+            return;
+        }
+        if (!hasExactKeys(feed, ["owner", "at", "channels"])) return;
+        const { owner, at, channels } = feed;
+        if (!Number.isSafeInteger(at) || at <= lastPartnersAt) return;
+        const age = Date.now() - at;
+        if (age < 0 || age >= 180_000) return;
+        lastPartnersAt = at;
+        if (!character || character !== owner || !Array.isArray(channels) || !channels.length
+            || channels.length > 64 || new Set(channels).size !== channels.length
+            || !channels.every(name => typeof name === "string" && /^[a-z0-9_]{1,25}$/u.test(name))) return;
+        try {
+            await chrome.runtime.sendMessage({ type: PARTNERS_TYPE, token: documentToken,
+                href: documentHref, character, at, channels });
+        } catch {
+            // A disconnected bridge must not replay an old observation.
+        }
+    };
+    let sendingSummary = null;
+    const publishSummary = async (tick = false) => {
         if (!isCurrentDocument()) return;
+        const character = readCharacter();
+        if (tick) void publishPartners(character);
+        if (!character) return;
+        if (sendingSummary?.token === documentToken) {
+            sendingSummary.again = true;
+            return;
+        }
+        const visiblePanel = selector => {
+            const panels = [...document.querySelectorAll(selector)].filter(isVisible);
+            return panels.length === 1 ? panels[0] : null;
+        };
         const text = element => normalize(element?.innerText || element?.textContent).slice(0, 300);
         const effects = [...document.querySelectorAll(".mc-mults > .mc-mult")].filter(isVisible).map(item => ({
             label: text(item.querySelector("small")),
@@ -244,8 +338,8 @@
             description: text(item.querySelector(".mc-boost-x p")),
             time: text(item.querySelector(".mc-boost-t b")),
         })) : [];
-        const analyzer = document.querySelector(".ha-widget:not(.aw-widget) .ha-body");
-        const shiny = isVisible(analyzer) ? analyzer.querySelector(".ha-tiles .ha-shiny") : null;
+        const analyzer = visiblePanel(".ha-widget:not(.aw-widget) .ha-body");
+        const shiny = analyzer?.querySelector(".ha-tiles .ha-shiny");
         const details = shiny ? [...analyzer.querySelectorAll(
             ".ha-profit-t, .ha-profit-rate, .ha-metric-pair .ha-metric, .ha-tiles .ha-kills, .ha-tiles .ha-catches",
         )].slice(0, 6).map(item => {
@@ -264,8 +358,8 @@
             shiny_caught: onlyUiInteger(counts[1]),
             details,
         } : null;
-        const opponent = document.querySelector(".target.opponent:not([data-gw-totem=true])");
-        const name = isVisible(opponent) ? normalize(opponent.querySelector(".name")?.title).slice(0, 80) : "";
+        const opponent = visiblePanel(".target.opponent:not([data-gw-totem=true])");
+        const name = normalize(opponent?.querySelector(".name")?.title).slice(0, 80);
         const level = onlyUiInteger(opponent?.querySelector(".lv")?.textContent);
         const target = name && Number.isInteger(level) && level > 0 && level <= 0xffffffff
             ? { name, level, sprite: null } : null;
@@ -274,18 +368,28 @@
         const latest = {
             effects: effects.length === 5 ? effects : [], boosts, hunt, hunt_target: target, missing_calculator: missing,
         };
-        const serialized = JSON.stringify(latest);
+        const serialized = JSON.stringify([character, latest]);
         if (serialized === lastSummary && Date.now() - publishedSummaryAt < 60_000) return;
         const token = documentToken;
-        chrome.runtime.sendMessage({
-            type: SUMMARY_TYPE, token, href: documentHref, summary: latest,
-        }).then(reply => {
-            if (reply?.ok && isCurrentDocument() && token === documentToken) {
+        const pending = { token, again: false };
+        sendingSummary = pending;
+        try {
+            const reply = await chrome.runtime.sendMessage({
+                type: SUMMARY_TYPE, token, href: documentHref, character, summary: latest,
+            });
+            if (reply?.ok && isCurrentDocument() && token === documentToken && readCharacter() === character) {
                 lastSummary = serialized;
                 reportedMissingCalculator = !!missing;
                 publishedSummaryAt = Date.now();
             }
-        }).catch(() => {});
+        } catch {
+            // Leave the sample unconfirmed for the next tick.
+        } finally {
+            if (sendingSummary === pending) {
+                sendingSummary = null;
+                if (pending.again) void publishSummary();
+            }
+        }
     };
     const clearReconnect = () => {
         reconnect?.observer.disconnect();
@@ -295,8 +399,7 @@
         const panels = screenPanels();
         if (panels.length !== 1 || !panels[0].matches('div.reconnect[role="status"]:not(.ok):not(.out)')
             || !isVisible(panels[0]) || drawer?.isOpen?.() || marketHasPending()
-            || textElements('[role="alertdialog"], [role="dialog"], .mk-ask, .mart-buy-confirm, '
-                + '.mart-batch-confirm, .mart-special, .mart-confirm, .pcx-sale-note, .mart-run, .mart-result').length) {
+            || textElements(transactionPanels).length) {
             return null;
         }
         // A channel switch uses the same panel. Only the title distinguishes it.
@@ -544,11 +647,12 @@
     });
 
     setInterval(publishIdentity, 1500);
-    setInterval(publishSummary, 5000);
+    setInterval(() => publishSummary(true), 5000);
     document.addEventListener("visibilitychange", () => {
         visibilityRevision++;
         clearReconnect();
         publishIdentity();
+        if (document.visibilityState === "visible") void publishSummary();
     });
     document.addEventListener("click", event => {
         if (event.isTrusted && event.target instanceof Element
@@ -562,6 +666,7 @@
             if (reply?.ok === true && token === documentToken) {
                 workerSupportsLives = reply.liveHud === true;
                 publishIdentity();
+                void publishSummary();
             }
         }).catch(() => {});
     }

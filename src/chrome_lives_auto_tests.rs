@@ -486,3 +486,47 @@ fn one_twitch_slot_is_reserved_before_a_manual_mount(){
     auto.reconcile(1,Some(&s),3).unwrap();
     assert_eq!(auto.player.starts.len(),4);
 }
+
+#[test]
+fn twitch_uses_only_verified_slot_owner_and_current_online_channels() {
+    #[derive(Default)]
+    struct Profiles { starts: Vec<TwitchOwner>, stops: usize }
+    impl Player<TwitchOwner> for Profiles {
+        type Handle = ();
+        type Error = ();
+        fn start(&mut self, owner: &TwitchOwner, channel: &Channel) -> Result<(), StartError<()>> {
+            assert_eq!(channel.platform, Platform::Twitch);
+            self.starts.push(owner.clone());
+            Ok(())
+        }
+        fn close(&mut self, _: &mut ()) -> Result<(), ()> {
+            self.stops += 1;
+            Ok(())
+        }
+    }
+
+    let mut auto = Auto::new(Profiles::default());
+    let mut owner = TwitchOwner { account: 1, viewer: "viewer_a".into(), generation: 1 };
+    let channels = [Channel { platform: Platform::Twitch, url: "https://www.twitch.tv/alpha".into() }];
+    auto.reconcile_twitch(2, Some(&owner), &channels, None).unwrap();
+    auto.reconcile_twitch(1, None, &channels, None).unwrap();
+    auto.reconcile_twitch(1, Some(&owner), &[], None).unwrap();
+    assert!(auto.player.starts.is_empty());
+    auto.reconcile_twitch(1, Some(&owner), &channels, None).unwrap();
+    auto.reconcile_twitch(1, Some(&owner), &channels, None).unwrap();
+    assert_eq!(auto.player.starts, [owner.clone()]);
+    assert_eq!(auto.player.stops, 0);
+
+    owner.generation += 1;
+    auto.reconcile_twitch(1, Some(&owner), &channels, None).unwrap();
+    assert_eq!(auto.player.stops, 1);
+    owner.viewer = "viewer_b".into();
+    auto.reconcile_twitch(1, Some(&owner), &channels, None).unwrap();
+    assert_eq!(auto.player.stops, 2);
+    auto.reconcile_twitch(1, Some(&owner), &[], None).unwrap();
+    assert_eq!(auto.player.stops, 3);
+    auto.reconcile_twitch(1, Some(&owner), &channels, None).unwrap();
+    auto.reconcile_twitch(1, None, &channels, None).unwrap();
+    assert_eq!(auto.player.stops, 4);
+    assert_eq!(auto.player.starts.len(), 4);
+}

@@ -1732,7 +1732,7 @@ struct BonusStrip {
     values: [gtk::Label; 5],
     origins: gtk::Box,
     topics: [gtk::Label; 5],
-    pending: gtk::Label,
+    reading: gtk::Label,
     vote: gtk::Button,
 }
 
@@ -1809,10 +1809,10 @@ impl BonusStrip {
             origins.append(&topic);
             details
         });
-        let pending = label("Aguardando leitura do jogo.", "resumo-bonus-origins");
-        pending.set_size_request(276, -1);
+        let reading = label("", "resumo-bonus-origins");
+        reading.set_size_request(276, -1);
         origins.set_visible(false);
-        popup.append(&pending);
+        popup.append(&reading);
         popup.append(&origins);
         let vote = gtk::Button::with_label("Abrir votação TopIdle");
         vote.add_css_class("resumo-control");
@@ -1869,7 +1869,7 @@ impl BonusStrip {
                 values,
                 origins,
                 topics,
-                pending,
+                reading,
                 vote,
             },
         )
@@ -1877,7 +1877,11 @@ impl BonusStrip {
 
     fn render(&self, data: &DashboardData) {
         self.origins.set_visible(!data.effects.is_empty());
-        self.pending.set_visible(data.effects.is_empty());
+        // A fresh opponent does not refresh the cached multipliers.
+        self.reading.set_text(&data.effects_at.map_or_else(
+            || "Aguardando leitura do jogo.".into(),
+            |at| format!("Última leitura em {}", date(at, "%d/%m às %H:%M")),
+        ));
         for (index, ((_, key), value)) in GAME_BADGES.iter().zip(&self.values).enumerate() {
             // The game renders these five effects in GAME_BADGES order.
             let effect = data.effects.get(index);
@@ -2049,7 +2053,7 @@ impl SummaryState {
             #[cfg(not(feature = "lives-media"))]
             let calculator_missing = false;
             self.collection.render(&data, &orders, calculator_missing);
-            if force || account_changed || orders != *self.last_orders.borrow() {
+            if account_changed || orders != *self.last_orders.borrow() {
                 self.sales.render(&orders, false);
                 self.purchases.render(&orders, true);
                 self.sold.render(&orders, account_changed);
@@ -2413,7 +2417,8 @@ pub(crate) fn build_with_picker(
     crate::chrome_pages::skeleton::first_layout(&root);
     root.connect_map(move |_| {
         if let Some(state) = weak.upgrade() {
-            state.refresh(unix_now(), false);
+            // Jogo can receive a new sample between two visible refreshes.
+            state.refresh(unix_now(), true);
         }
     });
     let page = root.downgrade();
@@ -3438,6 +3443,8 @@ mod tests {
             gtk::glib::timeout_add_local_once(Duration::from_millis(65), move || quit.quit());
             loop_.run();
             assert_eq!(origins.width(), 276);
+            let reading = origins.prev_sibling().unwrap().downcast::<gtk::Label>().unwrap();
+            assert!(reading.is_visible() && reading.text().starts_with("Última leitura em "));
             let mut topic = origins.first_child();
             for (name, details) in [
                 (

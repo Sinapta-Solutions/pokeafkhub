@@ -822,6 +822,13 @@ impl LivesPage {
             .is_some_and(|(slot, media)| *slot == account && media.player == *view)
     }
 
+    pub(crate) fn release_revoked_focus(self: &Rc<Self>, account: u8, view: &WebView) {
+        if self.direct_focused(account, view) {
+            self.selected.take();
+            self.show_selection(false);
+        }
+    }
+
     pub(crate) fn unregister_direct_auto(self: &Rc<Self>, account: u8, url: &str, view: &WebView) {
         #[cfg(feature = "dev-logs")]
         self.release_preview_chat(view);
@@ -843,7 +850,7 @@ impl LivesPage {
         account: u8,
         channel: &Channel,
         view: &WebView,
-    ) -> Option<crate::chrome_lives_auto::Scope> {
+    ) -> Option<crate::chrome_lives_auto::TwitchOwner> {
         if !enabled()
             || !self.auto.is_active()
             || channel.platform != Platform::Twitch
@@ -862,22 +869,10 @@ impl LivesPage {
         {
             return None;
         }
-        let proof = self.current_auto_balance_scope(account)?;
-        if !self
-            .auto_scope
-            .borrow()
-            .as_ref()
-            .is_some_and(|(c, s)| *c == proof.character && *s == proof.session)
-        {
+        if !self.twitch_auto_enabled(account) || !self.twitch_candidates(account).contains(&channel.url()) {
             return None;
         }
-        Some(crate::chrome_lives_auto::Scope {
-            account,
-            character: proof.character,
-            session: proof.session,
-            document_href: proof.href,
-            document_token: proof.token,
-        })
+        self.twitch_owner(account)
     }
 
     // Preserve the selected chat and its owner when Lives is hidden.

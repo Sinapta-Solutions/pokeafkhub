@@ -48,8 +48,8 @@ fn chat_receipt_scenario(three_hours: bool) {
     page.enable_media(&dir);
     let session = NetworkSession::new_ephemeral();
     page.fixture_account_session(1, session.clone());
-    page.fixture_auto_mark_confirmed(1);
     page.set_auto_scope(1, Some((&scope.character, &scope.session)));
+    fixture_verified_twitch(&page, 1, "fixture_viewer");
     page.points_viewer("fixture_viewer");
     let css = gtk::CssProvider::new();
     css.load_from_data(STYLE);
@@ -66,6 +66,7 @@ fn chat_receipt_scenario(three_hours: bool) {
     window.present();
     fixture_wait("Lives mapped", &|| page.root.is_mapped());
     let list = ["https://www.twitch.tv/alpha".to_owned()];
+    fixture_twitch_feed(&page, 1, &list);
     page.set_catalog(&list, &[], true);
     let (hours, cost) = if three_hours { (3, 1250) } else { (1, 450) };
     let partner = || {

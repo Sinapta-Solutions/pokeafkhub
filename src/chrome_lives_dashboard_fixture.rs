@@ -11,19 +11,20 @@ fn idleterino_direct_dashboard_five_rows() {
     let dir = std::env::temp_dir().join(format!("pk-dashboard-{}/automacao", std::process::id()));
     crate::private_dir(&dir).unwrap();
     let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), Some(&dir));
-    page.enable_media(&dir);
-    page.fixture_account_session(1, webkit6::NetworkSession::new_ephemeral());
     let size = |key, default| std::env::var(key).ok().and_then(|s|s.parse().ok()).unwrap_or(default);
     let width = size("FIXTURE_LOGIN_WIDTH",1024);
     let height = size("FIXTURE_LOGIN_HEIGHT",820);
     let window = gtk::Window::builder().default_width(width).default_height(height).child(&page.root).build();
     window.present();
     fixture_wait("dashboard mapped", &||page.root.is_mapped() && page.root.width()>0 && window.is_active());
-    page.fixture_auto_mark_confirmed(1);
+    // No live connections in this layout test, including the empty second slot.
+    page.fixture_account_session(1, webkit6::NetworkSession::new_ephemeral());
     page.set_auto_scope(1, Some(("Demo", "test-ui")));
+    fixture_verified_twitch(&page, 1, "tester");
     page.points_viewer("tester");
     let names = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "um_canal_com_nome_grande"];
     let urls = names.map(|n| format!("https://www.twitch.tv/{n}"));
+    fixture_twitch_feed(&page, 1, &urls);
     let viewers = [(urls[0].clone(),327), (urls[1].clone(),1_205)].into_iter().collect();
     let day = gtk::glib::DateTime::now_local().unwrap().format("%F").unwrap().to_string();
     let t = rewards::now();

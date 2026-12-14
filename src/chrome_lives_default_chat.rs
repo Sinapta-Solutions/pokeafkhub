@@ -13,6 +13,17 @@ pub(super) struct Mounted {
 }
 
 impl LivesPage {
+    pub(super) fn default_points_chat(&self, account: u8, channel: &Channel) -> Option<WebView> {
+        let chat = self.default_chat.borrow();
+        let chat = chat.as_ref()?;
+        (chat.account == account
+            && chat.channel == *channel
+            && chat.view.parent().as_ref() == Some(self.chat.root.upcast_ref())
+            && chat.view.get_visible()
+            && chat.view.uri().as_deref() == Some(channel.direct_routes().chat.as_str()))
+        .then(|| chat.view.clone())
+    }
+
     pub(super) fn is_mounted_twitch_chat(
         &self,
         account: u8,

@@ -43,7 +43,7 @@ fn idleterino_direct_repeat_releases_rotation() {
     page.set_catalog(&[], &[], false);
     assert_eq!(page.player.title.text(), "Carregando canais…");
     page.auto.set_active(false);
-    page.fixture_auto_mark_confirmed(1);
+    fixture_verified_twitch(&page, 1, "fixture_viewer");
     page.points_viewer("fixture_viewer");
     let profile = page.shown_twitch_profile().unwrap();
     assert!(page.set_twitch_option(&profile, |prefs| {
@@ -57,10 +57,12 @@ fn idleterino_direct_repeat_releases_rotation() {
         platform: Provider::Twitch,
         url: format!("https://www.twitch.tv/{slug}"),
     });
+    let owner = page.twitch_owner(1).unwrap();
+    fixture_twitch_feed(&page, 1, &streams.each_ref().map(|stream| stream.url.clone()));
     let automatic = || {
         let manual = page.auto_manual_url(1);
         let eligible = streams.iter().filter(|s| Some(&s.url) != manual.as_ref()).collect();
-        page.choose_twitch(&scope, &eligible, &BTreeSet::new(), manual.is_some()).unwrap()
+        page.choose_twitch_for_owner(&owner, &eligible, &BTreeSet::new(), manual.is_some()).unwrap()
     };
     page.fixture_select_stream("twitch", "alpha");
     assert_eq!(page.auto_manual_url(1).as_ref(), Some(&streams[0].url));
@@ -80,17 +82,28 @@ fn idleterino_direct_repeat_releases_rotation() {
     assert!(page.program.borrow()[0].saved.prefs.favorites.contains("beta"));
     assert!(page.shown_twitch_profile().as_ref() == Some(&profile));
     assert!(page.auto.is_active());
-    assert!(crate::chrome_restock::live_playback_preference(&dir, 1, &scope.character));
+    assert!(page.twitch_auto_enabled(1));
+    assert!(!crate::chrome_restock::live_playback_preference(&dir, 1, &scope.character),
+        "slot playback cannot grant a game authorization");
     assert_eq!(automatic(), BTreeSet::from([streams[0].clone(), streams[1].clone()]));
 
     page.auto.set_active(false);
-    assert!(!page.auto.is_active());
+    assert!(!page.auto.is_active() && !page.twitch_auto_enabled(1));
+    assert_eq!(page.twitch_owner(1), Some(owner.clone()));
     beta.emit_clicked();
     let views = page.fixture_default_views().unwrap();
     views.0.set_visible(false);
     beta.emit_clicked();
     assert!(views.0.get_visible());
     assert_eq!(page.auto_manual_url(1).as_ref(), Some(&streams[1].url));
+    assert_eq!(page.fixture_default_views(), Some(views.clone()));
+    page.auto.set_active(true);
+    assert_eq!(beta.tooltip_text().as_deref(), Some("Liberar este canal para o rodízio"));
+    page.revoke_twitch_profile(1);
+    assert_eq!(beta.tooltip_text().as_deref(), Some("Tentar retomar vídeo do canal"));
+    fixture_verified_twitch(&page, 1, "fixture_viewer");
+    assert_ne!(page.twitch_owner(1).unwrap().generation, owner.generation);
+    assert_eq!(beta.tooltip_text().as_deref(), Some("Liberar este canal para o rodízio"));
     assert_eq!(page.fixture_default_views(), Some(views));
     window.close();
     drop(lock);

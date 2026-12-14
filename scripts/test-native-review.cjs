@@ -80,6 +80,8 @@ test("native review remains blocked until a successful read-only verification", 
     const replies = new Map();
     const actions = [];
     let probeReady = true;
+    let holdReturn = false;
+    let heldReturnId;
     let changeIdentityOnProbe = false;
     let responseError;
     const send = value => {
@@ -128,6 +130,7 @@ test("native review remains blocked until a successful read-only verification", 
                 else if (request.action === "leave" && request.desktop === "locate") ok = {advance:"after_close"};
                 else if (request.action === "leave" && request.desktop === "after_close") ok = {restored:true};
                 else if (request.action === "leave" && request.desktop === "verify") {
+                    if (holdReturn) { heldReturnId = frame.id; continue; }
                     if (!probeReady) { send({id:frame.id,error:"confirmation still pending"}); continue; }
                     ok = {restored:true,activity:"hunt",market_open:false,return_visible:false};
                 }
@@ -192,11 +195,24 @@ test("native review remains blocked until a successful read-only verification", 
             assert.equal(blocked.paused,true); assert.equal(blocked.review,routine); assert.equal(blocked.return_pending,true);
             assert.ok(actions.every(action => ["open","leave"].includes(action.action)));
             await stop();
+            holdReturn = true;
+            heldReturnId = undefined;
             session = await start();
+            await until(() => heldReturnId !== undefined, "return check did not start on reconnect");
             const stillBlocked = await call(session,{action:"state"});
+            assert.equal(stillBlocked.ok.busy,true);
             assert.equal(stillBlocked.ok.paused,true); assert.equal(stillBlocked.ok.review,routine);
             assert.equal(stillBlocked.ok.return_pending,true);
             assert.ok((await call(session,{action:"review",routine})).error);
+            holdReturn = false;
+            send({id:heldReturnId,error:"confirmation still pending"});
+            const afterCheck = await until(async () => {
+                const {ok} = await call(session,{action:"state"});
+                return !ok.busy && ok;
+            }, "return check did not finish");
+            assert.equal(afterCheck.paused,true);
+            assert.equal(afterCheck.review,routine);
+            assert.equal(afterCheck.return_pending,true);
             await stop();
             blocked.return_pending = false;
             await fs.writeFile(path.join(dir,"identidades.json"), JSON.stringify({fixture:blocked}));

@@ -365,4 +365,35 @@ fn summary_shows_immediate_receipts_and_filters_after_reopen() {
         .emit_clicked();
     assert_eq!(texts("resumo-money"), ["₽1.200", "₽150", "₽1.050"]);
     assert_eq!(texts("resumo-species-name"), ["Fixture B", "Fixture A"]);
+
+    // Jogo hides the page window. Returning within the refresh interval must still
+    // pick up independent HUD and PC updates, without creating another receipt.
+    let window = gtk::Window::builder().child(&page).build();
+    window.set_visible(true);
+    assert!(page.is_mapped());
+    let receipts = find("resumo-ledger-name");
+    window.set_visible(false);
+    assert!(!page.is_mapped());
+    dashboard::record_collection(&fixture.dir, 1, [9, 6]).unwrap();
+    dashboard::telemetry(
+        &fixture.dir,
+        1,
+        dashboard::Telemetry {
+            hunt_target: Some(dashboard::HuntTarget {
+                name: "Wartortle".into(),
+                level: Some(35),
+                sprite: None,
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(texts("resumo-stat-value"), ["—", "—", "4", "1", "2", "1"]);
+    window.set_visible(true);
+    assert!(page.is_mapped());
+    assert_eq!(texts("resumo-stat-value"), ["—", "—", "9", "1", "6", "1"]);
+    assert_eq!(texts("resumo-hunt-name")[0], "Wartortle");
+    assert_eq!(find("resumo-ledger-name"), receipts, "unchanged receipts were rebuilt");
+    assert_eq!(texts("resumo-money"), ["₽1.200", "₽150", "₽1.050"]);
+    window.close();
 }

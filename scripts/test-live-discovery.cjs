@@ -411,7 +411,17 @@ function testRemembersOnlyFreshPanelsFromTheSameDocument() {
 function testCatalogProtocolIsBoundedAndInstalledBeforeContent() {
     const scripts = manifest.content_scripts.find(script => script.js.includes("content.js")).js;
     assert.ok(scripts.indexOf("live-discovery.js") < scripts.indexOf("content.js"));
-    assert.match(worker, /request\.step === "catalog" && hasExactKeys\(request, \[\.\.\.base, \.\.\.documents\]\)/u);
+    const event = { addListener() {} };
+    const chrome = {
+        runtime: { onMessage: event, onInstalled: event, onStartup: event },
+        tabs: { onUpdated: event, onRemoved: event, query: async () => [] },
+    };
+    const valid = vm.runInNewContext(worker + "\nvalidRequestEnvelope", { chrome, URL });
+    const request = { ...fixture().request(), origin: "https://pokeafk.io" };
+    const accepts = fields => valid({ id: 1, character: "Atlas", request: { ...request, ...fields } });
+    assert.equal(accepts({}), true);
+    for (const fields of [{ step: "open" }, { document_token: "" }, { document_href: "invalid" },
+        { scan_id: "!" }, { extra: true }]) assert.equal(accepts(fields), false);
     assert.match(content, /request\.step === "catalog" && hasExactKeys\(request, \[\.\.\.base, \.\.\.documents\]\)/u);
     assert.match(content, /typeof request\.scan_id !== "string"/u);
     assert.match(source, /anchors\.length > 64/u);
@@ -437,7 +447,50 @@ async function testDelayedPanelRefreshDoesNotLeaveAnUnownedModal() {
     assert.deepEqual(user.document.closed, []);
 }
 
+async function testPassiveTwitchPartners() {
+    const attributes = new Map();
+    const trainer = { textContent: "Atlas" };
+    const document = {
+        querySelector: () => trainer,
+        documentElement: {
+            setAttribute(key, value) { attributes.set(key, JSON.parse(value)); },
+            removeAttribute(key) { attributes.delete(key); },
+        },
+    };
+    let calls = 0, data, now = 5000;
+    const window = {
+        fetch: async () => {
+            calls++;
+            return { ok: true, url: href, clone: () => ({ json: async () => data }) };
+        },
+        setTimeout(fn) { now += 10; fn(); },
+    };
+    vm.runInNewContext(fs.readFileSync(path.join(root, "extension/live-source.js"), "utf8"),
+        { window, document, location: new URL(href), URL, Date: { now: () => now } });
+    const observe = async (partners, open = true, switchTo = null) => {
+        data = { open, partners };
+        const before = calls;
+        const response = window.fetch("/api/auth/live/links", { method: "POST" });
+        if (switchTo) trainer.textContent = switchTo;
+        await response;
+        await new Promise(setImmediate);
+        assert.equal(calls, before + 1, "only the game's original request");
+        return attributes.get("data-pokehub-twitch-partners");
+    };
+    const offline = { platform: "twitch", login: "Idle_1", live: false };
+    const mix = [offline, { ...offline, login: "IDLE_1" }, { ...offline, login: "Live", live: true, viewers: 4 },
+        { platform: "kick", login: "other", live: true }, ...["", "a-b", "a/b", "K", "a".repeat(26), null]
+            .map(login => ({ ...offline, login }))];
+    assert.deepEqual(await observe(mix), { owner: "Atlas", at: 5000, channels: ["idle_1", "live"] });
+    assert.deepEqual(attributes.get("data-pokehub-live-catalog").channels, [["twitch", "live", 4], ["kick", "other", null]]);
+    assert.equal((await observe(Array.from({ length: 65 }, (_, i) => ({ ...offline, login: "c" + i })))).channels.length, 64);
+    assert.equal(await observe(mix, false), undefined);
+    assert.equal(await observe([], true), undefined);
+    assert.equal(await observe(mix, true, "Luna"), undefined);
+}
+
 async function run() {
+    await testPassiveTwitchPartners();
     {
         const f = fixture();
         let now = 100_000;

@@ -20,8 +20,8 @@ fn twitch_store_checks_receipts_and_never_retries_an_uncertain_charge() {
     let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), Some(&dir));
     page.enable_media(&dir);
     page.fixture_account_session(1, webkit6::NetworkSession::new_ephemeral());
-    page.fixture_auto_mark_confirmed(1);
     page.set_auto_scope(1, Some(("Treinador A", status.session.as_deref().unwrap())));
+    fixture_verified_twitch(&page, 1, "fixture_viewer");
     page.points_viewer("fixture_viewer");
     let profile = page.shown_twitch_profile().unwrap();
     let window = gtk::Window::builder()
@@ -47,6 +47,7 @@ fn twitch_store_checks_receipts_and_never_retries_an_uncertain_charge() {
         .prefs
         .favorites
         .insert("alpha".into());
+    fixture_twitch_feed(&page, 1, &list);
     page.set_catalog(&list, &[], true);
     page.twitch_partners(1, Some((scope.clone(), &list)));
     assert!(page.program.borrow()[0].notices.is_empty());
@@ -91,6 +92,9 @@ fn twitch_store_checks_receipts_and_never_retries_an_uncertain_charge() {
         document_href: proof2.href.clone(),
         document_token: proof2.token.clone(),
     };
+    fixture_verified_twitch(&page, 2, "second_viewer");
+    fixture_twitch_feed(&page, 2, &list);
+    page.bind_program(2, &scope2.character, &scope2.session, "second_viewer");
     page.auto_twitch_scopes.borrow_mut()[1] = Some(proof2.clone());
     page.auto_twitch_proofs.borrow_mut()[1] = Some(AutoTwitchProof {
         scope: proof2,
@@ -99,9 +103,7 @@ fn twitch_store_checks_receipts_and_never_retries_an_uncertain_charge() {
     });
     let owner = {
         let mut states = page.program.borrow_mut();
-        states[1] =
-            program::Account::load(&dir, 2, &scope2.character, &scope2.session, "second_viewer")
-                .unwrap();
+        assert_eq!(states[1].viewer, "second_viewer");
         states[1].saved.prefs.limit = 1;
         states[0].saved.prefs.hours = [3, 5, 10];
         states[0].saved.prefs.enabled = [true, false, true];
@@ -400,18 +402,21 @@ fn twitch_store_checks_receipts_and_never_retries_an_uncertain_charge() {
     page.twitch_after_sleep();
     assert!(!page.fixture_foreground_recheck_running());
     assert!(page.current_auto_balance_scope(1).is_none());
-    assert!(
-        page.program.borrow()[0].channels["alpha"]
-            .recent_balance(Instant::now())
-            .is_none()
-    );
+    assert!(page.twitch_owner(1).is_none());
+    assert!(page.program.borrow()[0].file.is_none(), "sleep must revoke the current profile");
+    assert!(page.program.borrow()[0].channels.is_empty());
     assert!(
         page.program.borrow()[0]
             .all_offers(Instant::now())
             .is_empty()
     );
-    assert!(page.program.borrow()[0].saved.ledger.pending.is_some());
     assert!(!page.twitch_inhibit_requested(Instant::now()));
+    fixture_verified_twitch(&page, 1, "fixture_viewer");
+    assert!(page.current_auto_balance_scope(1).is_none());
+    assert!(page.program.borrow()[0].saved.ledger.pending.is_some());
+    assert!(page.program.borrow()[0].channels.get("alpha")
+        .and_then(|channel| channel.recent_balance(Instant::now())).is_none());
+    assert!(page.program.borrow()[0].all_offers(Instant::now()).is_empty());
     assert_eq!(page.rewards.sends.get(), 2);
     eprintln!("TWITCH_WAKE old_price=false old_session=false pending=true repeated=false");
     let disk = program::Account::load(&dir, 1, "Treinador A", "after", "fixture_viewer").unwrap();

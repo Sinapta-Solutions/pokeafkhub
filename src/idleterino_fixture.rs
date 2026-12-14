@@ -70,6 +70,15 @@ fn idleterino_direct_switches_channels() {
     fixture_wait("allocated panels", &|| page.player.root.width() >= 160);
     eprintln!("TWITCH_PANELS page={} video={}", page.root.width(), page.player.root.width());
     fixture_confirm_twitch(&page, "fixture_viewer");
+    let owner = page.twitch_owner(1).unwrap();
+    let channels = ["alpha", "beta", "gamma"].map(|name| format!("https://www.twitch.tv/{name}"));
+    fixture_twitch_feed(&page, 1, &channels);
+    page.fixture_auto_html(1, "<h1>Profile Settings</h1><label id='label' for='field'>Username</label><input id='field' aria-labelledby='label' value='fixture_viewer' disabled>");
+    let recheck = || {
+        page.recheck_twitch_profile();
+        fixture_wait("same verified Twitch profile", &|| !page.fixture_foreground_recheck_running()
+            && page.twitch_owner(1).as_ref() == Some(&owner));
+    };
     crate::private_dir(&dir).unwrap();
     let lock = std::fs::File::create(dir.join("conta-1.lock")).unwrap();
     lock.try_lock().unwrap();
@@ -280,6 +289,7 @@ fn idleterino_direct_switches_channels() {
     footer.pause.emit_clicked();
     fixture_wait("play the same video",&||footer.status.text()=="Ganho agora");
     eprintln!("TWITCH_CONTROLS audio=on..off chat_muted=true photo=pause..play");
+    recheck();
     for (target, status) in [
         ("video-ad-label", "Intervalo"),
         ("content-classification-gate-overlay-start-watching-button", "Ver aviso"),
@@ -454,14 +464,11 @@ fn idleterino_direct_switches_channels() {
     fixture_wait("newer sample takes priority", &|| !page.points.running());
     assert_eq!(row(1), "1.540");
     eprintln!("ROWS newer_sample=preserved");
-    // This player came from the catalog, not an existing Auto slot.
-    crate::chrome_restock::save_live_playback_preference(&dir, 1, &scope.character, &scope.session, true).unwrap();
-    let proof=auto_twitch_scope(&dir, 1, &status).unwrap();
-    page.auto_twitch_scopes.borrow_mut()[0]=Some(proof.clone());
-    page.auto_twitch_proofs.borrow_mut()[0]=Some(AutoTwitchProof {
-        scope:proof, session:session.clone(), until:std::time::Instant::now()+std::time::Duration::from_secs(120),
-    });
-    page.show_auto_preference(true);
+    // Manual chat observes Twitch independently of game authority.
+    recheck();
+    page.auto.set_active(true);
+    assert!(page.twitch_auto_enabled(1));
+    assert!(page.current_auto_balance_scope(1).is_none());
     assert!(page.direct_players.borrow().is_empty());
     page.park_selected_video();
     page.root.set_visible(false);
@@ -476,30 +483,38 @@ fn idleterino_direct_switches_channels() {
     status.document_token=Some("stale".into());
     crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
     set_points(799);
-    fixture_quiet(1800);
-    assert_eq!(page.fixture_auto_twitch_balance(1,"alpha"),Some(751));
+    fixture_wait("same Twitch balance after game navigation", &|| page.fixture_auto_twitch_balance(1,"alpha")==Some(799));
+    assert_eq!(page.twitch_owner(1).as_ref(), Some(&owner));
+    assert!(page.current_auto_balance_scope(1).is_none());
     set_points(731);
     status.document_token=Some(scope.document_token.clone());
     crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
     fixture_wait("current document can report manual balance", &|| page.fixture_auto_twitch_balance(1,"alpha")==Some(731));
     // The player still answers after losing its stream in a background tab.
+    page.fixture_twitch_live(1, &[]);
+    assert!(page.twitch_candidates(1).is_empty());
     check_video("missing in the background", remove_video);
     status.document_token=Some("stale".into());
     crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
     fixture_wait("confirmed loss of video", &|| page.fixture_stalled(&player));
     fixture_quiet(1400);
-    assert_eq!(loads.get(),1, "no retry for a stale document");
+    assert_eq!(loads.get(),1, "no retry without a current Twitch observation");
     status.document_token=Some(scope.document_token.clone());
     status.paused=true;
     crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
     fixture_quiet(1400);
-    assert_eq!(loads.get(),1, "no retry for a paused account");
+    assert_eq!(loads.get(),1, "a paused game cannot authorize a retry");
     status.paused=false;
     page.fixture_account_session(1, webkit6::NetworkSession::new_ephemeral());
+    assert!(page.twitch_owner(1).is_none());
+    page.fixture_twitch_live(1, &channels);
+    status.document_token = Some("unrelated".into());
     crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
     fixture_quiet(1400);
     assert_eq!(loads.get(),1, "no retry for a different account session");
     page.fixture_account_session(1, session.clone());
+    assert_eq!(page.twitch_owner(1).as_ref(), Some(&owner));
+    fixture_wait("missing video in the restored Twitch session", &|| page.fixture_stalled(&player));
     fixture_wait("background player reload without visiting Lives", &|| {
         loads.get()==2 && !player.is_loading()
     });
@@ -510,6 +525,8 @@ fn idleterino_direct_switches_channels() {
     assert!(!page.root.is_mapped());
     assert_eq!(page.fixture_auto_twitch_balance(1,"alpha"), Some(731));
     eprintln!("TWITCH_STALL background=true reload=1 frames_restored=true chat_loads=0");
+    status.document_token = Some(scope.document_token.clone());
+    crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
     page.root.set_visible(true);
     page.restore_selected_video();
     fixture_wait("same chat again", &|| chat.is_mapped() && chat.can_focus() && chat.can_target());
@@ -520,7 +537,8 @@ fn idleterino_direct_switches_channels() {
     }
     fixture_wait("restored footer allocated", &|| footer.root.is_mapped() && footer.root.width() > 0);
     assert_eq!(page.fixture_default_views(),Some((player.clone(), chat.clone())));
-    eprintln!("TWITCH_MANUAL_PARKED balance=751 wrong_document=ignored returned=731");
+    eprintln!("TWITCH_MANUAL_PARKED balance=751 game_navigation=799 returned=731");
+    recheck();
     let profile=page.shown_twitch_profile().expect("current viewer in the same profile");
     assert_eq!(page.program.borrow()[0].saved.prefs.limit,2);
     page.twitch_partners(1,Some((scope.clone(),&urls)));
@@ -816,6 +834,7 @@ fn idleterino_direct_switches_channels() {
     page.sync_twitch_list();
     assert!(listed("extra"), "the original profile restored its list");
     let rebound=page.shown_twitch_profile().expect("fresh profile");
+    let before_sleep = page.twitch_owner(1).unwrap();
     page.recheck_twitch_profile();
     let pre_sleep=page.profile_recheck_generation.get();
     assert!(page.fixture_foreground_recheck_running());
@@ -823,7 +842,13 @@ fn idleterino_direct_switches_channels() {
     assert_ne!(pre_sleep,page.profile_recheck_generation.get(),"a pre-sleep answer must be retired");
     assert!(page.fixture_foreground_recheck_running());
     fixture_wait("fresh visible Twitch profile after wake", &|| !page.fixture_foreground_recheck_running()
-        && page.shown_twitch_profile().as_ref()==Some(&rebound));
+        && page.shown_twitch_profile().is_some_and(|profile| profile.account == rebound.account && profile.file == rebound.file));
+    let awake = page.twitch_owner(1).unwrap();
+    assert_eq!(awake.viewer, before_sleep.viewer);
+    assert_ne!(awake.generation, before_sleep.generation);
+    assert!(!page.set_twitch_option(&rebound, |prefs| prefs.limit = 1), "a pre-sleep selection is stale");
+    // This standalone page has no toolbar tick to rebind the channel buttons.
+    page.sync_twitch_list();
     assert!(listed("extra"));
     eprintln!("TWITCH_WAKE visible=confirmed manual_list=preserved");
     twitch_action(&page.list, "Remover extra").emit_clicked();
@@ -872,6 +897,7 @@ fn idleterino_direct_switches_channels() {
     assert!(!rows[0].1.coin.get_visible());
     drop(rows);
     assert!(page.twitch_logged_out.get()[0]);
+    assert!(page.twitch_owner(1).is_none());
     assert!(page.direct_points_session().is_none());
     assert!(page.fixture_default_views().is_none());
     window.close();
@@ -887,7 +913,6 @@ fn idleterino_direct_disconnects_only_the_current_twitch_profile() {
     let dir=std::env::temp_dir().join(format!("pk-logout-{}/automacao",std::process::id()));
     crate::private_dir(&dir).unwrap();
     let page=build(Rc::new(Cell::new(1)),Rc::new(|_,_,_|{}),Some(&dir));
-    page.enable_media(&dir);
     let one=Media::new_session(&dir,1).unwrap();
     let two=Media::new_session(&dir,2).unwrap();
     assert!(one!=two);
@@ -913,8 +938,6 @@ fn idleterino_direct_disconnects_only_the_current_twitch_profile() {
     assert_eq!(first.len(),2);
     assert!(first.contains("nottwitch.tv")&&first.contains("twitch.tv"));
     assert_eq!(domains(&two).len(),1);
-    page.fixture_account_session(1,one.clone());
-    page.fixture_account_session(2,two.clone());
     let window=gtk::Window::builder().default_width(1024).default_height(760).child(&page.root).build();
     let css=gtk::CssProvider::new();
     css.load_from_data(STYLE);
@@ -922,12 +945,16 @@ fn idleterino_direct_disconnects_only_the_current_twitch_profile() {
     window.present();
     fixture_wait("visible profile",&||page.twitch_menu.is_mapped() && page.twitch_menu.width()>0 && window.is_active());
     fixture_quiet(160);
-    // Map before confirming the fake profiles. A confirmed slot on map opens
-    // the real profile verifier, which has no role in this offline test.
+    // Install both disposable sessions after the initial map. Otherwise startup
+    // opens an extra profile verifier outside this storage-only fixture.
     assert!(page.profile_recheck.borrow().is_none());
-    page.fixture_auto_mark_confirmed(1);
-    page.fixture_auto_mark_confirmed(2);
+    page.enable_media(&dir);
+    page.fixture_account_session(1,one.clone());
+    page.fixture_account_session(2,two.clone());
     page.set_auto_scope(1,Some(("Treinador A","test-session")));
+    fixture_verified_twitch(&page, 1, "fixture_a");
+    fixture_verified_twitch(&page, 2, "fixture_b");
+    let second = page.twitch_owner(2).unwrap();
     page.points_viewer("fixture_a");
     let key=page.shown_twitch_profile().unwrap();
     let controls=||{
@@ -998,6 +1025,8 @@ fn idleterino_direct_disconnects_only_the_current_twitch_profile() {
     assert_eq!(domains(&one),["nottwitch.tv".to_string()].into());
     assert_eq!(domains(&two),["twitch.tv".to_string()].into());
     assert_eq!(page.confirmed_twitch_sessions.borrow()[1],Some(two));
+    assert!(page.twitch_owner(1).is_none());
+    assert_eq!(page.twitch_owner(2), Some(second));
     assert!(!page.set_twitch_option(&key,|p|p.limit=1));
     eprintln!("TWITCH_DISCONNECT actual_webkit=true slot1=removed slot2=preserved other_site=preserved cancelled=no_action busy=no_action stale=ignored");
     window.close();

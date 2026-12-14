@@ -18,15 +18,17 @@ fn twitch_free_bonus_follows_the_per_channel_cooldown() {
     let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), Some(&dir));
     page.enable_media(&dir);
     page.fixture_account_session(1, webkit6::NetworkSession::new_ephemeral());
-    page.fixture_auto_mark_confirmed(1);
     page.set_auto_scope(1, Some(("Treinador A", status.session.as_deref().unwrap())));
+    fixture_verified_twitch(&page, 1, "fixture_viewer");
     page.points_viewer("fixture_viewer");
     let profile = page.shown_twitch_profile().unwrap();
     let window = gtk::Window::builder().default_width(1024).default_height(760).child(&page.root).build();
     window.present();
     fixture_wait("Lives mapped", &|| page.root.is_mapped());
     let channel = Channel::link("https://www.twitch.tv/alpha").unwrap();
-    page.set_catalog(&[channel.url(), "https://www.twitch.tv/beta".into()], &[], true);
+    let initial = [channel.url(), "https://www.twitch.tv/beta".to_owned()];
+    fixture_twitch_feed(&page, 1, &initial);
+    page.set_catalog(&initial, &[], true);
     let (_player, chat) = fixture_attach_media(&page, &channel);
     let url = "https://www.twitch.tv/popout/alpha/chat?darkpopout";
     chat.load_html(
@@ -85,7 +87,9 @@ fn twitch_free_bonus_follows_the_per_channel_cooldown() {
     crate::private_dir(restriction.parent().unwrap()).unwrap();
     std::fs::write(&restriction, "hold").unwrap();
     page.auto.set_active(true);
-    assert!(page.auto.is_active());
+    assert!(page.auto.is_active() && page.twitch_auto_enabled(1));
+    assert!(!crate::chrome_restock::live_playback_preference(&dir, 1, "Treinador A"));
+    assert!(auto_twitch_scope(&dir, 1, &status).is_none());
     fixture_quiet(710);
     assert_eq!(chat.title().as_deref(), Some("ready"));
     fixture_wait("chat observer and free offer ready", &||page.program.borrow()[0].channels.get("alpha").is_some_and(|c|c.chest));
@@ -188,14 +192,12 @@ fn twitch_free_bonus_follows_the_per_channel_cooldown() {
     stage.add_overlay(&parked.chat);
     page.set_auto_video_parking(stage);
     let gamma = Channel::link("https://www.twitch.tv/gamma").unwrap();
+    fixture_twitch_feed(&page, 1, &[gamma.url()]);
+    let owner = page.twitch_owner(1).expect("the visible chat has a verified Twitch owner");
+    page.recheck_twitch_profile();
+    fixture_wait("renew the same profile before parking", &|| !page.fixture_foreground_recheck_running()
+        && page.twitch_owner(1).as_ref() == Some(&owner));
     page.register_direct_auto(1, &gamma.url(), &parked.player, Some(&parked.chat));
-    let proof = auto_twitch_scope(&dir, 1, &status).unwrap();
-    page.auto_twitch_scopes.borrow_mut()[0] = Some(proof.clone());
-    page.auto_twitch_proofs.borrow_mut()[0] = Some(AutoTwitchProof {
-        scope: proof,
-        session,
-        until: std::time::Instant::now() + std::time::Duration::from_secs(30),
-    });
     std::fs::write(&restriction, "1 gamma background").unwrap();
     background.present();
     parked.chat.load_html(
@@ -211,22 +213,39 @@ fn twitch_free_bonus_follows_the_per_channel_cooldown() {
     });
     fixture_quiet(850);
     assert_eq!(parked.chat.title().as_deref(), Some("parked"));
+    crate::chrome_restock::fixture_write_live_document(&dir, 1, &crate::chrome_restock::Status::default()).unwrap();
+    page.set_auto_scope(1, None);
+    page.twitch_partners(1, None);
+    assert!(!crate::chrome_restock::load_lives_status(&dir, 1).connected);
+    assert!(page.twitch_auto_enabled(1));
+    assert!(!crate::chrome_restock::live_playback_preference(&dir, 1, "Treinador A"));
+    assert_eq!(page.twitch_owner(1).as_ref(), Some(&owner));
+    assert!(page.current_auto_balance_scope(1).is_none() && page.store_target(1, "gamma").is_none());
     page.root.set_visible(false);
     std::fs::write(&restriction, "1 free-only").unwrap();
     fixture_wait("Auto while Lives is unmapped", &|| parked.chat.title().as_deref() == Some("background"));
     assert!(!page.root.is_mapped());
+    assert_eq!(page.twitch_owner(1).as_ref(), Some(&owner));
+    assert!(page.bonus.busy.get(), "the callback must still be pending when the profile expires");
     page.fixture_auto_expire(1);
+    assert!(page.twitch_owner(1).is_none() && page.current_auto_balance_scope(1).is_none());
     fixture_wait("stale result after losing proof", &|| !page.bonus.busy.get());
     assert_eq!(page.bonus.clicks.borrow().len(), 2);
-    eprintln!("CHEST_AUTO background_clicks=1 wrong_page_clicks=0 expired_reply_rejected=true");
+    eprintln!("CHEST_AUTO background_clicks=1 wrong_page_clicks=0 expired_reply_rejected=true slot_auto=true legacy=false game_connected=false");
     // No video or mounted chat for the fourth partner. The reader used by
     // the account refresh must be sufficient, even while Lives is hidden.
     let scope = crate::chrome_lives_auto::Scope {
         account: 1, character: status.character.clone().unwrap(), session: status.session.clone().unwrap(),
         document_href: status.document_href.clone().unwrap(), document_token: status.document_token.clone().unwrap(),
     };
+    crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
+    page.set_auto_scope(1, Some((&scope.character, &scope.session)));
+    fixture_verified_twitch(&page, 1, "fixture_viewer");
+    assert_ne!(page.twitch_owner(1).unwrap().generation, owner.generation);
+    assert!(page.current_auto_balance_scope(1).is_none(), "manual identity cannot refresh game authority");
     let closed = Channel::link("https://www.twitch.tv/delta").unwrap();
     let list = [closed.url(), "https://www.twitch.tv/beta".to_owned()];
+    fixture_twitch_feed(&page, 1, &list);
     page.set_catalog(&list, &[], true);
     page.twitch_partners(1, Some((scope.clone(), &list)));
     assert!(page.open_points_chat(1, &closed).is_none());
@@ -241,7 +260,7 @@ fn twitch_free_bonus_follows_the_per_channel_cooldown() {
             <span class="claimable-bonus__icon">Collect</span></button><div role="status"></div></div>"#);
     fixture_wait("closed reader loaded", &|| reader.view.title().as_deref()==Some("closed") && !reader.view.is_loading());
     let sweep = |scope: &crate::chrome_lives_auto::Scope| {
-        gtk::glib::MainContext::default().block_on(page.check_list_bonus(&reader.view, scope, &closed));
+        gtk::glib::MainContext::default().block_on(page.check_list_bonus(&reader.view, &page.twitch_owner(1).unwrap(), Some(scope), &closed));
     };
     let mut stale = scope.clone();
     stale.document_token.push('x');
@@ -260,11 +279,22 @@ fn twitch_free_bonus_follows_the_per_channel_cooldown() {
     assert_eq!(gtk::glib::MainContext::default().block_on(points::read(&reader.view, &uri)), Some(points::Reading::Amount(510, 0)));
     let reoffer = reader.view.evaluate_javascript_future("document.querySelector('button').hidden=false;document.title='closed'", None, None);
     gtk::glib::MainContext::default().block_on(reoffer).unwrap();
+    fixture_wait("list reoffer reached WebKit", &|| reader.view.title().as_deref() == Some("closed"));
     sweep(&scope);
+    assert_eq!(page.bonus.clicks.borrow().len(), 3, "cooldown must prevent a second click");
     assert_eq!(reader.view.title().as_deref(), Some("closed"));
     std::fs::File::options().write(true).open(&path).unwrap()
         .set_modified(std::time::SystemTime::now()-std::time::Duration::from_secs(91)).unwrap();
-    sweep(&scope);
+    let current = page.twitch_owner(1).unwrap();
+    page.set_auto_scope(1, None);
+    page.twitch_partners(1, None);
+    assert!(page.store_target(1, "delta").is_none());
+    let scan = |viewer: &crate::chrome_lives_auto::TwitchOwner| {
+        gtk::glib::MainContext::default().block_on(page.check_list_bonus(&reader.view, viewer, None, &closed));
+    };
+    scan(&owner);
+    assert_eq!(reader.view.title().as_deref(), Some("closed"), "old viewer generation must be ignored");
+    scan(&current);
     assert_eq!(reader.view.title().as_deref(), Some("collected"));
     assert_eq!(page.bonus.clicks.borrow().len(), 4);
     assert_eq!(page.program.borrow()[0].today("delta").unwrap().chests, 2);
@@ -272,4 +302,81 @@ fn twitch_free_bonus_follows_the_per_channel_cooldown() {
     drop(reader);
     background.close();
     window.close();
+
+    // A new Hub can start in Jogo or Resumo without ever mapping Lives.
+    let cold = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), Some(&dir));
+    cold.enable_media(&dir);
+    cold.fixture_account_session(1, webkit6::NetworkSession::new_ephemeral());
+    cold.fixture_auto_html(
+        1,
+        r#"<h1>Profile Settings</h1><label id="label" for="field">Username</label>
+        <input id="field" aria-labelledby="label" value="cold_viewer" disabled>"#,
+    );
+    assert!(cold.twitch_auto_enabled(1));
+    let mut statuses = std::array::from_fn(|_| crate::chrome_restock::Status::default());
+    statuses[0] = status;
+    cold.tick_auto_twitch(&dir, &statuses, true);
+    fixture_wait("background Auto profile before visiting Lives", &|| {
+        cold.auto_twitch_confirmation(&dir, 1).is_some()
+    });
+    assert_eq!(cold.twitch_owner(1).unwrap().viewer, "cold_viewer");
+    assert!(!cold.root.is_mapped() && cold.points.viewer.borrow().is_none());
+    assert!(cold.catalog.borrow().is_empty());
+    let channels = [
+        "https://www.twitch.tv/epsilon".to_owned(),
+        "https://www.twitch.tv/zeta".to_owned(),
+    ];
+    fixture_twitch_feed(&cold, 1, &channels);
+    cold.points.fixture_chat.set(Some(
+        r#"<div class="community-points-summary">
+        <span data-test-selector="copo-balance-string">460</span>
+        <button aria-label="Claim Bonus" onclick="this.hidden=true">
+        <span class="claimable-bonus__icon">Collect</span></button></div>"#,
+    ));
+    let start = std::time::Instant::now();
+    cold.set_auto_scope(1, Some((&scope.character, &scope.session)));
+    cold.refresh_twitch_points(&scope, &channels[..1], start);
+    cold.twitch_partners(1, Some((scope.clone(), &channels)));
+    assert!(
+        cold.points.running(),
+        "a verified Auto slot must not wait for a visible login"
+    );
+    fixture_wait("closed channel with a game document", &|| {
+        !cold.points.running()
+    });
+    assert_eq!(
+        cold.program.borrow()[0].channels["epsilon"].balance,
+        Some(460)
+    );
+    assert_eq!(*cold.bonus.clicks.borrow(), [(1, "epsilon".to_owned())]);
+    assert!(cold.points.viewer.borrow().is_none() && cold.store_target(1, "epsilon").is_none());
+
+    cold.set_auto_scope(1, None);
+    cold.twitch_partners(1, None);
+    cold.points.viewer.replace(Some("previous_viewer".into()));
+    cold.refresh_slot_points(1, &channels[1..], start + points::INTERVAL);
+    fixture_wait("closed channel without the game", &|| {
+        !cold.points.running()
+    });
+    assert_eq!(cold.program.borrow()[0].channels["zeta"].balance, Some(460));
+    assert_eq!(
+        cold.bonus.clicks.borrow().last(),
+        Some(&(1, "zeta".to_owned()))
+    );
+    assert_eq!(cold.bonus.clicks.borrow().len(), 2);
+    assert!(!cold.root.is_mapped() && cold.store_target(1, "zeta").is_none());
+    cold.twitch_profiles.borrow_mut()[0]
+        .as_mut()
+        .unwrap()
+        .auto_until = None;
+    cold.refresh_slot_points(1, &channels, start + 2 * points::INTERVAL);
+    assert!(
+        !cold.points.running(),
+        "the stale label cannot replace expired Auto proof"
+    );
+    cold.points.viewer.replace(Some("cold_viewer".into()));
+    cold.twitch_logged_out.set([true, false, false, false]);
+    cold.refresh_slot_points(1, &channels, start + 2 * points::INTERVAL);
+    assert!(!cold.points.running() && cold.twitch_owner(1).is_none());
+    eprintln!("CHEST_COLD mapped=false game=1 slot=1 stale_label_ignored=true logout_blocked=true");
 }

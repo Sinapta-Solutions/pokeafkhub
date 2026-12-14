@@ -8,6 +8,7 @@ pub(super) struct Profile {
     pub account: u8,
     pub(super) file: PathBuf,
     session: String,
+    generation: u64,
     selection: u64,
 }
 
@@ -193,7 +194,11 @@ impl LivesPage {
         let accounts = self.program.try_borrow().ok()?;
         let a = accounts.get(self.account_index())?;
         let file = a.file.clone()?;
-        if self.points.viewer.borrow().as_deref() != Some(&a.viewer)
+        if a.generation != 0 {
+            if !a.matches_owner(&self.twitch_owner(slot)?) {
+                return None;
+            }
+        } else if self.points.viewer.borrow().as_deref() != Some(&a.viewer)
             || !self
                 .auto_scope
                 .borrow()
@@ -206,6 +211,7 @@ impl LivesPage {
             account: slot,
             file,
             session: a.session.clone(),
+            generation: a.generation,
             selection: self.rewards.selection.get(),
         })
     }
@@ -1480,16 +1486,24 @@ impl LivesPage {
         let slot = self.account.get();
         let states = self.program.try_borrow().ok()?;
         let a = states.get(usize::from(slot.checked_sub(1)?))?;
-        if slot != self.shown_account.get()
-            || !self
+        if slot != self.shown_account.get() || a.partners.is_empty() {
+            return None;
+        }
+        if a.generation != 0 {
+            if !a.matches_owner(&self.twitch_owner(slot)?) {
+                return None;
+            }
+        } else {
+            if !self
                 .auto_scope
                 .borrow()
                 .as_ref()
                 .is_some_and(|(c, s)| *c == a.character && *s == a.session)
-        {
-            return None;
+            {
+                return None;
+            }
+            self.store_target(slot, a.partners.first()?)?;
         }
-        self.store_target(slot, a.partners.first()?)?;
         let at = Instant::now();
         let mut playing = Vec::new();
         let mut total = 0u64;
@@ -1531,7 +1545,7 @@ impl LivesPage {
             "em revisão"
         } else if !a.saved.prefs.automatic {
             "desligada"
-        } else if self.rewards_on_hold() {
+        } else if a.scope.is_none() || self.rewards_on_hold() {
             "suspensa"
         } else {
             "ligada"

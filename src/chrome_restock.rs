@@ -30,6 +30,7 @@ pub const EXTENSION_ORIGIN: &str = "chrome-extension://nfhekdjmacjhgnpdjmafikiji
 const HOST: &str = "io.pokeafk.hub";
 const GAME: &str = "https://pokeafk.io";
 const IDENTITY_TYPE: &str = "pokeafk.hub.account.identity";
+const PARTNERS_TYPE: &str = "pokeafk.hub.twitch.partners";
 const SUMMARY_TYPE: &str = "pokeafk.hub.account.summary";
 const CONTROL_TYPE: &str = "pokeafk.hub.control";
 const ACTIVITY_TYPE: &str = "pokeafk.hub.dev.activity";
@@ -38,6 +39,8 @@ const MAX_POKEMON_ROSTER_ROWS: usize = 64;
 const MAX_SAFE_JS_INTEGER: u64 = 9_007_199_254_740_991;
 const MARKET_UNAVAILABLE: &str = "O Poké Mart ainda não está disponível.";
 const GAME_LOAD_STALLED: &str = "game_load_stalled";
+const HUNT_RETURN_AVAILABLE: &str = "hunt_return_available";
+const AWAY_REPORT_BLOCKING: &str = "away_report_blocking";
 const GAME_LOAD_NOTICE: &str = "O jogo não terminou de carregar.";
 const SCREEN_PANEL: &str = "A tela do jogo tem um painel que precisa ser conferido.";
 const SCREEN_COVERED: &str = "A tela do jogo está cobrindo o controle esperado.";
@@ -480,6 +483,33 @@ fn attach_prepared_pokemon(
     true
 }
 
+// Control is a Copy snapshot. Keep the extension's 200 UTF-16 unit limit without truncating.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+struct ReturnTitle([u16; 200]);
+
+impl TryFrom<String> for ReturnTitle {
+    type Error = &'static str;
+
+    fn try_from(title: String) -> Result<Self, Self::Error> {
+        if title.trim().is_empty() || title.contains('\0') {
+            return Err(SCREEN_PANEL);
+        }
+        let mut units = [0; 200];
+        for (index, unit) in title.encode_utf16().enumerate() {
+            *units.get_mut(index).ok_or(SCREEN_PANEL)? = unit;
+        }
+        Ok(Self(units))
+    }
+}
+
+impl From<ReturnTitle> for String {
+    fn from(title: ReturnTitle) -> Self {
+        let end = title.0.iter().position(|&unit| unit == 0).unwrap_or(title.0.len());
+        String::from_utf16(&title.0[..end]).expect("validated return title")
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Control {
@@ -501,6 +531,10 @@ pub struct Control {
     return_pending: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     return_activity: Option<ActivityKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    return_title: Option<ReturnTitle>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    hunt_return_attempted: bool,
 }
 
 impl Control {
@@ -631,6 +665,42 @@ impl Control {
     fn confirm_return(&mut self) {
         self.return_pending = false;
         self.return_activity = None;
+        self.return_title = None;
+        self.hunt_return_attempted = false;
+    }
+
+    fn return_target(&self) -> Value {
+        match (self.return_activity, self.return_title) {
+            (Some(name), Some(title)) => json!({ "name": name, "title": title }),
+            _ => Value::Null,
+        }
+    }
+
+    fn remember_return(&mut self, activity: ActivityKind, target: &Value) -> Result<(), String> {
+        if !self.return_pending || self.return_activity.is_some_and(|old| old != activity)
+            || (self.return_title.is_some() && self.return_target() != *target)
+        {
+            return Err(SCREEN_PANEL.into());
+        }
+        if !target.is_null() {
+            if target["name"] != json!(activity) {
+                return Err(SCREEN_PANEL.into());
+            }
+            self.return_title = Some(serde_json::from_value(target["title"].clone())
+                .map_err(|_| SCREEN_PANEL.to_owned())?);
+        }
+        self.return_activity = Some(activity);
+        Ok(())
+    }
+
+    fn claim_hunt_return(&mut self, target: &Value) -> Result<(), String> {
+        if !self.return_pending || self.return_activity != Some(ActivityKind::Hunt)
+            || self.hunt_return_attempted || target.is_null() || self.return_target() != *target
+        {
+            return Err(SCREEN_PANEL.into());
+        }
+        self.hunt_return_attempted = true;
+        Ok(())
     }
 
     fn finish_return(
@@ -1506,6 +1576,11 @@ fn live_playback_preference_file(dir: &Path, account: u8) -> PathBuf {
 
 #[cfg(feature = "toolbar")]
 pub(crate) fn live_playback_preference(dir: &Path, account: u8, character: &str) -> bool {
+    playback_setting(dir, account, Some(character))
+}
+
+#[cfg(feature = "toolbar")]
+pub(crate) fn playback_setting(dir: &Path, account: u8, character: Option<&str>) -> bool {
     if !(1..=4).contains(&account) {
         return false;
     }
@@ -1517,7 +1592,10 @@ pub(crate) fn live_playback_preference(dir: &Path, account: u8, character: &str)
         return false;
     }
     serde_json::from_slice::<LivePlaybackPreference>(&bytes).is_ok_and(|preference| {
-        preference.enabled && preference.account == account && preference.character == character
+        preference.enabled && preference.account == account
+            && !preference.character.is_empty() && preference.character.chars().count() <= 80
+            && !preference.character.chars().any(char::is_control)
+            && character.is_none_or(|expected| expected == preference.character)
     })
 }
 
@@ -1802,7 +1880,7 @@ fn live_discovery_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
-fn valid_live_channel_urls(platform: &str, urls: &[String]) -> bool {
+pub(crate) fn valid_live_channel_urls(platform: &str, urls: &[String]) -> bool {
     if urls.len() > 64 {
         return false;
     }
@@ -2497,7 +2575,7 @@ fn drawer_request(
         "prefs": control.prefs, "enabled": control.enabled, "sales": control.sales,
         "sales_enabled": control.sales_enabled(), "sales_hours": control.sales_hours(),
         "drawer_left": control.drawer_left, "connected": connected, "busy": connected && status.busy,
-        "paused": connected && control.paused && !status.busy, "failed": connected && status.failed,
+        "paused": connected && control.paused, "failed": connected && status.failed,
         "failure_notice": if connected { status.failure_notice } else { None },
         "review": if connected { control.review } else { None },
         "return_pending": connected && control.return_pending,
@@ -3385,6 +3463,15 @@ impl LiveIdentity {
         self.profile = Some(profile);
     }
 
+    fn owns_observation(&self, frame: &Value) -> bool {
+        self.profile.as_ref().is_some_and(|p| {
+            p.character.is_some() && p.href.is_some() && p.token.is_some()
+                && p.character.as_deref() == frame["character"].as_str()
+                && p.href.as_deref() == frame["href"].as_str()
+                && p.token.as_deref() == frame["token"].as_str()
+        })
+    }
+
     fn live_document_authority(&self) -> Option<LiveDocumentAuthority> {
         let profile = self.profile.as_ref()?;
         Some(LiveDocumentAuthority {
@@ -3393,6 +3480,36 @@ impl LiveIdentity {
             href: profile.href.clone()?,
             token: profile.token.clone()?,
         })
+    }
+}
+
+// Partner names are public candidates. They grant neither playback nor game authority.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PartnerNames {
+    pub account: u8,
+    pub at: u64,
+    pub urls: Vec<String>,
+}
+
+impl PartnerNames {
+    pub(crate) fn path(dir: &Path, account: u8) -> PathBuf {
+        dir.join(format!("conta-{account}-twitch-parceiros.json"))
+    }
+
+    fn observe(account: u8, frame: &Value, now: u64) -> Option<Self> {
+        if frame["type"] != PARTNERS_TYPE || frame.as_object()?.len() != 6 {
+            return None;
+        }
+        let at = frame["at"].as_u64()?;
+        let channels = frame["channels"].as_array()?;
+        if at == 0 || now.checked_sub(at)? >= 180_000 || !(1..=64).contains(&channels.len()) {
+            return None;
+        }
+        let urls: Vec<_> = channels.iter().map(|c| {
+            Some(format!("https://www.twitch.tv/{}", c.as_str()?))
+        }).collect::<Option<_>>()?;
+        valid_live_channel_urls("twitch", &urls).then_some(Self { account, at, urls })
     }
 }
 
@@ -3468,6 +3585,7 @@ impl<W: Write> Bridge<'_, W> {
             }
             if self.failure.is_none()
                 && let Err(error) = &result
+                && error != AWAY_REPORT_BLOCKING
             {
                 let reason = screen_failure(error)
                     .or_else(|| automation_failure(error))
@@ -3571,6 +3689,71 @@ impl<W: Write> Bridge<'_, W> {
                 });
             }
         }
+    }
+
+    fn market_step(
+        &mut self,
+        request: Value,
+        hunt_pointer: &Cell<Option<(Value, Instant)>>,
+    ) -> Result<Value, String> {
+        if request["action"] != "leave" || request["desktop"] != "after_close"
+            || (request["resume"] != "hunt" && request["return_to"]["name"] != "hunt")
+        {
+            return self.send(request);
+        }
+        let target = request["return_to"].clone();
+        let reply = self.send(request)?;
+        if reply.get("pointer").is_some() {
+            hunt_pointer.set(Some((target, Instant::now())));
+        }
+        Ok(reply)
+    }
+
+    fn continue_after_away(
+        &mut self,
+        dir: &Path,
+        account: u8,
+        mut request: Value,
+    ) -> Result<Value, String> {
+        let opening = request["action"] == "open";
+        let identity = self.identity;
+        let live = identity.lock().map_err(|e| e.to_string())?;
+        let guard = try_lock_control(dir).map_err(|e| e.to_string())?;
+        let status = load_status(dir, account);
+        let saved = read_controls(dir).map_err(|e| e.to_string())?;
+        let control = control_for(dir, account, saved.get(&self.character));
+        if !live.matches_binding(self.revision, &status)
+            || live.character() != Some(self.character.as_str())
+            || live.manual.is_some()
+            || status.document_token.is_none()
+            || status.document_href.is_none()
+            || !status.busy
+            || !control.return_pending
+            || control.return_activity != (!opening).then_some(ActivityKind::Hunt)
+            || (!opening && (control.enabled || control.sales_enabled()))
+            || control.paused
+            || control.review.is_some()
+            || control.queue_waiting.is_some()
+            || test_file(dir, account).try_exists().map_err(|e| e.to_string())?
+            || vote_file(dir, account).try_exists().map_err(|e| e.to_string())?
+        {
+            return Err(SCREEN_PANEL.into());
+        }
+        if opening {
+            request["desktop"] = json!("locate_after_panel_close");
+        }
+        request["origin"] = json!(GAME);
+        self.write_request(&request)?;
+        drop(guard);
+        drop(live);
+        let reply = self.read_reply(&request)?;
+        if !identity.lock().map_err(|e| e.to_string())?.matches_binding(self.revision, &status)
+            || (opening && (!reply["pointer"].is_object() || reply.get("close_panel").is_some()))
+            || (!opening && reply != json!({"restored":false}))
+        {
+            return Err(SCREEN_PANEL.into());
+        }
+        Ok(reply)
     }
 
     fn recover_game(
@@ -4099,37 +4282,48 @@ fn shop_action(
 ) -> Result<Value, String> {
     let identity = bridge.identity;
     let revision = bridge.revision;
+    let character = bridge.character.clone();
+    let hunt_pointer = Cell::new(None::<(Value, Instant)>);
     let authorize = || {
-        identity
-            .lock()
-            .map_err(|e| e.to_string())?
-            .require_revision(revision)
+        let live = identity.lock().map_err(|e| e.to_string())?;
+        live.require_revision(revision)?;
+        // Overlay and pointer checks in click_inside_hub must succeed before claiming a return.
+        if let Some((target, located)) = hunt_pointer.take() {
+            edit_control(dir, account, &character, |current| {
+                if located.elapsed() > Duration::from_millis(500)
+                    || live.character() != Some(character.as_str())
+                    || !live.matches_binding(revision, &load_status(dir, account))
+                {
+                    return Err(SCREEN_PANEL.into());
+                }
+                current.claim_hunt_return(&target)
+            })?;
+        }
+        Ok(())
     };
     if matches!(request["action"].as_str(), Some("open" | "reopen")) {
         let temporary = request["action"] == "reopen";
+        let initial = !temporary && !visit.closed && visit.pending.is_null() && !unconfirmed.get();
+        let after_away = Cell::new(None);
         request["action"] = json!("open");
         let mut resume = Value::Null;
-        let character = bridge.character.clone();
         let reply = open_shop(
             request,
             &mut resume,
             (!temporary).then_some(&mut visit.load_stalled),
             |resume, return_to| {
                 if !temporary {
-                    visit.resume = resume.clone();
-                    visit.return_to = return_to.clone();
                     if let Some(activity) = resume
                         .as_str()
                         .and_then(ActivityKind::from_str)
                         .or_else(|| return_to["name"].as_str().and_then(ActivityKind::from_str))
                     {
                         edit_control(dir, account, &character, |control| {
-                            if control.return_pending {
-                                control.return_activity = Some(activity);
-                            }
-                            Ok(())
+                            control.remember_return(activity, return_to)
                         })?;
                     }
+                    visit.resume = resume.clone();
+                    visit.return_to = return_to.clone();
                 }
                 Ok(())
             },
@@ -4139,8 +4333,36 @@ fn shop_action(
                     visit.returned = returned;
                 }
             },
-            |request| bridge.send(request),
-            |pointer| click_inside_hub(dir, account, pointer, authorize),
+            |request| {
+                if request["desktop"] != "locate" {
+                    return bridge.market_step(request, &hunt_pointer);
+                }
+                match bridge.send(request.clone()) {
+                    Err(error) if error == AWAY_REPORT_BLOCKING && initial => {
+                        let entry = bridge.continue_after_away(dir, account, request)?;
+                        after_away.set(Some(Instant::now()));
+                        Ok(entry)
+                    }
+                    Err(error) if error == AWAY_REPORT_BLOCKING => Err(SCREEN_PANEL.into()),
+                    result => result,
+                }
+            },
+            |pointer| click_inside_hub(dir, account, pointer, || {
+                let Some(at) = after_away.take() else { return authorize() };
+                let live = identity.lock().map_err(|e| e.to_string())?;
+                let _guard = try_lock_control(dir).map_err(|e| e.to_string())?;
+                let saved = read_controls(dir).map_err(|e| e.to_string())?;
+                let current = saved.get(&character).ok_or(SCREEN_PANEL)?;
+                if !live.matches_binding(revision, &load_status(dir, account))
+                    || live.character() != Some(character.as_str())
+                    || live.manual.is_some()
+                    || !current.return_pending || current.paused || current.review.is_some()
+                    || at.elapsed() > Duration::from_millis(500)
+                {
+                    return Err(SCREEN_PANEL.to_owned());
+                }
+                Ok(())
+            }),
         )?;
         if !temporary {
             *visit = MarketVisit {
@@ -4163,7 +4385,7 @@ fn shop_action(
         }
         visit.returned = leave_shop(
             request,
-            |request| bridge.send(request),
+            |request| bridge.market_step(request, &hunt_pointer),
             |pointer| click_inside_hub(dir, account, pointer, authorize),
         )?;
         visit.closed = true;
@@ -4321,12 +4543,16 @@ fn open_shop(
         }
         result => result,
     };
-    let mut return_to = Value::Null;
+    let mut return_to = located["return_to"].clone();
     let stock = (|| {
         let observed = observed?;
-        return_to = observed["return_to"].clone();
-        if resume.is_null() {
-            before_open(resume, &return_to)?;
+        let offered = &observed["return_to"];
+        if !return_to.is_null() && *offered != return_to {
+            return Err("O retorno original do Poké Mart mudou.".into());
+        }
+        if return_to.is_null() && !offered.is_null() {
+            before_open(resume, offered)?;
+            return_to = offered.clone();
         }
         if !resume.is_null() && return_to.is_null() {
             return Err("O retorno original do Poké Mart não foi identificado.".into());
@@ -4426,6 +4652,87 @@ fn verify_return_activity(
         return Err("O retorno à atividade não foi confirmado.".into());
     }
     Ok(())
+}
+
+fn resume_pending_hunt(
+    dir: &Path,
+    account: u8,
+    status: &Status,
+    control: Control,
+    bridge: &mut Bridge<'_, impl Write>,
+    attempted_away: &mut HashSet<String>,
+    away: bool,
+) -> Result<(), String> {
+    let character = status.character.as_deref().ok_or(SCREEN_PANEL)?;
+    if !status.busy
+        || bridge.character != character
+        || !control.return_pending
+        || control.return_activity != Some(ActivityKind::Hunt)
+        || control.paused
+        || control.review.is_some()
+        || control.queue_waiting.is_some()
+        || control.enabled
+        || control.sales_enabled()
+        || (away && attempted_away.contains(character))
+        || (!away && (control.return_title.is_none() || control.hunt_return_attempted))
+        || status.document_token.is_none()
+        || status.document_href.is_none()
+    {
+        return Err(SCREEN_PANEL.into());
+    }
+    let seat = try_seat_job(dir)
+        .map_err(|e| e.to_string())?
+        .ok_or(SCREEN_PANEL)?;
+    let identity = bridge.identity;
+    let revision = bridge.revision;
+    let authorize = |dispatch: bool| {
+        let live = identity.lock().map_err(|e| e.to_string())?;
+        let _guard = try_lock_control(dir).map_err(|e| e.to_string())?;
+        let mut saved = read_controls(dir).map_err(|e| e.to_string())?;
+        if !live.matches_binding(revision, status)
+            || live.manual.is_some()
+            || control_for(dir, account, saved.get(character)) != control
+            || test_file(dir, account).try_exists().map_err(|e| e.to_string())?
+            || vote_file(dir, account).try_exists().map_err(|e| e.to_string())?
+        {
+            return Err(SCREEN_PANEL.to_owned());
+        }
+        if dispatch {
+            saved.get_mut(character).ok_or(SCREEN_PANEL)?.claim_hunt_return(&control.return_target())?;
+            atomic_write(&dir.join("identidades.json"), &saved).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    };
+    authorize(false)?;
+    let request = json!({
+        "action":"leave", "desktop":"after_close", "resume":"hunt", "return_to":control.return_target()
+    });
+    if away {
+        // The content script closes only the offered report, never the control behind it.
+        attempted_away.insert(character.to_owned());
+        bridge.continue_after_away(dir, account, request)?;
+    } else {
+        let started = Instant::now();
+        let back = bridge.send(request)?;
+        let pointer = back
+            .get("pointer")
+            .filter(|_| back.as_object().is_some_and(|v| v.len() == 1))
+            .ok_or(SCREEN_PANEL)?;
+        click_inside_hub(dir, account, pointer.clone(), || {
+            if started.elapsed() > Duration::from_millis(500) {
+                return Err(SCREEN_PANEL.into());
+            }
+            authorize(true)?;
+            if started.elapsed() > Duration::from_millis(500) {
+                return Err(SCREEN_PANEL.into());
+            }
+            Ok(())
+        })?;
+    }
+    drop(seat);
+    verify_return_activity(ActivityKind::Hunt, control.return_target(), |request| {
+        bridge.send(request)
+    })
 }
 
 #[derive(Deserialize)]
@@ -5078,6 +5385,7 @@ fn serve_bridge(
     let mut idle_return_delay = RETURN_CHECK_DELAY;
     let mut stalled_documents = BTreeMap::<String, (String, FailureNotice)>::new();
     let mut last_reload = BTreeMap::<String, Instant>::new();
+    let mut attempted_away_closes = HashSet::new();
     let mut claim_failure_logged = false;
     let mut publication_failure_logged = false;
     let mut pending_discovery: Option<(LiveDiscoveryTicket, Option<LiveDiscoveryResult>)> = None;
@@ -5267,9 +5575,11 @@ fn serve_bridge(
                     }
                     let job = job.or(scheduled);
                     if let Some(job) = job {
-                        if job.requires_hunt_return() {
+                        if job.requires_hunt_return() && !control.return_pending {
                             control.return_pending = true;
                             control.return_activity = None;
+                            control.return_title = None;
+                            control.hunt_return_attempted = false;
                         }
                         if let Some(review) = test.and_then(TestRequest::review) {
                             control.paused = true;
@@ -5450,11 +5760,18 @@ fn serve_bridge(
             #[cfg(feature = "dev-logs")]
             let mut bought_items = false;
             let mut answer = if job == Job::VerifyReturn {
-                return_verified = verify_return_activity(
+                let proof = verify_return_activity(
                     control.return_activity.unwrap_or(ActivityKind::Hunt),
-                    Value::Null,
+                    control.return_target(),
                     |request| bridge.send(request),
-                ).is_ok();
+                );
+                return_verified = match proof {
+                    Err(error) if error == HUNT_RETURN_AVAILABLE || error == AWAY_REPORT_BLOCKING => resume_pending_hunt(
+                        dir, account, &status, control, bridge, &mut attempted_away_closes,
+                        error == AWAY_REPORT_BLOCKING,
+                    ).is_ok(),
+                    result => result.is_ok(),
+                };
                 Ok(String::new())
             } else if job == Job::Vote {
                 (|| {
@@ -5874,7 +6191,15 @@ fn serve_bridge(
                 let recover = visit.load_stalled
                     && !matches!(job, Job::Review(_))
                     && before_trade
-                    && *current == Control { return_activity: visit.activity(), ..control };
+                    && current.return_target() == visit.return_to
+                    && *current == Control {
+                        return_activity: visit.activity(),
+                        return_title: current.return_title,
+                        ..control
+                    };
+                if verifying_return && current.return_title != control.return_title {
+                    return_verified = false;
+                }
                 let waiting = current.finish_return(
                     job,
                     &visit,
@@ -5936,6 +6261,7 @@ fn serve_bridge(
             }
             if !current.return_pending {
                 stalled_documents.remove(&character);
+                attempted_away_closes.remove(&character);
             }
             if job.requires_hunt_return() || verifying_return {
                 last_return_probe = current.return_pending.then(Instant::now);
@@ -6233,7 +6559,24 @@ pub fn native_main(origin: &str) -> Result<(), String> {
                 }
                 continue;
             }
-            if frame["type"] == SUMMARY_TYPE {
+            if frame["type"] == SUMMARY_TYPE || frame["type"] == PARTNERS_TYPE {
+                // The native reader serializes identity changes and observations for this slot.
+                if !reader_identity.lock().is_ok_and(|current| current.owns_observation(&frame)) {
+                    continue;
+                }
+                if frame["type"] == PARTNERS_TYPE {
+                    let now = UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as u64;
+                    if let Some(names) = PartnerNames::observe(account, &frame, now) {
+                        let file = PartnerNames::path(&reader_dir, account);
+                        let previous: Option<PartnerNames> = read(&file);
+                        if previous.is_none_or(|p| p.account != account || p.at < names.at)
+                            && atomic_write(&file, &names).is_err()
+                        {
+                            activity(&reader_dir, account, "erro", "Lives", "Falha ao guardar canais parceiros.");
+                        }
+                    }
+                    continue;
+                }
                 match serde_json::from_value::<Telemetry>(frame["summary"].clone()) {
                     Ok(data) if data.valid() => {
                         if chrome_dashboard::telemetry(&reader_dir, account, data).is_err() {
@@ -6312,6 +6655,32 @@ mod summary_automation;
 mod tests {
     fn request_live_discovery(dir: &std::path::Path, account: u8) -> Result<super::LiveDiscoveryTicket, super::LiveDiscoveryRequestError> {
         super::request_live_discovery(dir, account, &super::load_status(dir, account))
+    }
+
+    #[test]
+    fn background_observations_match_the_active_character_and_document_before_writing() {
+        let mut link = LiveIdentity::default();
+        let mut msg = json!({"type":PARTNERS_TYPE,"character":"A","href":GAME,
+            "token":"first","at":10_000,"channels":["alpha","beta"]});
+        assert!(!link.owns_observation(&msg));
+        link.update(AccountIdentity {character: Some("A".into()), href: Some(GAME.into()),
+            token: Some("first".into()), email: None, avatar: None, level: None, lives: Default::default()});
+        assert!(link.owns_observation(&msg));
+        let names = PartnerNames::observe(1, &msg, 10_001).unwrap();
+        assert_eq!(names.urls, ["https://www.twitch.tv/alpha", "https://www.twitch.tv/beta"]);
+        assert!(PartnerNames::observe(1, &msg, 190_000).is_none());
+        assert!(PartnerNames::observe(1, &msg, 9_999).is_none());
+        for bad in [json!(["bad/slug"]), json!(["ok","ok"]), json!([]), json!(["bad?"])] {
+            msg["channels"] = bad;
+            assert!(PartnerNames::observe(1, &msg, 10_001).is_none());
+        }
+        msg["type"] = json!(SUMMARY_TYPE);
+        assert!(link.owns_observation(&msg));
+        msg["token"] = json!("second");
+        assert!(!link.owns_observation(&msg));
+        msg["token"] = json!("first");
+        msg["character"] = json!("B");
+        assert!(!link.owns_observation(&msg));
     }
 
     #[test]
@@ -7099,6 +7468,67 @@ mod tests {
     }
 
     #[test]
+    fn first_hunt_title_from_mart_wait_survives_a_lost_click_reply() {
+        let target = json!({"name":"hunt", "title":"Rota 🌊"});
+        let mut control = Control { return_pending: true, ..Control::default() };
+        let mut resume = Value::Null;
+        open_shop(
+            json!({"action":"open", "items":[]}),
+            &mut resume,
+            None,
+            |_, offered| control.remember_return(ActivityKind::Hunt, offered),
+            |_| panic!("unexpected cleanup"),
+            |request| match request["desktop"].as_str() {
+                Some("locate") => Ok(json!({"pointer":1,"resume":"hunt","return_to":null})),
+                Some("wait") => Ok(json!({"return_to":target})),
+                _ => panic!("unexpected action: {request}"),
+            },
+            |pointer| { assert_eq!(pointer, 1); Ok(()) },
+        ).unwrap();
+        assert_eq!(control.return_target(), target);
+        control.claim_hunt_return(&target).unwrap();
+        let mut saved: Control = serde_json::from_value(serde_json::to_value(control).unwrap()).unwrap();
+        saved.reconnect(100);
+        assert_eq!(saved.return_target(), target);
+        assert!(saved.claim_hunt_return(&target).is_err());
+        assert!(saved.return_pending);
+        assert!(ReturnTitle::try_from("🌊".repeat(100)).is_ok());
+        assert!(ReturnTitle::try_from("🌊".repeat(101)).is_err());
+    }
+
+    #[test]
+    fn a_changed_market_offer_never_replaces_the_first_destination() {
+        let mut control = Control { return_pending: true, ..Control::default() };
+        let original = json!({"name":"hunt", "title":"Rota A ☀"});
+        let changed = json!({"name":"hunt", "title":"Rota B"});
+        let mut resume = Value::Null;
+        let failure = open_shop(
+            json!({"action":"open", "items":[]}),
+            &mut resume,
+            None,
+            |_, target| control.remember_return(ActivityKind::Hunt, target),
+            |_| panic!("unconfirmed return"),
+            |request| match (request["action"].as_str(), request["desktop"].as_str()) {
+                (Some("open"), Some("locate")) => Ok(json!({
+                    "pointer":1, "resume":"hunt", "return_to":original
+                })),
+                (Some("open"), Some("wait")) => Ok(json!({"return_to":changed})),
+                (Some("leave"), Some("locate")) => {
+                    assert_eq!(request["return_to"], original);
+                    Err(SCREEN_PANEL.into())
+                }
+                _ => panic!("unexpected action: {request}"),
+            },
+            |pointer| { assert_eq!(pointer, 1); Ok(()) },
+        ).unwrap_err();
+        assert!(failure.contains("O retorno original do Poké Mart mudou."));
+        assert!(control.remember_return(ActivityKind::Hunt, &changed).is_err());
+        assert!(control.claim_hunt_return(&changed).is_err());
+        assert_eq!(control.return_target(), original);
+        assert!(!control.hunt_return_attempted);
+    }
+
+    #[test]
     fn checks_ownership_before_restoring_after_a_stock_error() {
         for (owned, restore_fails) in [(false, false), (true, false), (true, true)] {
             let mut steps = Vec::new();
@@ -7129,7 +7559,7 @@ mod tests {
                         }
                         ("open", "locate") => Ok(json!({"opened": false})),
                         ("open", "wait") => Ok(json!({"return_to": owned.then(|| json!({
-                            "name":"hunt","title":"rota de teste"
+                            "name":"fish","title":"rota de teste"
                         }))})),
                         ("open", "buy_tab") => Ok(json!({"selected": true})),
                         ("open", "stock") => Err("Reviver (ausente)".into()),
@@ -9333,6 +9763,58 @@ mod tests {
         assert!(pending.return_pending && !pending.enabled && !pending.sales_enabled());
         assert_eq!(pending.return_activity, Some(ActivityKind::Hunt));
         let seat = try_seat_job(&dir).unwrap().unwrap();
+        let blocked = run("new", None, vec![Err(HUNT_RETURN_AVAILABLE)]);
+        assert_eq!(blocked.len(), 1, "another job owns the seat");
+        assert_eq!(run("new", None, vec![Err(AWAY_REPORT_BLOCKING)]).len(), 1);
+        drop(seat);
+        let frames = run("new", None, vec![
+            Err(AWAY_REPORT_BLOCKING),
+            Ok(json!({"restored":false})),
+            Ok(json!({"restored":true, "activity":"fish", "market_open":false, "return_visible":false})),
+        ]);
+        assert_eq!(frames.len(), 3);
+        assert!(frames.iter().all(|frame| frame["request"]["action"] == "leave"));
+        assert_eq!(frames[1]["request"]["desktop"], "after_close");
+        assert_eq!(frames[2]["request"]["desktop"], "verify");
+        assert_eq!(read_controls(&dir).unwrap()["fixture"], pending);
+        let unknown = run("new", None, vec![Err(HUNT_RETURN_AVAILABLE)]);
+        assert_eq!(unknown.len(), 1, "legacy pending cannot choose a destination");
+        run("new", None, vec![Ok(json!({
+            "restored":true, "activity":"hunt", "market_open":false, "return_visible":false
+        }))]);
+        let target = json!({"name":"hunt","title":"Route A"});
+        // The disposable host has no desktop. Like an overlay, it refuses delivery before authorization.
+        let blocked = run("new", Some(Job::Inspect), vec![
+            Ok(json!({"opened":false})),
+            Ok(json!({"return_to":target})),
+            Err(SCREEN_PANEL),
+            Ok(json!({"advance":"after_close"})),
+            Ok(json!({"pointer":{"x":1,"y":1,"width":10,"height":10}})),
+            Err(HUNT_RETURN_AVAILABLE),
+        ]);
+        assert_eq!(blocked.len(), 6);
+        assert_eq!(blocked[4]["request"]["desktop"], "after_close");
+        assert_eq!(blocked[5]["request"]["desktop"], "verify");
+        let pending = read_controls(&dir).unwrap()["fixture"];
+        assert_eq!(pending.return_target(), target);
+        assert!(pending.return_pending && !pending.hunt_return_attempted);
+        let frames = run("new", None, vec![Err(HUNT_RETURN_AVAILABLE), Err(SCREEN_PANEL)]);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0]["request"]["return_to"], target);
+        assert_eq!(frames[1]["request"], json!({
+            "action":"leave", "origin":GAME, "desktop":"after_close",
+            "resume":"hunt", "return_to":target
+        }));
+        assert_eq!(read_controls(&dir).unwrap()["fixture"], pending);
+        let second = run("new", None, vec![Err(SCREEN_PANEL)]);
+        assert_eq!(second[0]["request"]["return_to"], target);
+        // Simulate disconnect after authorizing the pointer, before the game confirms it.
+        edit_control(&dir, 1, "fixture", |control| control.claim_hunt_return(&target)).unwrap();
+        let restarted = run("restarted", None, vec![Err(HUNT_RETURN_AVAILABLE)]);
+        assert_eq!(restarted.len(), 1, "a lost reply must never dispatch another return");
+        assert_eq!(restarted[0]["request"]["return_to"], target);
+        assert!(read_controls(&dir).unwrap()["fixture"].hunt_return_attempted);
+        let seat = try_seat_job(&dir).unwrap().unwrap();
         for (activity, pending) in [("fish", true), ("hunt", false)] {
             let frames = run("new", None, vec![Ok(json!({
                 "restored":true, "activity":activity, "market_open":false, "return_visible":false
@@ -9344,6 +9826,18 @@ mod tests {
             assert_eq!(read_controls(&dir).unwrap()["fixture"].return_pending, pending);
         }
         drop(seat);
+        let cleared = read_controls(&dir).unwrap()["fixture"];
+        assert!(cleared.return_title.is_none() && !cleared.hunt_return_attempted);
+        let frames = run("away", Some(Job::Inspect), vec![
+            Err(AWAY_REPORT_BLOCKING),
+            Err(SCREEN_PANEL),
+            Ok(json!({"restored":true, "activity":"hunt", "market_open":false, "return_visible":false})),
+        ]);
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0]["request"]["desktop"], "locate");
+        assert_eq!(frames[1]["request"]["desktop"], "locate_after_panel_close");
+        assert_eq!(frames[2]["request"]["desktop"], "verify");
+        assert!(load_status(&dir, 1).failed, "a blocked Mart remains a failed inspection");
         let now = epoch_seconds();
         edit_control(&dir, 1, "fixture", |control| {
             control.prefs.ball_target = 1;
@@ -9377,6 +9871,11 @@ mod tests {
         let blocked = read_controls(&dir).unwrap()["fixture"];
         assert!(blocked.paused && blocked.return_pending);
         assert_eq!(blocked.review, Some(Review::Purchase));
+        let frames = run("review", None, vec![Err(HUNT_RETURN_AVAILABLE)]);
+        assert_eq!(frames.len(), 1, "review must remain read-only");
+        let frames = run("review", None, vec![Err(AWAY_REPORT_BLOCKING)]);
+        assert_eq!(frames.len(), 1, "review cannot dismiss an offline report");
+        assert_eq!(read_controls(&dir).unwrap()["fixture"], blocked);
         fs::remove_dir_all(root).unwrap();
     }
 

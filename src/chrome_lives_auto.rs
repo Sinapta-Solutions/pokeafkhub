@@ -1,5 +1,5 @@
-//! The caller must re-read the persisted preference and current bridge status
-//! for each account before each reconciliation; a catalog is scoped to that status.
+//! Game discovery and Twitch playback have distinct owners. Recheck the slot's
+//! profile and online channels before each Twitch reconciliation.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -45,6 +45,36 @@ pub(crate) struct Scope {
     pub session: String,
     pub document_href: String,
     pub document_token: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) struct TwitchOwner {
+    pub(crate) account: u8,
+    pub(crate) viewer: String,
+    pub(crate) generation: u64,
+}
+
+pub(crate) trait PlaybackOwner: Clone + Eq {
+    fn account(&self) -> u8;
+    fn valid(&self) -> bool;
+    fn game(&self) -> Option<&Scope> { None }
+    fn twitch(&self) -> Option<&TwitchOwner> { None }
+}
+
+impl PlaybackOwner for Scope {
+    fn account(&self) -> u8 { self.account }
+    fn valid(&self) -> bool { valid_scope(self) }
+    fn game(&self) -> Option<&Scope> { Some(self) }
+}
+
+impl PlaybackOwner for TwitchOwner {
+    fn account(&self) -> u8 { self.account }
+    fn valid(&self) -> bool {
+        (1..=4).contains(&self.account) && self.generation != 0
+            && (1..=25).contains(&self.viewer.len())
+            && self.viewer.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    }
+    fn twitch(&self) -> Option<&TwitchOwner> { Some(self) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -129,13 +159,13 @@ pub(crate) struct Snapshot {
     pub manual: Option<Channel>,
 }
 
-pub(crate) trait Player {
+pub(crate) trait Player<S = Scope> {
     type Handle;
     type Error;
     // Start errors guarantee that no player remains alive; only LocalNoEffect may be skipped.
-    fn start(&mut self, scope: &Scope, channel: &Channel) -> Result<Self::Handle, StartError<Self::Error>>;
-    fn twitch_limit(&self, _scope:&Scope) -> usize { 2 }
-    fn twitch_plan(&self, _scope:&Scope, _eligible:&BTreeSet<&Channel>, _running:&BTreeSet<&Channel>, _manual:bool) -> Option<BTreeSet<Channel>> { None }
+    fn start(&mut self, scope: &S, channel: &Channel) -> Result<Self::Handle, StartError<Self::Error>>;
+    fn twitch_limit(&self, _scope:&S) -> usize { 2 }
+    fn twitch_plan(&self, _scope:&S, _eligible:&BTreeSet<&Channel>, _running:&BTreeSet<&Channel>, _manual:bool) -> Option<BTreeSet<Channel>> { None }
     fn failed(&self, _: &Self::Handle) -> bool { false }
     fn focused(&self, _: &Self::Handle) -> bool { false }
     fn can_focus(&self, _: &Self::Handle) -> bool { false }
@@ -143,16 +173,16 @@ pub(crate) trait Player {
     fn close(&mut self, handle: &mut Self::Handle) -> Result<(), Self::Error>;
 }
 
-struct Running<H> {
-    scope: Scope,
+struct Running<H, S> {
+    scope: S,
     channel: Channel,
     handle: H,
     closing: bool,
 }
 
-pub(crate) struct Auto<P: Player> {
+pub(crate) struct Auto<P: Player<S>, S = Scope> {
     pub(crate) player: P,
-    running: BTreeMap<u8, Vec<Running<P::Handle>>>,
+    running: BTreeMap<u8, Vec<Running<P::Handle, S>>>,
 }
 
 fn valid_scope(scope: &Scope) -> bool {
@@ -177,7 +207,15 @@ fn valid_channel(channel: &Channel) -> bool {
     channel.destination().is_some()
 }
 
-impl<P: Player> Auto<P> {
+struct Selection<'a, S> {
+    current: &'a S,
+    channels: &'a [Channel],
+    manual: Option<&'a Channel>,
+    twitch: bool,
+    kick: bool,
+}
+
+impl<P: Player<S>, S: PlaybackOwner> Auto<P, S> {
     pub(crate) fn new(player: P) -> Self {
         Self {
             player,
@@ -189,12 +227,12 @@ impl<P: Player> Auto<P> {
     pub(crate) fn prepare_manual(
         &mut self,
         account: u8,
-        scope: Option<&Scope>,
+        scope: Option<&S>,
         channel: &Channel,
     ) -> Result<(), AutoError<P::Error>> {
         let Some(running) = self.running.get_mut(&account) else { return Ok(()) };
         if !valid_channel(channel) { return Err(AutoError::Scope); }
-        let Some(scope) = scope.filter(|scope| scope.account == account && valid_scope(scope)) else {
+        let Some(scope) = scope.filter(|scope| scope.account() == account && scope.valid()) else {
             if running.iter().any(|r| r.closing || r.channel.platform == channel.platform) {
                 return Err(AutoError::Scope);
             }
@@ -232,44 +270,21 @@ impl<P: Player> Auto<P> {
         Ok(())
     }
 
-    // Reconcile only the requested account. None means disconnected or unavailable.
-    // Stop errors are returned and suppress new starts until all obsolete handles close.
-    pub(crate) fn reconcile(
-        &mut self,
-        account: u8,
-        snapshot: Option<&Snapshot>,
-        now: u64,
+    fn reconcile_selection(
+        &mut self, account: u8, desired: Option<Selection<'_, S>>,
     ) -> Result<(), AutoError<P::Error>> {
-        let desired = snapshot.filter(|s| {
-            s.current.account == account
-                && valid_scope(&s.current)
-                && s.current == s.catalog_scope
-                && s.preference_enabled
-                && s.channels.len() <= 128
-                && s.channels.iter().all(valid_channel)
-                && s.manual.as_ref().is_none_or(valid_channel)
-        });
         let running = self.running.entry(account).or_default();
         let mut chosen = BTreeSet::new();
-        if let Some(s) = desired {
+        if let Some(s) = &desired {
             for platform in [Platform::Twitch, Platform::Kick] {
-                let (session, catalog_until) = match platform {
-                    Platform::Twitch => (&s.twitch_session, s.twitch_catalog_valid_until),
-                    Platform::Kick => (&s.kick_session, s.kick_catalog_valid_until),
-                };
-                if catalog_until.is_some_and(|deadline| deadline > now)
-                    && session.as_ref().is_some_and(|session| {
-                        session.platform == platform
-                            && session.scope == s.current
-                            && session.valid_until > now
-                    })
-                {
-                    let manual = s.manual.as_ref().filter(|c| c.platform == platform);
-                    let max = if platform == Platform::Twitch { self.player.twitch_limit(&s.current).clamp(1,2) } else { 2 };
+                let admitted = match platform { Platform::Twitch => s.twitch, Platform::Kick => s.kick };
+                if admitted {
+                    let manual = s.manual.filter(|c| c.platform == platform);
+                    let max = if platform == Platform::Twitch { self.player.twitch_limit(s.current).clamp(1,2) } else { 2 };
                     let limit = max - usize::from(manual.is_some());
                     // An existing Auto player can also be the focused video. It occupies one slot.
                     if let Some(channel) = manual.filter(|c| s.channels.contains(c))
-                        && running.iter().any(|r| r.scope == s.current && r.channel == *channel
+                        && running.iter().any(|r| &r.scope == s.current && r.channel == *channel
                             && !r.closing && !self.player.failed(&r.handle) && self.player.can_focus(&r.handle))
                     {
                         chosen.insert(channel.clone());
@@ -279,16 +294,16 @@ impl<P: Player> Auto<P> {
                         .filter(|c| c.platform == platform && manual != Some(*c))
                         .collect();
                     if platform == Platform::Twitch {
-                        let active = running.iter().filter(|r| !r.closing && r.scope==s.current && eligible.contains(&r.channel))
+                        let active = running.iter().filter(|r| !r.closing && &r.scope==s.current && eligible.contains(&r.channel))
                             .map(|r|&r.channel).collect();
-                        if let Some(plan) = self.player.twitch_plan(&s.current,&eligible,&active,manual.is_some()) {
+                        if let Some(plan) = self.player.twitch_plan(s.current,&eligible,&active,manual.is_some()) {
                             chosen.extend(plan.into_iter().filter(|c| eligible.contains(c)).take(limit));
                             continue;
                         }
                     }
                     let kept: BTreeSet<_> = running
                         .iter()
-                        .filter(|r| !r.closing && r.scope == s.current)
+                        .filter(|r| !r.closing && &r.scope == s.current)
                         .filter_map(|r| eligible.take(&r.channel))
                         .take(limit)
                         .collect();
@@ -302,8 +317,8 @@ impl<P: Player> Auto<P> {
         while i < running.len() {
             let keep = !running[i].closing
                 && !self.player.failed(&running[i].handle)
-                && desired.is_some_and(|s| {
-                    s.current == running[i].scope && chosen.contains(&running[i].channel)
+                && desired.as_ref().is_some_and(|s| {
+                    s.current == &running[i].scope && chosen.contains(&running[i].channel)
                 });
             if keep {
                 i += 1;
@@ -329,9 +344,9 @@ impl<P: Player> Auto<P> {
             let mut first_start_error = None;
             for channel in chosen {
                 if !running.iter().any(|r| r.channel == channel) {
-                    match self.player.start(&s.current, &channel) {
+                    match self.player.start(s.current, &channel) {
                         Ok(handle) => running.push(Running {
-                            scope: s.current.clone(),
+                            scope: (*s.current).clone(),
                             channel,
                             handle,
                             closing: false,
@@ -350,6 +365,52 @@ impl<P: Player> Auto<P> {
             }
         }
         Ok(())
+    }
+}
+
+impl<P: Player> Auto<P> {
+    // Reconcile only the requested account. None means disconnected or unavailable.
+    // Stop errors are returned and suppress new starts until all obsolete handles close.
+    pub(crate) fn reconcile(
+        &mut self,
+        account: u8,
+        snapshot: Option<&Snapshot>,
+        now: u64,
+    ) -> Result<(), AutoError<P::Error>> {
+        let desired = snapshot.filter(|s| {
+            s.current.account == account
+                && valid_scope(&s.current)
+                && s.current == s.catalog_scope
+                && s.preference_enabled
+                && s.channels.len() <= 128
+                && s.channels.iter().all(valid_channel)
+                && s.manual.as_ref().is_none_or(valid_channel)
+        });
+        let selected = desired.map(|s| {
+            let admitted = |platform, proof: &Option<SessionConfirmation>, until: Option<u64>| {
+                until.is_some_and(|deadline| deadline > now)
+                    && proof.as_ref().is_some_and(|p| p.platform == platform && p.scope == s.current && p.valid_until > now)
+            };
+            Selection {
+                current: &s.current, channels: &s.channels, manual: s.manual.as_ref(),
+                twitch: admitted(Platform::Twitch, &s.twitch_session, s.twitch_catalog_valid_until),
+                kick: admitted(Platform::Kick, &s.kick_session, s.kick_catalog_valid_until),
+            }
+        });
+        self.reconcile_selection(account, selected)
+    }
+}
+
+impl<P: Player<TwitchOwner>> Auto<P, TwitchOwner> {
+    // Only the current provider observation enters this call. Never retain an online flag here.
+    pub(crate) fn reconcile_twitch(
+        &mut self, account: u8, owner: Option<&TwitchOwner>, channels: &[Channel], manual: Option<&Channel>,
+    ) -> Result<(), AutoError<P::Error>> {
+        let twitch = |c: &Channel| c.platform == Platform::Twitch && valid_channel(c);
+        let selected = owner.filter(|o| o.account == account && o.valid()
+            && channels.len() <= 128 && channels.iter().all(twitch) && manual.is_none_or(twitch))
+            .map(|current| Selection { current, channels, manual, twitch: true, kick: false });
+        self.reconcile_selection(account, selected)
     }
 }
 

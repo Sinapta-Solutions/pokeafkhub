@@ -1,6 +1,8 @@
 #[cfg(feature = "dev-logs")]
 use crate::chrome_log::ActivityPanel;
 use crate::{chrome_lives, chrome_pages};
+#[cfg(feature = "lives-media")]
+use crate::chrome_lives_auto::{PlaybackOwner, TwitchOwner};
 use crate::chrome_restock::{
     LiveDiscoveryResult, LiveDiscoveryStatus, LiveDiscoveryTicket, Status,
     live_catalog_discovery_ready, load_control, load_lives_status, load_status,
@@ -393,8 +395,8 @@ struct AutoRuntimePlayer {
     #[cfg(test)] fail_close: Rc<Cell<bool>>,
 }
 #[cfg(feature = "lives-media")]
-struct AutoRuntimeHandle {
-    scope: crate::chrome_lives_auto::Scope,
+struct AutoRuntimeHandle<S> {
+    scope: S,
     channel: crate::chrome_lives_auto::Channel,
     #[cfg(test)] account: u8,
     #[cfg(test)] url: String,
@@ -421,23 +423,38 @@ fn auto_scope_is_current(dir: &Path, scope: &crate::chrome_lives_auto::Scope) ->
 }
 
 #[cfg(feature = "lives-media")]
-impl crate::chrome_lives_auto::Player for AutoRuntimePlayer {
-    type Handle = AutoRuntimeHandle;
+fn with_auto_owner<S: PlaybackOwner, T>(
+    dir: &Path, page: &chrome_lives::LivesPage, scope: &S,
+    channel: &crate::chrome_lives_auto::Channel, effect: impl FnOnce() -> T,
+) -> Option<T> {
+    use crate::chrome_lives_auto::Platform;
+    if let Some(owner) = scope.twitch() {
+        return (channel.platform == Platform::Twitch && page.auto_twitch_confirmation(dir, owner.account).is_some()
+            && page.twitch_owner(owner.account).as_ref() == Some(owner)
+            && page.twitch_candidates(owner.account).contains(&channel.url)).then(effect);
+    }
+    let game = scope.game()?;
+    let authorized = match channel.platform {
+        Platform::Kick => auto_kick_admission(game).is_some(),
+        Platform::Twitch => cfg!(test) && page.auto_twitch_confirmation(dir, game.account).is_some(),
+    };
+    if !authorized { return None }
+    crate::chrome_restock::with_live_document(dir, game, || auto_scope_is_current(dir, game).then(effect))?
+}
+
+#[cfg(feature = "lives-media")]
+impl<S: PlaybackOwner + 'static> crate::chrome_lives_auto::Player<S> for AutoRuntimePlayer {
+    type Handle = AutoRuntimeHandle<S>;
     type Error = ();
-    fn start(&mut self, scope: &crate::chrome_lives_auto::Scope, channel: &crate::chrome_lives_auto::Channel) -> Result<Self::Handle, crate::chrome_lives_auto::StartError<()>> {
+    fn start(&mut self, scope: &S, channel: &crate::chrome_lives_auto::Channel) -> Result<Self::Handle, crate::chrome_lives_auto::StartError<()>> {
         use crate::chrome_lives_auto::StartError::Unavailable;
         if !auto_surface_supported() || !self.stage_available { return Err(Unavailable(())); }
         let page = self.lives.upgrade().ok_or(Unavailable(()))?;
         use crate::chrome_lives_auto::Platform;
-        match channel.platform {
-            Platform::Twitch if page.auto_twitch_confirmation(&self.dir, scope.account).is_some() => {}
-            Platform::Kick if auto_kick_admission(scope).is_some() => {}
-            _ => return Err(Unavailable(())),
-        }
         let destination = channel.destination().ok_or(Unavailable(()))?;
         let now = Instant::now();
         self.retry_after.retain(|_, until| *until > now);
-        if self.retry_after.contains_key(&(scope.account, channel.url.clone())) {
+        if self.retry_after.contains_key(&(scope.account(), channel.url.clone())) {
             return Err(crate::chrome_lives_auto::StartError::LocalNoEffect(()));
         }
         let failed = Rc::new(Cell::new(false));
@@ -457,8 +474,7 @@ impl crate::chrome_lives_auto::Player for AutoRuntimePlayer {
             .then(|| chrome_lives::idleterino::Routes::for_view(destination));
         let target = direct.as_ref().map_or(target, |routes| routes.player.clone());
         let start = || {
-            if !auto_scope_is_current(&self.dir, scope) { return Err(Unavailable(())); }
-            let (view, stage) = page.mount_auto_video(scope.account, &channel.url)
+            let (view, stage) = page.mount_auto_video(scope.account(), &channel.url)
                 .ok_or(crate::chrome_lives_auto::StartError::LocalNoEffect(()))?;
             view.set_halign(gtk::Align::Start);
             view.set_valign(gtk::Align::Start);
@@ -518,11 +534,11 @@ impl crate::chrome_lives_auto::Player for AutoRuntimePlayer {
                         stage.remove_overlay(&view);
                         return Err(Unavailable(()));
                     };
-                    let chat = page.prepare_auto_chat(scope.account, &session, &stage, &routes.chat);
+                    let chat = page.prepare_auto_chat(scope.account(), &session, &stage, &routes.chat);
                     direct_chat = Some(chat);
                 }
-                page.register_direct_auto(scope.account, &channel.url, &view, direct_chat.as_ref());
-                chrome_lives::idleterino::start(&page, scope.account, &channel.url, &view, &target);
+                page.register_direct_auto(scope.account(), &channel.url, &view, direct_chat.as_ref());
+                chrome_lives::idleterino::start(&page, scope.account(), &channel.url, &view, &target);
             } else {
                 if channel.platform == Platform::Twitch {
                     crate::chrome_lives_media::Media::start_twitch_channel(&view, &target);
@@ -531,69 +547,76 @@ impl crate::chrome_lives_auto::Player for AutoRuntimePlayer {
             }
             Ok((view, stage, direct_chat))
         };
-        let (view, stage, direct_chat) = crate::chrome_restock::with_live_document(&self.dir, scope, start)
+        let (view, stage, direct_chat) = with_auto_owner(&self.dir, &page, scope, channel, start)
             .ok_or(Unavailable(()))??;
         if channel.platform == Platform::Twitch {
             let balance_uri = direct.as_ref().map_or(&target, |routes| &routes.chat);
             observe_auto_balance(&page, &self.dir, scope, channel, balance_uri, direct_chat.as_ref().unwrap_or(&view));
         }
         #[cfg(test)]
-        TEST_RUNTIME_MEDIA.with(|events| events.borrow_mut().push((true, scope.account, channel.url.clone(), view.downgrade())));
+        TEST_RUNTIME_MEDIA.with(|events| events.borrow_mut().push((true, scope.account(), channel.url.clone(), view.downgrade())));
         Ok(AutoRuntimeHandle {
             scope: scope.clone(), channel: channel.clone(),
-            #[cfg(test)] account: scope.account,
+            #[cfg(test)] account: scope.account(),
             #[cfg(test)] url: channel.url.clone(),
             view, direct_chat, stage, failed,
         })
     }
     #[cfg(feature="dev-logs")]
-    fn twitch_limit(&self, scope:&crate::chrome_lives_auto::Scope) -> usize {
-        self.lives.upgrade().map_or(2,|lives|lives.twitch_limit(scope))
+    fn twitch_limit(&self, scope:&S) -> usize {
+        self.lives.upgrade().map_or(2, |lives| match scope.twitch() {
+            Some(owner) => lives.twitch_owner_limit(owner),
+            None => scope.game().map_or(2, |game| lives.twitch_limit(game)),
+        })
     }
     #[cfg(feature="dev-logs")]
-    fn twitch_plan(&self, scope:&crate::chrome_lives_auto::Scope, eligible:&std::collections::BTreeSet<&crate::chrome_lives_auto::Channel>, running:&std::collections::BTreeSet<&crate::chrome_lives_auto::Channel>, manual:bool) -> Option<std::collections::BTreeSet<crate::chrome_lives_auto::Channel>> {
-        self.lives.upgrade()?.choose_twitch(scope,eligible,running,manual)
+    fn twitch_plan(&self, scope:&S, eligible:&std::collections::BTreeSet<&crate::chrome_lives_auto::Channel>, running:&std::collections::BTreeSet<&crate::chrome_lives_auto::Channel>, manual:bool) -> Option<std::collections::BTreeSet<crate::chrome_lives_auto::Channel>> {
+        let lives = self.lives.upgrade()?;
+        match scope.twitch() {
+            Some(owner) => lives.choose_twitch_for_owner(owner, eligible, running, manual),
+            None => lives.choose_twitch(scope.game()?, eligible, running, manual),
+        }
     }
     fn failed(&self, handle: &Self::Handle) -> bool {
         handle.failed.get()
     }
     fn focused(&self, handle: &Self::Handle) -> bool {
         chrome_lives::idleterino::enabled() && self.lives.upgrade()
-            .is_some_and(|page| page.direct_focused(handle.scope.account, &handle.view))
+            .is_some_and(|page| page.direct_focused(handle.scope.account(), &handle.view))
     }
     fn can_focus(&self, handle: &Self::Handle) -> bool {
         if !chrome_lives::idleterino::enabled() || handle.failed.get() || !handle.view.is_visible() { return false; }
         let Some(page) = self.lives.upgrade() else { return false };
         let Some(destination) = handle.channel.destination() else { return false };
         let target = chrome_lives::idleterino::Routes::for_view(destination).player;
-        let account = handle.scope.account;
+        let account = handle.scope.account();
         handle.view.uri().as_deref() == Some(target.as_str())
             && page.direct_registered(account, &handle.channel.url, &handle.view)
             && (handle.view.parent().as_ref() == Some(handle.stage.upcast_ref()) || page.direct_focused(account, &handle.view)
                 || page.previewing(&handle.view))
-            && match handle.channel.platform {
-                crate::chrome_lives_auto::Platform::Twitch => page.auto_twitch_confirmation(&self.dir, account).is_some(),
-                crate::chrome_lives_auto::Platform::Kick => auto_kick_admission(&handle.scope).is_some(),
-            }
-            && crate::chrome_restock::with_live_document(&self.dir, &handle.scope, ||
-                auto_scope_is_current(&self.dir, &handle.scope)) == Some(true)
+            && with_auto_owner(&self.dir, &page, &handle.scope, &handle.channel, || ()).is_some()
     }
     fn close(&mut self, handle: &mut Self::Handle) -> Result<(), ()> {
         #[cfg(test)]
         if self.fail_close.get() { return Err(()); }
         let page = self.lives.upgrade();
-        let focused = self.focused(handle);
+        if let (Some(page), Some(owner)) = (&page, handle.scope.twitch())
+            && page.twitch_owner(owner.account).as_ref() != Some(owner)
+        {
+            page.release_revoked_focus(owner.account, &handle.view);
+        }
+        let focused = <Self as crate::chrome_lives_auto::Player<S>>::focused(self, handle);
         if let Some(page) = &page { page.park_preview(&handle.view); }
         let owned = || std::iter::once(&handle.view).chain(handle.direct_chat.iter()).filter(|_| !focused);
         if owned().any(|v|
             v.parent().as_ref().is_some_and(|parent| parent != handle.stage.upcast_ref::<gtk::Widget>()))
         { return Err(()); }
         if handle.failed.get() {
-            self.retry_after.insert((handle.scope.account, handle.channel.url.clone()),
+            self.retry_after.insert((handle.scope.account(), handle.channel.url.clone()),
                 Instant::now() + std::time::Duration::from_secs(20));
         }
         if chrome_lives::idleterino::enabled() && let Some(page) = page.as_ref() {
-            page.unregister_direct_auto(handle.scope.account, &handle.channel.url, &handle.view);
+            page.unregister_direct_auto(handle.scope.account(), &handle.channel.url, &handle.view);
         }
         for view in owned() {
             if view.parent().is_some() { handle.stage.remove_overlay(view); }
@@ -601,7 +624,7 @@ impl crate::chrome_lives_auto::Player for AutoRuntimePlayer {
             view.load_uri("about:blank");
         }
         if let Some(page) = self.lives.upgrade() {
-            page.paint_auto_balance(handle.scope.account, &handle.channel.url, None);
+            page.paint_auto_balance(handle.scope.account(), &handle.channel.url, None);
         }
         #[cfg(test)]
         TEST_RUNTIME_MEDIA.with(|events| events.borrow_mut().push((false, handle.account, handle.url.clone(), handle.view.downgrade())));
@@ -610,10 +633,10 @@ impl crate::chrome_lives_auto::Player for AutoRuntimePlayer {
 }
 
 #[cfg(feature = "lives-media")]
-fn observe_auto_balance(
+fn observe_auto_balance<S: PlaybackOwner + 'static>(
     page: &Rc<chrome_lives::LivesPage>,
     dir: &Path,
-    scope: &crate::chrome_lives_auto::Scope,
+    scope: &S,
     channel: &crate::chrome_lives_auto::Channel,
     target: &str,
     chat: &webkit6::WebView,
@@ -635,12 +658,13 @@ fn observe_auto_balance(
             if chat.parent().is_none() { return ControlFlow::Break }
             if chrome_lives::idleterino::enabled() && !page.direct_chat_parked(&chat) { return ControlFlow::Continue; }
             if chat.uri().as_deref() != Some(expected.as_str()) {
-                page.paint_auto_balance(scope.account, &channel.url, None);
+                page.paint_auto_balance(scope.account(), &channel.url, None);
                 return ControlFlow::Continue;
             }
             if chat.is_loading() || pending.get() { return ControlFlow::Continue; }
-            let Some(script) = page.auto_balance_script(scope.account, &channel.url) else {
-                page.paint_auto_balance(scope.account, &channel.url, None);
+            if with_auto_owner(&dir, &page, &scope, &channel, || ()).is_none() { return ControlFlow::Continue; }
+            let Some(script) = page.auto_balance_script(scope.account(), &channel.url) else {
+                page.paint_auto_balance(scope.account(), &channel.url, None);
                 return ControlFlow::Continue;
             };
             #[cfg(test)]
@@ -661,20 +685,17 @@ fn observe_auto_balance(
                     || (chrome_lives::idleterino::enabled() && !page.direct_chat_parked(&chat))
                     || chat.network_session().as_ref() != Some(&session) || chat.uri().as_deref() != Some(expected.as_str())
                 { return }
-                let _ = crate::chrome_restock::with_live_document(&dir, &scope, || {
-                    if !auto_scope_is_current(&dir, &scope) { return }
-                    if page.auto_twitch_confirmation(&dir, scope.account).is_some() {
+                let _ = with_auto_owner(&dir, &page, &scope, &channel, || {
                         let raw = result.ok().filter(|value| value.is_string()).map(|value|value.to_str());
                         if raw.as_deref()==Some("#twitch_signin") {
-                            page.forget_twitch_confirmation(scope.account);
+                            page.forget_twitch_confirmation(scope.account());
                             return;
                         }
                         let points = raw.as_deref().and_then(chrome_lives::parse_chat_balance);
                         #[cfg(feature = "dev-logs")]
                         if points.is_some() && let Some(crate::chrome_lives_auto::Destination::Twitch(slug)) = channel.destination()
-                            && !page.current_points_read(scope.account, slug, started) { return }
-                        page.paint_auto_balance(scope.account, &channel.url, points);
-                    }
+                            && !page.current_points_read(scope.account(), slug, started) { return }
+                        page.paint_auto_balance(scope.account(), &channel.url, points);
                 });
             });
             ControlFlow::Continue
@@ -720,7 +741,8 @@ fn auto_snapshot(dir: &Path, account: u8, catalog: &LiveCatalogAccount, lives: &
     let deadline = |index: usize| now.checked_add(u64::try_from(catalog.fresh_until[index]?.checked_duration_since(instant)?.as_millis()).ok()?);
     let scope = current.playback();
     crate::chrome_restock::with_live_document(dir, &scope, || ())?;
-    let twitch_session = auto_session_confirmation(&scope, Platform::Twitch, lives.auto_twitch_confirmation(dir, account), instant, now);
+    // A Twitch profile never authorizes a game-owned player.
+    let twitch_session = None;
     let channels = [(Platform::Twitch, &result.twitch), (Platform::Kick, &result.kick)].into_iter().flat_map(|(platform, urls)| urls.iter().map(move |url| Channel { platform, url: url.clone() })).collect();
     let manual = lives.auto_manual_url(account).and_then(|url| {
         let platform = if url.starts_with("https://www.twitch.tv/") { Platform::Twitch }
@@ -741,6 +763,10 @@ struct LiveCatalogWork {
 #[derive(Default)]
 struct LiveCatalogAccount {
     scope: Option<LiveListScope>,
+    #[cfg(feature = "lives-media")]
+    twitch_background: Option<bool>,
+    #[cfg(feature = "lives-media")]
+    new_twitch_feed: bool,
     work: Option<LiveCatalogWork>,
     pending_cancel: Option<LiveDiscoveryTicket>,
     next_cancel_retry: Option<Instant>,
@@ -923,6 +949,10 @@ impl LiveCatalogAccount {
             }
             *old_at = Some(at);
             self.last_observed[index] = Some(at);
+            #[cfg(feature = "lives-media")]
+            if index == 0 && incoming.restored && incoming.status != LiveDiscoveryStatus::Failed {
+                self.new_twitch_feed = true;
+            }
             self.fresh_until[index] = Some(now + lifetime - Duration::from_millis(now_wall - at));
             changed = true;
         }
@@ -981,9 +1011,13 @@ impl LiveCatalogAccount {
         can_request: bool,
         focused: bool,
     ) -> Option<LiveCatalogEvent> {
-        let eligible = focused || self.scope.as_ref().is_some_and(|scope| {
+        let legacy = || self.scope.as_ref().is_some_and(|scope| {
             crate::chrome_restock::live_playback_preference(dir, scope.account, &scope.character)
         });
+        #[cfg(feature = "lives-media")]
+        let eligible = focused || self.twitch_background.unwrap_or_else(legacy);
+        #[cfg(not(feature = "lives-media"))]
+        let eligible = focused || legacy();
         self.tick(dir, current, can_request && eligible)
     }
 
@@ -1048,7 +1082,7 @@ impl LiveCatalogAccount {
             return None;
         }
         if !live_catalog_discovery_ready(dir, account, current) {
-            self.next_scan = Some(Instant::now() + live_catalog_retry_delay(self.failures.max(1)));
+            // The failure delay already elapsed. Recheck readiness on the next toolbar tick.
             return Some(LiveCatalogEvent::Waiting);
         }
         if LiveListScope::current(account, current).as_ref() != Some(scope) {
@@ -3140,25 +3174,46 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
     let mut catalog_error_shown = false;
     let mut last_catalog_notice = None;
     #[cfg(feature = "lives-media")]
-    let auto = Rc::new(RefCell::new(crate::chrome_lives_auto::Auto::new(AutoRuntimePlayer {
+    let player = || AutoRuntimePlayer {
         lives: Rc::downgrade(&lives), dir: catalog_dir.clone(), stage_available: auto_stage_available,
         retry_after: Default::default(),
         #[cfg(test)] fail_close: Rc::new(Cell::new(false)),
-    })));
+    };
     #[cfg(feature = "lives-media")]
-    let admission_auto = auto.clone();
+    let auto = Rc::new(RefCell::new(crate::chrome_lives_auto::Auto::new(player())));
     #[cfg(feature = "lives-media")]
-    let admission_dir = catalog_dir.clone();
+    let twitch_auto = Rc::new(RefCell::new(crate::chrome_lives_auto::Auto::<_, TwitchOwner>::new(player())));
     #[cfg(feature = "lives-media")]
-    lives.set_auto_manual_admission(move |account, twitch, url| {
-        let status = load_lives_status(&admission_dir, account);
-        let scope = LiveListScope::current(account, &status).map(|scope| scope.playback());
-        let channel = crate::chrome_lives_auto::Channel {
-            platform: if twitch { crate::chrome_lives_auto::Platform::Twitch } else { crate::chrome_lives_auto::Platform::Kick },
-            url: url.to_owned(),
-        };
-        admission_auto.borrow_mut().prepare_manual(account, scope.as_ref(), &channel).map_err(|error| format!("{error:?}"))
-    });
+    {
+        let (game, twitch_players) = (auto.clone(), twitch_auto.clone());
+        let dir = catalog_dir.clone();
+        let weak = Rc::downgrade(&lives);
+        lives.set_auto_manual_admission(move |account, twitch, url| {
+            use crate::chrome_lives_auto::{Channel, Platform};
+            let channel = Channel {
+                platform: if twitch { Platform::Twitch } else { Platform::Kick },
+                url: url.to_owned(),
+            };
+            if twitch {
+                let owner = weak.upgrade().and_then(|page| page.twitch_owner(account));
+                twitch_players.borrow_mut().prepare_manual(account, owner.as_ref(), &channel)
+            } else {
+                let status = load_lives_status(&dir, account);
+                let scope = LiveListScope::current(account, &status).map(|scope| scope.playback());
+                game.borrow_mut().prepare_manual(account, scope.as_ref(), &channel)
+            }.map_err(|error| format!("{error:?}"))
+        });
+        let weak = Rc::downgrade(&lives);
+        gtk::glib::timeout_add_seconds_local(1, move || {
+            let Some(page) = weak.upgrade() else { return gtk::glib::ControlFlow::Break };
+            for slot in 1..=4 {
+                if page.twitch_auto_enabled(slot) || page.viewing_twitch_slot(slot) {
+                    page.update_twitch_directory(slot);
+                }
+            }
+            gtk::glib::ControlFlow::Continue
+        });
+    }
     #[cfg(all(test, feature = "lives-media"))]
     {
         TEST_STOP_AUTO_TICK.with(|stop| stop.set(false));
@@ -3198,7 +3253,11 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
 
         let (scope_changed, selected_scope, tick_invalidated, event, mut no_history) = {
             let mut scope_changed = std::array::from_fn::<_, 4, _>(|index| {
-                catalogs[index].sync_scope(&catalog_dir, LiveListScope::current(index as u8 + 1, &statuses[index]))
+                let slot = index as u8 + 1;
+                let changed = catalogs[index].sync_scope(&catalog_dir, LiveListScope::current(slot, &statuses[index]));
+                #[cfg(feature = "lives-media")]
+                { catalogs[index].twitch_background = Some(lives.twitch_auto_enabled(slot)); }
+                changed
             });
             if (show_cached || scope_changed[focused]) && lives_selected {
                 catalogs[focused].prepare_reentry();
@@ -3214,8 +3273,25 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
         #[cfg(feature = "lives-media")]
         {
             let now = UNIX_EPOCH.elapsed().unwrap_or_default().as_millis().min(u64::MAX as u128) as u64;
-            for (index, catalog) in catalogs.iter().enumerate() {
+            for (index, catalog) in catalogs.iter_mut().enumerate() {
+                use crate::chrome_lives_auto::{Channel, Platform};
                 let slot = index as u8 + 1;
+                if std::mem::take(&mut catalog.new_twitch_feed)
+                    && let Some((scope, result)) = catalog.scope.as_ref().zip(catalog.cached())
+                    && result.matches_live_scope(slot, &statuses[index])
+                    && catalog.fresh_until[0].is_some_and(|until| until > Instant::now())
+                    && crate::chrome_restock::with_live_document(&catalog_dir, &scope.playback(), || ()).is_some()
+                {
+                    lives.remember_twitch_partners(slot, &result.twitch, catalog.fresh_until[0].unwrap());
+                }
+                let owner = lives.auto_twitch_confirmation(&catalog_dir, slot).and_then(|_| lives.twitch_owner(slot));
+                let online: Vec<_> = owner.as_ref().into_iter().flat_map(|_| lives.twitch_candidates(slot))
+                    .map(|url| Channel { platform: Platform::Twitch, url }).collect();
+                let manual = lives.auto_manual_url(slot).filter(|url| url.starts_with("https://www.twitch.tv/"))
+                    .map(|url| Channel { platform: Platform::Twitch, url });
+                if twitch_auto.borrow_mut().reconcile_twitch(slot, owner.as_ref(), &online, manual.as_ref()).is_err() {
+                    eprintln!("Não foi possível reconciliar os vídeos da Twitch.");
+                }
                 let snapshot = auto_snapshot(&catalog_dir, slot, catalog, &lives, now);
                 if auto.borrow_mut().reconcile(slot, snapshot.as_ref(), now).is_err() {
                     eprintln!("Não foi possível reconciliar players Auto.");
@@ -3223,19 +3299,15 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
             }
         }
         for (index, changed) in scope_changed.iter().enumerate() {
-            if *changed { lives.forget_saved_selection(index as u8 + 1); }
+            if *changed { lives.forget_game_selection(index as u8 + 1); }
         }
-        if tick_invalidated || (scope_changed[focused] && !account_changed) { lives.reset(account); }
+        if tick_invalidated || (scope_changed[focused] && !account_changed) { lives.reset_game_catalog(account); }
         if show_cached || scope_changed[focused] {
             catalog_error_shown = false;
             last_catalog_notice = None;
         }
         // The Twitch overview also needs the current account before the first visit to Lives.
-        #[cfg(feature = "lives-media")]
-        let sync_scope = lives_selected || chrome_lives::idleterino::enabled();
-        #[cfg(not(feature = "lives-media"))]
-        let sync_scope = lives_selected;
-        if sync_scope {
+        if cfg!(feature = "lives-media") || lives_selected {
             lives.set_auto_scope(account, selected_scope.as_ref().map(|scope| (scope.character.as_str(), scope.session.as_str())));
         }
         if lives_selected {
@@ -3243,14 +3315,20 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
             if catalogs[focused].should_publish_catalog(show_cached, event.as_ref(), Instant::now()) {
                 let (invalidated, presentation) = catalogs[focused].prepare_presentation(&catalog_dir);
                 if invalidated {
-                    lives.forget_saved_selection(account);
-                    lives.reset(account);
+                    lives.forget_game_selection(account);
+                    lives.reset_game_catalog(account);
                     scope_missing = true;
                     no_history = true;
                     catalog_error_shown = false;
                     last_catalog_notice = None;
                 }
                 if let Some(presentation) = presentation { presentation.publish(&lives); }
+            }
+            #[cfg(feature = "lives-media")]
+            if lives.twitch_owner(account).is_some() {
+                let online = lives.twitch_candidates(account);
+                lives.sync_twitch_catalog(&online);
+                if !online.is_empty() { scope_missing = false; no_history = false; }
             }
             #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
             if scope_missing {
@@ -3289,6 +3367,8 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
             && result.matches_live_scope(account, &statuses[focused])
             && catalogs[focused].fresh_until[0].is_some_and(|until| until > Instant::now()) {
             lives.refresh_twitch_points(&scope.playback(), &result.twitch, Instant::now());
+        } else {
+            lives.refresh_slot_points(account, &lives.twitch_candidates(account), Instant::now());
         }
         #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
         if crate::chrome_lives::idleterino::enabled() {
@@ -3420,6 +3500,34 @@ mod tests {
             twitch:vec!["https://www.twitch.tv/fixturealpha".into()], kick:vec![], viewers:Default::default(),
             platform_captured_at:crate::chrome_restock::LiveCatalogTimes { twitch:Some(now), kick:Some(now), ..Default::default() } }));
         catalog
+    }
+
+    #[test]
+    fn background_auto_resumes_discovery_on_first_free_tick_after_backoff() -> io::Result<()> {
+        let dir = env_fixture("background-auto-busy")?;
+        let mut status = queue_fixture_status(&dir, 1, "Alpha")?;
+        crate::chrome_restock::save_live_playback_preference(&dir, 1, "Alpha", status.session.as_deref().unwrap(), true)?;
+        let mut catalog = queue_fixture_cached(&dir, &status);
+        let deadlines = catalog.fresh_until;
+        let request = dir.join("conta-1-buscar-lives.json");
+        catalog.failures = 3;
+        catalog.retry();
+        assert!(catalog.tick_for_selection(&dir, &status, true, false).is_none());
+        assert!(!request.exists(), "a real failure still delays the next request");
+
+        catalog.next_scan = Some(Instant::now());
+        status.busy = true;
+        fs::write(dir.join("conta-1-status.json"), serde_json::to_vec(&status)?)?;
+        assert!(matches!(catalog.tick_for_selection(&dir, &status, true, false), Some(LiveCatalogEvent::Waiting)));
+        assert!(!request.exists());
+        status.busy = false;
+        fs::write(dir.join("conta-1-status.json"), serde_json::to_vec(&status)?)?;
+        assert!(matches!(catalog.tick_for_selection(&dir, &status, true, false), Some(LiveCatalogEvent::Requested)),
+            "a busy game must not restart an elapsed failure delay");
+        assert!(request.exists());
+        assert_eq!(catalog.fresh_until, deadlines);
+        assert_eq!(catalog.cached().unwrap().twitch, ["https://www.twitch.tv/fixturealpha"]);
+        fs::remove_dir_all(dir)
     }
 
     #[test]
@@ -4064,6 +4172,12 @@ mod tests {
             viewers:std::collections::BTreeMap::from([("https://www.twitch.tv/alpha".into(), 7)]),
             platform_captured_at:crate::chrome_restock::LiveCatalogTimes { twitch:Some(now), kick:Some(now), ..Default::default() } };
         assert!(catalog.merge(item.clone()));
+        #[cfg(feature = "lives-media")]
+        {
+            assert!(std::mem::take(&mut catalog.new_twitch_feed));
+            assert!(!catalog.merge(item.clone()));
+            assert!(!catalog.new_twitch_feed, "replaying a feed cannot extend the online observation");
+        }
         catalog.fresh_until[0] = Some(Instant::now() - Duration::from_secs(1));
         assert!(matches!(catalog.tick(&dir, &status, false), Some(LiveCatalogEvent::Updated)));
         let current = catalog.cached().unwrap();
@@ -5005,17 +5119,22 @@ mod fixture_background_lives {
         h.lives.fixture_auto_expire(1); assert!(h.lives.auto_twitch_confirmation(&dir, 1).is_none(), "expired proof cannot authorize");
         h.lives.fixture_auto_hold();
         wait("renewal held", &|| h.lives.fixture_auto_held());
-        crate::chrome_restock::save_live_playback_preference(&dir, 1, "Alpha", a.session.as_deref().unwrap(), false).unwrap();
+        assert!(h.lives.set_twitch_auto_enabled(1, false));
         h.lives.fixture_auto_deliver();
         assert!(h.lives.auto_twitch_confirmation(&dir, 1).is_none(), "turning off during response revokes");
         let stopped = h.lives.fixture_auto_starts(); pump(2500); assert_eq!(h.lives.fixture_auto_starts(), stopped, "off must not start requests");
-        crate::chrome_restock::save_live_playback_preference(&dir, 1, "Alpha", a.session.as_deref().unwrap(), true).unwrap();
+        assert!(h.lives.set_twitch_auto_enabled(1, true));
         a.document_token = Some("doc-new".into()); write_status(1, &a); h.lives.fixture_auto_hold();
         wait("new scope response held", &|| h.lives.fixture_auto_held());
         a.document_token = Some("doc-newer".into()); write_status(1, &a);
         h.lives.fixture_auto_deliver();
-        assert!(h.lives.auto_twitch_confirmation(&dir, 1).is_none(), "old document response rejected");
-        wait("new document confirmed", &|| h.lives.auto_twitch_confirmation(&dir, 1).is_some());
+        let verified = h.lives.twitch_owner(1).expect("a game navigation does not invalidate Twitch");
+        a.connected = false;
+        write_status(1, &a);
+        pump(2500);
+        assert_eq!(h.lives.twitch_owner(1), Some(verified), "a game outage must preserve the same Twitch owner");
+        a.connected = true;
+        write_status(1, &a);
         h.lives.fixture_auto_hold(); h.lives.fixture_auto_due(1);
         wait("session replacement response held", &|| h.lives.fixture_auto_held());
         h.lives.fixture_account_session(1, webkit6::NetworkSession::new_ephemeral()); h.lives.fixture_auto_deliver();
@@ -5064,7 +5183,7 @@ mod fixture_background_lives {
         wait("challenge started", &|| h.lives.fixture_auto_starts() > before_dialog);
         wait("challenge refused", &|| h.lives.fixture_auto_work().is_none());
         assert!(h.lives.auto_twitch_confirmation(&dir, 1).is_none());
-        eprintln!("AUTO_PROFILE_TOOLBAR off_lives=true cold=enabled_only focus=B expiry=revoked off_inflight=rejected document_rollover=rejected replacement=rejected timeout=clean cadence=bounded foreground=shared focus_change=preserved anonymous=revoked dialog=refused media_reloads=0");
+        eprintln!("AUTO_PROFILE_TOOLBAR off_lives=true cold=enabled_only focus=B expiry=revoked off_inflight=rejected document_rollover=preserved outage=preserved replacement=rejected timeout=clean cadence=bounded foreground=shared focus_change=preserved anonymous=revoked dialog=refused media_reloads=0");
         for window in app.windows() { window.close(); }
         for lock in locks { lock.unlock().unwrap(); }
     }
@@ -5112,7 +5231,7 @@ mod fixture_background_lives {
         assert!(views.iter().all(|(slot,url,view)| *slot==1 && url.starts_with("https://www.twitch.tv/") && h.lives.fixture_view_uses_slot_session(1,view)));
         wait("local pages loaded", &|| views.iter().all(|(_,_,v)| !v.is_loading() && v.title().as_deref() == Some("video-neutral")));
         h.lives.fixture_auto_html(2, "<title>synthetic</title><h1>Profile Settings</h1><label id='l' for='u'>Username</label><input id='u' aria-labelledby='l' value='fixture_beta' disabled>");
-        crate::chrome_restock::save_live_playback_preference(&dir,2,"Beta",status_b.session.as_deref().unwrap(),true).unwrap();
+        assert!(h.lives.set_twitch_auto_enabled(2, true));
         let captured_b = status_b.clone();
         TEST_AFTER_FOCUSED_TICK.with(|hook| hook.replace(Some(Box::new(move |catalog| {
             let now = UNIX_EPOCH.elapsed().unwrap();
@@ -5175,7 +5294,7 @@ mod fixture_background_lives {
         let weak_b=b_views.iter().map(|v|v.downgrade()).collect::<Vec<_>>();
         drop(all);
         h.nav.iter().find(|(route,_)| *route=="resumo").unwrap().1.emit_clicked(); wait("summary return", &|| h.page.is_mapped());
-        crate::chrome_restock::save_live_playback_preference(&dir,2,"Beta",status_b.session.as_deref().unwrap(),false).unwrap();
+        assert!(h.lives.set_twitch_auto_enabled(2, false));
         wait("B off closes only B", &|| TEST_RUNTIME_MEDIA.with(|v| v.borrow().iter().filter(|e| !e.0 && e.1==2).count()) == 2);
         assert_eq!(TEST_RUNTIME_MEDIA.with(|v| v.borrow().iter().filter(|e| !e.0 && e.1==1).count()),0);
         assert!(b_views.iter().all(|v| v.parent().is_none()), "B must be detached on disable");
@@ -5185,18 +5304,21 @@ mod fixture_background_lives {
         let a_before=views.iter().map(|(_,_,v)|eval(v)).collect::<Vec<_>>();pump(2200);let a_after=views.iter().map(|(_,_,v)|eval(v)).collect::<Vec<_>>();
         for (before,after) in a_before.iter().zip(&a_after) {assert_eq!(before["origin"],after["origin"]);assert_eq!(after["paused"],false);assert!(after["frames"].as_u64().unwrap()>before["frames"].as_u64().unwrap());}
         eprintln!("AUTO_ISOLATION B_off=true A_before={a_before:?} A_after={a_after:?}");
-        crate::chrome_restock::save_live_playback_preference(&dir,1,"Alpha",status.session.as_deref().unwrap(),false).unwrap();
+        assert!(h.lives.set_twitch_auto_enabled(1, false));
         wait("A off closes A", &|| TEST_RUNTIME_MEDIA.with(|v| v.borrow().iter().filter(|e| !e.0 && e.1==1).count()) == 2);
         wait("A blank",&||views.iter().all(|(_,_,v)|v.parent().is_none()&&v.uri().as_deref()==Some("about:blank")&&!v.is_loading()));
         let weak_a=views.iter().map(|(_,_,v)|v.downgrade()).collect::<Vec<_>>();drop(views);wait("A owner released",&||weak_a.iter().all(|v|v.upgrade().is_none()));
-        crate::chrome_restock::save_live_playback_preference(&dir,1,"Alpha",status.session.as_deref().unwrap(),true).unwrap();
+        assert!(h.lives.set_twitch_auto_enabled(1, true));
         wait("fresh A authorization restarts", &|| TEST_RUNTIME_MEDIA.with(|v| v.borrow().iter().filter(|e| e.0 && e.1==1).count()) == 4);
         let weak_restarted=TEST_RUNTIME_MEDIA.with(|v|v.borrow().iter().filter(|e|e.0&&e.1==1).skip(2).map(|e|e.3.clone()).collect::<Vec<_>>());
         status.document_token = Some("doc-2".into()); crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
-        wait("document rollover closes A", &|| TEST_RUNTIME_MEDIA.with(|v| v.borrow().iter().filter(|e| !e.0 && e.1==1).count()) == 4);
-        wait("rollover owners released",&||weak_restarted.iter().all(|v|v.upgrade().is_none()));eprintln!("AUTO_RELEASE B=2 A=2 rollover=2");
+        pump(2500);
+        assert!(weak_restarted.iter().all(|v|v.upgrade().is_some()), "game document must not replace Twitch players");
+        assert!(h.lives.set_twitch_auto_enabled(1, false));
+        wait("Auto OFF closes A", &|| TEST_RUNTIME_MEDIA.with(|v| v.borrow().iter().filter(|e| !e.0 && e.1==1).count()) == 4);
+        wait("disabled owners released",&||weak_restarted.iter().all(|v|v.upgrade().is_none()));eprintln!("AUTO_RELEASE B=2 A=2 rollover=0");
         assert_eq!(TEST_RUNTIME_MEDIA.with(|v| v.borrow().iter().filter(|e| e.0 && e.1==1).count()),4);
-        eprintln!("AUTO_RUNTIME toolbar=tick off_lives=eligibility_and_revocation catalog=scoped sessions=separate local_twitch_per_account=2 kick=0 B_off=A_preserved A_rollover=closed unsupported_prod=closed");
+        eprintln!("AUTO_RUNTIME toolbar=tick off_lives=eligibility_and_revocation catalog=scoped sessions=separate local_twitch_per_account=2 kick=0 B_off=A_preserved A_rollover=preserved unsupported_prod=closed");
         for w in app.windows(){w.close();} host.unlock().unwrap(); host_b.unlock().unwrap();
     }
 

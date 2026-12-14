@@ -1,4 +1,7 @@
 #[cfg(feature = "lives-media")]
+#[path = "chrome_lives_partners.rs"]
+mod partners;
+#[cfg(feature = "lives-media")]
 #[path = "chrome_lives_idleterino.rs"]
 pub(crate) mod idleterino;
 #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
@@ -1029,15 +1032,28 @@ struct AutoTwitchScope { account: u8, character: String, session: String, href: 
 struct AutoTwitchProof { scope: AutoTwitchScope, session: webkit6::NetworkSession, until: std::time::Instant }
 
 #[cfg(feature = "lives-media")]
+struct VerifiedTwitch {
+    owner: crate::chrome_lives_auto::TwitchOwner,
+    session: webkit6::NetworkSession,
+    renewal_started: bool,
+    auto_until: Option<std::time::Instant>,
+    until: std::time::Instant,
+}
+
+#[cfg(feature = "lives-media")]
+#[derive(Clone, PartialEq, Eq)]
+struct TwitchCheck { account: u8, game: Option<AutoTwitchScope> }
+
+#[cfg(feature = "lives-media")]
 struct AutoBalanceHistory {
-    scope: AutoTwitchScope,
+    scope: crate::chrome_lives_auto::TwitchOwner,
     channel: Channel,
     points: u64,
     at: std::time::Instant,
 }
 
 #[cfg(feature = "lives-media")]
-struct AutoTwitchWork { scope: AutoTwitchScope, generation: u64, session: webkit6::NetworkSession, view: webkit6::WebView }
+struct AutoTwitchWork { scope: TwitchCheck, generation: u64, session: webkit6::NetworkSession, view: webkit6::WebView }
 
 #[cfg(feature = "lives-media")]
 fn auto_twitch_scope(dir: &Path, account: u8, status: &crate::chrome_restock::Status) -> Option<AutoTwitchScope> {
@@ -1189,6 +1205,12 @@ pub(crate) struct LivesPage {
     auto_twitch_work: RefCell<Option<AutoTwitchWork>>,
     #[cfg(feature = "lives-media")]
     auto_twitch_generation: Cell<u64>,
+    #[cfg(feature = "lives-media")]
+    twitch_directory: [partners::Directory; 4],
+    #[cfg(feature = "lives-media")]
+    twitch_profiles: RefCell<[Option<VerifiedTwitch>; 4]>,
+    #[cfg(feature = "lives-media")]
+    twitch_profile_generation: Cell<[u64; 4]>,
     #[cfg(feature = "lives-media")]
     auto_twitch_proofs: RefCell<[Option<AutoTwitchProof>; 4]>,
     #[cfg(feature = "lives-media")]
@@ -1906,7 +1928,7 @@ impl LivesPage {
     #[cfg(all(test, feature = "lives-media"))]
     pub(crate) fn fixture_auto_work_session_matches(&self) -> bool { self.auto_twitch_work.borrow().as_ref().is_some_and(|w| self.media_sessions.borrow()[usize::from(w.scope.account - 1)].as_ref() == Some(&w.session) && w.view.network_session().as_ref() == Some(&w.session)) }
     #[cfg(all(test, feature = "lives-media"))]
-    pub(crate) fn fixture_auto_expire(&self, slot: u8) { if let Some(proof) = self.auto_twitch_proofs.borrow_mut()[usize::from(slot - 1)].as_mut() { proof.until = std::time::Instant::now() - std::time::Duration::from_secs(1); } }
+    pub(crate) fn fixture_auto_expire(&self, slot: u8) { if let Some(proof) = self.twitch_profiles.borrow_mut()[usize::from(slot - 1)].as_mut() { proof.until = std::time::Instant::now() - std::time::Duration::from_secs(1); } }
     #[cfg(all(test, feature = "lives-media"))]
     pub(crate) fn fixture_media_load_count(&self) -> (u32, u32) { self.fixture_media_loads.get() }
     #[cfg(all(test, feature = "lives-media"))]
@@ -1933,7 +1955,7 @@ impl LivesPage {
     pub(crate) fn fixture_deliver_chat_balance(&self) { let pending=self.chat_balance_test_delivery.borrow_mut().take(); if let Some(pending)=pending {pending();} }
     #[cfg(all(test, feature = "lives-media"))]
     pub(crate) fn fixture_auto_twitch_balance(&self, slot: u8, slug: &str) -> Option<u64> {
-        let scope = self.current_auto_balance_scope(slot)?;
+        let scope = self.twitch_owner(slot)?;
         self.auto_balance_history.borrow().iter().find(|entry| entry.scope == scope
             && entry.channel.platform == Platform::Twitch && entry.channel.name == slug).map(|entry| entry.points)
     }
@@ -2172,7 +2194,11 @@ impl LivesPage {
         }
         let old = self.account_index();
         if let Some(channel) = self.selected.borrow().clone() {
-            self.saved_selection.borrow_mut()[old] = self.auto_scope.borrow().as_ref().map(|_| channel);
+            #[cfg(feature = "lives-media")]
+            let verified = channel.platform == Platform::Twitch && self.twitch_owner(old as u8 + 1).is_some();
+            #[cfg(not(feature = "lives-media"))]
+            let verified = false;
+            self.saved_selection.borrow_mut()[old] = (verified || self.auto_scope.borrow().is_some()).then_some(channel);
         }
         self.clear_view(account);
         #[cfg(feature = "lives-media")]
@@ -2272,7 +2298,13 @@ impl LivesPage {
             .chain(kick)
             .filter_map(|url| Channel::link(url))
             .collect();
-        let restored = if self.auto_scope.borrow().is_some()
+        #[cfg(feature = "lives-media")]
+        let verified = self.twitch_owner(self.account.get()).is_some()
+            && self.saved_selection.borrow()[self.account_index()].as_ref().is_some_and(|channel|
+                channel.platform == Platform::Twitch && self.twitch_candidates(self.account.get()).contains(&channel.url()));
+        #[cfg(not(feature = "lives-media"))]
+        let verified = false;
+        let restored = if (verified || self.auto_scope.borrow().is_some())
             && self.shown_account.get() == self.account.get() && self.selected.borrow().is_none()
         {
             let mut selections = self.saved_selection.borrow_mut();
@@ -2396,31 +2428,70 @@ impl LivesPage {
         let scope = scope.filter(|(character, session)| !character.is_empty() && !session.is_empty());
         if self.auto_scope.borrow().as_ref().map(|(c, s)| (c.as_str(), s.as_str())) != scope {
             #[cfg(feature = "lives-media")]
-            {
-                if self.auto_scope.borrow().is_some() {
-                    self.clear_auto_balance_history(account, Platform::Twitch);
-                }
+            if self.twitch_owner(account).is_none() {
+                self.clear_balance_history();
+                if self.auto_scope.borrow().is_some() { self.invalidate_chat_balance(); }
             }
-            #[cfg(feature = "lives-media")]
-            self.clear_balance_history();
-            #[cfg(feature = "lives-media")]
-            if self.auto_scope.borrow().is_some() { self.invalidate_chat_balance(); }
             self.auto_scope.replace(scope.map(|(c, s)| (c.to_owned(), s.to_owned())));
             #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
             { self.points.list_changed.set(true); self.twitch_menu.popdown(); self.bind_current_twitch_program(); self.refresh_twitch_feed(); }
-            let enabled = scope.zip(self.auto_dir.as_deref()).is_some_and(|((character, _), dir)| {
-                crate::chrome_restock::live_playback_preference(dir, account, character)
-            });
-            self.show_auto_preference(enabled);
         }
-        self.auto.set_sensitive(self.auto_dir.is_some() && scope.is_some());
+        #[cfg(feature = "lives-media")]
+        let (enabled, available) = (self.twitch_auto_enabled(account), self.auto_dir.is_some());
+        #[cfg(not(feature = "lives-media"))]
+        let (enabled, available) = (scope.zip(self.auto_dir.as_deref()).is_some_and(|((character, _), dir)| {
+            crate::chrome_restock::live_playback_preference(dir, account, character)
+        }), self.auto_dir.is_some() && scope.is_some());
+        if self.auto.is_active() != enabled || self.auto.is_sensitive() != available {
+            self.show_auto_preference(enabled);
+            self.auto.set_sensitive(available);
+        }
+    }
+
+    #[cfg(feature = "lives-media")]
+    pub(crate) fn viewing_twitch_slot(&self, account: u8) -> bool {
+        self.account.get() == account && self.shown_account.get() == account && self.root.is_mapped()
+    }
+
+    #[cfg(feature = "lives-media")]
+    pub(crate) fn sync_twitch_catalog(self: &Rc<Self>, online: &[String]) {
+        let mut ordered: Vec<_> = self.catalog.borrow().iter().filter(|c| c.platform == Platform::Twitch).map(Channel::url).collect();
+        if ordered.len() == online.len() && ordered.iter().all(|url| online.contains(url))
+            && self.stale_catalog.borrow()[Platform::Twitch.index()].is_none() { return; }
+        ordered.retain(|url| online.contains(url));
+        for url in online { if !ordered.contains(url) { ordered.push(url.clone()); } }
+        let kick: Vec<_> = self.catalog.borrow().iter().filter(|c| c.platform == Platform::Kick).map(Channel::url).collect();
+        let viewers = self.viewers.borrow().clone();
+        self.stale_catalog.borrow_mut()[Platform::Twitch.index()] = None;
+        self.update_catalog_inner(&ordered, &kick, &viewers, self.complete.get());
+    }
+
+    pub(crate) fn forget_game_selection(&self, account: u8) {
+        #[cfg(feature = "lives-media")]
+        if self.twitch_owner(account).is_some()
+            && self.saved_selection.borrow()[usize::from(account - 1)].as_ref().is_some_and(|c| c.platform == Platform::Twitch)
+        { return }
+        self.forget_saved_selection(account);
+    }
+
+    pub(crate) fn reset_game_catalog(self: &Rc<Self>, account: u8) {
+        #[cfg(feature = "lives-media")]
+        if self.shown_account.get() == account && self.account.get() == account
+            && (self.twitch_owner(account).is_some() || self.login_owner.get() == Some((account, Platform::Twitch)))
+            && !self.selected.borrow().as_ref().is_some_and(|channel| channel.platform == Platform::Kick)
+        {
+            let twitch = self.twitch_candidates(account);
+            self.update_catalog_with_history(&twitch, &[], &BTreeMap::new(), false, None, None);
+            return;
+        }
+        self.reset(account);
     }
 
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
     pub(crate) fn show_game_wait(&self, connected: bool) {
         self.catalog_pending(false);
         if !self.twitch_pair.get() || self.selected.borrow().is_some()
-            || self.auto_scope.borrow().is_some() || !self.catalog.borrow().is_empty()
+            || self.auto_scope.borrow().is_some() || self.twitch_owner(self.account.get()).is_some() || !self.catalog.borrow().is_empty()
         {
             return;
         }
@@ -2471,7 +2542,7 @@ impl LivesPage {
     fn can_release_to_auto(&self, channel: &Channel) -> bool {
         channel.platform == Platform::Twitch && self.auto.is_active()
             && self.loaded_channel.borrow().as_ref() == Some(channel)
-            && self.shown_account.get() == self.account.get() && self.auto_scope.borrow().is_some()
+            && self.shown_account.get() == self.account.get() && self.twitch_owner(self.account.get()).is_some()
     }
 
     #[cfg(feature = "lives-media")]
@@ -2725,7 +2796,7 @@ impl LivesPage {
             self.auto_twitch_foreground_waiting.set(false);
             self.cancel_auto_twitch_work();
             if let Some(index) = account.checked_sub(1).map(usize::from).filter(|i| *i < 4) {
-                self.auto_twitch_proofs.borrow_mut()[index] = None;
+                self.revoke_twitch_profile(account);
                 self.auto_twitch_next.borrow_mut()[index] = None;
             }
         }
@@ -2932,7 +3003,8 @@ impl LivesPage {
         let script = crate::chrome_lives_media::login_identity_script(platform == Platform::Twitch);
         let identity_profile = if platform == Platform::Twitch {
             let profile = crate::chrome_lives_media::TWITCH_PROFILE_IDENTITY;
-            format!("(() => {{ const identity = {profile}; return identity === '#profile_field' ? {script} : identity; }})()")
+            // Only the validated settings field can establish ownership. A menu still identifies the visible login.
+            format!("(() => {{ const identity = {profile}; return identity === '#profile_field' ? {script} : '#profile:' + identity; }})()")
         } else {
             String::new()
         };
@@ -3027,7 +3099,7 @@ impl LivesPage {
                     && page.account.get() == account && page.shown_account.get() == account
                     && page.login_generation.get() == generation && !view.is_loading() {
                     let dir = page.media_dir.borrow();
-                    record_site_check(dir.as_deref(), &seen, "lives.login.sinal", raw);
+                    record_site_check(dir.as_deref(), &seen, "lives.login.sinal", raw.strip_prefix("#profile:").unwrap_or(raw));
                     if let Some(dir) = dir.as_deref()
                         && let Some((stage, summary)) = combined.as_ref().and_then(|value| twitch_menu_structure(value.get(1)?)) {
                         let mut seen = structure_seen.borrow_mut();
@@ -3065,21 +3137,73 @@ impl LivesPage {
     }
 
     #[cfg(feature = "lives-media")]
-    pub(crate) fn auto_twitch_confirmation(&self, dir: &Path, account: u8) -> Option<std::time::Instant> {
-        let index = usize::from(account.checked_sub(1)?);
-        if self.twitch_logged_out.get().get(index) == Some(&true) { return None }
-        let status = crate::chrome_restock::load_lives_status(dir, account);
-        let scope = auto_twitch_scope(dir, account, &status)?;
-        let proofs = self.auto_twitch_proofs.borrow();
-        let proof = proofs.get(index)?.as_ref()?;
-        (proof.scope == scope && proof.until > std::time::Instant::now()
-            && self.media_sessions.borrow().get(index).and_then(Option::as_ref) == Some(&proof.session)).then_some(proof.until)
+    pub(crate) fn twitch_owner(&self, account: u8) -> Option<crate::chrome_lives_auto::TwitchOwner> {
+        let i = usize::from(account.checked_sub(1)?);
+        let profiles = self.twitch_profiles.borrow();
+        let profile = profiles.get(i)?.as_ref()?;
+        if self.twitch_logged_out.get()[i] || self.login_owner.get() == Some((account, Platform::Twitch))
+            || profile.owner.account != account || profile.owner.generation != self.twitch_profile_generation.get()[i]
+            || profile.until <= std::time::Instant::now()
+            || self.confirmed_twitch_sessions.borrow()[i].as_ref() != Some(&profile.session)
+            || self.media_sessions.borrow()[i].as_ref() != Some(&profile.session) {
+            return None;
+        }
+        Some(profile.owner.clone())
+    }
+
+    #[cfg(feature = "lives-media")]
+    fn publish_twitch_profile(&self, account: u8, session: &webkit6::NetworkSession, name: &str) {
+        let i = usize::from(account - 1);
+        let viewer = name.to_ascii_lowercase();
+        let previous = self.twitch_owner(account);
+        let changed = previous.as_ref().is_none_or(|owner| owner.viewer != viewer);
+        let mut generations = self.twitch_profile_generation.get();
+        if changed {
+            generations[i] = generations[i].wrapping_add(1).max(1);
+            self.twitch_profile_generation.set(generations);
+        }
+        let owner = crate::chrome_lives_auto::TwitchOwner { account, viewer, generation: generations[i] };
+        // A visual recheck may refresh identity, but cannot grant or renew Auto.
+        let auto_until = self.twitch_profiles.borrow()[i].as_ref()
+            .filter(|profile| profile.owner == owner).and_then(|profile| profile.auto_until);
+        self.confirmed_twitch_sessions.borrow_mut()[i] = Some(session.clone());
+        self.twitch_profiles.borrow_mut()[i] = Some(VerifiedTwitch {
+            owner, session: session.clone(), renewal_started: false, auto_until, until: std::time::Instant::now() + std::time::Duration::from_secs(30),
+        });
+        if changed {
+            self.auto_twitch_proofs.borrow_mut()[i] = None;
+            self.clear_twitch_owner_balances(account);
+            #[cfg(feature = "dev-logs")]
+            self.sync_twitch_owner(account);
+            if self.shown_account.get() == account { self.sync_selected_hint(); }
+        }
+    }
+
+    #[cfg(feature = "lives-media")]
+    pub(super) fn revoke_twitch_profile(&self, account: u8) {
+        let i = usize::from(account - 1);
+        self.auto_twitch_proofs.borrow_mut()[i] = None;
+        if self.twitch_profiles.borrow_mut()[i].take().is_some() {
+            self.confirmed_twitch_sessions.borrow_mut()[i] = None;
+            self.clear_twitch_owner_balances(account);
+            #[cfg(feature = "dev-logs")]
+            self.sync_twitch_owner(account);
+            if self.shown_account.get() == account { self.sync_selected_hint(); }
+        }
+    }
+
+    #[cfg(feature = "lives-media")]
+    pub(crate) fn auto_twitch_confirmation(&self, _dir: &Path, account: u8) -> Option<std::time::Instant> {
+        self.twitch_owner(account)?;
+        if !self.twitch_auto_enabled(account) { return None }
+        self.twitch_profiles.borrow()[usize::from(account - 1)].as_ref()?.auto_until
+            .filter(|until| *until > std::time::Instant::now())
     }
 
     #[cfg(feature = "lives-media")]
     pub(crate) fn auto_balance_script(&self, account: u8, expected: &str) -> Option<String> {
         let channel = Channel::link(expected).filter(|channel| channel.platform == Platform::Twitch && channel.url() == expected)?;
-        self.current_auto_balance_scope(account)?;
+        self.twitch_owner(account)?;
         let chat;
         let expected = if idleterino::enabled() {
             chat = channel.direct_routes().chat;
@@ -3112,7 +3236,7 @@ impl LivesPage {
             .filter(|channel| channel.platform == Platform::Twitch && channel.url() == url) else { return };
         let now = std::time::Instant::now();
         let scope = if points.is_some() {
-            match self.current_auto_balance_scope(account) { Some(scope) => Some(scope), None => return }
+            match self.twitch_owner(account) { Some(scope) => Some(scope), None => return }
         } else { None };
         let mut history = self.auto_balance_history.borrow_mut();
         history.retain(|entry| entry.scope.account != account || entry.channel != channel);
@@ -3129,6 +3253,18 @@ impl LivesPage {
             }
         }
         if shown && self.selected.borrow().as_ref() != Some(&channel) { self.paint_saved_balance(&channel); }
+    }
+
+    #[cfg(feature = "lives-media")]
+    fn clear_twitch_owner_balances(&self, account: u8) {
+        if self.account.get() != account || self.shown_account.get() != account {
+            self.clear_auto_balance_history(account, Platform::Twitch);
+            return;
+        }
+        self.clear_platform_balance_history(Platform::Twitch);
+        if self.selected.borrow().as_ref().is_some_and(|channel| channel.platform == Platform::Twitch) {
+            self.invalidate_chat_balance();
+        }
     }
 
     #[cfg(feature = "lives-media")]
@@ -3160,12 +3296,12 @@ impl LivesPage {
     }
 
     #[cfg(feature = "lives-media")]
-    fn abort_auto_twitch_deferred(self: &Rc<Self>, scope: &AutoTwitchScope, generation: u64,
+    fn abort_auto_twitch_deferred(self: &Rc<Self>, scope: &TwitchCheck, generation: u64,
         session: &webkit6::NetworkSession, view: &webkit6::WebView) {
         let current = self.auto_twitch_work.borrow().as_ref().is_some_and(|work|
             work.scope == *scope && work.generation == generation && work.session == *session && work.view == *view);
         if !current || self.auto_twitch_generation.get() != generation { return }
-        self.auto_twitch_proofs.borrow_mut()[usize::from(scope.account - 1)] = None;
+        self.revoke_twitch_profile(scope.account);
         self.auto_twitch_generation.set(generation.wrapping_add(1));
         let work = self.auto_twitch_work.borrow_mut().take();
         let weak = Rc::downgrade(self);
@@ -3181,35 +3317,37 @@ impl LivesPage {
     }
 
     #[cfg(feature = "lives-media")]
-    fn finish_auto_twitch(self: &Rc<Self>, dir: &Path, scope: &AutoTwitchScope, generation: u64,
+    fn finish_auto_twitch(self: &Rc<Self>, dir: &Path, scope: &TwitchCheck, generation: u64,
         session: &webkit6::NetworkSession, view: &webkit6::WebView, value: Option<&str>) {
         let current = self.auto_twitch_work.borrow().as_ref().is_some_and(|work|
             work.scope == *scope && work.generation == generation && work.session == *session && work.view == *view);
         if !current || self.auto_twitch_generation.get() != generation { return }
         let index = usize::from(scope.account - 1);
         let status = crate::chrome_restock::load_lives_status(dir, scope.account);
-        let scope_current = auto_twitch_scope(dir, scope.account, &status).as_ref() == Some(scope);
         let same_session = self.media_sessions.borrow()[index].as_ref() == Some(session) && view.network_session().as_ref() == Some(session);
         let name = value.filter(|value| !value.is_empty() && value.len() <= 25 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
-        let valid = scope_current && same_session && !view.is_loading() && view.uri().as_deref().is_some_and(is_twitch_profile_document) && name.is_some();
-        if valid {
+        if let Some(name) = name.filter(|_| same_session && !view.is_loading()
+            && view.uri().as_deref().is_some_and(is_twitch_profile_document)
+            && self.twitch_auto_enabled(scope.account) && !self.twitch_logged_out.get()[index]
+            && self.login_owner.get() != Some((scope.account, Platform::Twitch))) {
             let now = std::time::Instant::now();
-            #[cfg(feature = "dev-logs")]
-            if let Some(name) = name { self.bind_program(scope.account, &scope.character, &scope.session, name); }
-            self.auto_twitch_proofs.borrow_mut()[index] = Some(AutoTwitchProof { scope: scope.clone(), session: session.clone(), until: now + std::time::Duration::from_secs(30) });
+            self.publish_twitch_profile(scope.account, session, name);
+            if let Some(profile) = self.twitch_profiles.borrow_mut()[index].as_mut() {
+                profile.auto_until = Some(profile.until);
+            }
+            // A profile probe can confirm a game-bound operation only for its original document.
+            self.auto_twitch_proofs.borrow_mut()[index] = scope.game.as_ref()
+                .filter(|game| auto_twitch_scope(dir, scope.account, &status).as_ref() == Some(*game))
+                .map(|game| AutoTwitchProof { scope: game.clone(), session: session.clone(), until: now + std::time::Duration::from_secs(30) });
             self.auto_twitch_next.borrow_mut()[index] = Some(now + std::time::Duration::from_secs(20));
             if self.root.is_mapped() && self.account.get() == scope.account && self.shown_account.get() == scope.account
                 && self.login_owner.get().is_none() && self.confirmed_twitch_sessions.borrow()[index].as_ref() == Some(session) {
                 #[cfg(feature = "dev-logs")]
-                if let Some(name) = name { self.points_viewer(name); }
-                show_login_identity(&self.login_controls[Platform::Twitch.index()], Platform::Twitch, name);
+                self.points_viewer(name);
+                show_login_identity(&self.login_controls[Platform::Twitch.index()], Platform::Twitch, Some(name));
             }
         } else {
-            let obsolete = self.auto_twitch_proofs.borrow()[index].as_ref().is_some_and(|proof| proof.scope == *scope);
-            if obsolete {
-                self.auto_twitch_proofs.borrow_mut()[index] = None;
-                self.reset_watch_balances(scope.account);
-            }
+            self.revoke_twitch_profile(scope.account);
         }
         self.cancel_auto_twitch_work();
         self.resume_deferred_profile();
@@ -3222,38 +3360,50 @@ impl LivesPage {
             if logged_out[index] { None } else { auto_twitch_scope(dir, index as u8 + 1, &statuses[index]) }
         });
         let now = std::time::Instant::now();
+        let enabled: [bool; 4] = std::array::from_fn(|i| !logged_out[i] && self.twitch_auto_enabled(i as u8 + 1));
         for index in 0..4 {
-            let changed = self.auto_twitch_scopes.borrow()[index] != scopes[index];
-            if changed {
-                if self.auto_twitch_scopes.borrow()[index].is_some() {
-                    self.reset_watch_balances(index as u8 + 1);
-                }
-                self.auto_twitch_scopes.borrow_mut()[index] = scopes[index].clone();
-                self.auto_twitch_next.borrow_mut()[index] = None;
-            }
+            let slot = index as u8 + 1;
+            self.auto_twitch_scopes.borrow_mut()[index] = scopes[index].clone();
             let invalid = self.auto_twitch_proofs.borrow()[index].as_ref().is_some_and(|proof|
                 Some(&proof.scope) != scopes[index].as_ref() || proof.until <= now
                     || self.media_sessions.borrow()[index].as_ref() != Some(&proof.session));
-            if invalid {
+            if invalid || !enabled[index] {
                 self.auto_twitch_proofs.borrow_mut()[index] = None;
+            }
+            if self.twitch_profiles.borrow()[index].is_some() && self.twitch_owner(slot).is_none() {
+                self.revoke_twitch_profile(slot);
                 self.auto_twitch_next.borrow_mut()[index] = None;
-                self.reset_watch_balances(index as u8 + 1);
+            }
+            if !enabled[index] {
+                self.auto_twitch_next.borrow_mut()[index] = None;
+                if let Some(profile) = self.twitch_profiles.borrow_mut()[index].as_mut() { profile.auto_until = None; }
             }
         }
         let invalid_work = self.auto_twitch_work.borrow().as_ref().is_some_and(|work| {
             let index = usize::from(work.scope.account - 1);
-            scopes[index].as_ref() != Some(&work.scope) || self.media_sessions.borrow()[index].as_ref() != Some(&work.session)
+            !enabled[index] || self.media_sessions.borrow()[index].as_ref() != Some(&work.session)
         });
         if invalid_work { self.cancel_auto_twitch_work(); self.resume_deferred_profile(); }
         if self.auto_twitch_work.borrow().is_some() || self.profile_recheck.borrow().is_some() || self.login_owner.get().is_some() { return }
-        if !surface_available { return }
         let cursor = self.auto_twitch_cursor.get();
         for offset in 0..4 {
             let index = (cursor + offset) % 4;
-            let Some(scope) = scopes[index].clone() else { continue };
+            if !enabled[index] {
+                let slot = index as u8 + 1;
+                if !self.viewing_twitch_slot(slot) || self.balance_login_suspended.get()[Platform::Twitch.index()] { continue }
+                let Some(owner) = self.twitch_owner(slot) else { continue };
+                // One attempt per valid proof, leaving the probe timeout plus one tick.
+                if let Some(profile) = self.twitch_profiles.borrow_mut()[index].as_mut()
+                    && !profile.renewal_started && profile.until <= now + std::time::Duration::from_secs(12) {
+                    profile.renewal_started = true;
+                } else { continue }
+                self.auto_twitch_cursor.set((index + 1) % 4);
+                self.begin_profile_recheck(Some(owner.generation));
+                break;
+            }
+            if !surface_available { continue }
+            let scope = TwitchCheck { account: index as u8 + 1, game: scopes[index].clone() };
             if self.auto_twitch_next.borrow()[index].is_some_and(|at| at > now) { continue }
-            let fresh = crate::chrome_restock::load_lives_status(dir, scope.account);
-            if auto_twitch_scope(dir, scope.account, &fresh).as_ref() != Some(&scope) { continue }
             self.auto_twitch_cursor.set((index + 1) % 4);
             self.auto_twitch_next.borrow_mut()[index] = Some(now + std::time::Duration::from_secs(20));
             self.start_auto_twitch(dir, scope);
@@ -3262,7 +3412,7 @@ impl LivesPage {
     }
 
     #[cfg(feature = "lives-media")]
-    fn start_auto_twitch(self: &Rc<Self>, dir: &Path, scope: AutoTwitchScope) {
+    fn start_auto_twitch(self: &Rc<Self>, dir: &Path, scope: TwitchCheck) {
         use webkit6::prelude::*;
         let Some(session) = self.media_session(scope.account) else { return };
         let view = Media::new_view(&session);
@@ -3329,10 +3479,9 @@ impl LivesPage {
             move |view, event| {
                 if event != webkit6::LoadEvent::Finished { return }
                 let Some(page) = weak.upgrade() else { return };
-                let status = crate::chrome_restock::load_lives_status(&root, scope.account);
                 let current = page.auto_twitch_work.borrow().as_ref().is_some_and(|work| work.scope == scope && work.generation == generation && work.session == session && work.view == *view);
                 if !current { return }
-                if auto_twitch_scope(&root, scope.account, &status).as_ref() != Some(&scope)
+                if !page.twitch_auto_enabled(scope.account) || page.twitch_logged_out.get()[usize::from(scope.account - 1)]
                     || page.media_sessions.borrow()[usize::from(scope.account - 1)].as_ref() != Some(&session)
                     || !view.uri().as_deref().is_some_and(is_twitch_profile_document) {
                     page.finish_auto_twitch(&root, &scope, generation, &session, view, None);
@@ -3369,21 +3518,30 @@ impl LivesPage {
 
     #[cfg(feature = "lives-media")]
     fn apply_profile_recheck(&self, account: u8, generation: u64, session: &webkit6::NetworkSession,
-        view: &webkit6::WebView, name: &str) {
+        view: &webkit6::WebView, name: &str, renewal: Option<u64>) {
         let current = self.profile_recheck.borrow().as_ref().is_some_and(|(owner, rev, stored, v)|
             *owner == account && *rev == generation && stored == session && v == view);
         if !current || self.profile_recheck_generation.get() != generation { return }
         if self.account.get() != account || self.shown_account.get() != account || !self.root.is_mapped()
             || self.login_owner.get().is_some_and(|(_, platform)| platform == Platform::Twitch)
+            || renewal.is_some_and(|expected| self.balance_login_suspended.get()[Platform::Twitch.index()]
+                || self.twitch_owner(account).is_none_or(|owner| owner.generation != expected))
             || !self.is_current_profile_session(account, view, session) {
             self.cancel_profile_recheck();
             return;
         }
-        let valid = !name.is_empty() && name.len() <= 25 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-        if !valid || view.is_loading() || !view.uri().as_deref().is_some_and(is_twitch_profile_document) { return }
+        if view.is_loading() || !view.uri().as_deref().is_some_and(is_twitch_profile_document) { return }
+        if name == "#anonymous" {
+            self.forget_twitch_confirmation(account);
+            let mut logged_out = self.twitch_logged_out.get();
+            logged_out[usize::from(account - 1)] = true;
+            self.twitch_logged_out.set(logged_out);
+            return;
+        }
+        if name.is_empty() || name.len() > 25 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') { return }
+        self.publish_twitch_profile(account, session, name);
         #[cfg(feature = "dev-logs")]
         self.points_viewer(name);
-        self.confirmed_twitch_sessions.borrow_mut()[usize::from(account - 1)] = Some(session.clone());
         let index = Platform::Twitch.index();
         if self.balance_login_suspended.get()[index] {
             let mut resume = self.balance_resume_revision.get();
@@ -3402,8 +3560,14 @@ impl LivesPage {
     #[cfg(feature = "lives-media")]
     pub(crate) fn forget_twitch_confirmation(&self, account: u8) {
         let index = usize::from(account - 1);
+        if self.auto_twitch_work.borrow().as_ref().is_some_and(|work| work.scope.account == account) {
+            self.cancel_auto_twitch_work();
+        }
+        if self.profile_recheck.borrow().as_ref().is_some_and(|(slot, ..)| *slot == account) {
+            self.cancel_profile_recheck();
+        }
         self.confirmed_twitch_sessions.borrow_mut()[index] = None;
-        self.auto_twitch_proofs.borrow_mut()[index] = None;
+        self.revoke_twitch_profile(account);
         self.auto_twitch_next.borrow_mut()[index] = None;
         #[cfg(feature = "dev-logs")]
         { self.program.borrow_mut()[index] = program::Account::default(); }
@@ -3425,42 +3589,12 @@ impl LivesPage {
     }
 
     #[cfg(feature = "lives-media")]
-    fn receive_profile_recheck(self: &Rc<Self>, account: u8, generation: u64, session: &webkit6::NetworkSession,
-        view: &webkit6::WebView, name: String) {
-        if name == "#anonymous" {
-            let current = self.profile_recheck.borrow().as_ref().is_some_and(|(owner, rev, stored, v)|
-                *owner == account && *rev == generation && stored == session && v == view);
-            if current && self.profile_recheck_generation.get() == generation && self.account.get() == account
-                && self.shown_account.get() == account && self.root.is_mapped()
-                && !self.login_owner.get().is_some_and(|(_, platform)| platform == Platform::Twitch)
-                && view.uri().as_deref().is_some_and(is_twitch_profile_document)
-                && !view.is_loading() && self.is_current_profile_session(account, view, session)
-            {
-                let index = usize::from(account - 1);
-                self.forget_twitch_confirmation(account);
-                let mut logged_out = self.twitch_logged_out.get();
-                logged_out[index] = true;
-                self.twitch_logged_out.set(logged_out);
-                self.cancel_profile_recheck();
-            }
-            return;
-        }
-        #[cfg(test)]
-        {
-            if self.profile_recheck_delivery.borrow().is_some() { return }
-            if self.profile_recheck_hold.replace(false) {
-                let weak = Rc::downgrade(self); let view = view.clone(); let session = session.clone();
-                self.profile_recheck_delivery.replace(Some(Box::new(move || {
-                    if let Some(page) = weak.upgrade() { page.apply_profile_recheck(account, generation, &session, &view, &name); }
-                })));
-                return;
-            }
-        }
-        self.apply_profile_recheck(account, generation, session, view, &name);
+    fn recheck_twitch_profile(self: &Rc<Self>) {
+        self.begin_profile_recheck(None);
     }
 
     #[cfg(feature = "lives-media")]
-    fn recheck_twitch_profile(self: &Rc<Self>) {
+    fn begin_profile_recheck(self: &Rc<Self>, renewal: Option<u64>) {
         use webkit6::prelude::*;
         self.cancel_profile_recheck();
         let account = self.shown_account.get();
@@ -3473,13 +3607,12 @@ impl LivesPage {
             if self.media_sessions.borrow()[index].as_ref() != Some(&session) { return }
             session
         } else {
-            let connected = self.media_dir.borrow().as_deref().is_some_and(|dir|
-                crate::chrome_restock::load_lives_status(dir, account).connected);
-            if !connected { return }
             let Some(session) = self.media_session(account) else { return };
             session
         };
-        show_login_identity(&self.login_controls[Platform::Twitch.index()], Platform::Twitch, None);
+        if renewal.is_none() {
+            show_login_identity(&self.login_controls[Platform::Twitch.index()], Platform::Twitch, None);
+        }
         self.auto_twitch_foreground_waiting.set(false);
         let auto_scope = self.auto_twitch_work.borrow().as_ref().map(|work|
             work.scope.account == account && work.session == session);
@@ -3502,7 +3635,18 @@ impl LivesPage {
             let (Some(page), Some(view)) = (weak_page.upgrade(), weak_view.upgrade()) else { return };
             if !value.is_string() { return }
             let name = value.to_str().to_string();
-            page.receive_profile_recheck(account, generation, &expected_session, &view, name);
+            #[cfg(test)]
+            if name != "#anonymous" {
+                if page.profile_recheck_delivery.borrow().is_some() { return }
+                if page.profile_recheck_hold.replace(false) {
+                    let weak = Rc::downgrade(&page); let session = expected_session.clone();
+                    page.profile_recheck_delivery.replace(Some(Box::new(move || {
+                        if let Some(page) = weak.upgrade() { page.apply_profile_recheck(account, generation, &session, &view, &name, renewal); }
+                    })));
+                    return;
+                }
+            }
+            page.apply_profile_recheck(account, generation, &expected_session, &view, &name, renewal);
         });
         view.connect_create(|_, _| None);
         view.connect_decide_policy({
@@ -3604,6 +3748,9 @@ impl LivesPage {
         let expected = match platform { Platform::Twitch => "www.twitch.tv", Platform::Kick => "kick.com" };
         let valid_uri = view.uri().as_deref().and_then(|u| gtk::glib::Uri::parse(u, gtk::glib::UriFlags::NONE).ok())
             .is_some_and(|uri| uri.scheme() == "https" && uri.host().as_deref() == Some(expected) && uri.userinfo().is_none() && matches!(uri.port(), -1 | 443));
+        let twitch_profile = platform == Platform::Twitch && view.uri().as_deref().is_some_and(is_twitch_profile_document);
+        let verified = name.strip_prefix("#profile:").filter(|_| twitch_profile);
+        let name = verified.unwrap_or(name);
         let valid_name = !name.is_empty() && name.len() <= 25 && name.bytes().all(|b|
             b.is_ascii_alphanumeric() || b == b'_' || (platform == Platform::Kick && b == b'-'));
         if !valid_uri || !valid_name || view.is_loading() || !self.root.is_mapped() || !view.is_mapped() || !window.is_visible()
@@ -3613,9 +3760,8 @@ impl LivesPage {
             return false;
         }
         let Some(session) = view.network_session().filter(|session| self.is_current_profile_session(account, view, session)) else { return false };
+        self.close_login();
         if platform == Platform::Twitch {
-            #[cfg(feature = "dev-logs")]
-            self.points_viewer(name);
             let index = usize::from(account.saturating_sub(1));
             if let Some(current) = self.confirmed_twitch_sessions.borrow_mut().get_mut(index) {
                 *current = Some(session.clone());
@@ -3623,6 +3769,11 @@ impl LivesPage {
                 logged_out[index] = false;
                 self.twitch_logged_out.set(logged_out);
             }
+            if let Some(viewer) = verified {
+                self.publish_twitch_profile(account, &session, viewer);
+            }
+            #[cfg(feature = "dev-logs")]
+            self.points_viewer(name);
         }
         #[cfg(feature = "dev-logs")]
         if platform == Platform::Kick {
@@ -3638,7 +3789,6 @@ impl LivesPage {
         }
         show_login_identity(&self.login_controls[platform.index()], platform, Some(name));
         let selected = self.selected.borrow().clone();
-        let twitch_profile = platform == Platform::Twitch && view.uri().as_deref().is_some_and(is_twitch_profile_document);
         if let Some(channel) = selected.filter(|channel| channel.platform == platform && self.loaded_channel.borrow().as_ref() == Some(channel)) {
             if let Some((_, media)) = self.media.borrow().as_ref().filter(|(owner, _)| *owner == account) {
                 #[cfg(feature = "dev-logs")]
@@ -3657,7 +3807,6 @@ impl LivesPage {
                 }
             }
         }
-        self.close_login();
         true
     }
 
@@ -3707,7 +3856,8 @@ impl LivesPage {
     fn direct_points_session(&self) -> Option<webkit6::NetworkSession> {
         let account = self.account.get();
         let i = usize::from(account.checked_sub(1)?);
-        if !idleterino::enabled() || self.shown_account.get() != account || self.auto_scope.borrow().is_none()
+        if !idleterino::enabled() || self.shown_account.get() != account
+            || (self.auto_scope.borrow().is_none() && self.twitch_owner(account).is_none())
             || self.balance_login_suspended.get()[Platform::Twitch.index()]
             || self.twitch_logged_out.get().get(i) != Some(&false) { return None }
         let session = self.confirmed_twitch_sessions.borrow()[i].clone()?;
@@ -3718,9 +3868,9 @@ impl LivesPage {
     fn historical_balance(&self, channel: &Channel) -> Option<u64> {
         let account = self.account.get();
         let direct = idleterino::enabled() && channel.platform == Platform::Twitch;
-        if self.shown_account.get() != account || self.auto_scope.borrow().is_none()
+        if self.shown_account.get() != account || (self.auto_scope.borrow().is_none() && self.twitch_owner(account).is_none())
             || (self.selected.borrow().as_ref() == Some(channel) && !direct) { return None }
-        let auto_scope = self.current_auto_balance_scope(account);
+        let auto_scope = self.twitch_owner(account);
         let auto = self.auto_balance_history.borrow().iter()
             .filter(|entry| entry.scope.account == account && entry.channel == *channel
                 && entry.at.elapsed() < std::time::Duration::from_secs(60)
@@ -3909,7 +4059,7 @@ impl LivesPage {
             if channel.platform != Platform::Twitch || self.direct_points_session().is_none() {
                 self.clear_platform_balance_history(channel.platform);
             }
-        } else if channel.platform == Platform::Twitch && self.auto_scope.borrow().is_some()
+        } else if channel.platform == Platform::Twitch && (self.auto_scope.borrow().is_some() || self.twitch_owner(account).is_some())
             && let Some(value) = points {
             self.remember_points(channel, value);
         }
@@ -4029,13 +4179,9 @@ impl LivesPage {
                 if let Some(scope) = parked {
                     if page.chat_balance_revision.get() == revision && view.is_mapped()
                         && page.parked_manual_scope(account,&channel,&view).as_ref()==Some(&scope)
-                        && let Some(dir)=page.auto_dir.as_deref()
                     {
-                        let _=crate::chrome_restock::with_live_document(dir,&scope,|| {
-                            if page.auto_twitch_confirmation(dir,account).is_none() {return}
-                            if raw.as_deref()==Some("#twitch_signin") {page.forget_twitch_confirmation(account);return}
-                            if points.is_some() {page.paint_auto_balance(account,&channel.url(),points);}
-                        });
+                        if raw.as_deref()==Some("#twitch_signin") {page.forget_twitch_confirmation(account);return}
+                        if points.is_some() {page.paint_auto_balance(account,&channel.url(),points);}
                     }
                     return;
                 }
@@ -5892,6 +6038,12 @@ pub(crate) fn build(
         #[cfg(feature = "lives-media")]
         auto_twitch_generation: Cell::new(0),
         #[cfg(feature = "lives-media")]
+        twitch_directory: Default::default(),
+        #[cfg(feature = "lives-media")]
+        twitch_profiles: RefCell::new(Default::default()),
+        #[cfg(feature = "lives-media")]
+        twitch_profile_generation: Cell::new([0; 4]),
+        #[cfg(feature = "lives-media")]
         auto_twitch_proofs: RefCell::new(Default::default()),
         #[cfg(feature = "lives-media")]
         auto_twitch_scopes: RefCell::new(Default::default()),
@@ -6160,29 +6312,34 @@ pub(crate) fn build(
             return;
         };
         let account = page.shown_account.get();
-        let scope = page.auto_scope.borrow();
-        let Some(((character, session), dir)) = scope.as_ref().zip(page.auto_dir.as_deref()) else {
-            page.show_auto_preference(false);
-            return;
-        };
-        if account != page.account.get() {
+        if account != page.account.get() || page.auto_dir.is_none() {
             page.show_auto_preference(false);
             return;
         }
         let enabled = toggle.is_active();
-        if crate::chrome_restock::save_live_playback_preference(
-            dir, account, character, session, enabled,
-        ).is_ok() {
+        #[cfg(feature = "lives-media")]
+        let saved = page.set_twitch_auto_enabled(account, enabled);
+        #[cfg(not(feature = "lives-media"))]
+        let saved = page.auto_scope.borrow().as_ref().zip(page.auto_dir.as_deref()).is_some_and(|((character, session), dir)| {
+            crate::chrome_restock::save_live_playback_preference(dir, account, character, session, enabled).is_ok()
+        });
+        if saved {
             #[cfg(feature = "lives-media")]
             if let Some(index) = account.checked_sub(1).map(usize::from).filter(|index| *index < 4) {
                 page.auto_twitch_proofs.borrow_mut()[index] = None;
+                if let Some(profile) = page.twitch_profiles.borrow_mut()[index].as_mut() { profile.auto_until = None; }
                 page.auto_twitch_next.borrow_mut()[index] = None;
                 let cancel = page.auto_twitch_work.borrow().as_ref().is_some_and(|work| work.scope.account == account);
                 if cancel { page.cancel_auto_twitch_work(); page.resume_deferred_profile(); }
             }
             page.show_auto_preference(enabled);
         } else {
-            let previous = crate::chrome_restock::live_playback_preference(dir, account, character);
+            #[cfg(feature = "lives-media")]
+            let previous = page.twitch_auto_enabled(account);
+            #[cfg(not(feature = "lives-media"))]
+            let previous = page.auto_scope.borrow().as_ref().zip(page.auto_dir.as_deref()).is_some_and(|((character, _), dir)| {
+                crate::chrome_restock::live_playback_preference(dir, account, character)
+            });
             page.show_auto_preference(previous);
             page.error.show("Não foi possível salvar o Auto.", "Confira a conta selecionada e tente de novo.");
         }
@@ -6317,7 +6474,27 @@ mod tests {
         let profile = format!("<title>Profile Settings</title><h1>Profile Settings</h1><label id='label' for='field'>Username</label><input id='field' aria-labelledby='label' value='{name}' disabled>");
         view.load_html(&profile, Some("https://www.twitch.tv/settings/profile"));
         fixture_wait("manual Twitch identity", &|| page.login_window.borrow().is_none());
+        let owner = page.twitch_owner(page.account.get()).expect("trusted settings profile owns this slot");
+        assert_eq!(owner.viewer, name.to_ascii_lowercase());
+        assert!(page.twitch_profiles.borrow()[usize::from(owner.account - 1)].as_ref().unwrap().auto_until.is_none(),
+            "manual login cannot grant Auto");
         assert_eq!(page.login_controls[Platform::Twitch.index()].tooltip_text().as_deref(), Some(format!("Twitch conectada como {name}").as_str()));
+    }
+
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    fn fixture_verified_twitch(page: &LivesPage, slot: u8, viewer: &str) {
+        page.fixture_auto_html(slot, &format!("<h1>Profile Settings</h1><label id='label' for='field'>Username</label><input id='field' aria-labelledby='label' value='{viewer}' disabled>"));
+        let session = page.media_session(slot).expect("isolated WebKit session");
+        page.publish_twitch_profile(slot, &session, viewer);
+        assert_eq!(page.twitch_owner(slot).unwrap().viewer, viewer);
+    }
+
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    fn fixture_twitch_feed(page: &LivesPage, slot: u8, urls: &[String]) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        page.remember_twitch_partners(slot, urls, until);
+        let online = page.twitch_candidates(slot);
+        assert!(urls.iter().all(|url| online.contains(url)));
     }
 
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
@@ -8265,8 +8442,7 @@ mod tests {
         page.root.set_visible(false);
         let session = page.confirmed_twitch_sessions.borrow_mut()[0].take().unwrap();
         page.auto_twitch_work.replace(Some(AutoTwitchWork {
-            scope: AutoTwitchScope { account: 1, character: "Fixture".into(), session: "1:1".into(),
-                href: "https://pokeafk.io/".into(), token: "fixture-document".into() },
+            scope: TwitchCheck { account: 1, game: None },
             generation: page.auto_twitch_generation.get(),
             view: Media::new_view(&session),
             session,
@@ -8292,6 +8468,82 @@ mod tests {
     #[cfg(feature = "lives-media")]
     #[test]
     #[ignore = "requires isolated GTK and WebKit"]
+    fn visible_manual_twitch_renews_only_a_current_profile_without_auto() {
+        use std::time::{Duration, Instant};
+        gtk::init().unwrap();
+        let _drain = DrainWebKit;
+        let dir = std::env::temp_dir().join(format!("pokehub-manual-renew-{}", std::process::id()));
+        crate::private_dir(&dir).unwrap();
+        let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), Some(&dir));
+        page.enable_media(&dir);
+        assert!(page.set_twitch_auto_enabled(1, false));
+        page.fixture_account_session(1, webkit6::NetworkSession::new_ephemeral());
+        page.fixture_auto_html(1, "<h1>Profile Settings</h1><label id='l' for='u'>Username</label><input id='u' aria-labelledby='l' value='manual_viewer' disabled>");
+        let main = gtk::Window::builder().child(&page.root).build();
+        main.present();
+        fixture_wait("manual profile on map", &|| page.twitch_owner(1).is_some());
+        let owner = page.twitch_owner(1).unwrap();
+        let statuses = std::array::from_fn(|_| crate::chrome_restock::Status::default());
+        let tick = || page.tick_auto_twitch(&dir, &statuses, true);
+        tick();
+        assert!(!page.fixture_foreground_recheck_running(), "fresh proof needs no request");
+
+        let due = || {
+            let until = Instant::now() + Duration::from_secs(11);
+            page.twitch_profiles.borrow_mut()[0].as_mut().unwrap().until = until;
+            until
+        };
+        let prior = due();
+        page.suspend_balance_for_login(Platform::Twitch);
+        tick();
+        assert!(!page.fixture_foreground_recheck_running(), "suspended profile");
+        page.balance_login_suspended.set([false; 2]);
+        page.profile_recheck_hold.set(true);
+        tick();
+        fixture_wait("hold manual renewal", &|| page.profile_recheck_delivery.borrow().is_some());
+        let generation = page.profile_recheck_generation.get();
+        tick();
+        assert_eq!(page.profile_recheck_generation.get(), generation, "pending check was not replaced");
+        assert_eq!(page.login_controls[0].tooltip_text().as_deref(), Some("Twitch conectada como manual_viewer"));
+        assert_eq!(page.twitch_profiles.borrow()[0].as_ref().unwrap().until, prior);
+        page.profile_recheck_delivery.borrow_mut().take().unwrap()();
+        assert_eq!(page.twitch_owner(1).unwrap(), owner);
+        assert!(page.twitch_profiles.borrow()[0].as_ref().unwrap().until > prior);
+        assert!(page.twitch_profiles.borrow()[0].as_ref().unwrap().auto_until.is_none());
+        assert!(page.current_auto_balance_scope(1).is_none());
+        assert!(!page.twitch_auto_enabled(1));
+
+        // The game may still list an ended stream, even with a fresh catalog.
+        let game = ["https://www.twitch.tv/beta".to_owned(), "https://www.twitch.tv/alpha".to_owned()];
+        let kick = ["https://kick.com/other".to_owned()];
+        page.update_catalog_with_history(&game, &kick, &BTreeMap::new(), true, None, None);
+        page.remember_twitch_partners(1, &game, Instant::now() + Duration::from_secs(120));
+        let listed = || page.display_catalog.borrow().iter().map(Channel::url).collect::<Vec<_>>();
+        page.sync_twitch_catalog(&page.twitch_candidates(1));
+        assert_eq!(listed(), [game[0].as_str(), game[1].as_str(), kick[0].as_str()]);
+        page.fixture_twitch_live(1, &game[1..]);
+        page.sync_twitch_catalog(&page.twitch_candidates(1));
+        assert_eq!(listed(), [game[1].as_str(), kick[0].as_str()]);
+        assert!(page.complete.get());
+
+        due();
+        page.profile_recheck_hold.set(true);
+        tick();
+        fixture_wait("hold late renewal", &|| page.profile_recheck_delivery.borrow().is_some());
+        page.fixture_auto_expire(1);
+        page.profile_recheck_delivery.borrow_mut().take().unwrap()();
+        assert!(page.twitch_owner(1).is_none(), "late answer cannot restore expired proof");
+        tick();
+        assert!(!page.fixture_foreground_recheck_running());
+        assert_eq!(page.fixture_auto_starts(), 0);
+        main.close();
+        drop(page);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "lives-media")]
+    #[test]
+    #[ignore = "requires isolated GTK and WebKit"]
     fn profile_recheck_is_scoped_to_current_account_and_session() {
         gtk::init().unwrap();
         let dir = std::env::temp_dir().join(format!("pokehub-profile-return-{}", std::process::id()));
@@ -8312,6 +8564,10 @@ mod tests {
         assert!(auto_twitch_scope(&auto_dir, 1, &auto_status).is_none(), "manual request starts with Auto off");
         let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), Some(&auto_dir));
         page.enable_media(&auto_dir);
+        assert!(page.set_twitch_auto_enabled(1, false));
+        let html = |name: &str| format!("<title>profile</title><h1>Profile Settings</h1><label id='l' for='u'>Username</label><input id='u' aria-labelledby='l' value='{name}' disabled>");
+        page.fixture_auto_html(1, "<title>initial</title><main></main>");
+        page.fixture_auto_html(2, &html("restored_b"));
         let a = webkit6::NetworkSession::new_ephemeral();
         let b = webkit6::NetworkSession::new_ephemeral();
         page.media_sessions.borrow_mut()[0] = Some(a.clone());
@@ -8326,7 +8582,6 @@ mod tests {
             }
             assert!(ready(), "{name} timeout");
         };
-        let html = |name: &str| format!("<title>profile</title><h1>Profile Settings</h1><label id='l' for='u'>Username</label><input id='u' aria-labelledby='l' value='{name}' disabled>");
         wait("mapped", &|| page.root.is_mapped());
         let confirm = |name: &str| {
             page.open_login(Platform::Twitch);
@@ -8337,8 +8592,20 @@ mod tests {
         };
         confirm("initial_a");
         assert_eq!(page.confirmed_twitch_sessions.borrow()[0], Some(a.clone()));
+        let owner_a = page.twitch_owner(1).unwrap();
+        page.profile_recheck_hold.set(true);
         page.select_account(2);
-        assert!(page.profile_recheck.borrow().is_none(), "unconfirmed slot has no request");
+        wait("hold first B reply", &|| page.profile_recheck_delivery.borrow().is_some());
+        assert!(page.profile_recheck.borrow().as_ref().is_some_and(|(slot, _, session, view)|
+            *slot == 2 && session == &b && view.network_session().as_ref() == Some(&b)));
+        assert!(!page.login_controls[0].has_css_class("connected"));
+        assert!(page.confirmed_twitch_sessions.borrow()[1].is_none() && page.twitch_owner(2).is_none());
+        page.profile_recheck_delivery.borrow_mut().take().unwrap()();
+        assert_eq!(page.login_controls[0].tooltip_text().as_deref(), Some("Twitch conectada como restored_b"));
+        assert_eq!(page.twitch_owner(2).unwrap().viewer, "restored_b");
+        assert_eq!(page.twitch_owner(1), Some(owner_a));
+        assert!(page.twitch_profiles.borrow()[1].as_ref().unwrap().auto_until.is_none());
+        assert!(page.current_auto_balance_scope(2).is_none());
         confirm("initial_b");
         assert_eq!(page.confirmed_twitch_sessions.borrow()[1], Some(b.clone()));
         page.profile_recheck_fixture.borrow_mut()[0] = Some(html("fresh_a"));
@@ -8408,12 +8675,15 @@ mod tests {
         page.profile_recheck_hold.set(true);
         page.select_account(1);
         wait("manual reply held while Auto is off", &|| page.profile_recheck_delivery.borrow().is_some());
+        assert!(!page.twitch_auto_enabled(1));
         crate::chrome_restock::save_live_playback_preference(&auto_dir, 1, "Account A", &auto_session, true).unwrap();
+        assert!(page.set_twitch_auto_enabled(1, true) && page.twitch_auto_enabled(1));
         assert!(auto_twitch_scope(&auto_dir, 1, &auto_status).is_some(), "current scope is Auto-enabled at delivery");
         page.profile_recheck_delivery.borrow_mut().take().unwrap()();
         wait("manual identity after Auto is enabled", &|| page.login_controls[0].tooltip_text().as_deref() == Some("Twitch conectada como manual_valid_a"));
         assert!(page.login_controls[0].has_css_class("connected"), "valid manual identity remains visible");
         assert!(page.auto_twitch_confirmation(&auto_dir, 1).is_none(), "visual completion cannot authorize Auto");
+        assert!(page.current_auto_balance_scope(1).is_none());
         eprintln!("PROFILE_MANUAL held_started=off delivered=on identity=visible auto_proof=absent");
         page.select_account(2);
         wait("B after manual A", &|| page.login_controls[0].tooltip_text().as_deref() == Some("Twitch conectada como fresh_b"));
@@ -8613,6 +8883,8 @@ mod tests {
         assert_eq!(page.login_controls[0].tooltip_text().as_deref(), Some("Twitch conectada como viewer_one"));
         quiet();
         assert_eq!(starts.get(), 0, "profile confirmation must preserve playback and chat");
+        assert_eq!(page.twitch_owner(1).unwrap().viewer, "viewer_one");
+        assert!(page.twitch_owner(2).is_none());
         assert_eq!(page.login_controls[1].tooltip_text().as_deref(), Some("Kick conectada como kick_fixture"));
 
         page.login_controls[0].emit_clicked();
@@ -8622,6 +8894,7 @@ mod tests {
         let menu = "<header><button data-a-target='user-menu-toggle' aria-expanded='true' aria-controls='ownmenu'>Menu</button></header><div id='ownmenu' role='menu'><a data-a-target='user-menu-profile' href='/menu_viewer'>Channel</a><button>Log Out</button></div>";
         view.load_html(&format!("{profile}{menu}"), Some("https://www.twitch.tv/settings/profile"));
         wait("legacy menu on profile", &|| page.login_window.borrow().is_none());
+        assert!(page.twitch_owner(1).is_none(), "menu fallback cannot prove the settings field");
         assert_eq!(page.login_controls[0].tooltip_text().as_deref(), Some("Twitch conectada como menu_viewer"));
         assert_eq!(starts.get(), 0, "menu confirmation on the profile must preserve playback and chat");
 
@@ -9301,7 +9574,7 @@ mod tests {
     #[cfg(feature = "lives-media")]
     #[test]
     #[ignore = "requires isolated GTK and WebKit"]
-    fn auto_balance_is_rendered_only_for_the_current_account_and_document() {
+    fn auto_balance_follows_verified_twitch_profile_across_game_documents() {
         use std::time::{Duration, Instant};
         gtk::init().unwrap();
         let _drain = DrainWebKit;
@@ -9317,9 +9590,16 @@ mod tests {
         };
         page.media_sessions.borrow_mut()[0] = Some(session.clone());
         page.auto_twitch_scopes.borrow_mut()[0] = Some(scope.clone());
-        page.auto_twitch_proofs.borrow_mut()[0] = Some(AutoTwitchProof {
-            scope: scope.clone(), session, until: Instant::now() + Duration::from_secs(30),
-        });
+        page.publish_twitch_profile(1, &session, "Viewer_A");
+        let owner = page.twitch_owner(1).unwrap();
+        assert_eq!(owner.viewer, "viewer_a");
+        assert!(page.twitch_profiles.borrow()[0].as_ref().unwrap().auto_until.is_none());
+        assert!(page.twitch_owner(2).is_none());
+        let original_deadline = Instant::now() + Duration::from_secs(5);
+        page.twitch_profiles.borrow_mut()[0].as_mut().unwrap().auto_until = Some(original_deadline);
+        page.publish_twitch_profile(1, &session, "viewer_a");
+        assert_eq!(page.twitch_profiles.borrow()[0].as_ref().unwrap().auto_until, Some(original_deadline));
+        assert_eq!(page.twitch_owner(1), Some(owner.clone()));
         assert!(page.auto_balance_script(1, &url).is_some());
         assert!(page.auto_balance_script(1, "https://www.twitch.tv/popout/alpha/chat?darkpopout").is_none());
         assert!(page.auto_balance_script(1, "https://www.twitch.tv/alpha?redirect=bad").is_none());
@@ -9330,7 +9610,13 @@ mod tests {
         page.paint_auto_balance(2, &url, Some(900));
         assert_eq!(page.balance_rows.borrow()[0].0.text(), "300");
         page.auto_twitch_scopes.borrow_mut()[0].as_mut().unwrap().token = "doc-b".into();
+        assert_eq!(page.historical_balance(&channel), Some(300));
+        page.publish_twitch_profile(1, &session, "viewer_b");
+        assert_ne!(page.twitch_owner(1).unwrap().generation, owner.generation);
+        assert!(page.twitch_profiles.borrow()[0].as_ref().unwrap().auto_until.is_none());
         assert_eq!(page.historical_balance(&channel), None);
+        page.twitch_profiles.borrow_mut()[0].as_mut().unwrap().until = Instant::now() - Duration::from_secs(1);
+        assert!(page.twitch_owner(1).is_none());
         page.paint_auto_balance(1, &url, None);
         assert!(unavailable_balance(&page.balance_rows.borrow()[0].0));
         page.paint_auto_balance(1, &url, Some(999));
@@ -10095,7 +10381,7 @@ mod tests {
         assert!(page.selected.borrow().is_none());
         assert!(page.select_account(1));
         page.set_auto_scope(1, Some(("Outro treinador", "session-a")));
-        assert!(!page.auto.is_active());
+        assert_eq!(page.auto.is_active(), cfg!(feature = "lives-media"));
         page.set_auto_scope(1, Some(("Treinador A", "session-a")));
         assert!(page.auto.is_active());
         let restarted = build(account, Rc::new(|_, _, _| {}), Some(&dir));
@@ -10104,17 +10390,36 @@ mod tests {
         assert_eq!(restarted.auto_state.text(), "Ligado");
         assert!(restarted.selected.borrow().is_none());
         restarted.auto.set_active(false);
-        assert!(restarted.auto.is_active(), "a stale session cannot overwrite the preference");
-        restarted.reset(1);
-        assert!(restarted.auto_scope.borrow().is_none(), "disconnect must drop the old session");
-        assert!(!restarted.auto.is_sensitive());
-        assert!(!restarted.auto.is_active());
-        assert!(crate::chrome_restock::live_playback_preference(&dir, 1, "Treinador A"));
-        restarted.set_auto_scope(1, Some(("Treinador A", "session-a")));
-        assert!(restarted.auto.is_sensitive());
-        assert!(restarted.auto.is_active());
-        restarted.auto.set_active(false);
-        assert!(!crate::chrome_restock::live_playback_preference(&dir, 1, "Treinador A"));
+        #[cfg(feature = "lives-media")]
+        {
+            assert!(!restarted.twitch_auto_enabled(1), "slot preferences are independent of game sessions");
+            restarted.set_auto_scope(1, None);
+            assert!(restarted.auto.is_sensitive());
+            restarted.auto.set_active(true);
+            assert!(restarted.twitch_auto_enabled(1));
+            assert!(!restarted.twitch_auto_enabled(2));
+            assert!(!crate::chrome_restock::live_playback_preference(&dir, 1, "Treinador A"));
+            let offline = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), Some(&dir));
+            offline.set_auto_scope(1, None);
+            assert!(offline.auto.is_active() && offline.auto.is_sensitive());
+            assert!(offline.select_account(2));
+            offline.set_auto_scope(2, None);
+            assert!(!offline.auto.is_active() && offline.auto.is_sensitive());
+        }
+        #[cfg(not(feature = "lives-media"))]
+        {
+            assert!(restarted.auto.is_active(), "a stale session cannot overwrite the preference");
+            restarted.reset(1);
+            assert!(restarted.auto_scope.borrow().is_none(), "disconnect must drop the old session");
+            assert!(!restarted.auto.is_sensitive());
+            assert!(!restarted.auto.is_active());
+            assert!(crate::chrome_restock::live_playback_preference(&dir, 1, "Treinador A"));
+            restarted.set_auto_scope(1, Some(("Treinador A", "session-a")));
+            assert!(restarted.auto.is_sensitive());
+            assert!(restarted.auto.is_active());
+            restarted.auto.set_active(false);
+            assert!(!crate::chrome_restock::live_playback_preference(&dir, 1, "Treinador A"));
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

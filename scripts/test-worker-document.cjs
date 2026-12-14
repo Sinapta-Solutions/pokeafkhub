@@ -7,12 +7,12 @@ const test = require("node:test");
 const worker = fs.readFileSync(path.join(__dirname, "../extension/worker.js"), "utf8");
 const url = "https://pokeafk.io/";
 
-function fixture({ installed = true, openTabs = 0, status = "complete" } = {}) {
-    const tab = { id: 7, url, status, active: true };
+function fixture({ installed = true, openTabs = 0, status = "complete", href = url, character = "Atlas" } = {}) {
+    const tab = { id: 7, url: href, status, active: true };
     let tabs = Array.from({ length: openTabs }, (_, i) => ({ ...tab, id: tab.id + i }));
     let document = "doc-A", loaded = installed, changeAfterPing = false, returnNoDocument = false;
     let updated, startup, disconnect, holdProbe = false, releaseProbe;
-    let content, receive, character = "Atlas", changeDuringRead = [];
+    let content, receive, changeDuringRead = [];
     const sends = [], messages = [], frames = [], injections = [];
     const event = { addListener() {} };
     const chrome = {
@@ -28,11 +28,11 @@ function fixture({ installed = true, openTabs = 0, status = "complete" } = {}) {
                 if (target.documentId !== document || !loaded) throw Error("document unavailable");
                 if (content && message.request) return content(message);
                 const reply = { type: "pokeafk.hub.content.pong", nonce: message.nonce,
-                    token: "token-" + document, href: url, identity: { character, email: null } };
+                    token: "token-" + document, href, identity: { character, email: null } };
                 if (changeDuringRead.length) {
                     character = changeDuringRead.shift();
-                    receive({ type: "pokeafk.hub.account.identity", token: reply.token, href: url,
-                        character, email: null }, { id: "fixture", url, tab, frameId: 0, documentId: document }, () => {});
+                    receive({ type: "pokeafk.hub.account.identity", token: reply.token, href,
+                        character, email: null }, { id: "fixture", url: href, tab, frameId: 0, documentId: document }, () => {});
                 }
                 if (changeAfterPing) { changeAfterPing = false; document = "doc-B"; }
                 return reply;
@@ -54,13 +54,19 @@ function fixture({ installed = true, openTabs = 0, status = "complete" } = {}) {
     vm.runInContext(worker, context);
     return { context, sends, frames, messages, injections, startup,
         bind(fn) { content = fn; },
+        send(message, overrides = {}) {
+            return new Promise(resolve => {
+                const sender = { id: "fixture", url: href, tab, frameId: 0, documentId: document, ...overrides };
+                if (!receive(message, sender, resolve)) resolve(undefined);
+            });
+        },
         reconnect() {
             disconnect();
             vm.runInContext("clearTimeout(reconnectTimer); reconnectTimer = null; connectNative()", context);
         },
         duplicateTab() { tabs.push({ ...tab, id: 8 }); },
-        async request(id, request) {
-            context.frame = { id, character, request };
+        async request(id, request, requestedCharacter = character) {
+            context.frame = { id, character: requestedCharacter, request };
             vm.runInContext("handleNativeMessage(nativePort, frame)", context);
             await new Promise(setImmediate);
             return frames.findLast(frame => frame.id === id);
@@ -78,7 +84,7 @@ function fixture({ installed = true, openTabs = 0, status = "complete" } = {}) {
         },
         session() { return vm.runInContext("documentSessions.get(7)", context); },
         ready(documentId, token) {
-            context.msg = { href: url, token }; context.sender = { tab, documentId };
+            context.msg = { href, token }; context.sender = { tab, documentId };
             return vm.runInContext("registerReadyDocument(msg, sender)", context);
         },
     };
@@ -199,7 +205,7 @@ test("a READY awaiting a probe cannot restore an old same-URL document", async (
 const wait = { action: "open", origin: "https://pokeafk.io", desktop: "wait", items: [] };
 const recover = { action: "recover_game", origin: wait.origin, document_href: url, document_token: "token-doc-A" };
 
-async function gameFixture() {
+async function gameFixture(storage = new Map(), initialCharacter = "Atlas") {
     const h = fixture({ openTabs: 1 });
     await new Promise(setImmediate);
     class Element {
@@ -212,7 +218,7 @@ async function gameFixture() {
         }
     }
     const player = new Element(), trainer = new Element(), reconnect = new Element(), panel = new Element();
-    trainer.textContent = "Atlas";
+    trainer.textContent = initialCharacter;
     player.querySelectorAll = () => [trainer];
     const state = { now: 0, reloads: 0, actions: [], signal: () => true, trainer, h };
     const word = new Element(), subtitle = new Element(), spinner = new Element();
@@ -261,6 +267,10 @@ async function gameFixture() {
         events.visibilitychange();
     };
     const context = vm.createContext({
+        sessionStorage: {
+            getItem: key => storage.get(key) ?? null,
+            setItem: (key, value) => storage.set(key, value),
+        },
         window, document, HTMLElement: Element, getComputedStyle: () => ({ visibility: "visible" }),
         location: { origin: wait.origin, href: url, reload() { state.reloads++; } },
         crypto: { randomUUID: () => recover.document_token }, AbortController,
@@ -284,6 +294,12 @@ async function gameFixture() {
     for (const file of ["shop.js", "content.js"]) {
         vm.runInContext(fs.readFileSync(path.join(__dirname, "../extension", file), "utf8"), context);
     }
+    state.ping = () => {
+        let reply;
+        receive({ type: "pokeafk.hub.content.ping", nonce: "first-hud" },
+            { id: "fixture", url: "worker.js" }, value => { reply = value; });
+        return reply.identity.character;
+    };
     h.bind(message => new Promise(resolve => {
         state.actions.push(message.request.action);
         receive(message, { id: "fixture", url: "worker.js" }, resolve);
@@ -441,5 +457,253 @@ test("the same reconnect title must remain present until the reload is consumed"
         change(g);
         assert.ok((await g.h.request(2, recover)).error, String(change));
         assert.equal(g.reloads, 0);
+    }
+});
+
+async function startupFixture({ href = url + "#play", status = 524, provider = false,
+    title = "pokeafk.io | 524: A timeout occurred", block, storage = new Map(), subframe = false } = {}) {
+    const h = fixture({ openTabs: 1, href, character: null });
+    await new Promise(setImmediate);
+    const timers = [], visits = [], events = {};
+    const state = { h, status, block, visits, timers, storage };
+    const window = {};
+    window.top = subframe ? {} : window;
+    const document = {
+        title, readyState: "complete", visibilityState: "visible",
+        addEventListener(name, fn) { events[name] = fn; },
+        querySelectorAll: () => [],
+        querySelector(selector) {
+            if (state.block && selector.includes(state.block)) return {};
+            if (!provider || !selector.includes("#cf-error-details")) return null;
+            if (selector.includes(".code-label")) return { textContent: "Error code 524" };
+            if (selector.includes("h1")) return { textContent: "A timeout occurred Error code 524" };
+            return null;
+        },
+    };
+    const location = { origin: wait.origin, href, replace(target) { visits.push(target); } };
+    state.document = document;
+    state.location = location;
+    state.switchTab = () => events.visibilitychange();
+    const schedule = (fn, ms) => {
+        const timer = { fn, ms };
+        timers.push(timer);
+        return timer;
+    };
+    h.context.setTimeout = schedule;
+    h.context.clearTimeout = timer => { timer.cancelled = true; };
+    const context = vm.createContext({
+        window, document, location, HTMLElement: class {}, setInterval() {}, setTimeout: schedule,
+        performance: { getEntriesByType: type => type === "navigation" ? [{ responseStatus: state.status }] : [] },
+        sessionStorage: {
+            getItem: key => storage.get(key) ?? null,
+            setItem: (key, value) => storage.set(key, value),
+        },
+        crypto: { randomUUID: () => "token-doc-A" },
+        chrome: { runtime: {
+            id: "fixture", getURL: file => file, getManifest: () => ({ background: { service_worker: "worker-v18.js" } }),
+            onMessage: { addListener() {} }, sendMessage: h.send,
+        } },
+    });
+    for (const file of ["shop.js", "content.js"]) {
+        vm.runInContext(fs.readFileSync(path.join(__dirname, "../extension", file), "utf8"), context);
+    }
+    await new Promise(setImmediate);
+    state.advance = async () => {
+        for (const timer of timers.splice(0)) {
+            if (timer.cancelled) continue;
+            assert.equal(timer.ms, 20000);
+            timer.fn();
+        }
+        await new Promise(setImmediate);
+    };
+    return state;
+}
+
+test("a 524 after a recognized character and manual reload is not a startup failure", async () => {
+    const storage = new Map();
+    await gameFixture(storage);
+    await new Promise(setImmediate);
+    const page = await startupFixture({ storage });
+    await page.advance();
+    assert.deepEqual(page.visits, []);
+    assert.equal(page.timers.length, 0);
+    assert.deepEqual([...storage.values()], ["1"]);
+});
+
+test("a character recognized only by a worker ping closes startup recovery for the tab", async () => {
+    const storage = new Map();
+    const game = await gameFixture(storage, "");
+    await new Promise(setImmediate);
+    assert.equal(storage.size, 0);
+    game.trainer.textContent = "Atlas";
+    assert.equal(game.ping(), "Atlas");
+    game.trainer.textContent = "";
+    const page = await startupFixture({ storage });
+    await page.advance();
+    assert.deepEqual(page.visits, []);
+    assert.deepEqual([...storage.values()], ["1"]);
+});
+
+test("a confirmed 524 gets one fresh GET with #play after 20s, even across repeated error documents", async () => {
+    for (const options of [{}, { href: url, status: 0, provider: true }]) {
+        const page = await startupFixture(options);
+        assert.deepEqual(page.visits, []);
+        assert.equal(page.timers.length, 1);
+        await page.advance();
+        assert.equal(page.visits.length, 1);
+        const destination = new URL(page.visits[0]);
+        assert.equal(destination.hash, "#play");
+        assert.equal(destination.href, url + "?#play");
+        assert.equal(page.storage.size, 1);
+        for (const href of [destination.href, url + "#play", url]) {
+            const next = await startupFixture({ storage: page.storage, href });
+            await next.advance();
+            assert.deepEqual(next.visits, []);
+        }
+        assert.ok(page.h.frames.every(frame => frame.type === "pokeafk.hub.account.identity"));
+    }
+});
+
+test("startup recovery ignores normal, ambiguous, interactive and noncanonical pages", async () => {
+    for (const options of [
+        { title: "PokéAFK" }, { title: "Just a moment..." }, { title: "pokeafk.io | 524: A timeout occurred - login" },
+        { status: 200 }, { status: 0 }, { status: 503 }, { status: 200, provider: true }, { subframe: true },
+        { href: url + "login" }, { href: url + "?q=1" }, { href: url + "#other" },
+        ...[".hud-player", ".hud-topbar", "form", "iframe", "canvas", ".reconnect", ".mart-mw",
+            ".cf-turnstile", "#challenge-running", ".mart-buy-confirm", ".mart-batch-confirm"].map(block => ({ block })),
+    ]) {
+        const page = await startupFixture(options);
+        await page.advance();
+        assert.deepEqual(page.visits, [], JSON.stringify(options));
+        assert.equal(page.storage.size, 0);
+    }
+});
+
+test("startup recovery aborts after a change of page, tab, account, connection or operation", async () => {
+    for (const change of [
+        p => { p.document.title = "PokéAFK"; }, p => { p.status = 200; },
+        p => { p.block = ".hud-player"; }, p => { p.block = "form"; },
+        p => { p.location.href = url; }, p => p.switchTab(), p => p.h.duplicateTab(),
+        p => { p.h.context.tab.active = false; }, p => p.h.navigate("doc-B"),
+        p => p.h.setDocument("doc-B"), p => p.h.reconnect(),
+        p => p.h.send({ type: "pokeafk.hub.account.identity", token: "token-doc-A", href: p.location.href,
+            character: "Atlas", email: null }),
+        p => p.h.request(42, { action: "buy", origin: wait.origin, desktop: "confirm",
+            name: "Poké Ball", before: 1, quantity: 1, total: 10 }, "Atlas"),
+        p => p.h.request(43, { action: "sale", origin: wait.origin, phase: "loot_result" }, "Atlas"),
+    ]) {
+        const page = await startupFixture();
+        assert.equal(page.timers.length, 1);
+        await change(page);
+        await page.advance();
+        assert.deepEqual(page.visits, [], String(change));
+        assert.equal(page.storage.size, 0);
+    }
+});
+
+test("unavailable or ineffective tab storage prevents a startup retry", async () => {
+    for (const storage of [null, { get() {}, set() {} }, { get() {}, set() { throw Error("quota"); } }]) {
+        const page = await startupFixture({ storage });
+        await page.advance();
+        assert.deepEqual(page.visits, []);
+    }
+});
+
+test("navigation or an active sale during the final document probe cancels the GET", async () => {
+    for (const sale of [false, true]) {
+        const page = await startupFixture();
+        const h = page.h;
+        h.holdProbe();
+        const pending = page.advance();
+        await h.waitProbe();
+        let finish;
+        if (sale) {
+            h.bind(message => new Promise(resolve => {
+                finish = () => resolve({ id: message.id, error: "cancelled" });
+            }));
+            await h.request(77, { action: "sale", origin: wait.origin, phase: "loot_result" }, "Atlas");
+            assert.ok(finish);
+        } else h.navigate("doc-B");
+        h.release();
+        await pending;
+        await new Promise(setImmediate);
+        finish?.();
+        assert.deepEqual(page.visits, []);
+        assert.equal(page.storage.size, 0);
+    }
+});
+
+test("a refused browser navigation consumes the one attempt without resubmission", async () => {
+    const page = await startupFixture();
+    page.location.replace = () => { throw Error("navigation stopped"); };
+    await page.advance();
+    assert.equal(page.storage.size, 1);
+    const again = await startupFixture({ storage: page.storage });
+    await again.advance();
+    assert.deepEqual(again.visits, []);
+});
+
+test("passive partner and summary frames require the bound character even with Auto paused", async () => {
+    const h = fixture({ openTabs: 1 });
+    await new Promise(setImmediate);
+    const type = "pokeafk.hub.twitch.partners";
+    const scope = { token: "token-doc-A", href: url, character: "Atlas" };
+    const at = Date.now() - 500;
+    const partners = { type, ...scope, at, channels: ["offline_1", "live2"] };
+    const summary = { type: "pokeafk.hub.account.summary", ...scope, summary: { hunt: null } };
+    h.context.tab.active = false;
+    const state = h.send({ type: "pokeafk.hub.control", ...scope, session: null, request: { action: "state" } });
+    await new Promise(setImmediate);
+    const control = h.frames.at(-1);
+    assert.equal(control.request.action, "state");
+    h.context.reply = { type: control.type, id: control.id, ok: { paused: true, return_pending: true } };
+    vm.runInContext("handleNativeMessage(nativePort, reply)", h.context);
+    assert.deepEqual((await state).ok, { paused: true, return_pending: true });
+    const baseline = h.frames.length;
+    for (const frame of [partners, summary]) {
+        for (const sender of [{ id: "foreign" }, { frameId: 1 }, { documentId: "doc-Z" },
+            { documentLifecycle: "cached" }, { tab: { id: 8, url } }]) await h.send(frame, sender);
+        for (const invalid of [{ character: "Luna" }, { token: "other" }, { href: url + "#other" }, { extra: true }]) {
+            await h.send({ ...frame, ...invalid });
+        }
+    }
+    for (const invalid of [{ at: at - 180000 }, { at: at + 60000 }, { channels: [] },
+        { channels: ["Upper"] }, { channels: ["a", "a"] }, { channels: ["a/b"] }, { channels: [null] },
+        { channels: ["x".repeat(26)] }, { channels: Array.from({ length: 65 }, (_, i) => "c" + i) }]) {
+        await h.send({ ...partners, ...invalid });
+    }
+    assert.equal(h.frames.length, baseline);
+    assert.equal((await h.send(partners))?.ok, true);
+    await h.send(partners);
+    await h.send({ ...partners, at: at - 1 });
+    assert.equal((await h.send(summary))?.ok, true);
+    assert.deepEqual(JSON.parse(JSON.stringify(h.frames.slice(baseline))), [partners, summary]);
+    assert.ok(h.messages.every(kind => kind === "pokeafk.hub.content.ping"));
+    h.setDocument("doc-B");
+    await h.send({ ...partners, at: at + 1 });
+    await h.send(summary);
+    assert.equal(h.frames.length, baseline + 2);
+    h.setDocument("doc-A");
+    h.duplicateTab();
+    await h.send({ ...partners, at: at + 2 });
+    await h.send(summary);
+    assert.equal(h.frames.length, baseline + 2);
+});
+
+test("a HUD switch during the final document check invalidates the old observation", async () => {
+    for (const payload of [{ type: "pokeafk.hub.twitch.partners", at: Date.now() - 500, channels: ["a"] },
+        { type: "pokeafk.hub.account.summary", summary: { hunt: null } }]) {
+        const h = fixture({ openTabs: 1 });
+        await new Promise(setImmediate);
+        const scope = { token: "token-doc-A", href: url };
+        h.holdProbe();
+        const stale = h.send({ ...payload, ...scope, character: "Atlas" });
+        await h.waitProbe();
+        const changed = h.send({ type: "pokeafk.hub.account.identity", ...scope, character: "Luna", email: null });
+        h.release();
+        assert.equal((await stale).ok, false);
+        assert.equal((await changed).ok, true);
+        assert.equal((await h.send({ ...payload, ...scope, character: "Luna" })).ok, true);
+        assert.deepEqual(h.frames.filter(frame => frame.type === payload.type).map(frame => frame.character), ["Luna"]);
     }
 });

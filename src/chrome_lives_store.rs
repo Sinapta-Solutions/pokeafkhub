@@ -138,6 +138,10 @@ impl Target {
         let states = page.program.borrow();
         let a = &states[i];
         if !Rc::ptr_eq(&a.owner, &self.owner)
+            || (a.generation != 0
+                && !page
+                    .twitch_owner(slot)
+                    .is_some_and(|owner| a.matches_owner(&owner)))
             || a.file.as_ref() != Some(&self.account_file)
             || a.scope.as_ref() != Some(&self.scope)
             || !a.partners.contains(&self.channel.name)
@@ -171,8 +175,62 @@ impl Target {
     }
 }
 
+impl program::Account {
+    pub(super) fn reset_game_scope(&mut self, scope: Option<Scope>) {
+        self.scope = scope;
+        self.owner = Rc::new(());
+        self.scoped_since = rewards::now();
+        self.game_until = [None; 3];
+        self.game_sample = [None; 3];
+        self.outside.clear();
+        self.warned = [None; 3];
+        for live in self.channels.values_mut() {
+            live.offers.clear();
+            live.price_change = None;
+            live.offers_at = None;
+            live.shop_checked = None;
+            if self.generation == 0 {
+                live.balance_at = None;
+                live.points_disabled = false;
+                live.tier = 0;
+            }
+        }
+    }
+}
+
 impl LivesPage {
+    pub(crate) fn sync_twitch_candidates(&self, slot: u8, urls: &[String]) {
+        let Some(owner) = self.twitch_owner(slot) else {
+            return;
+        };
+        let states = self.program.borrow();
+        let a = &states[usize::from(slot - 1)];
+        // A read-only discovery result must never expand a game-authorized shop list.
+        if !a.matches_owner(&owner) || a.scope.is_some() {
+            return;
+        }
+        drop(states);
+        self.update_twitch_partners(slot, None, urls);
+    }
+
     pub(crate) fn twitch_partners(&self, slot: u8, current: Option<(Scope, &[String])>) {
+        let owner = self.twitch_owner(slot);
+        if let Some((scope, _)) = &current
+            && scope.account == slot
+            && let Some(owner) = &owner
+        {
+            self.bind_program(slot, &scope.character, &scope.session, &owner.viewer);
+        }
+        if let Some((scope, urls)) = current {
+            self.update_twitch_partners(slot, Some(scope), urls);
+        } else if owner.is_some() {
+            self.update_twitch_partners(slot, None, &self.twitch_candidates(slot));
+        } else {
+            self.update_twitch_partners(slot, None, &[]);
+        }
+    }
+
+    fn update_twitch_partners(&self, slot: u8, scope: Option<Scope>, urls: &[String]) {
         let mut states = self.program.borrow_mut();
         let Some(a) = slot
             .checked_sub(1)
@@ -180,35 +238,30 @@ impl LivesPage {
         else {
             return;
         };
-        let current = current.filter(|(s, _)| {
+        let verified = self
+            .twitch_owner(slot)
+            .is_some_and(|owner| a.matches_owner(&owner));
+        let scoped = scope.as_ref().is_some_and(|s| {
             a.file.is_some()
                 && s.account == slot
+                && !s.character.is_empty()
+                && !s.session.is_empty()
                 && a.character == s.character
                 && a.session == s.session
+                && (a.generation == 0 || verified)
         });
-        let scope = current.as_ref().map(|(s, _)| s);
-        let scope_changed = a.scope.as_ref() != scope;
+        let urls = if scoped || (scope.is_none() && verified) {
+            urls
+        } else {
+            &[]
+        };
+        let scope = scope.filter(|_| scoped);
+        let scope_changed = a.scope != scope;
         if scope_changed {
-            a.scope = scope.cloned();
-            a.owner = Rc::new(());
-            a.scoped_since = rewards::now();
-            a.game_until = [None; 3];
-            a.game_sample = [None; 3];
-            a.outside.clear();
-            a.warned = [None; 3];
-            for live in a.channels.values_mut() {
-                live.balance_at = None;
-                live.offers.clear();
-                live.price_change = None;
-                live.offers_at = None;
-                live.shop_checked = None;
-                live.points_disabled = false;
-                live.tier = 0;
-            }
+            a.reset_game_scope(scope);
         }
-        let partners: BTreeSet<_> = current
-            .into_iter()
-            .flat_map(|(_, list)| list)
+        let partners: BTreeSet<_> = urls
+            .iter()
             .filter_map(|url| {
                 Channel::link(url).filter(|c| c.platform == Platform::Twitch && c.url() == *url)
             })
@@ -225,9 +278,11 @@ impl LivesPage {
                     live.price_change = None;
                     live.offers_at = None;
                     live.shop_checked = None;
-                    live.balance_at = None;
-                    live.tier = 0;
-                    live.points_disabled = false;
+                    if !verified {
+                        live.balance_at = None;
+                        live.tier = 0;
+                        live.points_disabled = false;
+                    }
                 }
             }
         }

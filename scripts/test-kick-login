@@ -225,7 +225,7 @@ if [[ ",$features," == *,dev-logs,* ]]; then
   env -u POKEHUB_DEV_TWITCH_PAGE -u FIXTURE_TWITCH_READY FIXTURE_TWITCH_PILOT=1 FIXTURE_LOCAL_LOADS=1 \
     "$test_bin" chrome_lives::tests::manual_twitch_waits_for_allocated_panels_before_loading \
     --exact --ignored --nocapture --test-threads=1
-  "$test_bin" chrome_lives::tests::auto_balance_is_rendered_only_for_the_current_account_and_document \
+  "$test_bin" chrome_lives::tests::auto_balance_follows_verified_twitch_profile_across_game_documents \
     --exact --ignored --nocapture --test-threads=1
   install -d -m 700 "$scratch/auto"
   # Headless Sway needs a keyboard seat to report activation.
