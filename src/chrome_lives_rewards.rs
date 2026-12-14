@@ -51,6 +51,7 @@ pub(super) struct Attempt {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Outside {
     pub slug: String,
+    pub observed_at: Instant,
     pub time: u64,
     pub spent: u64,
     pub packages: Vec<Package>,
@@ -218,6 +219,7 @@ impl Account {
         self.outside.retain(|d| d.current(time));
         self.outside.push_front(Outside {
             slug: slug.into(),
+            observed_at: at,
             time,
             spent,
             packages,
@@ -425,7 +427,10 @@ impl Account {
             if decision == Resolution::Receipt {
                 receipt_time = debit.time;
                 let cost = attempt.order.offer.cost;
-                debit.amount -= cost;
+                // A watch credit may have reduced the net drop. Only a receipt
+                // establishes the full cost. Cancellation keeps the observed amount.
+                day.spent = day.spent.saturating_add(cost.saturating_sub(debit.amount));
+                debit.amount = debit.amount.saturating_sub(cost);
                 if let Some(total) = &mut day.shop_spent {
                     *total = total.saturating_add(cost);
                 }
@@ -436,7 +441,10 @@ impl Account {
             Some(backup)
         });
         self.saved.ledger.pending = None;
-        let ok = if matches!(decision, Resolution::Receipt | Resolution::Reported) {
+        let ok = if decision == Resolution::Receipt && held.is_none() {
+            // A same-price chat receipt may have already consumed the only visible drop.
+            self.record_chat_receipt(&attempt.order, Instant::now())
+        } else if matches!(decision, Resolution::Receipt | Resolution::Reported) {
             self.record_bonus(Entry {
                 time: receipt_time,
                 package: attempt.order.offer.package,
@@ -459,6 +467,10 @@ impl Account {
             }
             self.saved.ledger.pending = Some(attempt.clone());
             self.saved.prefs.automatic = prefs;
+        } else if let Some(live) = self.channels.get_mut(slug) {
+            live.chat_during_shop = 0;
+            live.shop_first = None;
+            live.paired_chat = None;
         }
         ok
     }

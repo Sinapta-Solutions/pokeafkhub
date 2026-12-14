@@ -40,7 +40,7 @@ if [[ ${1:-} != --inside ]]; then
     exit "$result"
   fi
   expected=1
-  if [[ ",$features," == *,dev-logs,* ]]; then expected=15; fi
+  if [[ ",$features," == *,dev-logs,* ]]; then expected=16; fi
   [[ $(grep -Ec '^test result: ok\. 1 passed; 0 failed;' "$scratch/test.log") == "$expected" ]]
   exit
 fi
@@ -81,6 +81,8 @@ export WAYLAND_DISPLAY="$display"
 
 python3 - > "$scratch/server-a.log" <<'PY' &
 import ssl
+import json
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import re
 from pathlib import Path
@@ -91,6 +93,25 @@ from urllib.parse import parse_qs, urlsplit
 class Document(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
+
+    def do_POST(self):
+        size = int(self.headers.get("Content-Length", "0"))
+        if self.server.server_port != 18766 or self.path != "/gql" or not 0 < size <= 8192:
+            return self.send_error(404)
+        request = json.loads(self.rfile.read(size))
+
+        def reply(op):
+            if op.get("fixtureCase") == "delay":
+                time.sleep(0.9)
+            error = {"code": "REFUSED"} if op.get("fixtureCase") == "error" else None
+            return {"data": {"redeemCustomReward": {"error": error}}}
+
+        body = json.dumps([reply(op) for op in request] if isinstance(request, list) else reply(request)).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_GET(self):
         body = b"<title>fixture</title>"
@@ -226,6 +247,9 @@ if [[ ",$features," == *,dev-logs,* ]]; then
     --exact --ignored --nocapture --test-threads=1
   FIXTURE_IDLETERINO=1 FIXTURE_LOCAL_LOADS=1 \
     "$test_bin" chrome_lives::tests::idleterino_direct_first_chat_without_manual \
+    --exact --ignored --nocapture --test-threads=1
+  FIXTURE_IDLETERINO=1 FIXTURE_LOCAL_LOADS=1 \
+    "$test_bin" chrome_lives::tests::idleterino_direct_chat_receipts \
     --exact --ignored --nocapture --test-threads=1
   FIXTURE_IDLETERINO=1 FIXTURE_LOCAL_LOADS=1 \
     "$test_bin" chrome_lives::tests::idleterino_direct_repeat_releases_rotation \

@@ -1,0 +1,162 @@
+// Idleterino d98ba6bb platforms/twitch.js:386–426. The chat submits its own order.
+// WebKit has no Electron debugger, so pair just this operation in its original document.
+use super::*;
+use serde::Deserialize;
+use std::{collections::BTreeMap, time::Instant};
+use webkit6::{WebView, prelude::*};
+
+#[derive(Deserialize)]
+#[serde(tag = "phase", rename_all = "lowercase", deny_unknown_fields)]
+enum Event {
+    Start {
+        id: String,
+        order: rewards::Purchase,
+    },
+    End {
+        id: String,
+        ok: bool,
+    },
+}
+
+struct Pending {
+    target: store::Target,
+    order: rewards::Purchase,
+    started: Instant,
+    login_generation: u64,
+}
+
+impl LivesPage {
+    fn current_receipt_chat(&self, target: &store::Target, view: &WebView) -> bool {
+        let account = target.scope.account;
+        self.points_current(&target.scope, &target.session)
+            && self.points.viewer.borrow().as_deref()
+                == Some(&self.program.borrow()[self.account_index()].viewer)
+            && view.network_session().as_ref() == Some(&target.session)
+            && view.uri().as_deref() == Some(target.channel.direct_routes().chat.as_str())
+            && !view.is_loading()
+            && self.is_mounted_twitch_chat(account, &target.channel, view)
+    }
+
+    pub(super) fn observe_chat_redemptions(self: &Rc<Self>, view: &WebView, account: u8) {
+        const HANDLER: &str = "pokehubChatReceipt";
+        let Some(manager) = view.user_content_manager() else {
+            return;
+        };
+        if !manager.register_script_message_handler(HANDLER, None) {
+            return;
+        }
+        let key = gtk::glib::uuid_string_random();
+        let script = include_str!("lives_twitch_chat_redemption.js")
+            .replace("__PK_RECEIPT_KEY__", &key)
+            .replace("__PK_LOCAL__", if cfg!(test) { "true" } else { "false" });
+        manager.add_script(&webkit6::UserScript::new(
+            &script,
+            webkit6::UserContentInjectedFrames::TopFrame,
+            webkit6::UserScriptInjectionTime::Start,
+            &[
+                "https://www.twitch.tv/popout/*/chat*",
+                #[cfg(test)]
+                "http://127.0.0.1/popout/*/chat*",
+            ],
+            &[],
+        ));
+        let pending = Rc::new(RefCell::new(BTreeMap::<String, Pending>::new()));
+        view.connect_uri_notify({
+            let pending = pending.clone();
+            move |_| pending.borrow_mut().clear()
+        });
+        view.connect_load_changed({
+            let pending = pending.clone();
+            move |_, event| {
+                if matches!(
+                    event,
+                    webkit6::LoadEvent::Started | webkit6::LoadEvent::Committed
+                ) {
+                    pending.borrow_mut().clear();
+                }
+            }
+        });
+        view.connect_parent_notify({
+            let pending = pending.clone();
+            let panel = self.chat.root.downgrade();
+            move |v| {
+                if v.parent().is_none() && !pending.borrow().is_empty() {
+                    // A default chat moves to the selected slot in the same GTK turn.
+                    let (chat, panel, pending) = (v.downgrade(), panel.clone(), pending.clone());
+                    gtk::glib::idle_add_local_once(move || {
+                        if !panel.upgrade().is_some_and(|panel| {
+                            chat.upgrade().and_then(|v| v.parent()).as_ref()
+                                == Some(panel.upcast_ref())
+                        }) {
+                            pending.borrow_mut().clear();
+                        }
+                    });
+                }
+            }
+        });
+        let weak = Rc::downgrade(self);
+        let chat = view.downgrade();
+        manager.connect_script_message_received(Some(HANDLER), move |_, value| {
+            let (Some(page), Some(view)) = (weak.upgrade(), chat.upgrade()) else {
+                return;
+            };
+            if !value.is_string() {
+                return;
+            }
+            let raw = value.to_str();
+            let Some(event) = raw
+                .strip_prefix(key.as_str())
+                .filter(|s| s.len() <= 512)
+                .and_then(|s| serde_json::from_str::<Event>(s).ok())
+            else {
+                return;
+            };
+            match event {
+                Event::Start { id, order } => {
+                    if !order.valid() || id.is_empty() || id.len() > 64 {
+                        return;
+                    }
+                    let Some(target) = page.store_target(account, &order.slug) else {
+                        return;
+                    };
+                    if !page.current_receipt_chat(&target, &view) {
+                        return;
+                    }
+                    let mut waiting = pending.borrow_mut();
+                    waiting.retain(|_, p| p.started.elapsed().as_secs() < 120);
+                    if waiting.len() < 16 {
+                        waiting.entry(id).or_insert(Pending {
+                            target,
+                            order,
+                            started: Instant::now(),
+                            login_generation: page.login_generation.get(),
+                        });
+                    }
+                }
+                Event::End { id, ok } => {
+                    let Some(p) = pending.borrow_mut().remove(&id) else {
+                        return;
+                    };
+                    if !ok
+                        || p.started.elapsed().as_secs() >= 120
+                        || p.login_generation != page.login_generation.get()
+                        || !page.current_receipt_chat(&p.target, &view)
+                    {
+                        return;
+                    }
+                    match p.target.checked(&page, || {
+                        page.program.borrow_mut()[page.account_index()]
+                            .record_chat_receipt(&p.order, p.started)
+                    }) {
+                        Some(true) => page.refresh_dashboard(),
+                        Some(false) => page.error.show(
+                            "Não foi possível registrar o bônus.",
+                            "Confira o histórico antes de resgatar de novo.",
+                        ),
+                        None => {}
+                    }
+                }
+            }
+        });
+    }
+}

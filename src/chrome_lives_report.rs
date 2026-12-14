@@ -287,6 +287,7 @@ fn timed_history_includes_the_partial_first_day_only_within_the_week() {
                         time,
                         amount: 450,
                         estimate: None,
+                        observed_at: None,
                     })
                     .collect(),
                 ..Day::default()

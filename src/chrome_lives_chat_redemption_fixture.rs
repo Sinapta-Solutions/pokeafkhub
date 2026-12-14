@@ -1,0 +1,262 @@
+#[test]
+#[ignore = "isolated GTK/WebKit, synthetic loopback chat receipts only"]
+fn idleterino_direct_chat_receipts() {
+    use crate::chrome_lives_auto::Scope;
+    use program::Kind::{Capture, Xp};
+    use webkit6::{NetworkSession, WebView, prelude::*};
+
+    assert!(idleterino::enabled());
+    for key in ["FIXTURE_IDLETERINO", "FIXTURE_LOCAL_LOADS"] {
+        assert_eq!(std::env::var(key).as_deref(), Ok("1"));
+    }
+    gtk::init().unwrap();
+    let _drain = DrainWebKit;
+    let dir = std::env::temp_dir().join(format!("pk-receipts-{}", gtk::glib::uuid_string_random()));
+    crate::private_dir(&dir).unwrap();
+    let lock = std::fs::File::create(dir.join("conta-1.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let scope = Scope {
+        account: 1,
+        character: "Treinador A".into(),
+        session: format!("{}:1", std::process::id()),
+        document_href: "https://pokeafk.io/".into(),
+        document_token: "fixture-token".into(),
+    };
+    let mut status = crate::chrome_restock::Status::default();
+    status.connected = true;
+    status.live.twitch = crate::chrome_restock::LiveHudState::Eligible;
+    status.character = Some(scope.character.clone());
+    status.session = Some(scope.session.clone());
+    status.document_href = Some(scope.document_href.clone());
+    status.document_token = Some(scope.document_token.clone());
+    crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
+    let page = build(
+        Rc::new(Cell::new(1)),
+        Rc::new(|_, _, _| panic!("external link")),
+        Some(&dir),
+    );
+    page.enable_media(&dir);
+    let session = NetworkSession::new_ephemeral();
+    page.fixture_account_session(1, session.clone());
+    page.fixture_auto_mark_confirmed(1);
+    page.set_auto_scope(1, Some((&scope.character, &scope.session)));
+    page.points_viewer("fixture_viewer");
+    let css = gtk::CssProvider::new();
+    css.load_from_data(STYLE);
+    gtk::style_context_add_provider_for_display(
+        &gtk::gdk::Display::default().unwrap(),
+        &css,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+    let window = gtk::Window::builder()
+        .default_width(1250)
+        .default_height(900)
+        .child(&page.root)
+        .build();
+    window.present();
+    fixture_wait("Lives mapped", &|| page.root.is_mapped());
+    let list = ["https://www.twitch.tv/alpha".to_owned()];
+    page.set_catalog(&list, &[], true);
+    let partner = || {
+        page.twitch_partners(1, Some((scope.clone(), &list)));
+        assert!(page.store_target(1, "alpha").is_some());
+        let offers = [(Xp, "XP"), (Capture, "Captura")].map(|(kind, label)| program::Offer {
+            package: program::Package { kind, hours: 1 },
+            title: format!("pokeAFK +10% {label} · 1h"),
+            cost: 450,
+            available: true,
+        });
+        page.program.borrow_mut()[0]
+            .channels
+            .entry("alpha".into())
+            .or_default()
+            .replace_offers(offers.into(), std::time::Instant::now());
+    };
+    partner();
+    let visible = || page.chat.root.last_child().and_downcast::<WebView>();
+    fixture_wait("default alpha chat", &|| {
+        visible().is_some_and(|v| {
+            v.is_mapped()
+                && !v.is_loading()
+                && v.uri().as_deref()
+                    == Some("http://127.0.0.1:18766/popout/alpha/chat.html?darkpopout")
+        })
+    });
+    let chat = visible().unwrap();
+    assert_eq!(chat.network_session().as_ref(), Some(&session));
+    assert!(page.selected.borrow().is_none());
+    let read_balance = |value| {
+        // Keep the synthetic chat and the foreground reader on the same balance.
+        let done = Rc::new(Cell::new(false));
+        let updated = done.clone();
+        chat.evaluate_javascript(
+            &format!(r#"document.querySelector('[data-test-selector="copo-balance-string"]').textContent = '{value}'"#),
+            None, None, gtk::gio::Cancellable::NONE,
+            move |value| updated.set(value.is_ok()),
+        );
+        fixture_wait("chat balance updated", &|| done.get());
+        page.track_points(1, "alpha", value);
+        assert_eq!(
+            page.program.borrow()[0].channels["alpha"].balance,
+            Some(value)
+        );
+    };
+    read_balance(1500);
+
+    // Read the response in the page too, so a broken fetch cannot pass a negative case.
+    let post = |name: &str, id: &str, case: &str| {
+        let mut op = serde_json::json!({
+            "operationName": "RedeemCustomReward",
+            "variables": {"input": {"title": format!("pokeAFK +10% {name} · 1h"),
+                "cost": 450, "channelID": "123", "rewardID": id}}
+        });
+        if !case.is_empty() {
+            op["fixtureCase"] = case.into();
+        }
+        let script = format!(
+            r#"
+            if (location.origin !== 'http://127.0.0.1:18766' || !document.querySelector('textarea'))
+                throw Error('wrong chat');
+            document.title = 'pending';
+            void window.fetch('/gql', {{method:'POST', body:JSON.stringify([{op}])}})
+                .then(async response => {{
+                    if (!response.ok) throw Error('HTTP');
+                    const [reply] = await response.json();
+                    const error = reply.data.redeemCustomReward.error;
+                    document.title = error === null ? 'ok-{id}' : error ? 'rejected' : 'invalid';
+                }}).catch(() => document.title = 'failed');
+        "#
+        );
+        let done = Rc::new(Cell::new(None));
+        let result = done.clone();
+        chat.evaluate_javascript(
+            &script,
+            None,
+            None,
+            gtk::gio::Cancellable::NONE,
+            move |value| result.set(Some(value.is_ok())),
+        );
+        fixture_wait("page fetch dispatched", &|| done.get().is_some());
+        assert_eq!(done.get(), Some(true));
+        if case == "delay" {
+            fixture_quiet(100);
+            assert_eq!(chat.title().as_deref(), Some("pending"));
+            if id == "transfer" {
+                page.fixture_existing_stream_button("twitch", "alpha")
+                    .emit_clicked();
+                assert_eq!(page.fixture_default_views().unwrap().1, chat);
+                assert_eq!(page.selected.borrow().as_ref().unwrap().name, "alpha");
+            } else if id == "reload" {
+                chat.reload();
+                fixture_wait("replacement chat document", &|| {
+                    !chat.is_loading() && chat.title().as_deref() != Some("pending")
+                });
+                read_balance(600);
+                fixture_quiet(1250);
+                return;
+            } else if id == "account-change" {
+                assert!(page.select_account(2));
+                fixture_quiet(1250);
+                return;
+            } else {
+                // Re-adding the same channel must not revive its earlier request.
+                page.twitch_partners(1, Some((scope.clone(), &[])));
+                assert!(page.store_target(1, "alpha").is_none());
+                partner();
+                read_balance(600);
+            }
+        }
+        let expected = if case == "error" {
+            "rejected".to_owned()
+        } else {
+            format!("ok-{id}")
+        };
+        fixture_wait("page received the expected GraphQL result", &|| {
+            chat.title().as_deref() == Some(expected.as_str())
+        });
+    };
+    let check = |account: &program::Account, kinds: &[program::Kind]| {
+        let ledger = &account.saved.ledger;
+        assert!(ledger.pending.is_none());
+        assert_eq!(ledger.entries.len(), kinds.len());
+        for (entry, &kind) in ledger.entries.iter().zip(kinds) {
+            assert_eq!(entry.package, program::Package { kind, hours: 1 });
+            assert_eq!(entry.source, Some(("alpha".into(), 450)));
+        }
+        assert_eq!(page.rewards.sends.get(), 0);
+    };
+    post("XP", "x1", "error");
+    fixture_quiet(200);
+    check(&page.program.borrow()[0], &[]);
+    for (name, id, balance, kinds) in [
+        ("XP", "transfer", 1050, &[Xp][..]),
+        ("Captura", "c1", 600, &[Xp, Capture][..]),
+    ] {
+        let before = std::time::Instant::now();
+        post(name, id, if id == "transfer" { "delay" } else { "" });
+        fixture_wait("confirmed receipt before balance", &|| {
+            page.program.borrow()[0].saved.ledger.entries.len() == kinds.len()
+        });
+        check(&page.program.borrow()[0], kinds);
+        assert!(!page.current_points_read(1, "alpha", before));
+        assert!(page.current_points_read(2, "alpha", before));
+        read_balance(balance);
+        read_balance(balance);
+        check(&page.program.borrow()[0], kinds);
+    }
+    post("XP", "x1", "delay");
+    fixture_quiet(200);
+    check(&page.program.borrow()[0], &[Xp, Capture]);
+    let restored =
+        program::Account::load(&dir, 1, &scope.character, &scope.session, "fixture_viewer")
+            .unwrap();
+    check(&restored, &[Xp, Capture]);
+    let week = report::Report::week(&restored, rewards::now()).unwrap();
+    assert_eq!(week.records.len(), 2);
+    assert_eq!(week.sums.spent, 900);
+    assert_eq!(week.sums.earned, 0);
+    assert_eq!(week.hours, [1, 1, 0]);
+    if let Some(dest) = std::env::var_os("FIXTURE_CAPTURE_DIR") {
+        page.tabs[1].emit_clicked();
+        page.refresh_dashboard();
+        fn shows(widget: &gtk::Widget, text: &str) -> bool {
+            widget.is_mapped()
+                && (widget
+                    .downcast_ref::<gtk::Label>()
+                    .is_some_and(|label| label.text() == text)
+                    || std::iter::successors(widget.first_child(), |w| w.next_sibling())
+                        .any(|w| shows(&w, text)))
+        }
+        fixture_wait("both confirmed dashboard bonuses", &|| {
+            ["XP +1 h", "Captura +1 h"]
+                .iter()
+                .all(|text| shows(page.dashboard.scrolls[1].upcast_ref(), text))
+        });
+        let outer = page
+            .root
+            .child()
+            .and_downcast::<gtk::ScrolledWindow>()
+            .unwrap();
+        outer.vadjustment().set_value(outer.vadjustment().upper());
+        fixture_quiet(250);
+        let file = PathBuf::from(dest).join("chat-receipts.png");
+        assert!(
+            std::process::Command::new("/usr/bin/grim")
+                .arg(file)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    page.fixture_account_session(2, NetworkSession::new_ephemeral());
+    post("XP", "reload", "delay");
+    assert_eq!(page.fixture_default_views().unwrap().1, chat);
+    check(&page.program.borrow()[0], &[Xp, Capture]);
+    post("XP", "account-change", "delay");
+    check(&page.program.borrow()[0], &[Xp, Capture]);
+    check(&page.program.borrow()[1], &[]);
+    eprintln!(
+        "TWITCH_CHAT_RECEIPTS default_to_selected=XP replacement=ignored selected=Captura cost_each=450 total=900 rejected=0 stale=0 other_account=0 shop_sends=0"
+    );
+    window.close();
+}

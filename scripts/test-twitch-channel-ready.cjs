@@ -167,3 +167,83 @@ test("Turning the minimum setting off only releases the app's previous 160p pref
     assert.deepEqual(keep.storage["video-quality"], manual);
     assert.deepEqual(lowQualityCase({minimum:false}).storage,{});
 });
+
+function receiptChat() {
+    const messages = [];
+    const endpoint = "https://gql.twitch.tv/gql";
+    const location = new URL("https://www.twitch.tv/popout/alpha/chat?darkpopout");
+    const source = fs.readFileSync(path.join(__dirname, "../src/lives_twitch_chat_redemption.js"), "utf8")
+        .replace("__PK_LOCAL__", "false").replace("__PK_RECEIPT_KEY__", "fixture:");
+    let pending;
+    const chat = {
+        URL, Request, location, crypto: { randomUUID: () => "document" },
+        webkit: { messageHandlers: { pokehubChatReceipt: { postMessage(text) {
+            assert.ok(text.startsWith("fixture:"));
+            messages.push(JSON.parse(text.slice("fixture:".length)));
+        }}}},
+        fetch: () => pending,
+    };
+    chat.window = chat;
+    vm.runInNewContext(source, chat);
+    const request = (input, response, url = endpoint) => {
+        const body = JSON.stringify(input);
+        pending = Promise.resolve({
+            ok: true, redirected: false, url, clone: () => ({ json: async () => response }),
+        });
+        assert.equal(chat.fetch(url, {method:"POST", body}), pending);
+    };
+    return {messages, request, location};
+}
+
+test("Twitch chat pairs the exact batch position and never forwards unrelated input", async () => {
+    const {messages, request} = receiptChat();
+    const order = (title) => ({ operationName:"RedeemCustomReward",
+        variables:{input:{title, cost:450, channelLogin:"alpha", note:"unused"}} });
+    const done = { data:{redeemCustomReward:{error:null}} };
+    const no = { data:{redeemCustomReward:{error:{code:"REJECTED"}}} };
+    const xp = order("pokeAFK +10% XP · 1h");
+    const drop = order("pokeAFK +10% Drop · 3h");
+    request([{}, xp, drop], [{}, no, done]);
+    request(xp, done);
+    await new Promise(setImmediate);
+    const starts = messages.filter(m => m.phase === "start");
+    assert.deepEqual(starts.map(m => m.order.offer.kind), ["xp","drop","xp"]);
+    assert.deepEqual(starts.map(m => m.order.offer.hours), [1,3,1]);
+    assert.equal(new Set(starts.map(m => m.id)).size, 3);
+    assert.ok(!JSON.stringify(messages).includes("unused"));
+    const results = new Map(messages.filter(m => m.phase === "end").map(m => [m.id,m.ok]));
+    assert.deepEqual(starts.map(m => results.get(m.id)), [false,true,true]);
+});
+
+test("Twitch chat ignores other endpoints, mismatched operations, incomplete and stale replies", async () => {
+    const {messages, request, location} = receiptChat();
+    const input = {title:"pokeAFK +10% Captura · 1h", cost:450};
+    const order = {operationName:"RedeemCustomReward", variables:{input}};
+    const done = {data:{redeemCustomReward:{error:null}}};
+    request(order, done, "https://example.invalid/gql");
+    request({...order, operationName:"Other"}, done);
+    request({...order, variables:{input:{...input, channelLogin:"beta"}}}, done);
+    request({...order, variables:{input:{...input, title:"Other reward"}}}, done);
+    assert.equal(messages.length, 0);
+    request([order], [done, done]);
+    request(order, {data:{redeemCustomReward:null}});
+    request(order, {...done, errors:[{}]});
+    await new Promise(setImmediate);
+    assert.deepEqual(messages.filter(m => m.phase === "end").map(m => m.ok), [false,false,false]);
+    request(order, done);
+    location.pathname = "/popout/beta/chat";
+    await new Promise(setImmediate);
+    assert.ok(!messages.some(m => m.ok));
+});
+
+test("Twitch chat requires the explicit success field on the matching redemption", async () => {
+    const {messages, request} = receiptChat();
+    const order = { operationName:"RedeemCustomReward", variables:{input:{
+        title:"pokeAFK +10% XP · 1h", cost:450, channelLogin:"alpha"
+    }} };
+    for (const result of [{}, {error:false}, {error:""}, {error:0}, {error:null}])
+        request(order, {data:{redeemCustomReward:result}});
+    await new Promise(setImmediate);
+    assert.deepEqual(messages.filter(m => m.phase === "end").map(m => m.ok),
+        [false,false,false,false,true]);
+});

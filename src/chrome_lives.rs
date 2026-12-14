@@ -4,6 +4,9 @@ pub(crate) mod idleterino;
 #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
 #[path = "chrome_lives_default_chat.rs"]
 mod default_chat;
+#[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+#[path = "chrome_lives_chat_redemption.rs"]
+mod chat_redemption;
 #[cfg(feature = "lives-media")]
 #[path = "chrome_lives_watch.rs"]
 mod watch;
@@ -6154,6 +6157,8 @@ mod tests {
     include!("chrome_lives_chest_fixture.rs");
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
     include!("chrome_lives_rewards_fixture.rs");
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    include!("chrome_lives_chat_redemption_fixture.rs");
 
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
     #[test]

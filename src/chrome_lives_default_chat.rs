@@ -13,7 +13,26 @@ pub(super) struct Mounted {
 }
 
 impl LivesPage {
-    pub(super) fn prepare_twitch_chat(&self, view: &WebView) {
+    pub(super) fn is_mounted_twitch_chat(
+        &self,
+        account: u8,
+        channel: &Channel,
+        view: &WebView,
+    ) -> bool {
+        if view.parent().as_ref() != Some(self.chat.root.upcast_ref()) || !view.get_visible() {
+            return false;
+        }
+        if let Some(selected) = self.selected.borrow().as_ref() {
+            return selected == channel && self.loaded_channel.borrow().as_ref() == Some(channel)
+                && self.owns_visible_chat(account, view);
+        }
+        self.default_chat.borrow().as_ref().is_some_and(|chat| {
+            chat.account == account && chat.channel == *channel && chat.view == *view
+        })
+    }
+
+    pub(super) fn prepare_twitch_chat(self: &Rc<Self>, view: &WebView, account: u8) {
+        self.observe_chat_redemptions(view, account);
         view.set_background_color(&gtk::gdk::RGBA::new(0.157, 0.169, 0.188, 1.0));
         let loading = gtk::Label::new(Some("Carregando chat…"));
         loading.add_css_class("lives-chat");

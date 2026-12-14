@@ -614,7 +614,7 @@ impl LivesPage {
         });
         chat.connect_script_dialog(|_, _| true);
         #[cfg(feature = "dev-logs")]
-        self.prepare_twitch_chat(&chat);
+        self.prepare_twitch_chat(&chat, account);
         self.observe_media_errors(&chat, account, "chat", "Não foi possível carregar o chat.");
         chat
     }
@@ -969,7 +969,7 @@ impl LivesPage {
         if !reuse_chat {
             #[cfg(feature = "dev-logs")]
             if channel.platform == Platform::Twitch {
-                self.prepare_twitch_chat(&media.chat);
+                self.prepare_twitch_chat(&media.chat, account);
             }
             self.observe_media_errors(
                 &media.chat,

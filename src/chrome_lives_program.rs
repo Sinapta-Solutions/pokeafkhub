@@ -171,6 +171,32 @@ pub(super) struct Debit {
     pub time: u64,
     pub amount: u64,
     pub estimate: Option<Package>,
+    // Only a drop observed during this request can be replaced by its receipt.
+    #[serde(skip)]
+    pub observed_at: Option<Instant>,
+}
+
+// Idleterino twitch.js:361–370. A watch credit can mask part of a confirmed spend.
+// Never turn that difference into an award. Preserve an unrelated shop-sized debit.
+const WATCH_CREDIT: u64 = 60;
+
+fn covers_cost(amount: u64, cost: u64) -> bool {
+    amount > 0 && amount.saturating_add(WATCH_CREDIT) >= cost
+}
+
+fn covers_chat(amount: u64, cost: u64, reserved: u64) -> bool {
+    covers_cost(amount, cost)
+        && (amount <= cost || amount > reserved || !covers_cost(amount, reserved))
+}
+
+// Only the pairing is provisional. A chat receipt always counts exactly once.
+fn chat_first(first: u64, second: u64, shop: u64, chat: u64) -> Option<bool> {
+    let fits = |net, cost| net <= cost && covers_cost(net, cost);
+    [(true, first, second), (false, second, first)]
+        .into_iter()
+        .filter(|&(_, c, s)| fits(c, chat) && fits(s, shop))
+        .min_by_key(|&(_, c, s)| (u8::from(c != chat) + u8::from(s != shop), chat - c))
+        .map(|(first, _, _)| first)
 }
 
 impl Day {
@@ -216,6 +242,13 @@ pub(super) struct Saved {
 #[derive(Default)]
 pub(super) struct Live {
     pub balance: Option<u64>,
+    pub chat_receipt_at: Option<Instant>,
+    pub chat_costs: Vec<rewards::Entry>,
+    pub chat_during_shop: u64,
+    // First net change during this attempt and the chat price it provisionally covered.
+    pub shop_first: Option<(Debit, Option<rewards::Entry>)>,
+    // Keep the actual chat observation until a concurrent shop order is resolved.
+    pub paired_chat: Option<(Debit, rewards::Entry)>,
     pub gain_shown: u64,
     pub(super) gained: u64,
     pub balance_at: Option<Instant>,
@@ -380,6 +413,16 @@ impl LivesPage {
     }
 }
 
+fn day_of(stamp: u64) -> Option<String> {
+    Some(
+        glib::DateTime::from_unix_local(stamp.try_into().ok()?)
+            .ok()?
+            .format("%F")
+            .ok()?
+            .to_string(),
+    )
+}
+
 fn local_day() -> Option<String> {
     Some(
         glib::DateTime::now_local()
@@ -420,7 +463,8 @@ impl Account {
         let matching_hold = held.next().is_none_or(|(slug, d)| {
             saved.ledger.pending.as_ref().is_some_and(|p| {
                 p.order.slug == *slug
-                    && (p.order.offer.cost..=p.before).contains(&d.amount)
+                    && d.amount <= p.before
+                    && covers_cost(d.amount, p.order.offer.cost)
                     && d.estimate.is_none()
             }) && held.next().is_none()
         });
@@ -543,21 +587,396 @@ impl Account {
         }
         reset
     }
+    // An earlier provisional assignment may have crossed midnight. Move the
+    // exact receipt, not another purchase of the same price or a guessed cost.
+    fn move_chat_entry(&mut self, entry: &mut rewards::Entry, time: u64) {
+        if entry.time == time {
+            return;
+        }
+        let Some((slug, cost)) = &entry.source else {
+            return;
+        };
+        let (Some(old), Some(new)) = (day_of(entry.time), day_of(time)) else {
+            return;
+        };
+        let Some(i) = self.saved.ledger.entries.iter().rposition(|e| e == entry) else {
+            return;
+        };
+        if old != new {
+            let Some(from) = self
+                .saved
+                .daily
+                .get_mut(&old)
+                .and_then(|rows| rows.get_mut(slug))
+            else {
+                return;
+            };
+            from.spent = from.spent.saturating_sub(*cost);
+            if let Some(total) = &mut from.shop_spent {
+                *total = total.saturating_sub(*cost);
+            }
+            let dest = self.day(new, slug);
+            if dest.spent == 0 {
+                dest.shop_spent = Some(0);
+            }
+            dest.spent = dest.spent.saturating_add(*cost);
+            if let Some(total) = &mut dest.shop_spent {
+                *total = total.saturating_add(*cost);
+            }
+        }
+        entry.time = time;
+        self.saved.ledger.entries[i].time = time;
+        self.saved.ledger.entries.sort_by_key(|e| e.time);
+    }
+
+    // A later chat reply can identify the very observation that was assigned
+    // to an earlier chat. Only the earlier request may use the earlier debit.
+    fn rematch_late_chat(&mut self, slug: &str, started: Instant, cost: u64) -> Option<Debit> {
+        let (later, mut entry) = self.channels.get(slug)?.paired_chat.clone()?;
+        let price = entry.source.as_ref()?.1;
+        if later.observed_at? < started || later.amount > cost || !covers_cost(later.amount, cost) {
+            return None;
+        }
+        let (previous, day) = self
+            .saved
+            .daily
+            .values_mut()
+            .filter_map(|rows| rows.get_mut(slug))
+            .find_map(|day| Some((day.held.clone()?, day)))?;
+        if previous.observed_at? >= started
+            || previous.amount > price
+            || !covers_cost(previous.amount, price)
+        {
+            return None;
+        }
+        day.held = None;
+        day.spent = day.spent.saturating_sub(previous.amount);
+        self.move_chat_entry(&mut entry, previous.time);
+        Some(later)
+    }
+    // Idleterino twitch.js:377–425. The chat supplies a confirmed, unique operation.
+    pub(super) fn record_chat_receipt(
+        &mut self,
+        order: &rewards::Purchase,
+        started: Instant,
+    ) -> bool {
+        if !order.valid() {
+            return false;
+        }
+        let Some(date) = local_day() else {
+            return false;
+        };
+        let slug = &order.slug;
+        let cost = order.offer.cost;
+        let previous = self.saved.daily.clone();
+        let reserved = self
+            .saved
+            .ledger
+            .pending
+            .as_ref()
+            .filter(|p| p.order.slug == *slug)
+            .map_or(0, |p| p.order.offer.cost);
+        // When both readings preceded the reply, match the two together. Never
+        // trade a shop debit from before the user started this chat redemption.
+        let pair = self
+            .channels
+            .get(slug)
+            .and_then(|l| l.shop_first.as_ref())
+            .filter(|(_, paid)| reserved > 0 && paid.is_none())
+            .and_then(|(first, _)| {
+                let a = first.observed_at.filter(|&at| at >= started)?;
+                let drops = self
+                    .saved
+                    .daily
+                    .values()
+                    .filter_map(|r| r.get(slug))
+                    .flat_map(|d| d.debits.iter().chain(&d.held))
+                    .filter_map(|d| Some((d.observed_at?, d.amount)))
+                    .filter(|&(at, _)| at >= a);
+                let first_present = drops.clone().any(|d| d == (a, first.amount));
+                if !first_present {
+                    return None;
+                }
+                let (b, second) = drops.filter(|&(at, _)| at > a).min_by_key(|d| d.0)?;
+                Some(if chat_first(first.amount, second, reserved, cost)? {
+                    (a, b)
+                } else {
+                    (b, a)
+                })
+            });
+        // Look across the whole request, including a midnight boundary. An exact
+        // match beats a watch-credit estimate, even if the shop held it first.
+        let candidate = self
+            .saved
+            .daily
+            .values_mut()
+            .rev()
+            .filter_map(|rows| {
+                let day = rows.get_mut(slug)?;
+                let (rank, index) = day
+                    .debits
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .map(|(i, d)| (Some(i), d))
+                    .chain(day.held.as_ref().map(|d| (None, d)))
+                    .filter(|(i, d)| {
+                        d.observed_at.is_some_and(|at| at >= started)
+                            && pair.is_none_or(|(chat, _)| d.observed_at == Some(chat))
+                            && covers_chat(d.amount, cost, if i.is_none() { reserved } else { 0 })
+                    })
+                    .map(|(i, d)| ((d.amount.abs_diff(cost), i.is_none()), i))
+                    .min_by_key(|(rank, _)| *rank)?;
+                Some((rank, day, index))
+            })
+            .min_by_key(|(rank, _, _)| *rank);
+        let mut released = false;
+        let mut matched_debit = None;
+        let matched = candidate.and_then(|(_, day, index)| {
+            let debit = match index {
+                Some(i) => &mut day.debits[i],
+                None => day.held.as_mut()?,
+            };
+            matched_debit = Some(debit.clone());
+            day.spent = day.spent.saturating_add(cost.saturating_sub(debit.amount));
+            debit.amount = debit.amount.saturating_sub(cost);
+            debit.estimate = None;
+            let observed = (debit.time, debit.observed_at?);
+            day.debits.retain(|d| d.amount > 0);
+            if day
+                .held
+                .as_ref()
+                .is_some_and(|d| !covers_cost(d.amount, reserved))
+                && let Some(rest) = day.held.take()
+            {
+                released = true;
+                if rest.amount > 0 {
+                    day.push_debit(rest, true);
+                }
+            }
+            if let Some(total) = &mut day.shop_spent {
+                *total = total.saturating_add(cost);
+            }
+            Some(observed)
+        });
+        // A free observation always wins. Only revisit a provisional assignment
+        // if this confirmation has no eligible debit of its own.
+        let mut previous_entries = None;
+        let mut reassigned = None;
+        if matched.is_none()
+            && reserved > 0
+            && self
+                .channels
+                .get(slug)
+                .is_some_and(|l| l.paired_chat.is_some())
+        {
+            let entries = self.saved.ledger.entries.clone();
+            if let Some(debit) = self.rematch_late_chat(slug, started, cost) {
+                previous_entries = Some(entries);
+                reassigned = Some(debit.time);
+            }
+        }
+        let time = if let Some((time, observed)) = matched {
+            // Only a confirmed chat order can release the provisional shop drop.
+            // A later balance sample may already contain the actual shop debit.
+            if let Some((_, shop)) = pair {
+                for day in self
+                    .saved
+                    .daily
+                    .values_mut()
+                    .filter_map(|r| r.get_mut(slug))
+                {
+                    if let Some(i) = day.debits.iter().position(|d| d.observed_at == Some(shop)) {
+                        day.held = Some(day.debits.remove(i));
+                        break;
+                    }
+                }
+            } else if released && let Some(p) = self.saved.ledger.pending.as_ref() {
+                for rows in self.saved.daily.values_mut() {
+                    let Some(day) = rows.get_mut(slug) else {
+                        continue;
+                    };
+                    if let Some((i, _)) = day
+                        .debits
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, d)| {
+                            d.observed_at.is_some_and(|at| at > observed)
+                                && d.amount <= p.before
+                                && covers_cost(d.amount, reserved)
+                        })
+                        .min_by_key(|(_, d)| d.amount.abs_diff(reserved))
+                    {
+                        day.held = Some(day.debits.remove(i));
+                        break;
+                    }
+                }
+            }
+            time
+        } else {
+            // Record a reassigned receipt directly. Temporarily inserting the
+            // observation would evict a real debit on days with 256 entries.
+            let time = reassigned.unwrap_or_else(rewards::now);
+            let day = self.day(day_of(time).unwrap_or(date), slug);
+            if day.spent == 0 {
+                day.shop_spent = Some(0);
+            }
+            day.spent = day.spent.saturating_add(cost);
+            if let Some(total) = &mut day.shop_spent {
+                *total = total.saturating_add(cost);
+            }
+            time
+        };
+        let entry = rewards::Entry {
+            time,
+            package: order.offer.package,
+            source: Some((slug.clone(), cost)),
+        };
+        if !self.record_bonus(entry.clone()) {
+            self.saved.daily = previous;
+            if let Some(entries) = previous_entries {
+                self.saved.ledger.entries = entries;
+            }
+            return false;
+        }
+        let live = self.channels.entry(slug.clone()).or_default();
+        live.chat_receipt_at = Some(Instant::now());
+        if reserved > 0 {
+            live.chat_during_shop = live.chat_during_shop.saturating_add(cost);
+        }
+        if reassigned.is_some() || released {
+            live.paired_chat = None;
+        }
+        if let Some((_, observed)) = matched {
+            if let Some((chat, shop)) = pair
+                && chat > shop
+            {
+                live.paired_chat = matched_debit.map(|d| (d, entry.clone()));
+            }
+            if pair.is_some()
+                || released
+                    && self
+                        .saved
+                        .daily
+                        .values()
+                        .any(|r| r.get(slug).is_some_and(|d| d.held.is_some()))
+            {
+                live.shop_first = None;
+            } else if let Some((d, price)) = &mut live.shop_first
+                && d.observed_at == Some(observed)
+                && d.amount <= cost
+            {
+                *price = Some(entry);
+            }
+            self.outside
+                .retain(|d| d.slug != *slug || d.observed_at != observed);
+        } else if reassigned.is_none() && live.balance.is_some_and(|n| covers_cost(n, cost)) {
+            // The offset is tied to the in-memory sample. Reload starts with no balance.
+            live.chat_costs.push(entry);
+        }
+        true
+    }
     pub(super) fn record(&mut self, slug: &str, value: u64, now: Instant) -> bool {
         self.roll_day();
         if value > rewards::MAX_POINTS {
             return false;
         }
-        let t = rewards::now();
-        let estimate = self.check_outside(slug, value, now, t);
         let live = self.channels.entry(slug.into()).or_default();
-        live.balance_at = Some(now);
-        let Some(old) = live.balance.replace(value) else {
-            return false;
-        };
-        if old == value {
+        if live.balance_at.is_some_and(|at| at > now) {
             return false;
         }
+        let Some(old) = live.balance.filter(|&old| old != value) else {
+            live.balance = Some(value);
+            live.balance_at = Some(now);
+            return false;
+        };
+        let t = rewards::now();
+        let drop = old.saturating_sub(value);
+        let pending = self
+            .saved
+            .ledger
+            .pending
+            .as_ref()
+            .filter(|p| p.order.slug == slug);
+        let pending = pending.filter(|_| {
+            !self
+                .saved
+                .daily
+                .values()
+                .any(|rows| rows.get(slug).is_some_and(|d| d.held.is_some()))
+        });
+        let raw = Debit {
+            time: t,
+            amount: drop,
+            estimate: None,
+            observed_at: Some(now),
+        };
+        let mut remap = None;
+        // A second confirmed chat takes priority over an unconfirmed shop order.
+        let paired_shop = pending.filter(|_| drop > 0).and_then(|p| {
+            if matches!(live.shop_first, Some((_, Some(_)))) {
+                let (first, chat) = live.shop_first.take()?;
+                if live.chat_costs.iter().any(|e| {
+                    e.source
+                        .as_ref()
+                        .is_some_and(|(_, price)| covers_cost(drop, *price))
+                }) {
+                    return None;
+                }
+                let entry = chat?;
+                let price = entry.source.as_ref()?.1;
+                if chat_first(first.amount, drop, p.order.offer.cost, price)? {
+                    return Some(raw.clone());
+                }
+                remap = Some(entry);
+                return Some(first);
+            }
+            if live.shop_first.is_none() && old == p.before {
+                live.shop_first = Some((raw.clone(), None));
+            }
+            None
+        });
+        // The shop still owns its part of a combined drop until it resolves.
+        let reserve = pending
+            .filter(|p| {
+                covers_cost(drop, p.order.offer.cost)
+                    && drop <= p.before
+                    && (p.before == old
+                        || (p.before..=p.before.saturating_add(WATCH_CREDIT))
+                            .contains(&old.saturating_add(live.chat_during_shop)))
+            })
+            .map_or(0, |p| p.order.offer.cost);
+        let mut amount = if paired_shop.is_some() { 0 } else { drop };
+        // Receipt order and the order of balance updates can differ.
+        while let Some((index, price)) = live
+            .chat_costs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| Some((i, e.source.as_ref()?.1)))
+            .filter(|&(_, price)| covers_chat(amount, price, reserve))
+            .min_by_key(|&(_, price)| amount.abs_diff(price))
+        {
+            let entry = live.chat_costs.swap_remove(index);
+            if let Some((d, paid)) = &mut live.shop_first
+                && d.observed_at == Some(now)
+                && drop <= price
+            {
+                *paid = Some(entry);
+            }
+            amount = amount.saturating_sub(price);
+        }
+        if let Some(mut entry) = remap {
+            self.move_chat_entry(&mut entry, t);
+            self.channels.get_mut(slug).unwrap().paired_chat = Some((raw.clone(), entry));
+        }
+        let estimate = if amount == drop {
+            self.check_outside(slug, value, now, t)
+        } else {
+            None
+        };
+        let live = self.channels.get_mut(slug).unwrap();
+        live.balance_at = Some(now);
+        live.balance = Some(value);
         if value > old {
             live.cooling = None;
             live.gain_shown = live.gain_shown.saturating_add(value - old);
@@ -568,33 +987,24 @@ impl Account {
         let Some(date) = self.gain_day.clone() else {
             return false;
         };
-        // A single sample can include both the order and a chat redemption.
-        // Keep the whole drop intact until we know whether the order was sent.
-        let hold = self.saved.ledger.pending.as_ref().is_some_and(|p| {
-            p.order.slug == slug
-                && p.before == old
-                && old.saturating_sub(value) >= p.order.offer.cost
-        }) && !self
-            .saved
-            .daily
-            .values()
-            .any(|rows| rows.get(slug).is_some_and(|d| d.held.is_some()));
-        let day = self.day(date, slug);
-        day.earned = day.earned.saturating_add(value.saturating_sub(old));
-        if value < old {
-            let amount = old - value;
-            // Attribute a Hub debit to the day the balance changed, even across midnight.
-            // For legacy days the report can only reconcile old receipts by date.
+        if value > old {
+            let day = self.day(date, slug);
+            day.earned = day.earned.saturating_add(value - old);
+        } else if amount > 0 || paired_shop.is_some() {
+            // Keep the reserved change on its observation day when reversing the pair.
+            let held = paired_shop.is_some() || (reserve > 0 && covers_cost(amount, reserve));
+            let debit = paired_shop.unwrap_or(Debit {
+                amount,
+                estimate,
+                ..raw
+            });
+            let date = day_of(debit.time).unwrap_or(date);
+            let day = self.day(date, slug);
             if day.spent == 0 {
                 day.shop_spent = Some(0);
             }
-            day.spent = day.spent.saturating_add(amount);
-            let debit = Debit {
-                time: t,
-                amount,
-                estimate,
-            };
-            if hold {
+            day.spent = day.spent.saturating_add(debit.amount);
+            if held {
                 day.held = Some(debit);
             } else {
                 day.push_debit(debit, false);
@@ -887,7 +1297,7 @@ impl LivesPage {
             .is_some_and(|a| {
                 a.channels
                     .get(slug)
-                    .and_then(|l| l.balance_at)
+                    .and_then(|l| l.balance_at.max(l.chat_receipt_at))
                     .is_none_or(|at| at <= started)
             })
     }
@@ -1340,6 +1750,689 @@ mod tests {
                 available: true,
             },
         }
+    }
+
+    #[test]
+    fn chat_receipts_identify_equal_prices_in_either_order_after_reload() {
+        use super::super::report::{RecordKind, Report};
+        let dir = std::env::temp_dir().join(format!("twitch-chat-{}", glib::uuid_string_random()));
+        let load = || Account::load(&dir, 1, "trainer", "session", "chat").unwrap();
+        let mut a = load();
+        let mut xp = chat_test_order();
+        xp.offer.cost = 450;
+        let mut capture = xp.clone();
+        capture.offer.package.kind = Kind::Capture;
+        capture.offer.title = "pokeAFK +10% Captura · 1h".into();
+        let at = Instant::now();
+        a.partners.insert("alpha".into());
+        a.record("alpha", 1500, at);
+        a.channels
+            .get_mut("alpha")
+            .unwrap()
+            .replace_offers(vec![xp.offer.clone(), capture.offer.clone()], at);
+        assert!(a.record("alpha", 1050, at));
+        assert!(a.saved.ledger.entries.is_empty());
+        assert!(a.record_chat_receipt(&capture, at));
+        assert!(!a.record("alpha", 1050, at));
+        assert!(a.record_chat_receipt(&xp, Instant::now()));
+        assert_eq!(a.channels["alpha"].balance, Some(1050));
+        assert_eq!(load().today("alpha").unwrap().spent, 900);
+        assert!(!a.record("alpha", 1050, Instant::now()));
+        assert!(a.record("alpha", 600, Instant::now()));
+        assert!(!a.record("alpha", 1050, at));
+        assert!(!a.record("alpha", 600, Instant::now()));
+        assert!(a.save());
+        let a = load();
+        let w = Report::week(&a, rewards::now()).unwrap();
+        assert_eq!(w.sums.spent, 900);
+        assert_eq!(w.sums.earned, 0);
+        assert_eq!(w.hours, [1, 1, 0]);
+        assert_eq!(w.records.len(), 2);
+        for order in [xp, capture] {
+            assert!(w.records.iter().any(|r| r.slug == "alpha"
+                && r.kind == RecordKind::Bonus(order.offer.package)
+                && r.amount == 450));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn chat_receipt_preserves_earlier_and_unrelated_debits_and_rolls_back_on_error() {
+        use super::super::report::Report;
+        let dir = std::env::temp_dir().join(format!("twitch-chat-{}", glib::uuid_string_random()));
+        let mut a = Account::load(&dir, 1, "trainer", "session", "chat").unwrap();
+        let order = chat_test_order();
+        let at = Instant::now();
+        let earlier = at - Duration::from_secs(1);
+        a.record("alpha", 1500, earlier);
+        a.record("alpha", 1200, earlier);
+        a.record("beta", 600, at);
+        a.record("beta", 300, at);
+        let file = a.file.take();
+        assert!(!a.record_chat_receipt(&order, at));
+        assert!(a.saved.ledger.entries.is_empty());
+        assert_eq!(a.today("alpha").unwrap().spent, 300);
+        a.file = file;
+        assert!(a.record_chat_receipt(&order, at));
+        assert!(a.record("alpha", 1100, Instant::now()));
+        assert!(a.record("alpha", 800, Instant::now()));
+        let day = a.today("alpha").unwrap();
+        assert_eq!(day.spent, 700);
+        assert_eq!(
+            day.debits.iter().map(|d| d.amount).collect::<Vec<_>>(),
+            [300, 100]
+        );
+        assert_eq!(a.today("beta").unwrap().debits.len(), 1);
+        assert_eq!(Report::week(&a, rewards::now()).unwrap().sums.spent, 1000);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn chat_receipt_splits_only_its_share_of_a_pending_shop_drop() {
+        use super::super::{
+            report::Report,
+            rewards::{Attempt, Resolution},
+        };
+        let dir = std::env::temp_dir().join(format!("twitch-chat-{}", glib::uuid_string_random()));
+        for (viewer, receipt_first, separate) in [
+            ("first", true, false),
+            ("last", false, false),
+            ("splitfirst", true, true),
+            ("splitlast", false, true),
+        ] {
+            let load = || Account::load(&dir, 1, "trainer", "session", viewer).unwrap();
+            let mut a = load();
+            let at = Instant::now();
+            let attempt = Attempt {
+                order: chat_test_order(),
+                time: rewards::now(),
+                before: 1500,
+            };
+            let mut chat = chat_test_order();
+            chat.offer.cost = 450;
+            a.record("alpha", 1500, at);
+            a.saved.ledger.pending = Some(attempt.clone());
+            if receipt_first {
+                assert!(a.record_chat_receipt(&chat, at));
+            }
+            assert!(a.record("alpha", if separate { 1050 } else { 650 }, Instant::now()));
+            if !receipt_first {
+                assert!(a.record_chat_receipt(&chat, at));
+            }
+            if separate {
+                assert_eq!(a.today("alpha").unwrap().spent, 450);
+                assert!(a.record("alpha", 650, Instant::now()));
+            }
+            assert_eq!(a.today("alpha").unwrap().held.as_ref().unwrap().amount, 400);
+            assert!(a.save());
+            let mut a = load();
+            assert_eq!(a.saved.ledger.pending.as_ref(), Some(&attempt));
+            assert!(a.resolve(&attempt, Resolution::Receipt));
+            let a = load();
+            let w = Report::week(&a, rewards::now()).unwrap();
+            assert_eq!(w.sums.spent, 850);
+            assert_eq!(w.hours, [2, 0, 0]);
+            assert_eq!(a.today("alpha").unwrap().debits[0].amount, 100);
+            assert_eq!(w.records.len(), 3);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn equal_chat_and_pending_shop_are_not_two_debits_until_both_are_confirmed() {
+        use super::super::{
+            report::Report,
+            rewards::{Attempt, Resolution},
+        };
+        let dir = std::env::temp_dir().join(format!("twitch-chat-{}", glib::uuid_string_random()));
+        for (viewer, decision, expected) in [
+            ("cancelled", Resolution::Cancelled, 300),
+            ("confirmed", Resolution::Receipt, 600),
+        ] {
+            let load = || Account::load(&dir, 1, "trainer", "session", viewer).unwrap();
+            let mut a = load();
+            let at = Instant::now();
+            let order = chat_test_order();
+            let attempt = Attempt {
+                order: order.clone(),
+                time: rewards::now(),
+                before: 1500,
+            };
+            a.record("alpha", 1500, at);
+            a.saved.ledger.pending = Some(attempt.clone());
+            a.record("alpha", 1200, Instant::now());
+            assert!(a.record_chat_receipt(&order, at));
+            assert_eq!(
+                Report::week(&load(), rewards::now()).unwrap().sums.spent,
+                300
+            );
+            assert!(a.resolve(&attempt, decision));
+            assert_eq!(
+                Report::week(&load(), rewards::now()).unwrap().sums.spent,
+                expected
+            );
+            a.record("alpha", 1500 - expected, Instant::now());
+            assert!(a.save());
+            let week = Report::week(&load(), rewards::now()).unwrap();
+            assert_eq!(week.sums.spent, expected);
+            assert_eq!(week.records.len() as u64, expected / 300);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn confirmed_chat_spend_is_not_doubled_by_watch_credit_in_the_same_read() {
+        use super::super::report::Report;
+        let dir = std::env::temp_dir().join(format!("twitch-chat-{}", glib::uuid_string_random()));
+        for first in [true, false] {
+            let viewer = if first { "first" } else { "last" };
+            let mut a = Account::load(&dir, 1, "trainer", "session", viewer).unwrap();
+            let at = Instant::now();
+            let order = chat_test_order();
+            a.record("alpha", 900, at);
+            if first {
+                assert!(a.record_chat_receipt(&order, at));
+            }
+            a.record("alpha", 610, Instant::now());
+            if !first {
+                assert!(a.record_chat_receipt(&order, at));
+            }
+            let w = Report::week(&a, rewards::now()).unwrap();
+            assert_eq!(w.sums.spent, 300);
+            assert_eq!(w.records.len(), 1);
+            a.record("alpha", 310, Instant::now());
+            assert_eq!(a.today("alpha").unwrap().spent, 600);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn chat_and_shop_share_a_drop_with_watch_credit() {
+        use super::super::{
+            report::Report,
+            rewards::{Attempt, Resolution},
+        };
+        let dir = std::env::temp_dir().join(format!("twitch-chat-{}", glib::uuid_string_random()));
+        // The chat response can precede, follow, or fall between the two balance changes.
+        for (case, balances) in [
+            &[1060, 760][..],
+            &[1050, 760],
+            &[1200, 760],
+            &[1210, 760],
+            &[1050, 750],
+            &[1200, 750],
+            &[760],
+            &[750],
+        ]
+        .iter()
+        .enumerate()
+        {
+            for response in 0..=balances.len() {
+                for decision in [Resolution::Receipt, Resolution::Cancelled] {
+                    let confirmed = decision == Resolution::Receipt;
+                    let viewer = format!("case{case}at{response}ok{confirmed}");
+                    let load = || Account::load(&dir, 1, "trainer", "session", &viewer).unwrap();
+                    let mut a = load();
+                    let at = Instant::now();
+                    let attempt = Attempt {
+                        order: chat_test_order(),
+                        before: 1500,
+                        time: rewards::now(),
+                    };
+                    let mut chat = chat_test_order();
+                    chat.offer.cost = 450;
+                    a.record("alpha", 1500, at);
+                    a.saved.ledger.pending = Some(attempt.clone());
+                    for i in 0..=balances.len() {
+                        if i == response {
+                            assert!(a.record_chat_receipt(&chat, at));
+                        }
+                        if let Some(&v) = balances.get(i) {
+                            assert!(a.record("alpha", v, Instant::now()));
+                        }
+                    }
+                    assert!(a.save());
+                    assert!(load().resolve(&attempt, decision));
+                    let w = Report::week(&load(), rewards::now()).unwrap();
+                    let total = if confirmed || matches!(case, 0 | 2) {
+                        750
+                    } else {
+                        1500 - balances.last().unwrap()
+                    };
+                    assert_eq!(
+                        w.sums.spent, total,
+                        "balances={balances:?} receipt={response} confirmed={confirmed}"
+                    );
+                    assert_eq!(w.records.len(), 2);
+                    assert_eq!(w.hours, [if confirmed { 2 } else { 1 }, 0, 0]);
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn shop_debit_before_chat_survives_an_equal_late_receipt() {
+        chat_after_shop_drop(1210, 300, false);
+    }
+
+    #[test]
+    fn already_held_shop_does_not_block_a_chat_discounted_by_watch_credit() {
+        chat_after_shop_drop(1200, 350, true);
+    }
+
+    fn chat_after_shop_drop(first: u64, cost: u64, early: bool) {
+        use super::super::{
+            report::Report,
+            rewards::{Attempt, Resolution},
+        };
+        let dir = std::env::temp_dir().join(format!("twitch-chat-{}", glib::uuid_string_random()));
+        for decision in [Resolution::Receipt, Resolution::Cancelled] {
+            let confirmed = decision == Resolution::Receipt;
+            let viewer = if confirmed { "receipt" } else { "cancel" };
+            let load = || Account::load(&dir, 1, "trainer", "session", viewer).unwrap();
+            let mut a = load();
+            let attempt = Attempt {
+                order: chat_test_order(),
+                before: 1500,
+                time: rewards::now(),
+            };
+            let mut chat = chat_test_order();
+            chat.offer.cost = cost;
+            let at = Instant::now();
+            let previous = at - Duration::from_secs(1);
+            a.record("alpha", 1500, previous);
+            a.saved.ledger.pending = Some(attempt.clone());
+            assert!(a.record("alpha", first, previous));
+            if early {
+                assert!(a.record_chat_receipt(&chat, at));
+            }
+            assert!(a.record("alpha", first - 300, Instant::now()));
+            if !early {
+                assert!(a.record_chat_receipt(&chat, at));
+            }
+            assert!(a.save());
+            assert!(load().resolve(&attempt, decision));
+            let w = Report::week(&load(), rewards::now()).unwrap();
+            let expected = cost + if confirmed { 300 } else { 1500 - first };
+            assert_eq!(w.sums.spent, expected);
+            assert_eq!(w.records.iter().map(|r| r.amount).sum::<u64>(), expected);
+            assert_eq!(w.records.len(), 2);
+            assert_eq!(w.hours, [if confirmed { 2 } else { 1 }, 0, 0]);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn chat_matches_each_drop_once_in_any_order() {
+        use super::super::{
+            report::Report,
+            rewards::{Attempt, Resolution},
+        };
+        let dir = std::env::temp_dir().join(format!("twitch-chat-{}", glib::uuid_string_random()));
+        let mut errors = Vec::new();
+        for (n, (shop, cost, first, second, observed_shop)) in [
+            (300, 350, 290, 280, 280),
+            (300, 350, 280, 290, 280),
+            (300, 350, 300, 280, 280),
+            (300, 350, 280, 300, 280),
+            (350, 300, 290, 280, 290),
+            (350, 300, 280, 290, 290),
+            (350, 300, 300, 280, 300),
+            (350, 300, 280, 300, 300),
+            (300, 350, 350, 300, 300),
+            (300, 350, 340, 300, 300),
+            (300, 350, 300, 350, 300),
+            (300, 350, 290, 350, 290),
+            (350, 300, 300, 350, 350),
+            (350, 300, 350, 300, 350),
+            (350, 300, 340, 300, 340),
+            (350, 300, 290, 350, 350),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for reply in 0..3 {
+                for decision in [Resolution::Receipt, Resolution::Cancelled] {
+                    for midnight in [false, true] {
+                        let confirmed = decision == Resolution::Receipt;
+                        let user = format!("c{n}r{reply}ok{confirmed}day{midnight}");
+                        let load = || Account::load(&dir, 1, "trainer", "session", &user).unwrap();
+                        let mut a = load();
+                        let mut order = chat_test_order();
+                        order.offer.cost = shop;
+                        let attempt = Attempt {
+                            order,
+                            before: 1500,
+                            time: rewards::now(),
+                        };
+                        let mut chat = chat_test_order();
+                        chat.offer.cost = cost;
+                        let at = Instant::now();
+                        a.record("alpha", 1500, at);
+                        a.saved.ledger.pending = Some(attempt.clone());
+                        if reply == 0 {
+                            assert!(a.record_chat_receipt(&chat, at));
+                        }
+                        assert!(a.record("alpha", 1500 - first, at));
+                        if reply == 1 {
+                            assert!(a.record_chat_receipt(&chat, at));
+                        }
+                        if midnight {
+                            let yesterday = glib::DateTime::now_local()
+                                .unwrap()
+                                .add_days(-1)
+                                .unwrap()
+                                .format("%F")
+                                .unwrap()
+                                .to_string();
+                            let (_, rows) = a.saved.daily.pop_first().unwrap();
+                            a.saved.daily.insert(yesterday, rows);
+                        }
+                        assert!(a.record(
+                            "alpha",
+                            1500 - first - second,
+                            at + Duration::from_millis(1)
+                        ));
+                        if reply == 2 {
+                            assert!(a.record_chat_receipt(&chat, at));
+                        }
+                        assert!(a.save());
+                        assert!(load().resolve(&attempt, decision));
+                        let w = Report::week(&load(), rewards::now()).unwrap();
+                        assert!(a.channels["alpha"].chat_costs.is_empty());
+                        assert_eq!(w.hours, [if confirmed { 2 } else { 1 }, 0, 0]);
+                        let expected = cost + if confirmed { shop } else { observed_shop };
+                        if w.sums.spent != expected
+                            || w.records.len() != 2
+                            || w.records.iter().map(|r| r.amount).sum::<u64>() != expected
+                        {
+                            errors.push(format!("shop={shop} chat={cost} drops={first},{second} reply={reply} midnight={midnight} confirmed={confirmed} got={} want={expected} records={}",w.sums.spent,w.records.len()));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn two_chat_receipts_do_not_pay_for_a_cancelled_shop_order() {
+        use super::super::{
+            report::Report,
+            rewards::{Attempt, Resolution},
+        };
+        let dir = std::env::temp_dir().join(format!("twitch-chat-{}", glib::uuid_string_random()));
+        let load = || Account::load(&dir, 1, "trainer", "session", "twochats").unwrap();
+        let mut a = load();
+        let at = Instant::now();
+        let chat = chat_test_order();
+        let attempt = Attempt {
+            order: chat.clone(),
+            before: 1500,
+            time: rewards::now(),
+        };
+        a.record("alpha", 1500, at);
+        a.saved.ledger.pending = Some(attempt.clone());
+        assert!(a.record_chat_receipt(&chat, at));
+        assert!(a.record_chat_receipt(&chat, at));
+        assert!(a.record("alpha", 1200, Instant::now()));
+        assert!(a.record("alpha", 900, Instant::now()));
+        assert!(a.resolve(&attempt, Resolution::Cancelled));
+        let w = Report::week(&load(), rewards::now()).unwrap();
+        assert_eq!(w.sums.spent, 600);
+        assert_eq!(w.records.len(), 2);
+        assert!(a.channels["alpha"].chat_costs.is_empty());
+        assert!(a.record("alpha", 600, Instant::now()));
+        assert_eq!(a.today("alpha").unwrap().spent, 900);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn two_chats_include_a_late_receipt_after_the_shop_pair_was_reversed() {
+        use super::super::{
+            report::Report,
+            rewards::{Attempt, Resolution},
+        };
+        let dir = std::env::temp_dir().join(format!("twitch-chat-{}", glib::uuid_string_random()));
+        for (i, (cost, first, second)) in [(300, 290, 300), (350, 300, 350), (350, 290, 340)]
+            .into_iter()
+            .enumerate()
+        {
+            for late_first in [false, true] {
+                for confirmed in [false, true] {
+                    let user = format!("late{i}r{late_first}s{confirmed}");
+                    let load = || Account::load(&dir, 1, "trainer", "session", &user).unwrap();
+                    let mut a = load();
+                    let at = Instant::now();
+                    let attempt = Attempt {
+                        order: chat_test_order(),
+                        before: 1500,
+                        time: rewards::now(),
+                    };
+                    let mut chat = chat_test_order();
+                    chat.offer.cost = cost;
+                    a.record("alpha", 1500, at);
+                    a.saved.ledger.pending = Some(attempt.clone());
+                    if !late_first {
+                        assert!(a.record_chat_receipt(&chat, at));
+                    }
+                    assert!(a.record("alpha", 1500 - first, at + Duration::from_millis(1)));
+                    let later = at + Duration::from_millis(2);
+                    assert!(a.record(
+                        "alpha",
+                        1500 - first - second,
+                        at + Duration::from_millis(3)
+                    ));
+                    if late_first {
+                        assert!(a.record_chat_receipt(&chat, at));
+                    }
+                    let file = a.file.take();
+                    assert!(!a.record_chat_receipt(&chat, later));
+                    assert_eq!(a.saved.ledger.entries.len(), 1);
+                    a.file = file;
+                    assert!(a.record_chat_receipt(&chat, later));
+                    assert!(a.save());
+                    let mut a = load();
+                    assert!(a.resolve(
+                        &attempt,
+                        if confirmed {
+                            Resolution::Receipt
+                        } else {
+                            Resolution::Cancelled
+                        }
+                    ));
+                    let w = Report::week(&load(), rewards::now()).unwrap();
+                    assert_eq!(w.sums.spent, 2 * cost + if confirmed { 300 } else { 0 });
+                    assert_eq!(w.records.len(), if confirmed { 3 } else { 2 });
+                    assert_eq!(w.hours, [if confirmed { 3 } else { 2 }, 0, 0]);
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reversed_chat_pair_moves_the_confirmed_amount_to_the_observation_day() {
+        use super::super::{
+            report::Report,
+            rewards::{Attempt, Resolution},
+        };
+        let dir = std::env::temp_dir().join(format!("twitch-chat-{}", glib::uuid_string_random()));
+        let load = || Account::load(&dir, 1, "trainer", "session", "midnight").unwrap();
+        let mut a = load();
+        let at = Instant::now();
+        let today = glib::DateTime::now_local().unwrap();
+        let yesterday = today
+            .add_days(-1)
+            .unwrap()
+            .format("%F")
+            .unwrap()
+            .to_string();
+        let prior =
+            glib::DateTime::from_local(today.year(), today.month(), today.day_of_month(), 0, 0, 0.)
+                .unwrap()
+                .to_unix() as u64
+                - 1;
+        let attempt = Attempt {
+            order: chat_test_order(),
+            before: 1500,
+            time: prior,
+        };
+        let mut chat = chat_test_order();
+        chat.offer.cost = 350;
+        a.record("alpha", 1500, at);
+        a.saved.ledger.pending = Some(attempt.clone());
+        assert!(a.record("alpha", 1200, at));
+        let (_, mut rows) = a.saved.daily.pop_first().unwrap();
+        rows.get_mut("alpha").unwrap().held.as_mut().unwrap().time = prior;
+        a.channels
+            .get_mut("alpha")
+            .unwrap()
+            .shop_first
+            .as_mut()
+            .unwrap()
+            .0
+            .time = prior;
+        a.saved.daily.insert(yesterday.clone(), rows);
+        assert!(a.record_chat_receipt(&chat, at));
+        let second_time = rewards::now();
+        assert!(a.record("alpha", 850, at + Duration::from_millis(1)));
+        assert!(a.save());
+        assert!(load().resolve(&attempt, Resolution::Receipt));
+        let a = load();
+        assert_eq!(a.saved.daily[&yesterday]["alpha"].spent, 300);
+        assert_eq!(a.today("alpha").unwrap().spent, 350);
+        let w = Report::week(&a, rewards::now()).unwrap();
+        assert_eq!(w.records.len(), 2);
+        assert!(w.records.iter().any(|r| r.time == prior && r.amount == 300));
+        assert!(
+            w.records
+                .iter()
+                .any(|r| r.time >= second_time && r.amount == 350)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn check_late_chat_history(full: bool, third: Option<u64>, decision: rewards::Resolution) {
+        use super::super::{
+            report::Report,
+            rewards::{Attempt, Resolution},
+        };
+        let dir = std::env::temp_dir().join(format!("twitch-chat-{}", glib::uuid_string_random()));
+        let load = || Account::load(&dir, 1, "trainer", "session", "preserve").unwrap();
+        let mut a = load();
+        let now = rewards::now();
+        let at = Instant::now();
+        let attempt = Attempt {
+            order: chat_test_order(),
+            before: 1500,
+            time: now,
+        };
+        let mut chat = chat_test_order();
+        chat.offer.cost = 350;
+        a.record("alpha", 1500, at);
+        let (count, history) = if full { (256, 2560) } else { (0, 0) };
+        if full {
+            let day = a.day(local_day().unwrap(), "alpha");
+            day.spent = history;
+            day.shop_spent = Some(0);
+            for t in 0..count {
+                day.push_debit(
+                    Debit {
+                        amount: 10,
+                        time: now - 300 + t as u64,
+                        estimate: None,
+                        observed_at: None,
+                    },
+                    false,
+                );
+            }
+        }
+        a.saved.ledger.pending = Some(attempt.clone());
+        assert!(a.record_chat_receipt(&chat, at));
+        assert!(a.record("alpha", 1200, at + Duration::from_millis(1)));
+        let second = at + Duration::from_millis(2);
+        assert!(a.record("alpha", 850, at + Duration::from_millis(3)));
+        if let Some(net) = third {
+            assert!(a.record("alpha", 850 - net, at + Duration::from_millis(4)));
+        }
+        assert!(a.record_chat_receipt(&chat, second));
+        let day = a.today("alpha").unwrap();
+        if full {
+            assert_eq!(day.debits.len(), count);
+            assert_eq!(day.debits[0].time, now - 300);
+        }
+        assert!(a.channels["alpha"].chat_costs.is_empty());
+        let mut restored = load();
+        assert!(restored.resolve(&attempt, decision));
+        let a = load();
+        let w = Report::week(&a, rewards::now()).unwrap();
+        let confirmed = decision == Resolution::Receipt;
+        let shop_spend = if confirmed || third.is_some() { 300 } else { 0 };
+        assert_eq!(w.sums.spent, history + 700 + shop_spend);
+        assert_eq!(w.records.len(), count + 2 + usize::from(shop_spend > 0));
+        assert_eq!(w.hours, [if confirmed { 3 } else { 2 }, 0, 0]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn late_chat_uses_a_free_third_debit_before_changing_the_shop() {
+        for decision in [rewards::Resolution::Receipt, rewards::Resolution::Cancelled] {
+            for drop in [350, 340, 290] {
+                check_late_chat_history(false, Some(drop), decision);
+            }
+        }
+    }
+
+    #[test]
+    fn rematching_at_the_daily_capacity_keeps_the_oldest_debit() {
+        check_late_chat_history(true, None, rewards::Resolution::Cancelled);
+    }
+
+    #[test]
+    fn watch_credit_can_fund_the_redeemed_chat_bonus() {
+        use super::super::report::Report;
+        let dir = std::env::temp_dir().join(format!("twitch-chat-{}", glib::uuid_string_random()));
+        let load = || Account::load(&dir, 1, "trainer", "session", "viewer").unwrap();
+        let mut a = load();
+        let at = Instant::now();
+        let mut chat = chat_test_order();
+        chat.offer.cost = 450;
+        a.record("alpha", 445, at);
+        assert!(a.record_chat_receipt(&chat, at));
+        assert!(a.record("alpha", 5, Instant::now()));
+        assert!(a.save());
+        let w = Report::week(&load(), rewards::now()).unwrap();
+        assert_eq!(w.sums.spent, 450);
+        assert_eq!(w.records.len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn chat_receipts_match_exact_drops_out_of_order() {
+        use super::super::report::Report;
+        let dir = std::env::temp_dir().join(format!("twitch-chat-{}", glib::uuid_string_random()));
+        let load = || Account::load(&dir, 1, "trainer", "session", "viewer").unwrap();
+        let mut a = load();
+        let at = Instant::now();
+        a.record("alpha", 1500, at);
+        let mut chat = chat_test_order();
+        assert!(a.record_chat_receipt(&chat, at));
+        chat.offer.cost = 450;
+        assert!(a.record_chat_receipt(&chat, at));
+        assert!(a.record("alpha", 1050, Instant::now()));
+        assert!(a.record("alpha", 750, Instant::now()));
+        assert_eq!(Report::week(&a, rewards::now()).unwrap().sums.spent, 750);
+        assert!(a.channels["alpha"].chat_costs.is_empty());
+        assert!(a.record("alpha", 300, Instant::now()));
+        assert!(a.save());
+        assert_eq!(
+            Report::week(&load(), rewards::now()).unwrap().sums.spent,
+            1200
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
