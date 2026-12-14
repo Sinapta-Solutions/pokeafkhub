@@ -409,7 +409,15 @@ impl Dashboard {
             .take_while(|(i, e)| same(old - 1 - i, e)).count();
         let items: Vec<_> = visible[tail..visible.len() - head].iter().rev().cloned()
             .map(glib::BoxedAnyObject::new).collect();
+        // GTK anchors the old first row on prepend. Follow new receipts only at the top.
+        let history = &self.scrolls[1];
+        let follow = old > 0 && tail == old && history.vadjustment().value() == 0.;
         self.records.splice(head as u32, (old - head - tail) as u32, &items);
+        if follow {
+            history.child().unwrap()
+                .activate_action("list.scroll-to-item", Some(&0u32.to_variant()))
+                .expect("history is a GtkListView");
+        }
     }
 }
 
@@ -480,8 +488,8 @@ impl ChannelRow {
         Self { line, gains, next, shop }
     }
 
-    fn update(&self, earned: Option<u64>, next: Next, enabled: bool) {
-        let gains = earned.map_or_else(|| "—".into(), |n| format!("+{} pts", grouped_digits(n)));
+    fn update(&self, earned: u64, next: Next, enabled: bool) {
+        let gains = format!("+{} pts", grouped_digits(earned));
         if self.gains.text().as_str() != gains {
             self.gains.set_text(&gains);
             self.gains.set_tooltip_text(Some(&gains));
@@ -578,7 +586,7 @@ impl LivesPage {
         let d = &self.dashboard;
         let day = glib::DateTime::from_unix_local(t as i64).ok().and_then(|d| d.format("%F").ok());
         let daily = day.as_ref().and_then(|key| a.saved.daily.get(key.as_str()));
-        let total = daily.and_then(|_| a.earned_today())
+        let total = a.earned_today()
             .map_or_else(|| "—".into(), |n| format!("+{} pts", grouped_digits(n)));
         if d.today.text().as_str() != total {
             d.today.set_text(&total);
@@ -586,7 +594,12 @@ impl LivesPage {
         }
         let mut data = BTreeMap::new();
         for (slug, day) in daily.into_iter().flatten() {
-            data.insert(slug.as_str(), (Some(day.earned), Next::Unknown));
+            data.insert(slug.as_str(), (day.earned, Next::Unknown));
+        }
+        for slug in &a.partners {
+            if a.channels.get(slug).is_some_and(|live| live.balance.is_some()) {
+                data.entry(slug.as_str()).or_insert((0, Next::Unknown));
+            }
         }
         let at = Instant::now();
         let offers = a.all_offers(at);
@@ -598,7 +611,7 @@ impl LivesPage {
             } else {
                 continue;
             };
-            data.entry(p.slug.as_str()).or_insert((None, Next::Unknown)).1 = next;
+            data.entry(p.slug.as_str()).or_insert((0, Next::Unknown)).1 = next;
         }
         d.empty_channels.set_visible(data.is_empty());
         let mut rows = d.rows.borrow_mut();

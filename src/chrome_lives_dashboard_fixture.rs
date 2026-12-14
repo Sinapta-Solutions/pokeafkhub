@@ -228,6 +228,37 @@ fn idleterino_direct_dashboard_five_rows() {
     fixture_quiet(120);
     assert_eq!((left.value(),right.value()),(66.,66.));
 
+    // A known balance is a baseline, with or without a shop offer.
+    {
+        let mut accounts = page.program.borrow_mut();
+        let account = &mut accounts[0];
+        let yesterday = gtk::glib::DateTime::now_local().unwrap().add_days(-1).unwrap();
+        account.saved.daily.clear();
+        account.saved.daily.entry(yesterday.format("%F").unwrap().to_string()).or_default()
+            .insert("alpha".into(), program::Day { earned: 90, ..Default::default() });
+        account.channels.get_mut("beta").unwrap().offers.clear();
+        account.saved.serial += 1;
+    }
+    let gains = |slug: &str| {
+        let name = widgets(a.upcast_ref()).find(|w| w.has_css_class("tw-origin")
+            && w.downcast_ref::<gtk::Label>().is_some_and(|l| l.text() == slug)).unwrap();
+        widgets(&name.parent().unwrap()).find(|w| w.has_css_class("tw-gains")).unwrap()
+            .downcast::<gtk::Label>().unwrap()
+    };
+    page.refresh_dashboard();
+    let total = widgets(page.dashboard.root.upcast_ref()).find(|w| w.has_css_class("tw-today"))
+        .unwrap().downcast::<gtk::Label>().unwrap();
+    assert_eq!(total.text(), "+0 pts");
+    assert_eq!(gains("alpha").text(), "+0 pts");
+    let beta = gains("beta");
+    assert_eq!(beta.text(), "+0 pts");
+    assert!(page.program.borrow_mut()[0].record("beta", 324, std::time::Instant::now()));
+    page.refresh_dashboard();
+    assert_eq!(gains("beta"), beta);
+    assert_eq!(beta.text(), "+25 pts");
+    assert_eq!(total.text(), "+25 pts");
+    assert_eq!(gains("alpha").text(), "+0 pts");
+
     // The scroll fixture advanced the serial in memory only. Start from the file's revision.
     let load = || program::Account::load(&dir, 1, "Demo", "test-ui", "tester").unwrap();
     let mut account = load();
@@ -351,6 +382,68 @@ fn idleterino_direct_dashboard_five_rows() {
         assert_eq!(*columns.get_or_insert(positions), positions);
     }
     capture("history");
+
+    // A mapped ListView row can still be outside the five-row scrollport.
+    let model = b.child().unwrap().downcast::<gtk::ListView>().unwrap().model().unwrap();
+    let record = |index| {
+        let item = model.item(index).and_downcast::<gtk::glib::BoxedAnyObject>().unwrap();
+        item.borrow::<report::Record>().clone()
+    };
+    let visible_history = || {
+        let mut rows = widgets(b.upcast_ref())
+            .filter(|w| w.is_mapped() && w.has_css_class("tw-data-row"))
+            .filter_map(|row| {
+                let rect = row.compute_bounds(b).unwrap();
+                (rect.y() >= 0. && rect.y() + rect.height() <= b.height() as f32)
+                    .then_some((rect.y(), row))
+            }).collect::<Vec<_>>();
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(right.page_size(), 5. * 33.);
+        assert_eq!(rows.len(), 5, "offset={}", right.value());
+        rows
+    };
+    assert_eq!(model.n_items(), 5);
+    visible_history();
+    let latest = record(0).time;
+    fixture_wait("receipts newer than existing debits", &|| rewards::now() > latest);
+    let append = |kind, cost| {
+        let time = rewards::now();
+        {
+            let mut accounts = page.program.borrow_mut();
+            let saved = &mut accounts[0].saved;
+            let date = gtk::glib::DateTime::from_unix_local(time as i64).unwrap();
+            saved.daily.entry(date.format("%F").unwrap().to_string()).or_default()
+                .entry("eograde".into()).or_default().spent += cost;
+            saved.ledger.entries.push(rewards::Entry {
+                time, package: program::Package { kind, hours: 1 },
+                source: Some(("eograde".into(), cost)),
+            });
+            saved.serial += 1;
+        }
+        page.refresh_dashboard();
+        fixture_quiet(280);
+    };
+    let receipt = |row: &gtk::Widget, bonus: &str, cost: &str| {
+        assert!(shows(row, "eograde") && shows(row, bonus) && shows(row, cost),
+            "expected {bonus} {cost}, got {:?}, offset={}", row.tooltip_text(), right.value());
+    };
+    append(Xp, 300);
+    assert_eq!(record(0).amount, 300);
+    receipt(&visible_history()[0].1, "XP +1 h", "−300 pts");
+    append(Capture, 450);
+    assert_eq!(model.n_items(), 7);
+    assert_eq!((record(0).amount, record(1).amount), (450, 300));
+    assert!(shows(page.dashboard.root.upcast_ref(), "−4.100 pts"));
+    let rows = visible_history();
+    receipt(&rows[0].1, "Captura +1 h", "−450 pts");
+    receipt(&rows[1].1, "XP +1 h", "−300 pts");
+    capture("history-receipts");
+    assert!(b.emit_by_name::<bool>("scroll-child",&[&gtk::ScrollType::PageForward,&false]));
+    fixture_quiet(280);
+    let older = visible_history()[4].1.tooltip_text().unwrap();
+    append(Drop, 200);
+    assert!(right.value() > 0.);
+    assert_eq!(visible_history()[4].1.tooltip_text().unwrap(), older);
 
     // Age confirmed receipts instead of waiting for the wall clock to advance.
     use program::Kind::{Capture, Drop, Xp};
