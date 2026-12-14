@@ -1,0 +1,118 @@
+--- a/include/backend/wayland.h
++++ b/include/backend/wayland.h
+@@ -104,6 +104,7 @@
+ 	struct wp_viewport *viewport;
+ 	int32_t surface_width, surface_height;
+ 	struct wl_callback *frame_callback;
++	struct wl_event_source *frame_timer;
+ 	struct xdg_surface *xdg_surface;
+ 	struct xdg_toplevel *xdg_toplevel;
+ 	struct zxdg_toplevel_decoration_v1 *zxdg_toplevel_decoration_v1;
+--- a/backend/wayland/output.c
++++ b/backend/wayland/output.c
+@@ -20,6 +20,7 @@
+ #include "backend/wayland.h"
+ #include "render/pixel_format.h"
+ #include "types/wlr_output.h"
++#include "util/env.h"
+ 
+ #include "linux-dmabuf-v1-client-protocol.h"
+ #include "linux-drm-syncobj-v1-client-protocol.h"
+@@ -68,6 +69,16 @@
+ 	return output;
+ }
+ 
++static int frame_timeout(void *data) {
++	struct wlr_wl_output *output = data;
++	// Keep the parent callback alive. Only a new commit can arm another timeout.
++	if (output->frame_callback && output->wlr_output.enabled &&
++			output->wlr_output.frame_pending) {
++		wlr_output_send_frame(&output->wlr_output);
++	}
++	return 0;
++}
++
+ static void surface_frame_callback(void *data, struct wl_callback *cb,
+ 		uint32_t time) {
+ 	struct wlr_wl_output *output = data;
+@@ -79,6 +90,12 @@
+ 	assert(output->frame_callback == cb);
+ 	wl_callback_destroy(cb);
+ 	output->frame_callback = NULL;
++	if (output->frame_timer) {
++		wl_event_source_timer_update(output->frame_timer, 0);
++		if (!output->wlr_output.frame_pending) {
++			return;
++		}
++	}
+ 
+ 	wlr_output_send_frame(&output->wlr_output);
+ }
+@@ -753,6 +770,14 @@
+ 		wl_surface_attach(output->surface, NULL, 0, 0);
+ 		wl_surface_commit(output->surface);
+ 
++		if (output->frame_timer) {
++			wl_event_source_timer_update(output->frame_timer, 0);
++			wlr_output->frame_pending = false;
++			if (output->frame_callback) {
++				wl_callback_destroy(output->frame_callback);
++				output->frame_callback = NULL;
++			}
++		}
+ 		output->initialized = false;
+ 		output->configured = false;
+ 		output->has_configure_serial = false;
+@@ -864,11 +889,14 @@
+ 	}
+ 
+ 	if (pending_enabled) {
+-		if (output->frame_callback != NULL) {
++		if (!output->frame_timer && output->frame_callback) {
+ 			wl_callback_destroy(output->frame_callback);
++			output->frame_callback = NULL;
++		}
++		if (!output->frame_callback) {
++			output->frame_callback = wl_surface_frame(output->surface);
++			wl_callback_add_listener(output->frame_callback, &frame_listener, output);
+ 		}
+-		output->frame_callback = wl_surface_frame(output->surface);
+-		wl_callback_add_listener(output->frame_callback, &frame_listener, output);
+ 
+ 		struct wp_presentation_feedback *wp_feedback = NULL;
+ 		if (wl->presentation != NULL) {
+@@ -911,6 +939,10 @@
+ 			};
+ 			output_defer_present(wlr_output, present_event);
+ 		}
++		if (output->frame_timer && !wlr_output->frame_pending &&
++				wl_event_source_timer_update(output->frame_timer, 250) < 0) {
++			wlr_log_errno(WLR_ERROR, "Failed to arm Wayland frame timer");
++		}
+ 	}
+ 
+ 	wl_display_flush(wl->remote_display);
+@@ -969,6 +1001,9 @@
+ 		return;
+ 	}
+ 
++	if (output->frame_timer) {
++		wl_event_source_remove(output->frame_timer);
++	}
+ 	wlr_output_finish(wlr_output);
+ 
+ 	wl_list_remove(&output->link);
+@@ -1195,6 +1230,13 @@
+ 	}
+ 
+ 	output->own_surface = true;
++	if (env_parse_bool("WLR_SCENE_DISABLE_VISIBILITY")) {
++		output->frame_timer = wl_event_loop_add_timer(backend->event_loop,
++			frame_timeout, output);
++		if (!output->frame_timer) {
++			wlr_log_errno(WLR_ERROR, "Failed to create Wayland frame timer");
++		}
++	}
+ 	if (backend->viewporter != NULL) {
+ 		output->viewport = wp_viewporter_get_viewport(backend->viewporter, surface);
+ 	}
