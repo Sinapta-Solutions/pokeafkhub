@@ -12291,13 +12291,32 @@ mod tests {
             assert_eq!(page.root.width(), width);
             #[cfg(feature = "lives-media")]
             {
-                let resume = page.video_resume.compute_bounds(&page.root).unwrap();
-                let hide = page.video_toggle.compute_bounds(&page.root).unwrap();
-                let chest = page.chest.compute_bounds(&page.root).unwrap();
-                assert!(page.video_resume.is_mapped());
-                assert!(resume.x() + resume.width() <= hide.x(), "{width}: {resume:?} {hide:?}");
-                assert!(hide.x() + hide.width() <= chest.x(), "{width}: {hide:?} {chest:?}");
-                eprintln!("resume control {width}: {resume:?}");
+                let check_actions = |video: bool| {
+                    assert!(page.video_resume.is_mapped() && page.chest.is_mapped());
+                    assert_eq!(page.video_toggle.is_mapped(), video);
+                    let resume = page.video_resume.compute_bounds(&page.root).unwrap();
+                    let chest = page.chest.compute_bounds(&page.root).unwrap();
+                    if video {
+                        let hide = page.video_toggle.compute_bounds(&page.root).unwrap();
+                        assert!(resume.x() + resume.width() <= hide.x(), "{width}: {resume:?} {hide:?}");
+                        assert!(hide.x() + hide.width() <= chest.x(), "{width}: {hide:?} {chest:?}");
+                    } else {
+                        assert!(resume.x() + resume.width() <= chest.x(), "{width}: {resume:?} {chest:?}");
+                    }
+                };
+                if idleterino::enabled() {
+                    let mode = &page.previews[0].mode;
+                    assert!(mode.is_mapped() && !mode.is_active());
+                    check_actions(false);
+                    mode.emit_clicked();
+                    paint();
+                    check_actions(true);
+                    mode.emit_clicked();
+                    paint();
+                    check_actions(false);
+                } else {
+                    check_actions(true);
+                }
             }
             if width == 1024 {
                 page.error.show_action("Não foi possível carregar o vídeo.", "Tentar novamente o vídeo", || {});
