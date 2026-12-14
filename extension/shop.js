@@ -63,13 +63,13 @@ const noticeClose = [
 ].join(", ");
 class CoveredControl extends Error {}
 class NoticeCovered extends CoveredControl {}
-const pointFor = (element, origin) => {
+const pointFor = (element, origin, scroll = true) => {
     checkHubCharacter?.();
     sameOrigin(origin);
     if (!shown(element) || !enabled(element)) throw new Error("O controle esperado está indisponível.");
     const notices = new Set();
-    for (const block of ["nearest", "center"]) {
-        element.scrollIntoView({ block, inline: "nearest", behavior: "instant" });
+    for (const block of scroll ? ["nearest", "center"] : [null]) {
+        if (block) element.scrollIntoView({ block, inline: "nearest", behavior: "instant" });
         const bounds = element.getBoundingClientRect();
         const left = Math.max(0, bounds.left);
         const right = Math.min(innerWidth, bounds.right);
@@ -209,13 +209,14 @@ let huntReturnOffer = null;
 let awayOffer = null;
 const dismissedAway = new WeakSet();
 
-async function observeScreen(check, failure, milliseconds = 1800) {
+async function observeScreen(check, failure, milliseconds = 1800, watchMotion = false) {
     const listener = new AbortController();
     let interrupted = false;
     const interrupt = event => { interrupted ||= event.isTrusted; };
     const options = { capture: true, signal: listener.signal };
     window.addEventListener("pointerdown", interrupt, options);
     window.addEventListener("keydown", interrupt, options);
+    if (watchMotion) window.addEventListener("pointermove", interrupt, options);
     try {
         return await until(() => {
             checkHubCharacter?.();
@@ -710,16 +711,17 @@ async function leaveMart(request) {
     if (resume && request.return_to && request.return_to.name !== resume) {
         throw new Error("A atividade de retorno é diferente da atividade interrompida.");
     }
-    const resumeButton = () => {
+    const resumeButton = (includeWaiting = false) => {
         const matches = activityReturn(resume);
         if (matches.length > 1) throw new Error("Há mais de um controle de retorno à atividade.");
         const button = matches[0];
         if (button && request.return_to && returnDestination(button) !== request.return_to.title) {
             throw new Error("O destino de retorno à atividade mudou.");
         }
-        return button && enabled(button) && button;
+        return button && (includeWaiting || enabled(button)) && button;
     };
     const hunt = resume === "hunt";
+    const switching = () => textElements('.zone-fade.on, .zone-loading, input[type="password"], .cf-turnstile, #challenge-running').length;
     const returned = () => {
         if (heading()) return false;
         const offered = returnToGame();
@@ -730,15 +732,62 @@ async function leaveMart(request) {
         }
         // Raids and guild wars also set .hunt.on, but hide and disable the Mart.
         return !offered && activeActivity() === resume
-            && (!hunt || textElements(marketControl, enabled).length === 1)
+            && (!hunt || (!switching() && textElements(marketControl, enabled).length === 1))
             && (!request.return_to || (returnTransition?.name === resume
                 && returnTransition.title === request.return_to.title));
     };
     // Only the game's own Mart return identifies the destination after a reload.
-    const canReturn = (button, title) => marketIdle() && !screenPanels().length && !marketHasPending()
-        && !textElements('[role="dialog"], [role="alertdialog"], .mk-ask, .mart-confirm, .pcx-sale-note').length
-        && returnToGame()?.name === "hunt" && resumeButton() === button
-        && !button.classList.contains("wait") && returnDestination(button) === title;
+    const sameHunt = button => marketIdle() && !screenPanels().length && !marketHasPending()
+        && !textElements(awayBlockers).length
+        && returnToGame()?.name === "hunt" && resumeButton(true) === button;
+    const readyHunt = button => enabled(button) && !button.classList.contains("wait")
+        && !button.querySelector(".hud-act-n") && !switching();
+    const position = button => {
+        const { left, top, width, height } = button.getBoundingClientRect();
+        return [left, top, width, height].join(",");
+    };
+    const samePoint = (a, b) => a?.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+    const waitForHunt = (button, verifying) => {
+        const dismissed = new Set();
+        let since, last, bounds, previous;
+        // The server can still reject the first second after the HUD countdown disappears.
+        const margin = verifying && returnTransition?.leavingMart ? 6000 : 1500;
+        return observeScreen(() => {
+            if (verifying && returnTransition && returned()) return { restored: true };
+            if (verifying && returnTransition && !returnToGame()) {
+                since = undefined;
+                return false;
+            }
+            button ??= resumeButton(true);
+            if (!button) return false;
+            if (!sameHunt(button)) throw new Error(screenChanged);
+            const now = performance.now();
+            const current = position(button);
+            if (bounds !== current || now - last > 500) since = undefined;
+            bounds = current;
+            last = now;
+            if (!readyHunt(button)) {
+                since = undefined;
+                return false;
+            }
+            let pointer;
+            try {
+                pointer = pointFor(button, request.origin, !verifying);
+            } catch (error) {
+                if (!(error instanceof NoticeCovered)) throw error;
+                // A probe can also run while a trade is under review. It must never click.
+                if (!verifying) closeBlockingNotice(request.origin, error, dismissed);
+                since = undefined;
+                return false;
+            }
+            if (!samePoint(previous, pointer)) since = undefined;
+            previous = pointer;
+            since ??= now;
+            if (now - since < margin) return false;
+            if (!sameHunt(button) || !readyHunt(button) || position(button) !== bounds) throw new Error(screenChanged);
+            return verifying ? { button, bounds, pointer } : { pointer };
+        }, screenChanged, verifying ? 18000 : 24000, true);
+    };
     if (request.desktop === "probe") {
         return { ready: Boolean(heading()) && !marketHasPending() };
     }
@@ -755,21 +804,29 @@ async function leaveMart(request) {
             const active = returned();
             if (!active && textElements(awayPane).length) await offerAwayClose("leave", request.return_to?.title);
             if (!active && returnTransition?.active) throw new Error(screenChanged);
-            const button = resumeButton();
+            const button = resumeButton(true);
             const title = request.return_to?.title;
             if (button && !title) throw new Error("O destino original da Hunt não foi identificado.");
             // A pointer is only a location. The host alone records whether it was dispatched.
-            if (button && canReturn(button, title)) {
-                const leavingMart = returnTransition?.leavingMart;
-                const readyAt = performance.now() + (leavingMart ? 6000 : 360);
-                const result = await observeScreen(() => {
-                    if (returnTransition && returned()) return "restored";
-                    if (leavingMart && !returnToGame()) return false;
-                    if (!canReturn(button, title)) throw new Error(screenChanged);
-                    return performance.now() >= readyAt && "available";
-                }, screenChanged, 6500);
-                if (result === "available") {
-                    huntReturnOffer = { button, title, check: checkHubCharacter, at: performance.now() };
+            if (button && sameHunt(button)) {
+                const result = await waitForHunt(button, true);
+                if (!result.restored) {
+                    const offered = { ...result, title, check: checkHubCharacter, at: performance.now() };
+                    huntReturnOffer = offered;
+                    const options = { capture: true, signal: AbortSignal.timeout(1000) };
+                    // The countdown can reappear and clear between the probe and native handoff.
+                    const changes = new MutationObserver(records => {
+                        if (records.some(record => record.type === "childList"
+                            || record.oldValue !== button.getAttribute(record.attributeName))) offered.interrupted = true;
+                    });
+                    changes.observe(button, { childList: true, attributes: true, attributeOldValue: true,
+                        attributeFilter: ["aria-disabled", "disabled", "class", "title"] });
+                    options.signal.addEventListener("abort", () => changes.disconnect(), { once: true });
+                    for (const type of ["pointerdown", "pointermove", "keydown"]) {
+                        window.addEventListener(type, event => {
+                            if (event.isTrusted) offered.interrupted = true;
+                        }, options);
+                    }
                     throw new Error("hunt_return_available");
                 }
             }
@@ -792,12 +849,17 @@ async function leaveMart(request) {
         throw new Error(screenChanged);
     }
     if (request.desktop === "after_close" && hunt && !offer.closing) {
-        offer.check?.();
-        if (performance.now() - offer.at > 1000 || !canReturn(offer.button, offer.title)) {
-            throw new Error(screenChanged);
-        }
-        const pointer = pointFor(offer.button, request.origin);
-        returnTransition = { ...request.return_to, check: checkHubCharacter };
+        const checkOffer = () => {
+            offer.check?.();
+            if (offer.interrupted || performance.now() - offer.at > 1000 || !sameHunt(offer.button)
+                || !readyHunt(offer.button) || position(offer.button) !== offer.bounds) throw new Error(screenChanged);
+        };
+        // A new obstruction consumes the offer. Only a fresh probe may clear it.
+        checkOffer();
+        const pointer = pointFor(offer.button, request.origin, false);
+        if (!samePoint(offer.pointer, pointer)) throw new Error(screenChanged);
+        checkOffer();
+        returnTransition = { ...request.return_to, check: checkHubCharacter, leavingMart: true };
         return { pointer };
     }
     const title = heading();
@@ -819,7 +881,12 @@ async function leaveMart(request) {
             if (resume && activity === resume && !request.return_to) return { restored: true };
             throw new Error("Uma atividade já estava ativa antes do retorno.");
         }
-        if (hunt && !request.return_to) throw new Error("O destino original da Hunt não foi identificado.");
+        if (hunt) {
+            if (!request.return_to) throw new Error("O destino original da Hunt não foi identificado.");
+            const result = await waitForHunt(null, false);
+            returnTransition = { ...request.return_to, check: checkHubCharacter, leavingMart: true };
+            return result;
+        }
         const button = await until(resumeButton, "O botão de retorno à atividade ficou indisponível.", 16000);
         const pointer = await pointAfterNotice(button, request.origin);
         returnTransition = { name: resume, title: request.return_to?.title ?? returnDestination(button),

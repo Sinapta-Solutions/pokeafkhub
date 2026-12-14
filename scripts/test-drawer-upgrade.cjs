@@ -426,6 +426,24 @@ test("drawer saves Buying and Selling in an existing profile after an update", {
                 "The unobstructing Shiny notice wasn't recorded");
             await until(async () => (await overlays()).some(row => row.kind === "floating" &&
                 row.controls.some(control => control.action === "cancel")), "An unknown floating window wasn't recorded");
+            await evaluate(`(() => {
+                const card = document.querySelector("aside.social-toasts article.st-card");
+                card.className = "st-card is-shiny is-big";
+                const rect = card.getBoundingClientRect();
+                const hunt = document.createElement("button");
+                hunt.className = "hunt back";
+                hunt.dataset.act = "hunt";
+                hunt.textContent = "Hunt";
+                Object.assign(hunt.style, {
+                    position:"fixed", left:rect.left + "px", top:rect.top + "px",
+                    width:rect.width + "px", height:rect.height + "px", zIndex:20000
+                });
+                hunt.onclick = () => window.captureFixtureClicks++;
+                document.querySelector(".hud-quick").append(hunt);
+            })()`);
+            await until(async () => (await overlays()).some(row => row.kind === "shiny" &&
+                row.covers.some(item => item.target === "hunt_return" && item.points === 9 && item.tested === 9)),
+                "The current Shiny card did not register its obstruction of the Hunt return");
             assert.equal(await evaluate("window.captureFixtureClicks"), 0);
             await evaluate("document.querySelector('#moltres-call').hidden = true; document.querySelector('aside.social-toasts').remove()");
             await until(async () => {

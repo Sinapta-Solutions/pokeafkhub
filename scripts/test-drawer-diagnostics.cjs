@@ -212,7 +212,88 @@ async function startControl(harness, port, request, sender = harness.contentSend
     return { frame, response };
 }
 
+function checkReturnNotices() {
+    const drawer = fs.readFileSync(path.join(__dirname, "../extension/drawer.js"), "utf8");
+    const shown = [];
+    const context = vm.createContext({
+        host: { hidden: false }, connectionFailedAt: null, reviewRequestFailed: false, error: false,
+        lastFailure: "", lastOperationFailure: "", dismissReturn: null,
+        showToast(toast) { shown.push(toast); return () => { toast.dismissed = true; }; },
+        confirmation: {open:false}, sideMove: null, version:0, suspendedUntil:0, schedule() {},
+    });
+    for (const [start, end] of [["feedback", "reportLocalStateError"], ["suspend", "submit"]]) {
+        vm.runInContext(drawer.slice(drawer.indexOf("function " + start + "("),
+            drawer.indexOf("function " + end + "(")), context);
+    }
+    const pollAgain = () => {
+        const count = shown.length;
+        context.suspend();
+        context.host.hidden = false;
+        context.suspendedUntil = 0;
+        context.feedback();
+        context.feedback();
+        assert.equal(shown.length, count, "a return probe must not replay the same notice");
+    };
+    for (const [routine, name] of [["purchase", "Compra"], ["sale", "Venda"]]) {
+        const state = context.state = { connected:true, account:1, session:"A", failed:true,
+            failure_notice:routine, operation_id:1, return_pending:true, review:null, paused:false };
+        context.feedback();
+        assert.equal(shown.at(-1).title, name + " não concluída", "no receipt");
+        pollAgain();
+        const firstFailure = shown.length;
+        state.operation_id = 2;
+        context.feedback();
+        assert.equal(shown.length, firstFailure + 1, "a second failure without an intermediate poll needs its own notice");
+        pollAgain();
+        state.return_pending = false;
+        pollAgain();
+        assert.equal(shown.at(-1).dismissed, undefined, "recovery must preserve a transaction failure");
+        state.return_pending = true;
+        state.failure_notice = null;
+        state.message = name + " concluída. Retorno à Hunt pendente.";
+        context.feedback();
+        assert.equal(shown.at(-1).title, "Operação não concluída", "legacy text is not a receipt");
+        state.message = "fixture";
+        state.return_notice = {routine, variant:"success", activity:"hunt"};
+        context.feedback();
+        assert.equal(shown.at(-1).title, name + " concluída");
+        assert.equal(shown.at(-1).detail, "Retorno à Hunt pendente.");
+        assert.equal(shown.at(-1).variant, "error");
+        state.message = "changed during verification";
+        pollAgain();
+        const count = shown.length;
+        state.return_pending = false;
+        context.feedback();
+        state.failed = false;
+        state.return_notice = null;
+        context.feedback();
+        assert.equal(shown.length, count, "no false failure during return verification");
+        assert.equal(shown.at(-1).dismissed, true, "dismiss only the resolved return notice");
+        state.failed = state.return_pending = true;
+        state.return_notice = {routine, variant:"success", activity:"hunt"};
+        context.feedback();
+        assert.equal(shown.length, count + 1, "another transaction can report the same outcome");
+        state.failure_notice = routine + "_review";
+        state.review = routine;
+        state.paused = true;
+        context.feedback();
+        assert.equal(shown.at(-1).title, name + " sem confirmação");
+        state.return_pending = false;
+        pollAgain();
+        assert.equal(shown.at(-1).dismissed, undefined, "review survives return verification");
+    }
+    context.state = {connected:true, failed:true, return_pending:true, failure_notice:null,
+        return_notice:{routine:"purchase", variant:"partial", activity:"fish"}};
+    context.feedback();
+    assert.equal(shown.at(-1).title, "Compra parcial");
+    assert.equal(shown.at(-1).detail, "Retorno à pesca pendente.");
+    context.state.return_notice.routine = "sale";
+    context.feedback();
+    assert.equal(shown.at(-1).title, "Operação não concluída", "partial sale is never a confirmed sale");
+}
+
 async function main() {
+    checkReturnNotices();
     const harness = createHarness();
     const ready = await harness.sendRuntime({
         type: "pokeafk.hub.content.ready",

@@ -535,6 +535,8 @@ pub struct Control {
     return_title: Option<ReturnTitle>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     hunt_return_attempted: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    hunt_return_fallback_attempted: bool,
 }
 
 impl Control {
@@ -667,6 +669,7 @@ impl Control {
         self.return_activity = None;
         self.return_title = None;
         self.hunt_return_attempted = false;
+        self.hunt_return_fallback_attempted = false;
     }
 
     fn return_target(&self) -> Value {
@@ -693,13 +696,15 @@ impl Control {
         Ok(())
     }
 
-    fn claim_hunt_return(&mut self, target: &Value) -> Result<(), String> {
+    fn claim_hunt_return(&mut self, target: &Value, fallback: bool) -> Result<(), String> {
         if !self.return_pending || self.return_activity != Some(ActivityKind::Hunt)
-            || self.hunt_return_attempted || target.is_null() || self.return_target() != *target
+            || self.hunt_return_attempted != fallback || self.hunt_return_fallback_attempted
+            || target.is_null() || self.return_target() != *target
         {
             return Err(SCREEN_PANEL.into());
         }
         self.hunt_return_attempted = true;
+        self.hunt_return_fallback_attempted = fallback;
         Ok(())
     }
 
@@ -971,8 +976,11 @@ pub struct Status {
     pub busy: bool,
     pub paused: bool,
     pub failed: bool,
+    operation_id: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     failure_notice: Option<FailureNotice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    return_notice: Option<ReturnNotice>,
     pub message: String,
     pub next: Option<u64>,
     pub purchase_next: Option<u64>,
@@ -999,7 +1007,9 @@ impl Default for Status {
             busy: false,
             paused: false,
             failed: false,
+            operation_id: 0,
             failure_notice: None,
+            return_notice: None,
             message: "Extensão desconectada".into(),
             next: None,
             purchase_next: None,
@@ -1047,6 +1057,13 @@ enum ToastVariant {
     Partial,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ReturnNotice {
+    routine: Routine,
+    variant: ToastVariant,
+    activity: ActivityKind,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct ToastEvent {
     id: u64,
@@ -1066,6 +1083,23 @@ struct ToastDraft {
 struct OperationResult {
     message: String,
     toast: Option<ToastDraft>,
+    return_error: Option<String>,
+}
+
+impl OperationResult {
+    fn finish_trade(
+        mut self,
+        recorded: bool,
+        return_receipt: &mut Option<ToastDraft>,
+    ) -> Result<Self, String> {
+        if let Some(error) = self.return_error.take() {
+            if !recorded || self.toast.is_none() {
+                return Err(format!("{} · Falha ao voltar ao jogo: {error}", self.message));
+            }
+            *return_receipt = self.toast.take();
+        }
+        Ok(self)
+    }
 }
 
 impl std::fmt::Display for OperationResult {
@@ -2576,7 +2610,9 @@ fn drawer_request(
         "sales_enabled": control.sales_enabled(), "sales_hours": control.sales_hours(),
         "drawer_left": control.drawer_left, "connected": connected, "busy": connected && status.busy,
         "paused": connected && control.paused, "failed": connected && status.failed,
+        "operation_id": connected.then_some(status.operation_id),
         "failure_notice": if connected { status.failure_notice } else { None },
+        "return_notice": if connected { status.return_notice } else { None },
         "review": if connected { control.review } else { None },
         "return_pending": connected && control.return_pending,
         "message": if connected { status.message } else { "Conta desconectada".into() },
@@ -3730,10 +3766,9 @@ impl<W: Write> Bridge<'_, W> {
             || !status.busy
             || !control.return_pending
             || control.return_activity != (!opening).then_some(ActivityKind::Hunt)
-            || (!opening && (control.enabled || control.sales_enabled()))
+            || (opening && control.queue_waiting.is_some())
             || control.paused
             || control.review.is_some()
-            || control.queue_waiting.is_some()
             || test_file(dir, account).try_exists().map_err(|e| e.to_string())?
             || vote_file(dir, account).try_exists().map_err(|e| e.to_string())?
         {
@@ -4296,8 +4331,11 @@ fn shop_action(
                 {
                     return Err(SCREEN_PANEL.into());
                 }
-                current.claim_hunt_return(&target)
+                current.claim_hunt_return(&target, false)
             })?;
+            if located.elapsed() > Duration::from_millis(500) {
+                return Err(SCREEN_PANEL.into());
+            }
         }
         Ok(())
     };
@@ -4489,12 +4527,39 @@ fn temporary_market_block(error: &str) -> bool {
             .any(|reason| error.ends_with(reason))
 }
 
-fn after_market<T: std::fmt::Display>(
-    result: Result<T, String>,
+impl Status {
+    fn show_return_notice(&mut self, routine: Routine, toast: &ToastDraft, origin: Option<ActivityKind>) {
+        let activity = origin.unwrap_or(ActivityKind::Hunt);
+        let detail = match activity {
+            ActivityKind::Fish => "Retorno à pesca pendente.",
+            ActivityKind::Hunt => "Retorno à Hunt pendente.",
+        };
+        self.failed = true;
+        self.return_notice = Some(ReturnNotice { routine, variant: toast.variant, activity });
+        self.message = format!("{}. {detail}", toast.title);
+    }
+
+    fn clear_verified_return(&mut self, control: Control, verified: bool) {
+        if self.return_notice.is_some() && verified && !control.return_pending
+            && control.review.is_none() && !control.paused && self.failure_notice.is_none()
+        {
+            self.return_notice = None;
+            self.failed = false;
+        }
+    }
+}
+
+fn after_market(
+    result: Result<OperationResult, String>,
     restored: Result<(), String>,
-) -> Result<T, String> {
+) -> Result<OperationResult, String> {
     match (result, restored) {
         (result, Ok(())) => result,
+        (Ok(mut outcome), Err(restore)) if outcome.toast.is_some() => {
+            // Only a validated receipt can survive a failed return as a completed trade.
+            outcome.return_error = Some(restore);
+            Ok(outcome)
+        }
         (Ok(message), Err(restore)) => {
             Err(format!("{message} · Falha ao voltar ao jogo: {restore}"))
         }
@@ -4670,11 +4735,9 @@ fn resume_pending_hunt(
         || control.return_activity != Some(ActivityKind::Hunt)
         || control.paused
         || control.review.is_some()
-        || control.queue_waiting.is_some()
-        || control.enabled
-        || control.sales_enabled()
+        // Pending return excludes both scheduled trades, including while closing an away report.
         || (away && attempted_away.contains(character))
-        || (!away && (control.return_title.is_none() || control.hunt_return_attempted))
+        || (!away && (control.return_title.is_none() || control.hunt_return_fallback_attempted))
         || status.document_token.is_none()
         || status.document_href.is_none()
     {
@@ -4698,7 +4761,8 @@ fn resume_pending_hunt(
             return Err(SCREEN_PANEL.to_owned());
         }
         if dispatch {
-            saved.get_mut(character).ok_or(SCREEN_PANEL)?.claim_hunt_return(&control.return_target())?;
+            saved.get_mut(character).ok_or(SCREEN_PANEL)?
+                .claim_hunt_return(&control.return_target(), control.hunt_return_attempted)?;
             atomic_write(&dir.join("identidades.json"), &saved).map_err(|e| e.to_string())?;
         }
         Ok(())
@@ -4909,6 +4973,7 @@ fn run_cycle(
             }
         });
         Ok(OperationResult {
+            return_error: None,
             message: results.join(" · "),
             toast,
         })
@@ -5058,6 +5123,7 @@ fn run_sales(
             messages.push(message);
         }
         Ok(OperationResult {
+            return_error: None,
             message: messages.join(" · "),
             toast: (sold && complete).then(|| ToastDraft {
                 variant: ToastVariant::Success,
@@ -5199,6 +5265,7 @@ impl Status {
 fn screen_failure(error: &str) -> Option<&'static str> {
     Some(match error {
         GAME_LOAD_STALLED => "Carregamento do jogo interrompido",
+        HUNT_RETURN_AVAILABLE => "O jogo ainda oferece o retorno à Hunt",
         SCREEN_COVERED => "Controle coberto",
         "O Resumo ou o Log está cobrindo os controles do jogo."
         | "O Resumo está cobrindo os controles do jogo." => "O Hub não liberou a entrada do jogo",
@@ -5519,6 +5586,7 @@ fn serve_bridge(
                         && let Some((old, notice)) = stalled_documents.get(&character)
                     {
                         status.failed = true;
+                        status.return_notice = None;
                         status.failure_notice = Some(*notice);
                         status.message = notice.title().into();
                         if status.document_token.as_ref().is_none_or(|token| token == old) {
@@ -5580,6 +5648,7 @@ fn serve_bridge(
                             control.return_activity = None;
                             control.return_title = None;
                             control.hunt_return_attempted = false;
+                            control.hunt_return_fallback_attempted = false;
                         }
                         if let Some(review) = test.and_then(TestRequest::review) {
                             control.paused = true;
@@ -5670,6 +5739,8 @@ fn serve_bridge(
             let verifying_return = job == Job::VerifyReturn;
             status.busy = true;
             if !verifying_return {
+                status.operation_id += 1;
+                status.return_notice = None;
                 status.failed = false;
                 status.failure_notice = None;
                 status.quotes.clear();
@@ -5718,6 +5789,7 @@ fn serve_bridge(
             let unconfirmed = Cell::new(false);
             let history_error = Cell::new(false);
             let confirmed_transaction = Cell::new(false);
+            let recorded = || confirmed_transaction.get() && !unconfirmed.get() && !history_error.get();
             let mut current_routine = None;
             let can_buy = || {
                 let Ok(controls) = read_controls(dir) else {
@@ -5756,6 +5828,7 @@ fn serve_bridge(
             }
             let mut spent = None;
             let mut pending_toasts = Vec::new();
+            let mut confirmed_before_return = None;
             let mut return_verified = false;
             #[cfg(feature = "dev-logs")]
             let mut bought_items = false;
@@ -5766,6 +5839,9 @@ fn serve_bridge(
                     |request| bridge.send(request),
                 );
                 return_verified = match proof {
+                    // A reconnect may have lost the first click's reply. Observe once before acting.
+                    Err(error) if error == HUNT_RETURN_AVAILABLE && control.hunt_return_attempted
+                        && last_return_probe.is_none() => false,
                     Err(error) if error == HUNT_RETURN_AVAILABLE || error == AWAY_REPORT_BLOCKING => resume_pending_hunt(
                         dir, account, &status, control, bridge, &mut attempted_away_closes,
                         error == AWAY_REPORT_BLOCKING,
@@ -6116,11 +6192,12 @@ fn serve_bridge(
                     };
                     current_routine = Some(match job { Job::Review(review) => review, _ => routine });
                     confirmed_transaction.set(false);
-                    let result = perform(stage).map(|outcome| {
+                    let result = perform(stage).and_then(|outcome| {
+                        let outcome = outcome.finish_trade(recorded(), &mut confirmed_before_return)?;
                         if !history_error.get() {
                             pending_toasts.extend(outcome.toast);
                         }
-                        outcome.message
+                        Ok(outcome.message)
                     });
                     if history_error.get() {
                         let reason = "Falha ao gravar no Resumo. Confira o resultado no jogo.";
@@ -6178,8 +6255,15 @@ fn serve_bridge(
                     answer = Err("A conta mudou durante a conferência.".into());
                 }
             }
+            // Scheduling and transaction telemetry depend on the trade, not the return probe.
+            let failed_routine = current_routine.filter(|_| answer.is_err());
             if !verifying_return {
                 status.failed = answer.is_err();
+                if status.failed {
+                    confirmed_before_return = None;
+                } else if !return_verified && confirmed_before_return.is_none() && recorded() {
+                    confirmed_before_return = pending_toasts.pop();
+                }
             }
             let before_trade = !unconfirmed.get() && !confirmed_transaction.get();
             let defer_auto = job.auto_routine().is_some()
@@ -6207,15 +6291,17 @@ fn serve_bridge(
                     return_verified,
                     epoch_seconds(),
                 );
-                let failed = current_routine.filter(|_| status.failed);
                 if let Some(test) = test {
                     test.finish(current, unconfirmed.get());
-                } else {
+                } else if confirmed_before_return.is_none()
+                    || current.review == control.review || (!current.paused && current.review.is_none())
+                {
+                    // A different review introduced during the return keeps its own pause.
                     current.finished(
                         control,
                         epoch_seconds(),
                         job,
-                        failed,
+                        failed_routine,
                         unconfirmed.get(),
                         defer_auto,
                     );
@@ -6286,11 +6372,9 @@ fn serve_bridge(
             if status.failed && !verifying_return {
                 status.quotes.clear();
             }
-            if !verifying_return {
-                publish_results(&mut status, pending_toasts);
-            }
             let result_message = answer.unwrap_or_else(|error| error);
             if verifying_return {
+                status.clear_verified_return(current, return_verified);
                 if !status.failed {
                     status.message = if current.return_pending {
                         "Aguardando confirmação do retorno à Hunt.".into()
@@ -6300,7 +6384,7 @@ fn serve_bridge(
                         "Retorno à Hunt verificado.".into()
                     };
                 }
-            } else if let Some(routine) = current_routine.filter(|_| status.failed) {
+            } else if let Some(routine) = failed_routine {
                 let notice = FailureNotice::for_routine(routine, current.review);
                 status.failure_notice = Some(notice);
                 status.message = notice.title().into();
@@ -6321,7 +6405,11 @@ fn serve_bridge(
             }
             #[cfg(feature = "dev-logs")]
             if !verifying_return {
-                let (level, message) = if status.failed {
+                let (level, message) = if let Some(toast) = &confirmed_before_return {
+                    let cause = bridge.failure.map_or("retorno sem confirmação", |(_, category)| category);
+                    let result = if current.return_pending { "pendente" } else { "verificado depois" };
+                    ("aviso", format!("{} · Voltar ao jogo · {cause} · Retorno {result}.", toast.title))
+                } else if status.failed {
                     let reason = automation_failure(&result_message).unwrap_or(
                         "Não foi possível concluir a operação. Confira o estado no jogo.",
                     );
@@ -6359,6 +6447,19 @@ fn serve_bridge(
                     "automacao.agendamento",
                     &status.log_next(),
                 );
+            }
+            if let (Some(routine), Some(toast)) = (current_routine, confirmed_before_return)
+                && current.review.is_none() && !current.paused
+            {
+                if current.return_pending {
+                    status.show_return_notice(routine, &toast, current.return_activity);
+                } else if return_verified {
+                    status.message.clone_from(&toast.title);
+                    pending_toasts.push(toast);
+                }
+            }
+            if !verifying_return {
+                publish_results(&mut status, pending_toasts);
             }
             atomic_write(&path, &status).map_err(|e| e.to_string())?;
         }
@@ -7334,6 +7435,114 @@ mod tests {
     }
 
     #[test]
+    fn only_validated_receipts_survive_a_failed_return() {
+        for quantity in [0, 1] {
+            let mut records = Vec::new();
+            let purchase = run_cycle(
+                Preferences { ball_target: 1, ..Preferences::default() },
+                true,
+                |request| match request["action"].as_str() {
+                    Some("open") => Ok(json!({"opened":true,"balance":5,"stock":{
+                        "Poké Ball":{"stock":0,"price":5,"available":true}
+                    }})),
+                    Some("buy") => Ok(json!({"stock":quantity,"quantity":quantity})),
+                    Some("leave") => Err("return failed".into()),
+                    _ => panic!("unexpected request: {request}"),
+                },
+                || true,
+                |entry| records.push(entry),
+            );
+            assert_eq!(records.len(), quantity);
+            let sale = run_sales(
+                Sales { loot: true, ..Sales::default() },
+                false,
+                &Cell::new(false),
+                |request| match request["phase"].as_str() {
+                    None if request["action"] == "open" => Ok(json!({"opened":true})),
+                    Some("sell_tab" | "loot_tab" | "loot_confirm") => Ok(json!({})),
+                    Some("loot_prepare") => Ok(json!({"count":1})),
+                    Some("loot_result") => Ok(json!({"quantity":quantity,"message":"fixture"})),
+                    None if request["action"] == "leave" => Err("return failed".into()),
+                    _ => panic!("unexpected request: {request}"),
+                },
+            );
+            for (result, title) in [(purchase, "Compra concluída"), (sale, "Venda concluída")] {
+                if quantity == 0 {
+                    assert!(result.unwrap_err().contains("Falha ao voltar ao jogo"));
+                } else {
+                    let outcome = result.unwrap();
+                    assert_eq!(outcome.return_error.as_deref(), Some("return failed"));
+                    assert_eq!(outcome.toast.unwrap().title, title);
+                }
+            }
+        }
+        let error = after_market(Err("missing receipt".into()), Err("return failed".into()))
+            .unwrap_err();
+        assert!(error.contains("missing receipt") && error.contains("return failed"));
+    }
+
+    #[test]
+    fn recorded_trade_keeps_auto_and_only_blocks_until_verified_return() {
+        for job in [Job::Refill, Job::Sale] {
+            let routine = job.auto_routine().unwrap();
+            let mut control = Control::default();
+            control.sales.loot = routine == Routine::Sale;
+            control.sales_enabled = Some(false);
+            control.prefs.ball_target = 1;
+            control.set_auto(routine, true, 100).unwrap();
+            assert_eq!(control.scheduled(100), Some(job));
+            let started = control;
+            control.return_pending = true;
+            control.return_activity = Some(ActivityKind::Hunt);
+            control.paused = true;
+            control.review = Some(routine.into());
+            let trade = || OperationResult {
+                message: "fixture".into(),
+                toast: Some(ToastDraft {
+                    title: "fixture".into(), variant: ToastVariant::Success, detail: None,
+                }),
+                return_error: Some("private cause".into()),
+            };
+            let mut receipt = None;
+            assert!(trade().finish_trade(false, &mut receipt).is_err());
+            assert!(receipt.is_none());
+            let answer = trade().finish_trade(true, &mut receipt);
+            let failed = Some(routine).filter(|_| answer.is_err());
+            assert_eq!(failed, None, "no failed transaction to report");
+            control.finished(started, 110, job, failed, false, false);
+            assert_eq!(control.prefs, started.prefs);
+            assert_eq!(control.sales, started.sales);
+            assert!(!control.paused && control.review.is_none());
+            let due = match routine {
+                Routine::Purchase => 110 + started.prefs.interval().as_secs(),
+                Routine::Sale => 110 + started.sales_interval().as_secs(),
+            };
+            assert_eq!(control.next(), Some(due));
+            assert_eq!(control.scheduled(due), None);
+            let mut status = Status::default();
+            status.show_return_notice(routine, &receipt.unwrap(), control.return_activity);
+            assert_eq!(json!(status)["return_notice"], json!({
+                "routine":routine, "variant":"success", "activity":"hunt"
+            }));
+            assert!(status.failure_notice.is_none() && !status.message.contains("private cause"));
+            status.clear_verified_return(control, false);
+            assert!(status.failed && status.return_notice.is_some());
+            control.confirm_return();
+            assert_eq!(control.scheduled(due), Some(job));
+            status.clear_verified_return(Control {
+                paused: true, review: Some(Review::Sale), ..control
+            }, true);
+            assert!(status.failed && status.return_notice.is_some());
+            status.clear_verified_return(control, true);
+            assert!(!status.failed && status.return_notice.is_none());
+            status.failed = true;
+            status.failure_notice = Some(FailureNotice::SaleReview);
+            status.clear_verified_return(control, true);
+            assert!(status.failed && status.failure_notice == Some(FailureNotice::SaleReview));
+        }
+    }
+
+    #[test]
     fn purchase_and_sale_failures_serialize_only_the_expected_notice_category() {
         assert_eq!(FailureNotice::Purchase.title(), "Compra não concluída");
         assert_eq!(FailureNotice::PurchaseReview.title(), "Compra sem confirmação");
@@ -7486,12 +7695,22 @@ mod tests {
             |pointer| { assert_eq!(pointer, 1); Ok(()) },
         ).unwrap();
         assert_eq!(control.return_target(), target);
-        control.claim_hunt_return(&target).unwrap();
+        assert!(control.claim_hunt_return(&target, true).is_err());
+        control.claim_hunt_return(&target, false).unwrap();
         let mut saved: Control = serde_json::from_value(serde_json::to_value(control).unwrap()).unwrap();
         saved.reconnect(100);
         assert_eq!(saved.return_target(), target);
-        assert!(saved.claim_hunt_return(&target).is_err());
+        assert!(saved.claim_hunt_return(&target, false).is_err());
+        assert!(saved.claim_hunt_return(&json!({"name":"hunt", "title":"Route B"}), true).is_err());
+        saved.claim_hunt_return(&target, true).unwrap();
+        let mut saved: Control = serde_json::from_value(serde_json::to_value(saved).unwrap()).unwrap();
+        saved.reconnect(100);
+        assert!(saved.hunt_return_attempted && saved.hunt_return_fallback_attempted);
+        assert!(saved.claim_hunt_return(&target, true).is_err());
+        assert!(saved.claim_hunt_return(&target, false).is_err());
         assert!(saved.return_pending);
+        saved.confirm_return();
+        assert!(!saved.hunt_return_attempted && !saved.hunt_return_fallback_attempted);
         assert!(ReturnTitle::try_from("🌊".repeat(100)).is_ok());
         assert!(ReturnTitle::try_from("🌊".repeat(101)).is_err());
     }
@@ -7523,7 +7742,7 @@ mod tests {
         ).unwrap_err();
         assert!(failure.contains("O retorno original do Poké Mart mudou."));
         assert!(control.remember_return(ActivityKind::Hunt, &changed).is_err());
-        assert!(control.claim_hunt_return(&changed).is_err());
+        assert!(control.claim_hunt_return(&changed, false).is_err());
         assert_eq!(control.return_target(), original);
         assert!(!control.hunt_return_attempted);
     }
@@ -9758,7 +9977,9 @@ mod tests {
             "action":"recover_game", "origin":GAME,
             "document_href":"https://pokeafk.io/", "document_token":"old"
         }));
-        assert!(load_status(&dir, 1).failed);
+        let failed = load_status(&dir, 1);
+        assert!(failed.failed);
+        assert_eq!(failed.operation_id, 1);
         let pending = read_controls(&dir).unwrap()["fixture"];
         assert!(pending.return_pending && !pending.enabled && !pending.sales_enabled());
         assert_eq!(pending.return_activity, Some(ActivityKind::Hunt));
@@ -9806,13 +10027,43 @@ mod tests {
             "resume":"hunt", "return_to":target
         }));
         assert_eq!(read_controls(&dir).unwrap()["fixture"], pending);
+        // Enabled and due Autos must wait behind the return, never prevent it.
+        edit_control(&dir, 1, "fixture", |control| {
+            control.prefs.ball_target = 1;
+            control.set_auto(Routine::Purchase, true, epoch_seconds())?;
+            control.sales.loot = true;
+            control.set_auto(Routine::Sale, true, epoch_seconds())?;
+            control.queue_waiting = Some(Routine::Purchase);
+            Ok(())
+        }).unwrap();
+        let queued = run("new", None, vec![Err(HUNT_RETURN_AVAILABLE), Err(SCREEN_PANEL)]);
+        assert_eq!(queued.len(), 2);
+        assert!(queued.iter().all(|frame| frame["request"]["action"] == "leave"));
+        assert_eq!(queued[1]["request"]["desktop"], "after_close");
+        assert_eq!(queued[1]["request"]["return_to"], target);
+        let covered = run("new", None, vec![
+            Err(AWAY_REPORT_BLOCKING),
+            Ok(json!({"restored":false})),
+            Err(SCREEN_PANEL),
+        ]);
+        assert_eq!(covered.len(), 3, "queued Auto must allow closing the verified away report");
+        assert!(covered.iter().all(|frame| frame["request"]["action"] == "leave"));
+        assert_eq!(covered[1]["request"]["desktop"], "after_close");
+        assert_eq!(covered[1]["request"]["return_to"], target);
+        assert_eq!(covered[2]["request"]["desktop"], "verify");
+        let waiting = read_controls(&dir).unwrap()["fixture"];
+        assert!(waiting.return_pending && !waiting.hunt_return_attempted);
+        assert!(waiting.enabled && waiting.runs_sales() && waiting.scheduled(epoch_seconds()).is_none());
+        edit_control(&dir, 1, "fixture", |control| { *control = pending; Ok(()) }).unwrap();
         let second = run("new", None, vec![Err(SCREEN_PANEL)]);
         assert_eq!(second[0]["request"]["return_to"], target);
         // Simulate disconnect after authorizing the pointer, before the game confirms it.
-        edit_control(&dir, 1, "fixture", |control| control.claim_hunt_return(&target)).unwrap();
+        edit_control(&dir, 1, "fixture", |control| control.claim_hunt_return(&target, false)).unwrap();
         let restarted = run("restarted", None, vec![Err(HUNT_RETURN_AVAILABLE)]);
         assert_eq!(restarted.len(), 1, "a lost reply must never dispatch another return");
-        assert_eq!(restarted[0]["request"]["return_to"], target);
+        assert_eq!(restarted[0]["request"], json!({
+            "action":"leave", "origin":GAME, "desktop":"verify", "resume":"hunt", "return_to":target
+        }));
         assert!(read_controls(&dir).unwrap()["fixture"].hunt_return_attempted);
         let seat = try_seat_job(&dir).unwrap().unwrap();
         for (activity, pending) in [("fish", true), ("hunt", false)] {
@@ -10012,6 +10263,13 @@ mod tests {
         assert_eq!(control.purchase_due, None);
         assert_eq!(control.queue_waiting, None);
         assert!(!control.return_check_due(120, None, false, true));
+    }
+
+    #[cfg(feature = "dev-logs")]
+    #[test]
+    fn hunt_offer_has_a_fixed_return_diagnostic() {
+        assert_eq!(screen_failure(HUNT_RETURN_AVAILABLE), Some("O jogo ainda oferece o retorno à Hunt"));
+        assert_eq!(screen_failure("hunt_return_available: Route A"), None);
     }
 
     #[test]

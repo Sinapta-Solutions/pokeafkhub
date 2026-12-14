@@ -547,7 +547,7 @@ button:disabled{opacity:.55;cursor:default}
             drag = null;
             delete card.dataset.dragging;
             card.style.translate = "";
-            active = true;
+            active = event;
             slot.hidden = false;
             slot.inert = false;
             const variant = event.variant === "success" || event.variant === "partial" ? event.variant : "error";
@@ -572,6 +572,11 @@ button:disabled{opacity:.55;cursor:default}
         return event => {
             if (active) queue.push(event);
             else present(event);
+            return () => {
+                if (active === event) close();
+                const index = queue.indexOf(event);
+                if (index >= 0) queue.splice(index, 1);
+            };
         };
     }
 
@@ -775,6 +780,8 @@ button:disabled{opacity:.55;cursor:default}
         let error = false;
         let connectionFailedAt = null;
         let lastFailure = "";
+        let lastOperationFailure = "";
+        let dismissReturn;
         let localStateErrorActive = false;
         let pending = Promise.resolve();
         let timer = 0;
@@ -796,9 +803,36 @@ button:disabled{opacity:.55;cursor:default}
                 ? (hasGameCharacter() && performance.now() - connectionFailedAt >= CONNECTION_NOTICE_DELAY_MS
                     ? "connection" : "")
                 : reviewRequestFailed ? "review_request" : state?.failed ? state.failure_notice || "operation" : error ? "request" : "";
-            if (host.hidden || failure === lastFailure) return;
-            lastFailure = failure;
-            if (!failure) return;
+            // Return probes suspend the drawer too. Only a fresh operation resets its notice.
+            if (state?.connected && !state.failed) lastOperationFailure = "";
+            if (dismissReturn && (!state?.return_pending || !state.failed || state.failure_notice || state.review || state.paused)) {
+                dismissReturn();
+                dismissReturn = null;
+            }
+            if (host.hidden) return;
+            if (state?.failed && connectionFailedAt === null && !reviewRequestFailed) {
+                lastFailure = "";
+                const notice = state.failure_notice === null && !state.paused && !state.review && state.return_notice;
+                const title = notice?.routine === "purchase"
+                    ? notice.variant === "success" ? "Compra concluída" : notice.variant === "partial" ? "Compra parcial" : null
+                    : notice?.routine === "sale" && notice.variant === "success" ? "Venda concluída" : null;
+                const detail = notice?.activity === "hunt" ? "Retorno à Hunt pendente."
+                    : notice?.activity === "fish" ? "Retorno à pesca pendente." : null;
+                const key = JSON.stringify([state.account, state.session, state.character, state.operation_id, failure,
+                    title && detail ? [notice.routine, notice.variant, notice.activity] : null]);
+                if (key === lastOperationFailure) return;
+                lastOperationFailure = key;
+                dismissReturn?.();
+                dismissReturn = null;
+                if (title && detail) {
+                    if (state.return_pending) dismissReturn = showToast({variant:"error", title, detail});
+                    return;
+                }
+            } else {
+                if (failure === lastFailure) return;
+                lastFailure = failure;
+                if (!failure) return;
+            }
             const messages = {
                 connection: ["Não foi possível conectar ao Hub"],
                 purchase: ["Compra não concluída"],
@@ -1008,7 +1042,6 @@ button:disabled{opacity:.55;cursor:default}
             if (confirmation.open) confirmation.close();
             if (sideMove) sideMove.reopen = false;
             version++;
-            if (!suspendedUntil) lastFailure = "";
             suspendedUntil = Date.now()+700;
             host.hidden = true;
             schedule(300);

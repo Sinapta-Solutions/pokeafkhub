@@ -89,6 +89,7 @@ enum Action {
 #[serde(rename_all = "snake_case")]
 enum Target {
     Mart,
+    HuntReturn,
     Pc,
     Buy,
     Sell,
@@ -173,7 +174,7 @@ impl Event {
             } => {
                 rect_valid(*rect)
                     && controls.len() <= 10
-                    && covers.len() <= 6
+                    && covers.len() <= 7
                     && controls.iter().all(|control| rect_valid(control.rect))
                     && covers.iter().all(|entry| {
                         entry.points >= 1 && entry.points <= entry.tested && entry.tested <= 9

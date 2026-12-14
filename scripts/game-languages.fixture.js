@@ -79,6 +79,53 @@ function showAnnouncements(coverScreen = false) {
         for (const notice of all) notice.remove();
     };
 }
+async function stackHuntShinies(readOnly = false) {
+    const back = $(".hunt.back");
+    const { left, top, width, height } = back.getBoundingClientRect();
+    const before = [boughtCount, soldCount, restoreCount];
+    let destination;
+    back.addEventListener("click", () => { destination = back.title; }, { once: true });
+    const stack = document.createElement("aside");
+    stack.className = "social-toasts";
+    stack.setAttribute("aria-live", "polite");
+    // Anchor the stack to the fixture HUD so the next card slides over the same control.
+    stack.style.cssText = `position:fixed;z-index:9999;left:${left}px;top:${top}px;width:260px`;
+    root.append(stack);
+    const hits = [];
+    const covering = () => document.elementFromPoint(left + width / 2, top + height / 2)?.closest(".st-card");
+    for (const id of ["older", "newer"]) {
+        const card = document.createElement("article");
+        card.className = "st-card is-shiny is-big";
+        card.setAttribute("role", "status");
+        card.style.cssText = "position:relative;height:96px";
+        card.innerHTML = `<small class="st-eyebrow">Shiny capturado!</small>
+            <div class="st-x"><strong>${id}</strong><div class="st-acts">
+            <button type="button" class="primary" data-st="0">Ver ficha</button></div></div>
+            <button type="button" class="st-close" data-st-close aria-label="Fechar notificação"
+                style="position:absolute;right:0;top:0">×</button>`;
+        stack.prepend(card);
+        const drop = () => {
+            card.classList.add("out");
+            setTimeout(() => card.remove(), 180);
+        };
+        const timer = setTimeout(drop, 8000);
+        card.onclick = event => {
+            hits.push(event.target.closest("[data-st-close]") && covering() === card ? id : "unsafe");
+            clearTimeout(timer);
+            drop();
+        };
+        expect(covering() === card, "new Shiny card must cover the Hunt return");
+        if (id === "older") await new Promise(resolve => setTimeout(resolve, 60));
+    }
+    return () => {
+        equal(hits, readOnly ? [] : ["newer", "older"], "probes are read-only and cleanup clicks only the two X buttons");
+        equal(destination, current[7] + "Route A", "the original Hunt destination was clicked");
+        expect(!stack.childElementCount && $(".hunt.on") && !$(".hunt.back"), "Hunt not restored after Shiny stack");
+        equal([boughtCount, soldCount, restoreCount], [before[0], before[1], before[2] + 1],
+            "Shiny recovery must return once without another transaction");
+        stack.remove();
+    };
+}
 const renderHud = () => {
     hud.innerHTML = `<div class="hud-player"><button class="hud-trainer-name" data-act="trainer">Évoli训练</button>
       <span class="hud-trainer-level">${current[0] === "zh-CN" ? "１２级" : "Lv. 12"}</span></div>
@@ -94,6 +141,25 @@ const renderHud = () => {
     const back = $(".hunt.back");
     if (back) back.onclick = () => { restoreCount++; activity = back.querySelector(".hud-act-rod").hidden ? "hunt" : "fish"; renderHud(); };
 };
+async function duringHuntCooldown(read) {
+    const button = $(".hunt.back");
+    const counter = document.createElement("span");
+    counter.className = "hud-act-n";
+    counter.textContent = "1s";
+    let cleared;
+    setTimeout(() => {
+        button.classList.add("wait");
+        button.setAttribute("aria-disabled", "true");
+        button.append(counter);
+    }, 240);
+    setTimeout(() => button.setAttribute("aria-disabled", "false"), 480);
+    setTimeout(() => button.classList.remove("wait"), 720);
+    setTimeout(() => { counter.remove(); cleared = performance.now(); }, 960);
+    const result = await read();
+    expect(cleared !== undefined && performance.now() - cleared >= 1500,
+        "Hunt offered before the last cooldown signal had cleared for 1.5 seconds");
+    return result;
+}
 function close() {
     modal.hidden = true;
     modal.classList.remove("open");
@@ -688,9 +754,33 @@ async function verifyAwayRecovery() {
             current = locales[1];
             renderHud();
         }
-        at(await ok("leave", { ...leave, desktop: "after_close" }), ".hunt.back").click();
+        const initialShinies = locale === "pt-BR" ? await stackHuntShinies() : null;
+        const locateReturn = () => ok("leave", { ...leave, desktop: "after_close" });
+        const returnButton = at(locale === "en" ? await duringHuntCooldown(locateReturn)
+            : await locateReturn(), ".hunt.back");
+        if (locale === "en") {
+            // A receipt is already confirmed, but the game still offers the same route after one click.
+            const restore = returnButton.onclick;
+            returnButton.onclick = () => { restoreCount++; };
+            returnButton.click();
+            equal((await ask("leave", { ...leave, desktop: "verify" })).error, "hunt_return_available",
+                "a persistent return offer is not proof of an active Hunt");
+            equal([boughtCount, soldCount, restoreCount], [1, 0, 1], "verification repeated an action");
+            returnButton.onclick = () => {
+                root.insertAdjacentHTML("beforeend", '<div class="zone-fade on">Travelling</div>');
+                setTimeout(() => { $(".zone-fade").remove(); restore(); }, 720);
+            };
+            at(await locateReturn(), ".hunt.back").click();
+        } else {
+            returnButton.click();
+        }
         await ok("leave", { ...leave, desktop: "verify" });
-        equal(restoreCount, 1, "return click");
+        equal(restoreCount, locale === "en" ? 2 : 1, "bounded return clicks");
+        if (locale === "en") {
+            expect((await ask("leave", { ...leave, desktop: "after_close" })).error, "third pointer after proof");
+            equal([boughtCount, soldCount, restoreCount], [1, 0, 2], "fallback repeated a transaction");
+        }
+        initialShinies?.();
         current = row;
         document.documentElement.lang = locale;
         item = name;
@@ -715,8 +805,18 @@ async function verifyAwayRecovery() {
         renderHud();
         const unknown = await ask("leave", unknownProbe);
         expect(unknown.error && unknown.error !== "hunt_return_available", "legacy pending adopted a new route");
-        equal((await ask("leave", recoveryProbe)).error, "hunt_return_available",
-            "an available return is not an active Hunt, even with a target");
+        const probeButton = $(".hunt.back");
+        const initialScroll = [scrollX, scrollY];
+        let probeScrolls = 0;
+        probeButton.scrollIntoView = () => { probeScrolls++; };
+        try {
+            equal((await ask("leave", recoveryProbe)).error, "hunt_return_available",
+                "an available return is not an active Hunt, even with a target");
+            equal(probeScrolls, 0, "a return probe must never scroll the game");
+            equal([scrollX, scrollY], initialScroll, "return probe kept the scroll position");
+        } finally {
+            delete probeButton.scrollIntoView;
+        }
         equal(restoreCount, returnsBeforeProbe, "Hunt probe did not click the return button");
         const resumeHunt = { ...recoveryProbe, desktop: "after_close" };
         $(".hunt.back").title = current[7] + "Route B";
@@ -736,7 +836,24 @@ async function verifyAwayRecovery() {
         $("button.close").click();
         const transactions = [boughtCount, soldCount];
         if (locale === "pt-BR") {
-            equal((await ask("leave", recoveryProbe)).error, "hunt_return_available", "return before HUD change");
+            equal((await duringHuntCooldown(() => ask("leave", recoveryProbe))).error,
+                "hunt_return_available", "return before HUD change");
+            $(".hunt.back").classList.add("wait");
+            expect((await ask("leave", resumeHunt)).error, "cooldown reappeared after offer");
+            $(".hunt.back").classList.remove("wait");
+            equal((await ask("leave", recoveryProbe)).error, "hunt_return_available", "return before brief wait");
+            $(".hunt.back").setAttribute("aria-disabled", "true");
+            $(".hunt.back").setAttribute("aria-disabled", "false");
+            await Promise.resolve();
+            expect((await ask("leave", resumeHunt)).error, "a brief intervening cooldown reused an old offer");
+            equal((await ask("leave", recoveryProbe)).error, "hunt_return_available", "return before movement");
+            $(".hunt.back").style.transform = "translateX(5px)";
+            expect((await ask("leave", resumeHunt)).error, "a moved control reused an old offer");
+            $(".hunt.back").style.transform = "";
+            equal((await ask("leave", recoveryProbe)).error, "hunt_return_available", "return before expiry");
+            await new Promise(resolve => setTimeout(resolve, 1100));
+            expect((await ask("leave", resumeHunt)).error, "expired offer yielded a pointer");
+            equal((await ask("leave", recoveryProbe)).error, "hunt_return_available", "return after cooldown");
             $(".hunt.back").classList.remove("back");
             expect((await ask("leave", resumeHunt)).error, "ordinary Hunt toggle accepted as a return");
             renderHud();
@@ -761,8 +878,16 @@ async function verifyAwayRecovery() {
                 "same destination must be offered again before dispatch");
             equal(restoreCount, returnsBeforeProbe, "locating a blocked return clicked it");
         }
+        const lateShinies = locale === "pt-BR" ? await stackHuntShinies(true) : null;
+        if (lateShinies) {
+            expect((await ask("leave", resumeHunt)).error, "late Shiny stack must invalidate the old offer");
+            equal(restoreCount, returnsBeforeProbe, "stale offer clicked through a Shiny card");
+            equal((await ask("leave", recoveryProbe)).error, "hunt_return_available",
+                "the original Hunt needs a fresh offer after the obstruction");
+        }
         at(await ok("leave", resumeHunt), ".hunt.back").click();
         const proof = await ok("leave", recoveryProbe);
+        lateShinies?.();
         equal(proof, {
             restored: true, activity: "hunt", market_open: false, return_visible: false,
         }, "only the fresh post-return probe confirms Hunt");

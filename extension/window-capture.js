@@ -4,7 +4,7 @@
     const type = "pokeafk.hub.dev.windows";
     const types = [
         ["invasion", "#moltres-call, .moltres-invasion"],
-        ["shiny", "aside.social-toasts article.st-card:is(.st-shiny, .shiny, [data-type=shiny], [data-kind=shiny])"],
+        ["shiny", "aside.social-toasts article.st-card:is(.is-shiny, .st-shiny, .shiny, [data-type=shiny], [data-kind=shiny])"],
         ["social", "aside.social-toasts article.st-card"],
         ["coliseum", "#coliseum-live"],
         ["tournament", "#tournament-call, #tournament-wo, #tournament-entries"],
@@ -28,6 +28,7 @@
     const candidates = types.map(([, selector]) => selector).join(",");
     const targets = [
         ["mart", '.hud-quick button.mart[data-act="shop"]'],
+        ["hunt_return", '.hud-quick button.hunt.back[data-act="hunt"]'],
         ["pc", '.hud-topbar button[data-act="pc"]'],
         ["buy", '.mart-mw [data-mart-buy], .mart-mw [data-mart-top][data-mart="buy"]'],
         ["sell", '.mart-mw [data-mart-top][data-mart="sell"], .pcx-sale button[data-pc-sell]'],
