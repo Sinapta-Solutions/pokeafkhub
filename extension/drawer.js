@@ -835,6 +835,7 @@ button:disabled{opacity:.55;cursor:default}
             }
             const messages = {
                 connection: ["Não foi possível conectar ao Hub"],
+                consultation: ["Não foi possível concluir a consulta"],
                 purchase: ["Compra não concluída"],
                 purchase_review: ["Compra sem confirmação", "Use Checar em Compras antes de reativar o Auto."],
                 sale: ["Venda não concluída"],

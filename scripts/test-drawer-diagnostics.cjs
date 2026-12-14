@@ -234,6 +234,16 @@ function checkReturnNotices() {
         context.feedback();
         assert.equal(shown.length, count, "a return probe must not replay the same notice");
     };
+    context.state = {connected:true, account:1, session:"A", failed:true, operation_id:1,
+        failure_notice:"consultation", message:"Controle coberto", return_pending:true, review:null};
+    context.feedback();
+    assert.equal(shown.length, 1);
+    assert.equal(shown[0].title, "Não foi possível concluir a consulta");
+    assert.equal(shown[0].variant, "error");
+    assert.equal(shown[0].detail, undefined);
+    pollAgain();
+    context.state.return_pending = false;
+    pollAgain();
     for (const [routine, name] of [["purchase", "Compra"], ["sale", "Venda"]]) {
         const state = context.state = { connected:true, account:1, session:"A", failed:true,
             failure_notice:routine, operation_id:1, return_pending:true, review:null, paused:false };

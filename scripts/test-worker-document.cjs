@@ -500,7 +500,7 @@ async function startupFixture({ href = url + "#play", status = 524, provider = f
         },
         crypto: { randomUUID: () => "token-doc-A" },
         chrome: { runtime: {
-            id: "fixture", getURL: file => file, getManifest: () => ({ background: { service_worker: "worker-v19.js" } }),
+            id: "fixture", getURL: file => file, getManifest: () => ({ background: { service_worker: "worker-v20.js" } }),
             onMessage: { addListener() {} }, sendMessage: h.send,
         } },
     });

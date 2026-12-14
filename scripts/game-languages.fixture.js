@@ -141,7 +141,7 @@ const renderHud = () => {
     const back = $(".hunt.back");
     if (back) back.onclick = () => { restoreCount++; activity = back.querySelector(".hud-act-rod").hidden ? "hunt" : "fish"; renderHud(); };
 };
-async function duringHuntCooldown(read) {
+async function duringHuntCooldown(read, coverAfter = false) {
     const button = $(".hunt.back");
     const counter = document.createElement("span");
     counter.className = "hud-act-n";
@@ -154,8 +154,20 @@ async function duringHuntCooldown(read) {
     }, 240);
     setTimeout(() => button.setAttribute("aria-disabled", "false"), 480);
     setTimeout(() => button.classList.remove("wait"), 720);
-    setTimeout(() => { counter.remove(); cleared = performance.now(); }, 960);
+    let overlay;
+    const before = [boughtCount, soldCount, restoreCount];
+    setTimeout(() => {
+        counter.remove();
+        if (coverAfter) {
+            overlay = coverHud();
+            setTimeout(() => { overlay.remove(); cleared = performance.now(); }, 400);
+        } else cleared = performance.now();
+    }, 960);
     const result = await read();
+    if (coverAfter) {
+        expect(overlay && !overlay.isConnected && !overlay.dataset.clicked, "unknown cover was touched");
+        equal([boughtCount, soldCount, restoreCount], before, "waiting for a clear point repeated an action");
+    }
     expect(cleared !== undefined && performance.now() - cleared >= 1500,
         "Hunt offered before the last cooldown signal had cleared for 1.5 seconds");
     return result;
@@ -756,7 +768,7 @@ async function verifyAwayRecovery() {
         }
         const initialShinies = locale === "pt-BR" ? await stackHuntShinies() : null;
         const locateReturn = () => ok("leave", { ...leave, desktop: "after_close" });
-        const returnButton = at(locale === "en" ? await duringHuntCooldown(locateReturn)
+        const returnButton = at(["en", "es"].includes(locale) ? await duringHuntCooldown(locateReturn, locale === "es")
             : await locateReturn(), ".hunt.back");
         if (locale === "en") {
             // A receipt is already confirmed, but the game still offers the same route after one click.

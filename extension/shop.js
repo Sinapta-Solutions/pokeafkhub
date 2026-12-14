@@ -749,10 +749,12 @@ async function leaveMart(request) {
     const samePoint = (a, b) => a?.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
     const waitForHunt = (button, verifying) => {
         const dismissed = new Set();
-        let since, last, bounds, previous;
+        let since, last, bounds, previous, obstruction;
+        const timeout = "O botão de retorno à atividade ficou indisponível.";
         // The server can still reject the first second after the HUD countdown disappears.
         const margin = verifying && returnTransition?.leavingMart ? 6000 : 1500;
         return observeScreen(() => {
+            obstruction = undefined;
             if (verifying && returnTransition && returned()) return { restored: true };
             if (verifying && returnTransition && !returnToGame()) {
                 since = undefined;
@@ -772,11 +774,12 @@ async function leaveMart(request) {
             }
             let pointer;
             try {
-                pointer = pointFor(button, request.origin, !verifying);
+                pointer = pointFor(button, request.origin, false);
             } catch (error) {
-                if (!(error instanceof NoticeCovered)) throw error;
+                if (!(error instanceof CoveredControl)) throw error;
+                obstruction = error;
                 // A probe can also run while a trade is under review. It must never click.
-                if (!verifying) closeBlockingNotice(request.origin, error, dismissed);
+                if (!verifying && error instanceof NoticeCovered) closeBlockingNotice(request.origin, error, dismissed);
                 since = undefined;
                 return false;
             }
@@ -786,7 +789,10 @@ async function leaveMart(request) {
             if (now - since < margin) return false;
             if (!sameHunt(button) || !readyHunt(button) || position(button) !== bounds) throw new Error(screenChanged);
             return verifying ? { button, bounds, pointer } : { pointer };
-        }, screenChanged, verifying ? 18000 : 24000, true);
+        }, timeout, verifying ? 18000 : 24000, true).catch(error => {
+            if (error.message !== timeout) throw error;
+            throw obstruction ?? new Error(screenChanged);
+        });
     };
     if (request.desktop === "probe") {
         return { ready: Boolean(heading()) && !marketHasPending() };

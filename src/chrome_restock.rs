@@ -2355,6 +2355,7 @@ impl From<Routine> for Review {
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum FailureNotice {
+    Consultation,
     Purchase,
     PurchaseReview,
     Sale,
@@ -2362,10 +2363,13 @@ enum FailureNotice {
 }
 
 impl FailureNotice {
-    fn for_routine(routine: Routine, review: Option<Review>) -> Self {
+    fn for_job(job: Job, routine: Routine, review: Option<Review>) -> Self {
         match (routine, review) {
             (Routine::Purchase, Some(Review::Purchase)) => Self::PurchaseReview,
             (Routine::Sale, Some(Review::Sale)) => Self::SaleReview,
+            _ if matches!(job, Job::Inspect | Job::SalePreview) => Self::Consultation,
+            #[cfg(feature = "dev-logs")]
+            _ if job == Job::TestLoot(0) => Self::Consultation,
             (Routine::Purchase, _) => Self::Purchase,
             (Routine::Sale, _) => Self::Sale,
         }
@@ -2373,6 +2377,7 @@ impl FailureNotice {
 
     fn title(self) -> &'static str {
         match self {
+            Self::Consultation => "Não foi possível concluir a consulta",
             Self::Purchase => "Compra não concluída",
             Self::PurchaseReview => "Compra sem confirmação",
             Self::Sale => "Venda não concluída",
@@ -2380,8 +2385,9 @@ impl FailureNotice {
         }
     }
 
-    fn diagnostic(self, checkout_failed: bool) -> Diagnostic {
-        match self {
+    fn diagnostic(self, checkout_failed: bool) -> Option<Diagnostic> {
+        Some(match self {
+            Self::Consultation => return None,
             Self::Purchase | Self::PurchaseReview if checkout_failed => {
                 Diagnostic::PurchaseCheckout
             }
@@ -2389,7 +2395,7 @@ impl FailureNotice {
             Self::PurchaseReview => Diagnostic::PurchaseReceipt,
             Self::Sale => Diagnostic::Sale,
             Self::SaleReview => Diagnostic::SaleReceipt,
-        }
+        })
     }
 }
 
@@ -6333,7 +6339,7 @@ fn serve_bridge(
                 last_reload.insert(character.clone(), Instant::now());
                 // A lost acknowledgement can mean the page already navigated.
                 if reload != Ok(false) {
-                    let notice = FailureNotice::for_routine(routine, current.review);
+                    let notice = FailureNotice::for_job(job, routine, current.review);
                     stalled_documents.insert(character.clone(), (token.clone(), notice));
                 }
                 if reload != Ok(true) {
@@ -6385,17 +6391,14 @@ fn serve_bridge(
                     };
                 }
             } else if let Some(routine) = failed_routine {
-                let notice = FailureNotice::for_routine(routine, current.review);
+                let notice = FailureNotice::for_job(job, routine, current.review);
                 status.failure_notice = Some(notice);
                 status.message = notice.title().into();
                 if (job.auto_routine().is_some() || test.and_then(TestRequest::review).is_some())
                     && let Some(state) = dir.parent()
+                    && let Some(diagnostic) = notice.diagnostic(result_message.contains(CHECKOUT_DIAGNOSTIC))
                 {
-                    let checkout_failed = result_message.contains(CHECKOUT_DIAGNOSTIC);
-                    chrome_telemetry::report_automation_failure(
-                        state,
-                        notice.diagnostic(checkout_failed),
-                    );
+                    chrome_telemetry::report_automation_failure(state, diagnostic);
                 }
             } else {
                 status.message = result_message.clone();
@@ -7426,12 +7429,12 @@ mod tests {
             automation_stage(&json!({"action":"sale", "phase":"pc_collection"})),
             Some("Conferir totais do PC")
         );
-        let notice = FailureNotice::for_routine(Routine::Sale, None);
+        let notice = FailureNotice::for_job(Job::Sale, Routine::Sale, None);
         assert_eq!(notice.title(), "Venda não concluída");
-        assert!(matches!(notice.diagnostic(false), Diagnostic::Sale));
-        let review = FailureNotice::for_routine(Routine::Sale, Some(Review::Sale));
+        assert!(matches!(notice.diagnostic(false), Some(Diagnostic::Sale)));
+        let review = FailureNotice::for_job(Job::Sale, Routine::Sale, Some(Review::Sale));
         assert_eq!(review.title(), "Venda sem confirmação");
-        assert!(matches!(review.diagnostic(false), Diagnostic::SaleReceipt));
+        assert!(matches!(review.diagnostic(false), Some(Diagnostic::SaleReceipt)));
     }
 
     #[test]
@@ -7543,6 +7546,35 @@ mod tests {
     }
 
     #[test]
+    fn read_only_checks_never_report_a_failed_trade() {
+        for (job, routine) in [
+            (Job::Inspect, Routine::Purchase),
+            (Job::SalePreview, Routine::Sale),
+            #[cfg(feature = "dev-logs")]
+            (Job::TestLoot(0), Routine::Sale),
+        ] {
+            let notice = FailureNotice::for_job(job, routine, None);
+            assert_eq!(json!(notice), "consultation");
+            assert_eq!(notice.title(), "Não foi possível concluir a consulta");
+            assert!(notice.diagnostic(false).is_none());
+        }
+        assert_eq!(
+            FailureNotice::for_job(Job::SalePreview, Routine::Sale, Some(Review::Sale)),
+            FailureNotice::SaleReview
+        );
+        #[cfg(feature = "dev-logs")]
+        {
+            let quote = TestRequest::Quote { item: TestItem::Ball, expires: 1 };
+            assert_eq!(quote.job(), Job::Inspect);
+            assert_eq!(quote.review(), None);
+            assert_eq!(
+                FailureNotice::for_job(Job::TestLoot(1), Routine::Sale, None),
+                FailureNotice::Sale
+            );
+        }
+    }
+
+    #[test]
     fn purchase_and_sale_failures_serialize_only_the_expected_notice_category() {
         assert_eq!(FailureNotice::Purchase.title(), "Compra não concluída");
         assert_eq!(FailureNotice::PurchaseReview.title(), "Compra sem confirmação");
@@ -7550,15 +7582,15 @@ mod tests {
         assert_eq!(FailureNotice::SaleReview.title(), "Venda sem confirmação");
         let mut status = Status::default();
         assert!(json!(status).get("failure_notice").is_none());
-        status.failure_notice = Some(FailureNotice::for_routine(Routine::Purchase, None));
+        status.failure_notice = Some(FailureNotice::for_job(Job::Refill, Routine::Purchase, None));
         assert_eq!(json!(status)["failure_notice"], "purchase");
-        status.failure_notice = Some(FailureNotice::for_routine(
-            Routine::Purchase,
+        status.failure_notice = Some(FailureNotice::for_job(
+            Job::Refill, Routine::Purchase,
             Some(Review::Purchase),
         ));
         assert_eq!(json!(status)["failure_notice"], "purchase_review");
-        status.failure_notice = Some(FailureNotice::for_routine(
-            Routine::Sale,
+        status.failure_notice = Some(FailureNotice::for_job(
+            Job::Sale, Routine::Sale,
             Some(Review::Sale),
         ));
         assert_eq!(json!(status)["failure_notice"], "sale_review");
@@ -9979,6 +10011,7 @@ mod tests {
         }));
         let failed = load_status(&dir, 1);
         assert!(failed.failed);
+        assert_eq!(failed.failure_notice, Some(FailureNotice::Consultation));
         assert_eq!(failed.operation_id, 1);
         let pending = read_controls(&dir).unwrap()["fixture"];
         assert!(pending.return_pending && !pending.enabled && !pending.sales_enabled());
