@@ -50,6 +50,13 @@ const at = (reply, selector) => {
 
 let item, group, money, current, activity, finishText, boughtCount, soldCount, restoreCount;
 let box, modal, banner, hud, deferCartSlider = false, directCart = false, delayedPurchase = 0, hidePurchaseReceipt = false;
+function coverHud() {
+    root.insertAdjacentHTML("beforeend", `<aside style="position:fixed;inset:0;z-index:9999">
+        <button class="close">Fechar</button><button>Ver</button></aside>`);
+    const overlay = root.lastElementChild;
+    overlay.onclick = () => { overlay.dataset.clicked = "yes"; };
+    return overlay;
+}
 function showAnnouncements(coverScreen = false) {
     const position = coverScreen ? "inset:0;z-index:9999" : "right:0;bottom:0";
     root.insertAdjacentHTML("beforeend", `<aside class="social-toasts" style="position:fixed;right:0;top:0">
@@ -481,6 +488,16 @@ const confirmInDocument = (documentToken, character,
             at(await ok("open", {desktop:"locate"}), "[data-act=shop]");
             equal([noticeCloses, panelCloses, boughtCount, soldCount], [1, 1, 0, 0],
                 "only the notice covering the panel close is dismissed before retrying");
+            const floating = coverHud();
+            setTimeout(() => floating.remove(), 2100);
+            at(await ok("open", { desktop: "locate" }), "[data-act=shop]");
+            expect(!floating.isConnected && !floating.dataset.clicked, "wait out unknown overlay without clicking Fechar");
+            const invasion = coverHud();
+            invasion.id = "moltres-call";
+            invasion.insertAdjacentHTML("afterbegin", '<div class="mc-head"><button class="mc-x">×</button></div>');
+            invasion.querySelector(".mc-x").onclick = event => { event.stopPropagation(); invasion.remove(); };
+            at(await ok("open", { desktop: "locate" }), "[data-act=shop]");
+            expect(!invasion.isConnected && !invasion.dataset.clicked, "only dismiss the invasion through its header X");
         }
 
         const initialAnnouncements = showAnnouncements();
@@ -643,6 +660,23 @@ const confirmInDocument = (documentToken, character,
         at(await sale("close_mart"), ".close").click();
         at(await sale("pc_locate"), "[data-act=pc]");
         if (locale === "pt-BR") {
+            const status = coverHud();
+            status.setAttribute("role", "status");
+            status.replaceChildren();
+            setTimeout(() => status.remove(), 320);
+            at(await sale("pc_locate"), "[data-act=pc]");
+            expect(!status.isConnected && !status.dataset.clicked, "wait for the status covering PC without clicking");
+            const interrupted = coverHud();
+            setTimeout(() => {
+                activity = "hunt";
+                $(".hunt").className = "hunt on";
+                interrupted.remove();
+            }, 240);
+            expect((await ask("sale", { phase: "pc_locate" })).error?.includes("saída da caça"),
+                "recheck activity before returning the PC pointer");
+            expect(!interrupted.dataset.clicked, "no generic dismissal during PC entry");
+            activity = "return";
+            renderHud();
             const noticeOverPc = closeButton => {
                 const { left, top, width, height } = $("[data-act=pc]").getBoundingClientRect();
                 root.insertAdjacentHTML("beforeend", `<aside class="social-toasts" style="position:fixed;z-index:9999;left:${left}px;top:${top}px;width:${width}px;height:${height}px">

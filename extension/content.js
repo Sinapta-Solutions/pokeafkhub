@@ -22,6 +22,9 @@
     let documentHref = location.href;
     let documentToken = crypto.randomUUID();
     let handlingRequest = false;
+    let reconnect = null;
+    let visibilityRevision = 0;
+    let reloading = false;
     let localWorkerFailureActive = false;
     let drawer = null;
     let lastIdentity = null;
@@ -284,8 +287,29 @@
             }
         }).catch(() => {});
     };
+    const clearReconnect = () => {
+        reconnect?.observer.disconnect();
+        reconnect = null;
+    };
+    const reconnectOverlay = () => {
+        const panels = screenPanels();
+        if (panels.length !== 1 || !panels[0].matches('div.reconnect[role="status"]:not(.ok):not(.out)')
+            || !isVisible(panels[0]) || drawer?.isOpen?.() || marketHasPending()
+            || textElements('[role="alertdialog"], [role="dialog"], .mk-ask, .mart-buy-confirm, '
+                + '.mart-batch-confirm, .mart-special, .mart-confirm, .pcx-sale-note, .mart-run, .mart-result').length) {
+            return null;
+        }
+        // A channel switch uses the same panel. Only the title distinguishes it.
+        const words = panels[0].querySelectorAll(".rc-title > .rc-word");
+        if (words.length !== 1 || !isVisible(words[0]) || words[0].textContent !== "Reconectando") return null;
+        return { panel: panels[0], word: words[0] };
+    };
     const validRequest = request => {
         if (!isRecord(request) || request.origin !== ORIGIN) return false;
+        if (request.action === "recover_game") {
+            return hasExactKeys(request, ["action", "origin", "document_href", "document_token"])
+                && request.document_href === documentHref && request.document_token === documentToken;
+        }
         if (request.action === "live_discovery") return validLiveDiscoveryRequest(request);
         if (request.action === "vote") {
             return hasExactKeys(request, ["action", "origin", "desktop"])
@@ -358,6 +382,8 @@
         }
 
         if (message.type !== REQUEST_TYPE) return false;
+        const proof = reconnect?.stalled ? reconnect : null;
+        clearReconnect();
         if (!validId(message.id)) return false;
         if (!hasExactKeys(message, ["type", "id", "documentToken", "character", "request"])) {
             sendResponse({
@@ -389,6 +415,8 @@
             if (message.request.action === "live_discovery") error.diagnosticCode = code;
             return error;
         };
+        const waiting = message.request.action === "open" && message.request.desktop === "wait";
+        const visibility = visibilityRevision;
         const requireCharacter = () => {
             if (!isCurrentDocument() || message.documentToken !== documentToken) {
                 throw requestError("live_discovery.scope.document_changed",
@@ -403,8 +431,24 @@
                 throw requestError("live_discovery.scope.account_changed",
                     "A conta mudou ou está desconectada.");
             }
+            // Reuse the Mart wait's 120 ms checks. A suspended page cannot prove continuity.
+            if (waiting && visibility === visibilityRevision) {
+                const overlay = reconnectOverlay();
+                const now = performance.now();
+                if (reconnect && (overlay?.panel !== reconnect.panel || overlay.word !== reconnect.word
+                    || now - reconnect.last > 500)) clearReconnect();
+                if (overlay && !reconnect) {
+                    const observer = new MutationObserver(clearReconnect);
+                    observer.observe(overlay.panel, {
+                        attributes: true, attributeFilter: ["class", "role", "hidden", "aria-hidden", "style"],
+                    });
+                    observer.observe(overlay.word, { childList: true, characterData: true, subtree: true });
+                    reconnect = { ...overlay, observer, since: now, character: message.character, token: documentToken };
+                }
+                if (reconnect) reconnect.last = now;
+            }
         };
-        if (handlingRequest) {
+        if (handlingRequest || reloading) {
             sendResponse({
                 id: message.id,
                 error: message.request.action === "live_discovery"
@@ -415,6 +459,17 @@
         handlingRequest = true;
         Promise.resolve().then(() => {
             requireCharacter();
+            if (message.request.action === "recover_game") {
+                const overlay = reconnectOverlay();
+                if (!proof || proof.character !== message.character || proof.token !== documentToken
+                    || performance.now() - proof.last > 1000 || !overlay
+                    || overlay.panel !== proof.panel || overlay.word !== proof.word) {
+                    throw new Error("game_recovery_refused");
+                }
+                reloading = true;
+                location.reload();
+                return JSON.stringify({ ok: { reloading: true } });
+            }
             checkHubCharacter = requireCharacter;
             if (message.request.action === "live_discovery") {
                 if (!liveDiscovery) {
@@ -453,12 +508,22 @@
             if (hasExactKeys(response, ["ok"])) {
                 sendResponse({ id: message.id, ok: response.ok });
             } else if (hasExactKeys(response, ["error"]) && typeof response.error === "string") {
-                sendResponse({ id: message.id, error: response.error });
+                if (waiting && response.error === marketUnavailable && reconnect
+                    && reconnect.last - reconnect.since >= 15000) {
+                    reconnect.stalled = true;
+                    const current = reconnect;
+                    setTimeout(() => { if (reconnect === current) clearReconnect(); }, 1000);
+                    sendResponse({ id: message.id, error: "game_load_stalled" });
+                } else sendResponse({ id: message.id, error: response.error });
             } else {
                 throw requestError("live_discovery.result.invalid_schema",
                     "O adaptador retornou uma resposta inválida.");
             }
         }).catch(error => {
+            if (message.request.action === "recover_game" && !reloading) {
+                sendResponse({ id: message.id, error: "game_recovery_refused" });
+                return;
+            }
             const diagnostic = message.request.action === "live_discovery"
                 ? (LIVE_DISCOVERY_ERROR_CODES.has(error?.diagnosticCode)
                     ? error.diagnosticCode
@@ -471,6 +536,7 @@
                     : "Não foi possível concluir o pedido da loja."),
             });
         }).finally(() => {
+            if (!reconnect?.stalled) clearReconnect();
             checkHubCharacter = undefined;
             handlingRequest = false;
         });
@@ -479,7 +545,11 @@
 
     setInterval(publishIdentity, 1500);
     setInterval(publishSummary, 5000);
-    document.addEventListener("visibilitychange", publishIdentity);
+    document.addEventListener("visibilitychange", () => {
+        visibilityRevision++;
+        clearReconnect();
+        publishIdentity();
+    });
     document.addEventListener("click", event => {
         if (event.isTrusted && event.target instanceof Element
             && event.target.closest('button[data-act="liveBonus"][data-lb-hud]')) {

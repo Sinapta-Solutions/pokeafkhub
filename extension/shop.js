@@ -258,6 +258,7 @@ async function reachableControl(origin, read, waitForUnknown = false) {
         if (!notice && !(waitForUnknown && error instanceof CoveredControl)) throw error;
         const panels = screenPanels();
         const sent = new Set();
+        // FEAT 33 recorded a notice covering both HUD entries for 8,964 ms.
         return observeScreen(() => {
             const current = screenPanels();
             if (current.length !== panels.length || current.some((panel, index) => panel !== panels[index])) {
@@ -270,11 +271,24 @@ async function reachableControl(origin, read, waitForUnknown = false) {
                 if (notice) closeBlockingNotice(origin, blocked, sent);
                 return false;
             }
-        }, notice ? noticeCovered : screenCovered, notice ? 6500 : 1800);
+        }, notice ? noticeCovered : screenCovered, notice ? 6500 : 10000);
     }
 }
 
-const pointAfterNotice = (element, origin) => reachableControl(origin, () => pointFor(element, origin));
+const pointAfterNotice = (element, origin) => {
+    const pc = '.hud-topbar button[data-act="pc"]';
+    const enteringPc = element.matches(pc);
+    return reachableControl(origin, () => {
+        if (enteringPc) {
+            requireMarketIdle(false);
+            requireNoPendingMarket();
+            if (screenPanels().length || exactly(textElements(pc), screenChanged) !== element) {
+                throw new Error(screenChanged);
+            }
+        }
+        return pointFor(element, origin);
+    }, enteringPc);
+};
 
 const screenDidNotClose = "O painel do jogo continuou aberto após clicar em Fechar.";
 

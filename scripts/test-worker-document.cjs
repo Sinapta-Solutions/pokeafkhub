@@ -11,20 +11,22 @@ function fixture({ installed = true, openTabs = 0, status = "complete" } = {}) {
     const tab = { id: 7, url, status, active: true };
     let tabs = Array.from({ length: openTabs }, (_, i) => ({ ...tab, id: tab.id + i }));
     let document = "doc-A", loaded = installed, changeAfterPing = false, returnNoDocument = false;
-    let updated, startup, holdProbe = false, releaseProbe;
-    let receive, character = "Atlas", changeDuringRead = [];
+    let updated, startup, disconnect, holdProbe = false, releaseProbe;
+    let content, receive, character = "Atlas", changeDuringRead = [];
     const sends = [], messages = [], frames = [], injections = [];
     const event = { addListener() {} };
     const chrome = {
         runtime: { id: "fixture", onMessage: { addListener(fn) { receive = fn; } }, onInstalled: event,
             onStartup: { addListener(listener) { startup = listener; } },
-            connectNative: () => ({ onMessage: event, onDisconnect: event, postMessage: frame => frames.push(frame) }) },
+            connectNative: () => ({ onMessage: event, onDisconnect: { addListener(fn) { disconnect = fn; } },
+                postMessage: frame => frames.push(frame) }) },
         tabs: {
             query: async () => tabs, get: async () => tab,
             sendMessage: async (_id, message, target) => {
                 messages.push(message.type);
                 sends.push(target);
                 if (target.documentId !== document || !loaded) throw Error("document unavailable");
+                if (content && message.request) return content(message);
                 const reply = { type: "pokeafk.hub.content.pong", nonce: message.nonce,
                     token: "token-" + document, href: url, identity: { character, email: null } };
                 if (changeDuringRead.length) {
@@ -51,6 +53,18 @@ function fixture({ installed = true, openTabs = 0, status = "complete" } = {}) {
     const context = vm.createContext({ chrome, URL, crypto: { randomUUID: () => "nonce" }, setTimeout, clearTimeout, console, tab });
     vm.runInContext(worker, context);
     return { context, sends, frames, messages, injections, startup,
+        bind(fn) { content = fn; },
+        reconnect() {
+            disconnect();
+            vm.runInContext("clearTimeout(reconnectTimer); reconnectTimer = null; connectNative()", context);
+        },
+        duplicateTab() { tabs.push({ ...tab, id: 8 }); },
+        async request(id, request) {
+            context.frame = { id, character, request };
+            vm.runInContext("handleNativeMessage(nativePort, frame)", context);
+            await new Promise(setImmediate);
+            return frames.findLast(frame => frame.id === id);
+        },
         switchAfterPing(...characters) { changeDuringRead = characters; },
         setDocument(value) { document = value; }, race() { changeAfterPing = true; },
         noDocument() { returnNoDocument = true; },
@@ -180,4 +194,252 @@ test("a READY awaiting a probe cannot restore an old same-URL document", async (
     assert.equal(await pending, false);
     assert.equal(h.session(), undefined);
     await h.prepare(); assert.equal(h.session().documentId, "doc-B");
+});
+
+const wait = { action: "open", origin: "https://pokeafk.io", desktop: "wait", items: [] };
+const recover = { action: "recover_game", origin: wait.origin, document_href: url, document_token: "token-doc-A" };
+
+async function gameFixture() {
+    const h = fixture({ openTabs: 1 });
+    await new Promise(setImmediate);
+    class Element {
+        isConnected = true;
+        getClientRects() { return [{}]; }
+        closest() { return null; }
+        querySelector() { return null; }
+        matches(selector) {
+            return this === reconnect && selector === 'div.reconnect[role="status"]:not(.ok):not(.out)';
+        }
+    }
+    const player = new Element(), trainer = new Element(), reconnect = new Element(), panel = new Element();
+    trainer.textContent = "Atlas";
+    player.querySelectorAll = () => [trainer];
+    const state = { now: 0, reloads: 0, actions: [], signal: () => true, trainer, h };
+    const word = new Element(), subtitle = new Element(), spinner = new Element();
+    word.textContent = "Reconectando";
+    state.word = word;
+    reconnect.querySelectorAll = selector => selector === ".rc-title > .rc-word" && state.word ? [state.word] : [];
+    const textNode = { parentNode: word };
+    const observed = new Map();
+    const mutate = (node, type) => {
+        for (const [target, { options, fn }] of observed) {
+            const descendant = target === reconnect || target === node.parentNode;
+            if ((target === node || (options.subtree && descendant)) && options[type]) {
+                fn([{ target: node, type }]);
+                break;
+            }
+        }
+    };
+    state.title = (text, type = "childList") => {
+        word.textContent = text;
+        mutate(type === "characterData" ? textNode : word, type);
+    };
+    state.animate = () => {
+        mutate(subtitle, "childList");
+        mutate(spinner, "attributes");
+    };
+    state.changed = () => mutate(reconnect, "attributes");
+    let receive;
+    const events = {};
+    const window = { addEventListener() {} };
+    window.top = window;
+    const document = {
+        visibilityState: "visible", addEventListener(name, fn) { events[name] = fn; },
+        querySelectorAll(selector) {
+            if (selector === ".hud-player") return [player];
+            const found = [];
+            if (selector.includes(".reconnect") && state.signal(state.now)) found.push(reconnect);
+            if (state.block && selector.includes(state.block)) found.push(panel);
+            return found;
+        },
+    };
+    state.document = document;
+    state.switchTab = () => {
+        document.visibilityState = "hidden";
+        events.visibilitychange();
+        document.visibilityState = "visible";
+        events.visibilitychange();
+    };
+    const context = vm.createContext({
+        window, document, HTMLElement: Element, getComputedStyle: () => ({ visibility: "visible" }),
+        location: { origin: wait.origin, href: url, reload() { state.reloads++; } },
+        crypto: { randomUUID: () => recover.document_token }, AbortController,
+        performance: { now: () => state.now }, setInterval() {},
+        setTimeout(fn, ms) {
+            if (ms !== 120) return setTimeout(fn, ms).unref();
+            state.now += ms;
+            state.tick?.();
+            queueMicrotask(fn);
+        },
+        MutationObserver: class {
+            constructor(fn) { this.fn = fn; }
+            observe(target, options) { observed.set(target, { options, fn: this.fn }); }
+            disconnect() { observed.clear(); }
+        },
+        chrome: { runtime: {
+            id: "fixture", getURL: file => file, getManifest: () => ({ background: { service_worker: "worker.js" } }),
+            onMessage: { addListener(fn) { receive = fn; } }, sendMessage: async () => ({ ok: true }),
+        } },
+    });
+    for (const file of ["shop.js", "content.js"]) {
+        vm.runInContext(fs.readFileSync(path.join(__dirname, "../extension", file), "utf8"), context);
+    }
+    h.bind(message => new Promise(resolve => {
+        state.actions.push(message.request.action);
+        receive(message, { id: "fixture", url: "worker.js" }, resolve);
+    }));
+    return state;
+}
+
+test("a sustained game reconnect requires a fresh host decision and reloads once without replay", async () => {
+    const g = await gameFixture();
+    g.tick = g.animate;
+    assert.equal((await g.h.request(1, wait)).error, "game_load_stalled");
+    g.animate();
+    assert.equal(g.reloads, 0);
+    assert.equal((await g.h.request(2, recover)).ok?.reloading, true);
+    assert.ok((await g.h.request(3, recover)).error);
+    g.h.navigate("doc-B");
+    await g.h.prepare();
+    assert.equal(g.h.session().token, "token-doc-B");
+    assert.ok((await g.h.request(4, recover)).error);
+    assert.equal(g.reloads, 1);
+    assert.deepEqual(g.actions, ["open", "recover_game"]);
+});
+
+test("a spontaneous recovery refuses the reload explicitly and keeps the same document usable", async () => {
+    const g = await gameFixture();
+    assert.equal((await g.h.request(1, wait)).error, "game_load_stalled");
+    g.signal = () => false;
+    assert.equal((await g.h.request(2, recover)).error, "game_recovery_refused");
+    assert.equal(g.reloads, 0);
+    assert.equal(g.h.session().token, recover.document_token);
+    assert.equal((await g.h.request(3, wait)).error, "O Poké Mart ainda não está disponível.");
+    assert.deepEqual(g.actions, ["open", "recover_game", "open"]);
+});
+
+test("a hidden tab refuses before dispatch without invalidating the document", async () => {
+    const g = await gameFixture();
+    assert.equal((await g.h.request(1, wait)).error, "game_load_stalled");
+    g.h.context.tab.active = false;
+    assert.equal((await g.h.request(2, recover)).error, "game_recovery_refused");
+    assert.deepEqual(g.actions, ["open"]);
+    assert.equal(g.reloads, 0);
+});
+
+test("a failed dispatch cannot be reported as a definite refusal", async () => {
+    const g = await gameFixture();
+    assert.equal((await g.h.request(1, wait)).error, "game_load_stalled");
+    g.h.bind(() => { throw new Error("reply lost"); });
+    const reply = await g.h.request(2, recover);
+    assert.ok(reply.error);
+    assert.notEqual(reply.error, "game_recovery_refused");
+    assert.equal(reply.ok, undefined);
+});
+
+test("a missing Mart, brief or interrupted reconnect cannot authorize a reload", async () => {
+    for (const signal of [() => false, now => now > 16000, now => now < 6000 || now > 7000]) {
+        const g = await gameFixture();
+        g.signal = signal;
+        assert.equal((await g.h.request(1, wait)).error, "O Poké Mart ainda não está disponível.");
+        assert.ok((await g.h.request(2, recover)).error);
+        assert.equal(g.reloads, 0);
+    }
+});
+
+test("the bound game must still be safe when the host asks to reload", async () => {
+    for (const change of [
+        g => { g.signal = () => false; }, g => { g.trainer.textContent = "Lyra"; },
+        g => { g.trainer.textContent = ""; }, g => { g.document.visibilityState = "hidden"; },
+        g => { g.block = ".mart-buy-confirm"; }, g => { g.block = ".mart-batch-confirm"; },
+        g => { g.block = ".mart-confirm"; }, g => { g.block = ".mk-ask"; },
+        g => { g.block = ".modal.open"; }, g => { g.block = ".mart-result"; },
+        g => { g.now += 5000; }, g => g.h.duplicateTab(), g => g.h.navigate("doc-B"),
+        g => g.switchTab(), g => g.h.reconnect(), g => g.changed(),
+        g => { g.h.context.tab.active = false; }, g => g.h.setDocument("doc-B"),
+        g => g.h.request(2, { ...recover, extra: true }),
+        g => g.h.request(2, { ...recover, document_token: "other" }),
+        g => g.h.request(2, { ...recover, document_href: url + "#other" }),
+        g => g.h.request(2, { action: "buy", origin: wait.origin }),
+        g => g.h.request(2, { action: "sale", origin: wait.origin }),
+    ]) {
+        const g = await gameFixture();
+        assert.equal((await g.h.request(1, wait)).error, "game_load_stalled");
+        await change(g);
+        assert.ok((await g.h.request(3, recover)).error, String(change));
+        assert.equal(g.reloads, 0, String(change));
+    }
+});
+
+test("a queued transaction or interruption during the wait invalidates recovery", async () => {
+    for (const interrupt of [
+        g => g.switchTab(), g => g.h.reconnect(),
+        g => g.h.request(2, { action: "sale", origin: wait.origin, phase: "loot_result" }),
+        g => g.h.request(2, { action: "buy", origin: wait.origin, desktop: "confirm",
+            name: "Poké Ball", before: 1, quantity: 1, total: 10 }),
+    ]) {
+        const g = await gameFixture();
+        let interruption;
+        g.tick = () => { if (g.now === 12000) interruption = interrupt(g); };
+        assert.notEqual((await g.h.request(1, wait))?.error, "game_load_stalled");
+        await interruption;
+        assert.ok((await g.h.request(3, recover)).error);
+        assert.deepEqual(g.actions, ["open"]);
+        assert.equal(g.reloads, 0);
+    }
+});
+
+test("a disconnect during the final document check cancels the reload before dispatch", async () => {
+    const g = await gameFixture();
+    assert.equal((await g.h.request(1, wait)).error, "game_load_stalled");
+    g.h.holdProbe();
+    const pending = g.h.request(2, recover);
+    await g.h.waitProbe();
+    g.h.reconnect();
+    g.h.release();
+    await pending;
+    assert.ok((await g.h.request(3, recover)).error);
+    assert.deepEqual(g.actions, ["open"]);
+    assert.equal(g.reloads, 0);
+});
+
+test("the channel switch and unknown or absent reconnect titles never authorize a reload", async () => {
+    for (const title of ["Trocando de canal", "Conectado!", "Reconectando outro canal", "", null]) {
+        const g = await gameFixture();
+        if (title === null) g.word = null;
+        else g.title(title);
+        assert.notEqual((await g.h.request(1, wait)).error, "game_load_stalled", title);
+        assert.ok((await g.h.request(2, recover)).error);
+        assert.equal(g.reloads, 0);
+    }
+});
+
+test("even a brief channel change in the same panel cancels continuous reconnect evidence", async () => {
+    for (const type of ["childList", "characterData"]) {
+        const g = await gameFixture();
+        g.tick = () => {
+            if (g.now !== 12000) return;
+            g.title("Trocando de canal", type);
+            g.title("Reconectando", type);
+        };
+        assert.notEqual((await g.h.request(1, wait)).error, "game_load_stalled");
+        assert.ok((await g.h.request(2, recover)).error);
+        assert.equal(g.reloads, 0);
+    }
+});
+
+test("the same reconnect title must remain present until the reload is consumed", async () => {
+    for (const change of [
+        g => { g.word.textContent = "Trocando de canal"; },
+        g => { g.word = null; },
+        g => { g.word.isConnected = false; },
+        g => { g.word = Object.assign(Object.create(g.word), { textContent: "Reconectando" }); },
+        g => { g.title("Trocando de canal"); g.title("Reconectando"); },
+    ]) {
+        const g = await gameFixture();
+        assert.equal((await g.h.request(1, wait)).error, "game_load_stalled");
+        change(g);
+        assert.ok((await g.h.request(2, recover)).error, String(change));
+        assert.equal(g.reloads, 0);
+    }
 });

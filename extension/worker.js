@@ -55,6 +55,7 @@ let nativePort = null;
 let reconnectTimer = null;
 let reconnectDelay = RECONNECT_BASE_MS;
 let activeRequestId = null;
+let gameLoad = null;
 let devActivityEnabled = false;
 let localDevFallbackEnabled = false;
 let localDevActivityCount = 0;
@@ -450,6 +451,7 @@ function connectNative() {
             if (devActivityEnabled) localDevFallbackEnabled = true;
             devActivityEnabled = false;
             nativePort = null;
+            gameLoad = null;
             for (const pending of pendingControls.values()) {
                 clearTimeout(pending.timer);
                 reportDrawerRequestActivity("drawer_bridge_unavailable", pending.request);
@@ -473,22 +475,19 @@ function connectNative() {
 
 function validRequestEnvelope(message) {
     const request = message?.request;
-    const validLiveDiscovery = request => {
-        const base = ["action", "origin", "step", "scan_id"];
-        if (request.origin !== GAME_ORIGIN || typeof request.scan_id !== "string"
-            || !/^[A-Za-z0-9-]{1,64}$/u.test(request.scan_id)) return false;
-        const documents = ["document_href", "document_token"];
+    if (!hasExactKeys(message, ["id", "character", "request"])
+        || typeof message.character !== "string" || !validHudText(message.character)
+        || !isRecord(request) || request.origin !== GAME_ORIGIN) return false;
+    if (request.action === "live_discovery" || request.action === "recover_game") {
+        const fields = ["action", "origin", "document_href", "document_token"];
         if (!isGameUrl(request.document_href) || typeof request.document_token !== "string"
             || request.document_token.length === 0 || request.document_token.length > 128) return false;
-        return request.step === "catalog" && hasExactKeys(request, [...base, ...documents]);
-    };
-    return hasExactKeys(message, ["id", "character", "request"])
-        && typeof message.character === "string" && validHudText(message.character)
-        && isRecord(request)
-        && (request.action === "live_discovery"
-            ? validLiveDiscovery(request)
-            : ["open", "buy", "leave", "sale", "vote"].includes(request.action)
-                && request.origin === GAME_ORIGIN);
+        if (request.action === "recover_game") return hasExactKeys(request, fields);
+        return request.step === "catalog" && typeof request.scan_id === "string"
+            && /^[A-Za-z0-9-]{1,64}$/u.test(request.scan_id)
+            && hasExactKeys(request, [...fields, "step", "scan_id"]);
+    }
+    return ["open", "buy", "leave", "sale", "vote"].includes(request.action);
 }
 
 function validContentReply(reply, id) {
@@ -512,6 +511,7 @@ async function sendToGame(id, character, request) {
     let tab = await findGameTab();
     let session = documentSessions.get(tab.id);
     if (!session || session.href !== tab.url) {
+        if (request.action === "recover_game") throw new Error("A página do PokéAFK mudou antes do pedido.");
         let prepared;
         try {
             prepared = await ensureContent(tab);
@@ -532,6 +532,17 @@ async function sendToGame(id, character, request) {
     if (request.action !== "vote" && current.active !== true) {
         if (liveDiscovery) throw new Error("live_discovery.game.hidden");
         throw new Error("Deixe a aba do PokéAFK ativa para continuar.");
+    }
+    if (request.action === "recover_game") {
+        if (gameLoad?.session !== session || request.document_href !== session.href
+            || request.document_token !== session.token || await currentDocumentId(current) !== session.documentId
+            || !gameLoad?.stalled || gameLoad.identity !== identity || documentSessions.get(tab.id) !== session
+            || identity.tabId !== tab.id || identity.character !== character) {
+            throw new Error("A recuperação do jogo não foi autorizada.");
+        }
+        // A lost reply after dispatch is not proof that the page refused to reload.
+        gameLoad.dispatched = true;
+        gameLoad = null;
     }
     const target = { documentId: session.documentId };
     let reply;
@@ -610,6 +621,9 @@ function handleNativeMessage(port, message) {
     if (!isRecord(message) || !validId(message.id)) return;
 
     const id = message.id;
+    // Only the immediately following native request can consume a stalled wait.
+    const previousLoad = gameLoad;
+    gameLoad = null;
     if (seenRequestIds.has(id)) {
         if (activeRequestId !== id) replyError(port, id,
             message.request?.action === "live_discovery"
@@ -630,14 +644,36 @@ function handleNativeMessage(port, message) {
         return;
     }
 
+    const request = message.request;
+    const waiting = request.action === "open" && request.desktop === "wait";
+    if (waiting && identity?.character === message.character
+        && ![...pendingControls.values()].some(({ request }) => !["state", "asset"].includes(request.action))) {
+        gameLoad = { identity, session: documentSessions.get(identity.tabId), stalled: false };
+    }
+    if (request.action === "recover_game") {
+        if (!previousLoad?.stalled) {
+            replyError(port, id, "game_recovery_refused");
+            return;
+        }
+        gameLoad = previousLoad;
+    }
     activeRequestId = id;
-    void sendToGame(id, message.character, message.request).then(result => {
+    void sendToGame(id, message.character, request).then(result => {
+        if (waiting && result.error === "game_load_stalled") {
+            if (gameLoad?.session && gameLoad.identity === identity
+                && documentSessions.get(identity.tabId) === gameLoad.session) gameLoad.stalled = true;
+            else return replyError(port, id, "A recuperação do jogo não foi autorizada.");
+        }
         post(port, result);
     }).catch(error => {
+        if (request.action === "recover_game" && !previousLoad.dispatched) {
+            return replyError(port, id, "game_recovery_refused");
+        }
         replyError(port, id, message.request.action === "live_discovery"
             ? liveDiscoveryErrorCode(error)
             : error instanceof Error ? error.message : "Não foi possível enviar o pedido à loja.");
     }).finally(() => {
+        if (request.action === "recover_game" || !gameLoad?.stalled) gameLoad = null;
         if (activeRequestId === id) activeRequestId = null;
     });
 }
@@ -698,6 +734,7 @@ async function requestDrawer(message, sender) {
         if (contentSender) reportDrawerRequestActivity("drawer_unauthorized", request);
         throw new Error("Pedido da gaveta não autorizado.");
     }
+    if (!["state", "asset"].includes(request.action)) gameLoad = null;
     let tab;
     try {
         tab = await uniqueGameTab();

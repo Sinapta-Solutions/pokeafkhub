@@ -37,6 +37,8 @@ const MAX_FRAME: usize = 256 * 1024;
 const MAX_POKEMON_ROSTER_ROWS: usize = 64;
 const MAX_SAFE_JS_INTEGER: u64 = 9_007_199_254_740_991;
 const MARKET_UNAVAILABLE: &str = "O Poké Mart ainda não está disponível.";
+const GAME_LOAD_STALLED: &str = "game_load_stalled";
+const GAME_LOAD_NOTICE: &str = "O jogo não terminou de carregar.";
 const SCREEN_PANEL: &str = "A tela do jogo tem um painel que precisa ser conferido.";
 const SCREEN_COVERED: &str = "A tela do jogo está cobrindo o controle esperado.";
 #[cfg(feature = "dev-logs")]
@@ -618,11 +620,12 @@ impl Control {
         }
     }
 
-    fn return_check_due(self, now: u64, manual: Option<Job>, has_test: bool) -> bool {
+    fn return_check_due(self, now: u64, manual: Option<Job>, has_test: bool, idle_due: bool) -> bool {
         self.return_pending
             && (self.queued_for_return(now).is_some()
                 || manual.is_some_and(Job::requires_hunt_return)
-                || has_test)
+                || has_test
+                || (idle_due && manual.is_none() && self.return_activity.is_some()))
     }
 
     fn confirm_return(&mut self) {
@@ -638,6 +641,11 @@ impl Control {
         verified: bool,
         now: u64,
     ) -> Option<Routine> {
+        if job == Job::VerifyReturn
+            && (!self.return_pending || self.return_activity != previous_activity)
+        {
+            return None;
+        }
         if job.requires_hunt_return() || job == Job::VerifyReturn {
             let checking = matches!(job, Job::Inspect | Job::Review(_) | Job::SalePreview);
             #[cfg(feature = "dev-logs")]
@@ -3358,6 +3366,17 @@ impl LiveIdentity {
         }
     }
 
+    fn matches_binding(&self, revision: u64, status: &Status) -> bool {
+        status.connected
+            && self.require_revision(revision).is_ok()
+            && status.session.as_deref() == Some(self.session().as_str())
+            && self.profile.as_ref().is_some_and(|profile| {
+                profile.character == status.character
+                    && profile.token == status.document_token
+                    && profile.href == status.document_href
+            })
+    }
+
     fn update(&mut self, profile: AccountIdentity) {
         if self.character() != profile.character.as_deref() {
             self.revision += 1;
@@ -3512,16 +3531,23 @@ impl<W: Write> Bridge<'_, W> {
 
     fn exchange(&mut self, request: &Value) -> Result<Value, String> {
         self.require_identity()?;
+        self.write_request(request)?;
+        self.read_reply(request)
+    }
+
+    fn write_request(&mut self, request: &Value) -> Result<(), String> {
         self.sequence += 1;
-        let id = self.sequence;
         write_frame(
             &mut self.output,
-            &json!({"id": id, "character": self.character, "request": request}),
+            &json!({"id": self.sequence, "character": self.character, "request": request}),
         )
-        .map_err(|_| "A extensão foi desconectada.".to_owned())?;
+        .map_err(|_| "A extensão foi desconectada.".to_owned())
+    }
+
+    fn read_reply(&self, request: &Value) -> Result<Value, String> {
         let timeout = if request["action"] == "sale" {
             Duration::from_secs(90)
-        } else if request["action"] == "live_discovery" {
+        } else if request["action"] == "live_discovery" || request["action"] == "recover_game" {
             Duration::from_secs(2)
         } else {
             REPLY_TIMEOUT
@@ -3536,7 +3562,7 @@ impl<W: Write> Bridge<'_, W> {
                         "A extensão foi desconectada.",
                     _ => "O painel não respondeu. Confira o resultado no jogo antes de repetir.",
                 })?;
-            if response.id == id {
+            if response.id == self.sequence {
                 self.require_identity()?;
                 return response.ok.ok_or_else(|| {
                     response
@@ -3546,6 +3572,45 @@ impl<W: Write> Bridge<'_, W> {
             }
         }
     }
+
+    fn recover_game(
+        &mut self,
+        dir: &Path,
+        account: u8,
+        status: &Status,
+        control: Control,
+    ) -> Result<bool, String> {
+        let identity = self.identity;
+        let live = identity.lock().map_err(|e| e.to_string())?;
+        let guard = lock_control(dir).map_err(|e| e.to_string())?;
+        let saved = read_controls(dir).map_err(|e| e.to_string())?;
+        if !live.matches_binding(self.revision, status)
+            || live.character() != Some(self.character.as_str())
+            || live.manual.is_some()
+            || !status.busy
+            || status.document_token.is_none()
+            || status.document_href.is_none()
+            || !control.return_pending
+            || control.paused
+            || control.review.is_some()
+            || control_for(dir, account, saved.get(&self.character)) != control
+        {
+            return Ok(false);
+        }
+        let request = json!({
+            "action": "recover_game", "origin": GAME,
+            "document_href": status.document_href, "document_token": status.document_token
+        });
+        self.write_request(&request)?;
+        drop(guard);
+        drop(live);
+        match self.read_reply(&request) {
+            Ok(reply) if reply == json!({"reloading":true}) => Ok(true),
+            Ok(reply) if reply == json!({"reloading":false}) => Ok(false),
+            Err(error) if error == "game_recovery_refused" => Ok(false),
+            _ => Err("Recarga do jogo não confirmada.".into()),
+        }
+    }
 }
 
 #[cfg(feature = "dev-logs")]
@@ -3553,6 +3618,9 @@ fn no_failure_image_for(error: &str) -> bool {
     error.contains("Saldo insuficiente")
         || error.contains(LIMITED_AT_CHECKOUT)
         || error.ends_with(MARKET_UNAVAILABLE)
+        // Keep the short-lived reload proof out of the screenshot path.
+        || error == GAME_LOAD_STALLED
+        || error.ends_with(GAME_LOAD_NOTICE)
 }
 
 #[cfg(feature = "dev-logs")]
@@ -4004,6 +4072,7 @@ struct MarketVisit {
     pending: Value,
     returned: bool,
     closed: bool,
+    load_stalled: bool,
 }
 
 impl MarketVisit {
@@ -4044,6 +4113,7 @@ fn shop_action(
         let reply = open_shop(
             request,
             &mut resume,
+            (!temporary).then_some(&mut visit.load_stalled),
             |resume, return_to| {
                 if !temporary {
                     visit.resume = resume.clone();
@@ -4079,6 +4149,7 @@ fn shop_action(
                 pending: Value::Null,
                 returned: false,
                 closed: false,
+                load_stalled: false,
             };
         }
         return Ok(reply);
@@ -4214,6 +4285,7 @@ fn after_market<T: std::fmt::Display>(
 fn open_shop(
     mut request: Value,
     resume: &mut Value,
+    initial_stall: Option<&mut bool>,
     mut before_open: impl FnMut(&Value, &Value) -> Result<(), String>,
     mut after_leave: impl FnMut(bool),
     mut send: impl FnMut(Value) -> Result<Value, String>,
@@ -4238,9 +4310,20 @@ fn open_shop(
         return Err("O painel não localizou o Poké Mart.".into());
     };
     request["desktop"] = json!("wait");
+    let observed = match send(request.clone()) {
+        Err(error) if error == GAME_LOAD_STALLED => {
+            if let Some(stalled) = initial_stall {
+                *stalled = true;
+                return Err(GAME_LOAD_NOTICE.into());
+            }
+            // A reopen must still use normal cleanup and must never reload the game.
+            Err(MARKET_UNAVAILABLE.to_owned())
+        }
+        result => result,
+    };
     let mut return_to = Value::Null;
     let stock = (|| {
-        let observed = send(request.clone())?;
+        let observed = observed?;
         return_to = observed["return_to"].clone();
         if resume.is_null() {
             before_open(resume, &return_to)?;
@@ -4808,6 +4891,7 @@ impl Status {
 #[cfg(feature = "dev-logs")]
 fn screen_failure(error: &str) -> Option<&'static str> {
     Some(match error {
+        GAME_LOAD_STALLED => "Carregamento do jogo interrompido",
         SCREEN_COVERED => "Controle coberto",
         "O Resumo ou o Log está cobrindo os controles do jogo."
         | "O Resumo está cobrindo os controles do jogo." => "O Hub não liberou a entrada do jogo",
@@ -4990,7 +5074,10 @@ fn serve_bridge(
         );
     }
     activity(dir, account, "info", "Extensão", "Extensão conectada.");
-    let mut return_probe_after = None;
+    let mut last_return_probe: Option<Instant> = None;
+    let mut idle_return_delay = RETURN_CHECK_DELAY;
+    let mut stalled_documents = BTreeMap::<String, (String, FailureNotice)>::new();
+    let mut last_reload = BTreeMap::<String, Instant>::new();
     let mut claim_failure_logged = false;
     let mut publication_failure_logged = false;
     let mut pending_discovery: Option<(LiveDiscoveryTicket, Option<LiveDiscoveryResult>)> = None;
@@ -5005,7 +5092,6 @@ fn serve_bridge(
             .and_then(|profile| profile.character.as_deref());
         let changed = status.session.as_deref() != Some(&session);
         if changed {
-            return_probe_after = None;
             status = Status {
                 connected: character.is_some(),
                 session: Some(session.clone()),
@@ -5024,6 +5110,10 @@ fn serve_bridge(
         let work = if let Some(profile) = profile
             && let Some(character) = profile.character
         {
+            if changed || status.document_token != profile.token || status.document_href != profile.href {
+                last_return_probe = None;
+                idle_return_delay = RETURN_CHECK_DELAY;
+            }
             status.character = Some(character.clone());
             status.email = profile.email;
             status.avatar = profile.avatar;
@@ -5117,7 +5207,18 @@ fn serve_bridge(
                     } else {
                         None
                     };
-                    if control.return_check_due(now, live.manual, has_test) {
+                    if control.return_pending
+                        && let Some((old, notice)) = stalled_documents.get(&character)
+                    {
+                        status.failed = true;
+                        status.failure_notice = Some(*notice);
+                        status.message = notice.title().into();
+                        if status.document_token.as_ref().is_none_or(|token| token == old) {
+                            return Ok((None, None, queue_notice));
+                        }
+                    }
+                    let elapsed = last_return_probe.map_or(Duration::MAX, |last| last.elapsed());
+                    if control.return_check_due(now, live.manual, has_test, elapsed >= idle_return_delay) {
                         if has_vote {
                             seat_job_guard = try_seat_job(dir).map_err(|e| e.to_string())?;
                             if seat_job_guard.is_none() {
@@ -5129,7 +5230,7 @@ fn serve_bridge(
                                 return Ok((None, Some(Job::Vote), queue_notice));
                             }
                         }
-                        if return_probe_after.is_some_and(|after| Instant::now() < after) {
+                        if elapsed < RETURN_CHECK_DELAY {
                             return Ok((None, None, queue_notice));
                         }
                         queue_notice = control.note_return_wait(now).or(queue_notice);
@@ -5196,7 +5297,7 @@ fn serve_bridge(
                     control.review,
                 );
             }
-            if control.return_pending && job.is_none() {
+            if control.return_pending && job.is_none() && !status.failed {
                 status.message = if control.review.is_some() {
                     "Aguardando retorno à Hunt e conferência do resultado.".into()
                 } else {
@@ -5266,6 +5367,7 @@ fn serve_bridge(
             status.message = match job {
                 Job::Inspect | Job::Review(_) => "Consultando estoque…",
                 Job::Sale => "Processando vendas…",
+                Job::VerifyReturn if status.failed => status.message.as_str(),
                 Job::VerifyReturn => "Conferindo retorno à Hunt…",
                 Job::Refill => "Verificando reposição…",
                 Job::TestPurchase => "Testando a compra de uma unidade…",
@@ -5348,17 +5450,12 @@ fn serve_bridge(
             #[cfg(feature = "dev-logs")]
             let mut bought_items = false;
             let mut answer = if job == Job::VerifyReturn {
-                match verify_return_activity(
+                return_verified = verify_return_activity(
                     control.return_activity.unwrap_or(ActivityKind::Hunt),
                     Value::Null,
                     |request| bridge.send(request),
-                ) {
-                    Ok(()) => {
-                        return_verified = true;
-                        Ok("Retorno à Hunt verificado.".to_owned())
-                    }
-                    Err(_) => Ok("Aguardando confirmação do retorno à Hunt.".to_owned()),
-                }
+                ).is_ok();
+                Ok(String::new())
             } else if job == Job::Vote {
                 (|| {
                     let menu = bridge.send(json!({"action":"vote", "desktop":"menu"}))?;
@@ -5736,12 +5833,13 @@ fn serve_bridge(
             }
             #[cfg(feature = "dev-logs")]
             if job.auto_routine().is_some()
+                && !visit.load_stalled
                 && let Err(error) = &answer
             {
                 let stage = bridge.last_stage.unwrap_or("Operação automática");
                 bridge.capture_failure_evidence(stage, Some(error), false);
             }
-            if job.requires_hunt_return() {
+            if job.requires_hunt_return() && !visit.load_stalled {
                 let expected = visit
                     .activity()
                     .or(control.return_activity)
@@ -5751,36 +5849,32 @@ fn serve_bridge(
                         bridge.send(request)
                     })
                     .is_ok();
-                return_probe_after = if return_verified {
-                    None
-                } else {
-                    Some(Instant::now() + RETURN_CHECK_DELAY)
-                };
-            } else if job == Job::VerifyReturn {
-                return_probe_after = if return_verified {
-                    None
-                } else {
-                    Some(Instant::now() + RETURN_CHECK_DELAY)
-                };
             }
-            let review_identity = if matches!(job, Job::Review(_)) {
+            let proof_identity = if return_verified || matches!(job, Job::Review(_)) {
                 Some(bridge.identity.lock().map_err(|e| e.to_string())?)
             } else {
                 None
             };
-            if review_identity.as_ref().is_some_and(|live| live.require_revision(revision).is_err()) {
-                answer = Err("A conta mudou durante a conferência.".into());
+            if proof_identity.as_ref().is_some_and(|live| !live.matches_binding(revision, &status)) {
+                return_verified = false;
+                if matches!(job, Job::Review(_)) {
+                    answer = Err("A conta mudou durante a conferência.".into());
+                }
             }
             if !verifying_return {
                 status.failed = answer.is_err();
             }
+            let before_trade = !unconfirmed.get() && !confirmed_transaction.get();
             let defer_auto = job.auto_routine().is_some()
-                && !unconfirmed.get()
-                && !confirmed_transaction.get()
-                && answer
-                    .as_ref()
-                    .is_err_and(|error| temporary_market_block(error));
-            let (current, queue_notice) = edit_control(dir, account, &character, |current| {
+                && before_trade
+                && answer.as_ref().is_err_and(|error| {
+                    visit.load_stalled || temporary_market_block(error)
+                });
+            let (current, (queue_notice, recover)) = edit_control(dir, account, &character, |current| {
+                let recover = visit.load_stalled
+                    && !matches!(job, Job::Review(_))
+                    && before_trade
+                    && *current == Control { return_activity: visit.activity(), ..control };
                 let waiting = current.finish_return(
                     job,
                     &visit,
@@ -5810,9 +5904,47 @@ fn serve_bridge(
                 } else {
                     waiting
                 };
-                Ok(queue_notice)
+                Ok((queue_notice, recover))
             })?;
-            drop(review_identity);
+            drop(proof_identity);
+            if recover
+                && admission.is_some()
+                && seat_job_guard.is_some()
+                && !current.paused
+                && current.review.is_none()
+                && last_reload.get(&character).is_none_or(|last| {
+                    last.elapsed() >= Duration::from_secs(AUTO_RETRY_DELAY)
+                })
+                && let Some(routine) = current_routine
+                && let Some(token) = &status.document_token
+            {
+                let reload = bridge.recover_game(dir, account, &status, current);
+                last_reload.insert(character.clone(), Instant::now());
+                // A lost acknowledgement can mean the page already navigated.
+                if reload != Ok(false) {
+                    let notice = FailureNotice::for_routine(routine, current.review);
+                    stalled_documents.insert(character.clone(), (token.clone(), notice));
+                }
+                if reload != Ok(true) {
+                    let reason = if reload.is_err() {
+                        "Recarga do jogo sem confirmação. Aguardando nova página."
+                    } else {
+                        "Recarga não iniciada. Aguardando confirmação da atividade."
+                    };
+                    activity(dir, account, "aviso", "automacao.recuperacao", reason);
+                }
+            }
+            if !current.return_pending {
+                stalled_documents.remove(&character);
+            }
+            if job.requires_hunt_return() || verifying_return {
+                last_return_probe = current.return_pending.then(Instant::now);
+                idle_return_delay = if verifying_return && current.return_pending {
+                    (idle_return_delay * 2).min(Duration::from_secs(60))
+                } else {
+                    RETURN_CHECK_DELAY
+                };
+            }
             status.busy = false;
             intervals = Some((current.prefs.hours, current.sales_hours()));
             current.publish(&mut status);
@@ -5833,13 +5965,15 @@ fn serve_bridge(
             }
             let result_message = answer.unwrap_or_else(|error| error);
             if verifying_return {
-                status.message = if current.return_pending {
-                    "Aguardando confirmação do retorno à Hunt.".into()
-                } else if current.paused {
-                    current.review_instruction().into()
-                } else {
-                    result_message.clone()
-                };
+                if !status.failed {
+                    status.message = if current.return_pending {
+                        "Aguardando confirmação do retorno à Hunt.".into()
+                    } else if current.paused {
+                        current.review_instruction().into()
+                    } else {
+                        "Retorno à Hunt verificado.".into()
+                    };
+                }
             } else if let Some(routine) = current_routine.filter(|_| status.failed) {
                 let notice = FailureNotice::for_routine(routine, current.review);
                 status.failure_notice = Some(notice);
@@ -6346,6 +6480,8 @@ mod tests {
         assert!(!evidence.take_attempt(Some("Saldo insuficiente para completar a compra")));
         assert!(!evidence.attempted);
         assert!(!evidence.take_attempt(Some(MARKET_UNAVAILABLE)));
+        assert!(!evidence.take_attempt(Some(GAME_LOAD_STALLED)));
+        assert!(!evidence.take_attempt(Some(GAME_LOAD_NOTICE)));
         assert!(!evidence.attempted);
         assert!(evidence.take_attempt(Some("falha simulada")));
         assert!(!evidence.take_attempt(Some("falha simulada")));
@@ -6877,6 +7013,7 @@ mod tests {
             let result = open_shop(
                 json!({"action": "open", "items": []}),
                 &mut resume,
+                None,
                 |resume, return_to| {
                     if !resume.is_null() {
                         assert_eq!(resume, "fish");
@@ -6929,6 +7066,7 @@ mod tests {
         let result = open_shop(
             json!({"action": "open", "items": items}),
             &mut resume,
+            None,
             |_, _| Ok(()),
             |_| {},
             |request| {
@@ -6970,6 +7108,7 @@ mod tests {
             let result = open_shop(
                 json!({"action": "open", "items": ["Reviver"]}),
                 &mut resume,
+                None,
                 |resume, return_to| {
                     visit.resume = resume.clone();
                     visit.return_to = return_to.clone();
@@ -8863,6 +9002,7 @@ mod tests {
             let error = open_shop(
                 json!({"action":"open", "items":items}),
                 &mut resume,
+                None,
                 |_, _| panic!("origin must not be changed before the market is reachable"),
                 |_| panic!("the market was never opened"),
                 |request| {
@@ -9083,15 +9223,228 @@ mod tests {
     }
 
     #[test]
-    fn return_checks_wait_for_work_and_leave_other_jobs_available() {
-        let idle = Control {
+    fn initial_wait_stall_is_distinct_from_a_reopen_or_other_market_failure() {
+        for (initial, phase, error, expected) in [
+            (true, "wait", GAME_LOAD_STALLED, true),
+            (false, "wait", GAME_LOAD_STALLED, false),
+            (true, "locate", GAME_LOAD_STALLED, false),
+            (true, "wait", "game_load_stalled: timeout", false),
+        ] {
+            let mut stalled = false;
+            let mut resume = Value::Null;
+            let mut actions = Vec::new();
+            let result = open_shop(
+                json!({"action":"open","items":[]}),
+                &mut resume,
+                initial.then_some(&mut stalled),
+                |_, _| Ok(()),
+                |_| panic!("no completed return"),
+                |request| {
+                    actions.push(request["desktop"].clone());
+                    if request["desktop"] == phase {
+                        Err(error.to_owned())
+                    } else {
+                        assert_eq!(request["desktop"], "locate");
+                        Ok(json!({"opened":false}))
+                    }
+                },
+                |_| panic!("no clicks"),
+            );
+            let reason = result.unwrap_err();
+            if !initial {
+                assert!(temporary_market_block(&reason), "a stall before sale must defer the Auto");
+                assert_eq!(reason, MARKET_UNAVAILABLE);
+            }
+            assert_eq!(stalled, expected);
+            assert_eq!(actions.len(), if phase == "wait" { 2 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn stalled_inspection_requests_one_reload_and_rebind_only_checks_the_return() {
+        let root = env::temp_dir().join(format!(
+            "pokehub-stalled-{}-{}",
+            std::process::id(),
+            UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        let dir = root.join("automacao");
+        fs::create_dir_all(&dir).unwrap();
+        let run = |token: &str, manual: Option<Job>, responses: Vec<Result<Value, &str>>| {
+            let identity = Mutex::new(LiveIdentity {
+                revision: 1,
+                profile: AccountIdentity::from_frame(json!({
+                    "type":IDENTITY_TYPE, "character":"fixture", "email":null,
+                    "href":"https://pokeafk.io/", "token":token
+                })),
+                manual,
+            });
+            let (sender, replies) = mpsc::channel();
+            let (mut input, output) = std::os::unix::net::UnixStream::pair().unwrap();
+            input.set_read_timeout(Some(Duration::from_secs(12))).unwrap();
+            let mut bridge = Bridge {
+                identity: &identity,
+                revision: 0,
+                character: String::new(),
+                output,
+                replies,
+                sequence: 0,
+                #[cfg(feature = "dev-logs")]
+                failure: None,
+                #[cfg(feature = "dev-logs")]
+                last_stage: None,
+                #[cfg(feature = "dev-logs")]
+                failure_evidence: None,
+            };
+            std::thread::scope(|scope| {
+                let path = &dir;
+                let host = scope.spawn(move || serve_bridge(path, 1, &mut bridge));
+                let mut frames = Vec::new();
+                for response in responses {
+                    let frame = read_frame(&mut input).unwrap();
+                    sender.send(Reply {
+                        id: frame["id"].as_u64().unwrap(),
+                        ok: response.as_ref().ok().cloned(),
+                        error: response.err().map(str::to_owned),
+                    }).unwrap();
+                    frames.push(frame);
+                }
+                drop(sender);
+                host.join().unwrap().unwrap();
+                while let Ok(frame) = read_frame(&mut input) {
+                    frames.push(frame);
+                }
+                frames
+            })
+        };
+        let frames = run("old", Some(Job::Inspect), vec![
+            Ok(json!({"opened":false})), Err(GAME_LOAD_STALLED),
+            // Disconnect instead of responding to the reload.
+        ]);
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0]["request"]["desktop"], "locate");
+        assert_eq!(frames[1]["request"]["desktop"], "wait");
+        assert_eq!(frames[2]["character"], "fixture");
+        assert_eq!(frames[2]["request"], json!({
+            "action":"recover_game", "origin":GAME,
+            "document_href":"https://pokeafk.io/", "document_token":"old"
+        }));
+        assert!(load_status(&dir, 1).failed);
+        let pending = read_controls(&dir).unwrap()["fixture"];
+        assert!(pending.return_pending && !pending.enabled && !pending.sales_enabled());
+        assert_eq!(pending.return_activity, Some(ActivityKind::Hunt));
+        let seat = try_seat_job(&dir).unwrap().unwrap();
+        for (activity, pending) in [("fish", true), ("hunt", false)] {
+            let frames = run("new", None, vec![Ok(json!({
+                "restored":true, "activity":activity, "market_open":false, "return_visible":false
+            }))]);
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0]["request"]["action"], "leave");
+            assert_eq!(frames[0]["request"]["desktop"], "verify");
+            assert_eq!(frames[0]["request"]["resume"], "hunt");
+            assert_eq!(read_controls(&dir).unwrap()["fixture"].return_pending, pending);
+        }
+        drop(seat);
+        let now = epoch_seconds();
+        edit_control(&dir, 1, "fixture", |control| {
+            control.prefs.ball_target = 1;
+            control.set_auto(Routine::Purchase, true, now)
+        }).unwrap();
+        // A spontaneous recovery reuses the same document and bridge, even with no new jobs.
+        let frames = run("auto", Some(Job::Refill), vec![
+            Ok(json!({"opened":false})), Err(GAME_LOAD_STALLED), Err("game_recovery_refused"),
+            Ok(json!({"restored":true, "activity":"hunt", "market_open":false, "return_visible":false})),
+        ]);
+        assert_eq!(frames.len(), 4);
+        assert_eq!(frames[2]["request"]["action"], "recover_game");
+        assert_eq!(frames[3]["request"]["action"], "leave");
+        assert_eq!(frames[3]["request"]["desktop"], "verify");
+        let resumed = read_controls(&dir).unwrap()["fixture"];
+        assert!(resumed.enabled && !resumed.sales_enabled() && !resumed.return_pending);
+        assert!(resumed.purchase_due.unwrap() >= now + AUTO_RETRY_DELAY);
+        assert_eq!(resumed.scheduled(now), None);
+        assert_eq!(resumed.scheduled(resumed.purchase_due.unwrap()), Some(Job::Refill));
+        edit_control(&dir, 1, "fixture", |control| {
+            control.set_auto(Routine::Purchase, false, now)?;
+            control.review = Some(Review::Purchase);
+            control.paused = true;
+            Ok(())
+        }).unwrap();
+        let frames = run("review", Some(Job::Review(Routine::Purchase)), vec![
+            Ok(json!({"opened":false})), Err(GAME_LOAD_STALLED),
+        ]);
+        assert_eq!(frames.len(), 2);
+        assert!(frames.iter().all(|frame| frame["request"]["action"] == "open"));
+        let blocked = read_controls(&dir).unwrap()["fixture"];
+        assert!(blocked.paused && blocked.return_pending);
+        assert_eq!(blocked.review, Some(Review::Purchase));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recovery_rejects_a_different_character_session_or_document() {
+        let mut live = LiveIdentity::default();
+        live.update(AccountIdentity::from_frame(json!({
+            "type":IDENTITY_TYPE, "character":"fixture", "email":null,
+            "href":"https://pokeafk.io/", "token":"active"
+        })).unwrap());
+        let status = Status {
+            connected: true,
+            character: Some("fixture".into()),
+            session: Some(live.session()),
+            document_href: Some("https://pokeafk.io/".into()),
+            document_token: Some("active".into()),
+            ..Status::default()
+        };
+        assert!(live.matches_binding(1, &status));
+        assert!(!live.matches_binding(0, &status));
+        for stale in [
+            Status { character: Some("other".into()), ..status.clone() },
+            Status { session: None, ..status.clone() },
+            Status { document_token: Some("old".into()), ..status.clone() },
+            Status { document_href: None, ..status.clone() },
+            Status { connected: false, ..status.clone() },
+        ] {
+            assert!(!live.matches_binding(1, &stale));
+        }
+    }
+
+    #[test]
+    fn return_proof_cannot_clear_another_activity_or_transaction_review() {
+        let mut control = Control {
             return_pending: true,
+            return_activity: Some(ActivityKind::Fish),
+            paused: true,
+            review: Some(Review::Sale),
             ..Control::default()
         };
-        assert!(!idle.return_check_due(100, None, false));
-        assert!(!idle.return_check_due(100, Some(Job::Vote), false));
-        assert!(idle.return_check_due(100, Some(Job::Inspect), false));
-        assert!(idle.return_check_due(100, None, true));
+        for (origin, verified, pending) in [
+            (ActivityKind::Hunt, true, true),
+            (ActivityKind::Fish, false, true),
+            (ActivityKind::Fish, true, false),
+        ] {
+            let started = control;
+            control.finish_return(Job::VerifyReturn, &MarketVisit::default(), Some(origin), verified, 100);
+            control.finished(started, 100, Job::VerifyReturn, None, false, false);
+            assert_eq!(control.return_pending, pending);
+            assert_eq!(control.review, Some(Review::Sale));
+            assert!(control.paused);
+            assert_eq!(control.scheduled(100), None);
+        }
+    }
+
+    #[test]
+    fn idle_return_checks_require_an_origin_and_respect_backoff_and_other_jobs() {
+        let idle = Control {
+            return_pending: true,
+            return_activity: Some(ActivityKind::Hunt),
+            ..Control::default()
+        };
+        assert!(!idle.return_check_due(100, None, false, false));
+        assert!(idle.return_check_due(100, None, false, true));
+        assert!(!idle.return_check_due(100, Some(Job::Vote), false, true));
+        assert!(idle.return_check_due(100, Some(Job::Inspect), false, false));
+        assert!(idle.return_check_due(100, None, true, false));
+        assert!(!Control::default().return_check_due(100, None, false, true));
 
         let auto_due = Control {
             return_pending: true,
@@ -9099,8 +9452,8 @@ mod tests {
             purchase_due: Some(100),
             ..Control::default()
         };
-        assert!(auto_due.return_check_due(100, None, false));
-        assert!(!auto_due.return_check_due(99, None, false));
+        assert!(auto_due.return_check_due(100, None, false, false));
+        assert!(!auto_due.return_check_due(99, None, false, true));
     }
 
     #[test]
@@ -9159,7 +9512,7 @@ mod tests {
         control.set_auto(Routine::Purchase, false, 120).unwrap();
         assert_eq!(control.purchase_due, None);
         assert_eq!(control.queue_waiting, None);
-        assert!(!control.return_check_due(120, None, false));
+        assert!(!control.return_check_due(120, None, false, true));
     }
 
     #[test]
