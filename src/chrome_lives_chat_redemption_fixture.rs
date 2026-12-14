@@ -130,8 +130,8 @@ fn chat_receipt_scenario(three_hours: bool) {
                 throw Error('wrong chat');
             document.title = 'pending';
             void ((init) => {{
-                if ('{case}' !== 'alias') return window.fetch('/gql', init);
-                const req = new Request(new URL('/gql', location.href), init);
+                if ('{case}' !== 'alias') return window.fetch('/gql#RedeemCustomReward', init);
+                const req = new Request(new URL('/gql#RedeemCustomReward', location.href), init);
                 // Hold the observer's copy while the real page receives its response.
                 req.clone = () => ({{text: () => new Promise(resolve => {{
                     window.releaseReceipt = () => resolve(init.body);

@@ -60,9 +60,9 @@
         return typeof id === 'string' && id.trim().length > 0;
     }
 
-    async function observe(result, pending) {
+    async function observe(result, pending, replyUrl) {
         // Clone before the page consumes the response, even if the Request body is still being read.
-        const reply = await result.then(r => r.ok && !r.redirected && r.url === endpoint ? r.clone() : null)
+        const reply = await result.then(r => r.ok && !r.redirected && r.url === replyUrl ? r.clone() : null)
             .catch(() => null);
         const found = await pending;
         if (!found.length) return;
@@ -79,11 +79,16 @@
     }
 
     window.fetch = function (resource, options) {
-        let pending;
+        let pending, replyUrl;
         try {
             const request = resource instanceof Request ? resource : null;
-            if ((options?.method ?? request?.method)?.toUpperCase() === 'POST'
-                && new URL(request?.url ?? resource, href).href === endpoint) {
+            if ((options?.method ?? request?.method)?.toUpperCase() === 'POST') {
+                // Twitch labels requests with a fragment, which Fetch omits from the response URL.
+                const url = new URL(request?.url ?? resource, href);
+                url.hash = '';
+                replyUrl = url.href;
+            }
+            if (replyUrl === endpoint || replyUrl?.startsWith(endpoint + '?')) {
                 if (typeof options?.body === 'string') {
                     const found = orders(options.body);
                     if (found.length) pending = found;
@@ -100,7 +105,7 @@
             // An unrecognized payload cannot confirm an order. Leave the page's fetch untouched.
         }
         const result = original.apply(this, arguments);
-        if (pending) observe(result, pending);
+        if (pending) observe(result, pending, replyUrl);
         return result;
     };
 })();

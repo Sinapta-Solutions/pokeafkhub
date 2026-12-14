@@ -195,6 +195,55 @@ function receiptChat(fetch) {
     return {messages, request, location, chat, endpoint};
 }
 
+for (const mode of ["inline", "Request"]) {
+    test(`Twitch chat strips the fragment and pairs only matching GQL queries (${mode})`, async () => {
+        const body = JSON.stringify({operationName:"RedeemCustomReward", variables:{input:{
+            title:"pokeAFK +10% Drop · 1h", cost:200, channelLogin:"alpha", name:"privateName"
+        }}});
+        const done = {data:{redeemCustomReward:{error:null}}};
+        const gql = "https://gql.twitch.tv/gql";
+        const url = gql + "?foo=privateQuery";
+        for (const [target, expected, reply = target, redirected = false, data = done] of [
+            [gql + "#RedeemCustomReward", true, gql],
+            [url + "#RedeemCustomReward", true, url],
+            [url + "#RedeemCustomReward", false, gql],
+            [url, true], [gql + "?", true],
+            ["https://other.invalid/gql?foo=privateQuery", null],
+            ["http://gql.twitch.tv/gql?foo=privateQuery", null],
+            ["https://gql.twitch.tv/other?foo=privateQuery", null],
+            [gql + "extra?foo=privateQuery", null], [gql + "/other", null],
+            [url, false, url, true], [url, false, gql], [url, false, gql + "?foo=other"],
+            [url, false, "https://other.invalid/gql?foo=privateQuery"],
+            [url, false, url, false, {data:{...done.data, redeemOther:{error:null}}}],
+        ]) {
+            let sent = 0;
+            const pending = Promise.resolve({ok:true, redirected, url:reply, clone:() => Response.json(data)});
+            const options = {method:"POST", body};
+            const args = mode === "Request" ? [new Request(target, options)] : [target, options];
+            const {messages, chat} = receiptChat((resource, init) => {
+                assert.equal(resource, args[0]);
+                assert.equal(init, args[1]);
+                sent++;
+                return pending;
+            });
+            assert.equal(chat.fetch(...args), pending);
+            assert.deepEqual(messages.map(m => m.phase), expected === null ? [] :
+                [mode === "Request" ? "reading" : "start"], target);
+            await new Promise(setImmediate);
+            assert.equal(sent, 1);
+            assert.doesNotMatch(JSON.stringify(messages), /privateQuery|privateName/);
+            if (expected === null) {
+                assert.deepEqual(messages, []);
+                continue;
+            }
+            const starts = messages.filter(m => m.phase === "start");
+            assert.equal(starts.length, 1);
+            assert.deepEqual(messages.filter(m => m.phase === "end"),
+                [{phase:"end", id:starts[0].id, ok:expected}], reply);
+        }
+    });
+}
+
 test("Twitch chat pairs the exact batch position and never forwards unrelated input", async () => {
     const {messages, request} = receiptChat();
     const order = (title) => ({ operationName:"RedeemCustomReward",
