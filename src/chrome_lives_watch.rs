@@ -102,11 +102,13 @@ impl Progress {
 #[derive(Default)]
 struct Thumbnail {
     bucket: Cell<Option<u64>>,
+    loading: Cell<bool>,
     texture: RefCell<Option<gtk::gdk::Texture>>,
 }
 
 impl Thumbnail {
-    fn display(self: &Rc<Self>, picture: &gtk::Picture, url: &str) {
+    fn display(self: &Rc<Self>, slot: &idleterino::Preview, url: &str) {
+        let picture = &slot.image;
         let bucket = std::time::UNIX_EPOCH
             .elapsed()
             .unwrap_or_default()
@@ -117,18 +119,22 @@ impl Thumbnail {
             let target = Rc::downgrade(self);
             let Some(channel) = Channel::link(url).filter(|c| c.platform == Platform::Twitch)
             else {
+                slot.thumbnail.set(false);
                 picture.set_paintable(gtk::gdk::Paintable::NONE);
                 return;
             };
             let name = channel.name;
+            self.loading.set(true);
             gtk::glib::MainContext::default().spawn_local(async move {
                 let image = Self::get(&name, bucket).await;
                 if let Some(target) = target.upgrade().filter(|t| t.bucket.get() == Some(bucket)) {
+                    target.loading.set(false);
                     target.texture.replace(image);
                 }
             });
         }
         let paintable = self.texture.borrow();
+        slot.thumbnail.set(self.loading.get() && paintable.is_none());
         if picture.paintable().as_ref() != paintable.as_ref().map(|p| p.upcast_ref()) {
             picture.set_paintable(paintable.as_ref());
         }
@@ -501,8 +507,9 @@ impl LivesPage {
             watch.player.upgrade().as_ref() == Some(view)
                 && watch.account == self.shown_account.get()
         }) {
-            watch.photo.display(&slot.image, &watch.url);
+            watch.photo.display(slot, &watch.url);
         } else {
+            slot.thumbnail.set(false);
             slot.image.set_paintable(gtk::gdk::Paintable::NONE);
         }
     }
@@ -539,9 +546,9 @@ impl LivesPage {
         }
         if watch.account == self.shown_account.get() && watch.account == self.account.get() {
             for slot in &self.previews {
-                slot.footer.update(view, watch.progress);
+                slot.footer.update(self, view, watch.progress);
                 if slot.photo.is_visible() && slot.footer.player.upgrade().as_ref() == Some(view) {
-                    watch.photo.display(&slot.image, &watch.url);
+                    watch.photo.display(slot, &watch.url);
                 }
             }
         }
@@ -767,7 +774,7 @@ impl LivesPage {
             watch.progress = Progress::default();
             if let Some(view) = watch.player.upgrade() {
                 for slot in &self.previews {
-                    slot.footer.update(&view, watch.progress);
+                    slot.footer.update(self, &view, watch.progress);
                 }
             }
         }
@@ -778,6 +785,8 @@ pub(super) struct Footer {
     pub(super) root: gtk::Box,
     pub(super) caption: gtk::Label,
     pub(super) status: gtk::Label,
+    #[cfg(feature = "dev-logs")]
+    pub(super) metrics: gtk::Label,
     player: gtk::glib::WeakRef<WebView>,
     pub(super) sound: gtk::Button,
     pub(super) pause: gtk::Button,
@@ -792,6 +801,7 @@ impl Footer {
         root.add_css_class("lives-watch-info");
         root.set_visible(false);
         let dial = gtk::Overlay::new();
+        dial.set_valign(gtk::Align::Center);
         let ring = gtk::DrawingArea::new();
         ring.set_content_width(38);
         ring.set_content_height(38);
@@ -828,10 +838,13 @@ impl Footer {
         info.set_hexpand(true);
         let caption = label("", "lives-stream");
         let status = label("", "lives-watch-state");
+        let heading = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        caption.set_hexpand(true);
         for line in [&caption, &status] {
             line.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            info.append(line);
+            heading.append(line);
         }
+        info.append(&heading);
         root.append(&info);
         let controls = gtk::Box::new(gtk::Orientation::Horizontal, 2);
         controls.set_valign(gtk::Align::Center);
@@ -843,6 +856,38 @@ impl Footer {
             controls.append(b);
         }
         root.append(&controls);
+        #[cfg(feature = "dev-logs")]
+        let metrics = {
+            let metrics = label("", "lives-watch-metrics");
+            metrics.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            metrics.set_lines(2);
+            metrics.set_visible(false);
+            info.append(&metrics);
+            let bar = root.downgrade();
+            metrics.connect_visible_notify(move |line| {
+                let Some(bar) = bar.upgrade() else { return };
+                if line.is_visible() {
+                    bar.add_css_class("with-metrics");
+                    bar.set_spacing(5);
+                    heading.set_orientation(gtk::Orientation::Horizontal);
+                    heading.set_spacing(5);
+                    controls.set_orientation(gtk::Orientation::Vertical);
+                } else {
+                    bar.remove_css_class("with-metrics");
+                    bar.set_spacing(9);
+                    heading.set_orientation(gtk::Orientation::Vertical);
+                    heading.set_spacing(0);
+                    controls.set_orientation(gtk::Orientation::Horizontal);
+                }
+            });
+            let line = metrics.clone();
+            root.connect_hide(move |_| {
+                line.set_visible(false);
+                line.set_text("");
+                line.set_tooltip_text(None);
+            });
+            metrics
+        };
         Self {
             root,
             sound,
@@ -850,6 +895,8 @@ impl Footer {
             paused: Cell::new(false),
             caption,
             status,
+            #[cfg(feature = "dev-logs")]
+            metrics,
             player: gtk::glib::WeakRef::new(),
             ring,
             seconds,
@@ -871,7 +918,20 @@ impl Footer {
             })
             .map(|w| w.progress)
             .unwrap_or_default();
-        self.update(view, progress);
+        self.update(page, view, progress);
+    }
+
+    #[cfg(feature = "dev-logs")]
+    pub(super) fn set_metrics(&self, text: &str, compact: &str) {
+        let hint = (!text.is_empty()).then_some(text);
+        if self.metrics.tooltip_text().as_deref() != hint {
+            self.metrics.set_tooltip_text(hint);
+        }
+        let text = if (1..206).contains(&self.root.width()) { compact } else { text };
+        if self.metrics.text() != text {
+            self.metrics.set_text(text);
+            self.metrics.set_visible(!text.is_empty());
+        }
     }
 
     #[cfg(test)]
@@ -879,10 +939,12 @@ impl Footer {
         self.seconds.get()
     }
 
-    fn update(&self, view: &WebView, progress: Progress) {
+    fn update(&self, _page: &LivesPage, view: &WebView, progress: Progress) {
         if !self.root.is_visible() || self.player.upgrade().as_ref() != Some(view) {
             return;
         }
+        #[cfg(feature = "dev-logs")]
+        _page.update_twitch_detail(&self.caption.text());
         let seconds = if progress.amount.is_some() {
             progress.played.as_secs().min(CYCLE)
         } else {
@@ -925,6 +987,12 @@ impl Footer {
             }
         }
         let (text, class) = progress.status(Instant::now());
+        #[cfg(feature = "dev-logs")]
+        let text = if class == "warming" && self.root.width() < 206 {
+            format!("Vídeo {}/5", seconds / 60)
+        } else {
+            text
+        };
         if self.status.text() != text {
             self.status.set_label(&text);
             self.status.set_css_classes(&["lives-watch-state", class]);

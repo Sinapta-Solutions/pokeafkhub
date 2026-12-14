@@ -16,6 +16,7 @@ pub(super) struct ChannelTools {
     pub(super) bar: gtk::Box,
     pub(super) search: gtk::Entry,
     pub(super) restore: gtk::MenuButton,
+    pub(super) restore_label: gtk::Label,
     pub(super) refresh: gtk::Button,
     profile: RefCell<Option<Profile>>,
     rows: RefCell<Vec<(String, gtk::Box)>>,
@@ -751,6 +752,7 @@ impl LivesPage {
         search.add_css_class("search");
         search.set_icon_from_icon_name(gtk::EntryIconPosition::Primary, Some("system-search-symbolic"));
         search.set_width_chars(3);
+        search.set_max_width_chars(12);
         search.set_placeholder_text(Some("Buscar canal"));
         search.update_property(&[gtk::accessible::Property::Label("Buscar canal")]);
         let weak = Rc::downgrade(self);
@@ -763,14 +765,10 @@ impl LivesPage {
         let restore = &tools.restore;
         let caption = gtk::Box::new(gtk::Orientation::Horizontal, 5);
         caption.append(&gtk::Image::from_icon_name("edit-undo-symbolic"));
-        let text = label("Restaurar", "tw-restore-label");
-        text.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        caption.append(&text);
-        tools.bar.add_tick_callback(move |bar, _| {
-            let wide = bar.width() >= 245;
-            if text.is_visible() != wide { text.set_visible(wide); }
-            gtk::glib::ControlFlow::Continue
-        });
+        tools.restore_label.set_label("Restaurar");
+        tools.restore_label.add_css_class("tw-restore-label");
+        tools.restore_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        caption.append(&tools.restore_label);
         restore.set_child(Some(&caption));
         restore.add_css_class("tw-restore");
         restore.set_cursor_from_name(Some("pointer"));
@@ -1004,6 +1002,20 @@ impl LivesPage {
         detail.set_hexpand(true);
         detail.set_ellipsize(gtk::pango::EllipsizeMode::End);
         info.append(&detail);
+        // The selection button and the balance already have their own action/amount hints.
+        let title = self
+            .selection_buttons
+            .borrow()
+            .last()
+            .filter(|(channel, _)| channel.platform == Platform::Twitch && channel.name == slug)
+            .and_then(|(_, button)| button.child())
+            .or_else(|| item.first_child());
+        if let Some(title) = title {
+            detail
+                .bind_property("tooltip-text", &title, "tooltip-text")
+                .sync_create()
+                .build();
+        }
         self.twitch_details
             .borrow_mut()
             .insert(slug.to_owned(), detail);
@@ -1072,30 +1084,62 @@ impl LivesPage {
         }
     }
     pub(super) fn update_twitch_detail(&self, slug: &str) {
+        let data = if self.shown_twitch_profile().is_some() {
+            let states = self.program.borrow();
+            channel_detail(
+                &states[self.account_index()],
+                slug,
+                self.watching_twitch(slug),
+                Instant::now(),
+            )
+        } else {
+            ChannelDetail::default()
+        };
+        for slot in &self.previews {
+            if slot.footer.caption.text() == slug && slot.footer.root.is_visible() {
+                let covered = self.video_cover.is_visible()
+                    && self.loaded_channel.borrow().as_ref().is_some_and(|c| c.name == slug);
+                let visible = self.root.is_mapped() && self.twitch_pair.get() && !covered;
+                if visible {
+                    slot.footer.set_metrics(&data.metrics, &data.compact);
+                } else {
+                    slot.footer.set_metrics("", "");
+                }
+            }
+        }
         let rows = self.twitch_details.borrow();
         let Some(detail) = rows.get(slug) else { return };
-        if self.shown_twitch_profile().is_none() {
-            detail.set_visible(false);
-            return;
+        detail.set_visible(!data.notices.is_empty());
+        let hint = (!data.tooltip.is_empty()).then_some(data.tooltip.as_str());
+        if detail.tooltip_text().as_deref() != hint {
+            detail.set_tooltip_text(hint);
         }
-        let states = self.program.borrow();
-        let a = &states[self.account_index()];
-        let watching = self.watching_twitch(slug);
-        let text = channel_detail(a, slug, watching, Instant::now());
-        detail.set_visible(!text.is_empty());
-        detail.set_tooltip_text((!text.is_empty()).then_some(text.as_str()));
-        if detail.text().as_str() != text {
-            detail.set_text(&text);
+        if detail.text().as_str() != data.notices {
+            detail.set_text(&data.notices);
         }
     }
 }
-fn channel_detail(a: &Account, slug: &str, watching: bool, now: Instant) -> String {
+
+#[derive(Default)]
+struct ChannelDetail {
+    notices: String,
+    tooltip: String,
+    metrics: String,
+    compact: String,
+}
+
+fn channel_detail(a: &Account, slug: &str, watching: bool, now: Instant) -> ChannelDetail {
     let prefs = &a.saved.prefs;
     let mut parts = vec![];
+    let mut metrics = vec![];
+    let mut compact = vec![];
+    let mut activity = vec![];
+    let mut brief = vec![];
     if prefs.excluded.contains(slug) {
         parts.push("Fora do Auto".into());
     }
-    if let Some(ch) = a.channels.get(slug) {
+    let channel = a.channels.get(slug);
+    if let Some(ch) = channel {
         if ch.chest {
             parts.push("Baú grátis".into());
         }
@@ -1112,16 +1156,24 @@ fn channel_detail(a: &Account, slug: &str, watching: bool, now: Instant) -> Stri
         if ch.points_disabled {
             parts.push("Pontos desativados".into());
         }
+    }
+    let mut tooltip = parts.clone();
+    if let Some(ch) = channel {
         if ch.gain_shown > 0
             && (prefs.gains == Gains::Always || prefs.gains == Gains::Watching && watching)
         {
-            parts.push(format!("+{} pts", grouped_digits(ch.gain_shown)));
+            let gain = format!("+{} pts", grouped_digits(ch.gain_shown));
+            tooltip.push(gain.clone());
+            brief.push(gain.clone());
+            activity.push(gain);
         }
         if !watching && let Some(end) = ch.cooling.filter(|t| *t > now) {
-            parts.push(format!(
+            let cooldown = format!(
                 "Volta em {} min",
                 end.saturating_duration_since(now).as_secs().div_ceil(60)
-            ));
+            );
+            tooltip.push(cooldown.clone());
+            parts.push(cooldown);
         }
         if watching && ch.balance.is_some() && !ch.points_disabled {
             // goal() falls back to estimates for missing prices. Only display confirmed offers.
@@ -1135,19 +1187,73 @@ fn channel_detail(a: &Account, slug: &str, watching: bool, now: Instant) -> Stri
             };
             if priced {
                 let (_, left) = ch.goal(target, now);
-                parts.push(format!(
-                    "Meta em {} pts · ~{} min",
+                let estimate = format!(
+                    "{} pts · ~{} min",
                     grouped_digits(left),
                     ch.minutes_left(left)
-                ));
+                );
+                tooltip.push(format!("Meta em {estimate}"));
+                let verb = if left == 1 { "Falta" } else { "Faltam" };
+                metrics.push(format!("{verb} {estimate}"));
+                compact.push(format!("{} pts · ~{}m", grouped_digits(left), ch.minutes_left(left)));
             }
         }
         let minutes = ch.watched.as_secs() / 60;
         if minutes > 0 {
-            parts.push(format!("{minutes} min de vídeo"));
+            let video = format!("{minutes} min de vídeo");
+            tooltip.push(video.clone());
+            brief.push(format!("{minutes} min"));
+            activity.push(video);
         }
     }
-    parts.join("  ·  ")
+    if watching && !activity.is_empty() {
+        metrics.push(activity.join(" · "));
+        compact.push(brief.join(" · "));
+    }
+    ChannelDetail {
+        notices: parts.join("  ·  "),
+        tooltip: tooltip.join("  ·  "),
+        metrics: metrics.join("\n"),
+        compact: compact.join("\n"),
+    }
+}
+
+#[test]
+fn twitch_preview_metrics_follow_balance_preferences_and_confirmed_prices() {
+    use std::time::Duration;
+
+    let now = Instant::now();
+    let mut account = Account::default();
+    let package = Package { kind: program::Kind::Xp, hours: 1 };
+    account.saved.prefs.target = Some(package);
+    let ch = account.channels.entry("alpha".into()).or_default();
+    ch.balance = Some(20);
+    ch.gain_shown = 10;
+    ch.watched = Duration::from_secs(299);
+    ch.chest = true;
+    ch.offers_at = Some(now);
+    ch.offers.push(program::Offer {
+        package,
+        cost: 300,
+        available: true,
+        title: "XP".into(),
+    });
+    let detail = channel_detail(&account, "alpha", true, now);
+    assert_eq!(detail.notices, "Baú grátis");
+    assert_eq!(detail.compact, "280 pts · ~140m\n+10 pts · 4 min");
+    assert_eq!(detail.metrics, "Faltam 280 pts · ~140 min\n+10 pts · 4 min de vídeo");
+    assert_eq!(detail.tooltip, "Baú grátis  ·  +10 pts  ·  Meta em 280 pts · ~140 min  ·  4 min de vídeo");
+    assert!(!channel_detail(&account, "alpha", false, now).tooltip.contains("+10"));
+    account.saved.prefs.gains = Gains::Always;
+    let idle = channel_detail(&account, "alpha", false, now);
+    assert!(idle.tooltip.contains("+10 pts") && idle.metrics.is_empty());
+    account.saved.prefs.gains = Gains::Never;
+    account.channels.get_mut("alpha").unwrap().balance = Some(30);
+    assert_eq!(channel_detail(&account, "alpha", true, now).metrics,
+        "Faltam 270 pts · ~135 min\n4 min de vídeo");
+    let expired = now + Duration::from_secs(181);
+    assert_eq!(channel_detail(&account, "alpha", true, expired).metrics, "4 min de vídeo");
+    assert!(channel_detail(&account, "beta", true, now).metrics.is_empty());
 }
 
 // Idleterino twitch.js:326–346,450–460,546,594. Notices contain no chat text.

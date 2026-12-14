@@ -243,6 +243,9 @@ pub(super) struct Owner {
 pub(super) struct Preview {
     pub(super) tile: gtk::Box,
     pub(super) loading: gtk::Label,
+    pub(super) picture: gtk::Overlay,
+    pub(super) cover: Cover,
+    pub(super) thumbnail: Cover,
     pub(super) footer: watch::Footer,
     pub(super) photo: gtk::Button,
     pub(super) image: gtk::Picture,
@@ -272,6 +275,7 @@ impl Preview {
         let badge = label("PRÉVIA", "lives-thumb-badge");
         badge.set_halign(gtk::Align::Start);
         badge.set_valign(gtk::Align::Start);
+        let thumbnail = Cover::new(&surface, Shape::Video);
         surface.add_overlay(&badge);
         photo.set_child(Some(&surface));
         let loading = label("", "lives-video-cover");
@@ -281,7 +285,16 @@ impl Preview {
         loading.set_xalign(0.5);
         loading.set_ellipsize(gtk::pango::EllipsizeMode::End);
         loading.set_visible(false);
+        let picture = gtk::Overlay::new();
+        picture.add_overlay(&photo);
+        picture.set_clip_overlay(&photo, true);
+        picture.add_overlay(&loading);
+        picture.set_clip_overlay(&loading, true);
+        let cover = Cover::new(&picture, Shape::Video);
         Self {
+            picture,
+            cover,
+            thumbnail,
             tile: gtk::Box::new(gtk::Orientation::Vertical, 0),
             loading,
             photo,
@@ -302,6 +315,7 @@ impl Preview {
         self.footer.bind(page, &channel.name, player);
         let Some(view) = player else {
             self.photo.set_visible(false);
+            self.thumbnail.set(false);
             self.image.set_paintable(gtk::gdk::Paintable::NONE);
             return;
         };
@@ -314,6 +328,7 @@ impl Preview {
         // Keep the WebView mapped and decoding. Skip compositing it under a static thumbnail.
         view.set_opacity(if photos { 0.0 } else { 1.0 });
         self.photo.set_visible(photos);
+        if !photos { self.thumbnail.set(false); }
         if photos {
             let action = if focused { "Ver vídeos" } else { "Abrir chat" };
             let title = format!(
@@ -332,6 +347,7 @@ impl Preview {
             self.loading.set_text(&format!("Carregando {}…", channel.name));
         }
         self.loading.set_visible(channel.is_some());
+        self.cover.set_document(channel.is_some());
     }
 
     fn player(&self) -> Option<WebView> {
@@ -344,7 +360,8 @@ impl Preview {
             park(&view, stage, 320, 180);
         }
         self.button.set_visible(false);
-        self.loading.set_visible(false);
+        self.loading_channel(None);
+        self.thumbnail.set(false);
         self.photo.set_visible(false);
         self.image.set_paintable(gtk::gdk::Paintable::NONE);
         self.footer.root.set_visible(false);
@@ -471,17 +488,19 @@ impl LivesPage {
         for (slot, target) in self.previews.iter().zip(tiles) {
             let Some((channel, view, pending)) = target else {
                 slot.loading_channel(None);
+                slot.thumbnail.set(false);
                 slot.photo.set_visible(false);
                 slot.image.set_paintable(gtk::gdk::Paintable::NONE);
                 slot.footer.root.set_visible(false);
                 continue;
             };
-            slot.loading_channel(pending.then_some(channel));
             if pending {
+                slot.loading_channel(Some(channel));
                 slot.present(self, channel, None, false, false);
                 continue;
             }
             if let Some(view) = view {
+                slot.loading_channel(None);
                 let Some(stage) = stage.as_ref() else {
                     continue;
                 };
@@ -512,11 +531,9 @@ impl LivesPage {
                     photos && !self.video_cover.is_visible(),
                     true,
                 );
-                if !self.video_cover.is_visible()
-                    && player.is_some_and(|view| view.is_visible() && view.is_loading())
-                {
-                    slot.loading_channel(Some(channel));
-                }
+                let loading = !self.video_cover.is_visible()
+                    && player.is_some_and(|view| view.is_visible() && view.is_loading());
+                slot.loading_channel(loading.then_some(channel));
                 slot.footer.caption.add_css_class("selected");
             }
         }
@@ -970,6 +987,8 @@ impl LivesPage {
             #[cfg(feature = "dev-logs")]
             if channel.platform == Platform::Twitch {
                 self.prepare_twitch_chat(&media.chat, account);
+            } else {
+                self.chat_cover.observe(&media.chat, &self.chat.root);
             }
             self.observe_media_errors(
                 &media.chat,

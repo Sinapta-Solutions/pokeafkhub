@@ -55,11 +55,26 @@
 .tw-dashboard .tw-metrics { background: #343a3f; }
 .tw-dashboard .tw-metric { padding-left: 12px; padding-right: 4px; }
 .tw-dashboard .tw-metric + .tw-metric { border-left: 1px solid #5d646a; }
-.tw-dashboard .tw-value { font: 600 15px 'IBM Plex Mono'; }
-.tw-dashboard .tw-table { background: #282b30; padding: 0 15px 9px; }
-.tw-dashboard .tw-table-heading { border-bottom: 1px solid #5d646a; }
+.tw-dashboard .tw-metric-title { font: 700 14px 'Barlow Semi Condensed'; color: #e1e4e6; }
+.tw-dashboard .tw-value { font: 600 17px 'IBM Plex Mono'; letter-spacing: -0.45px; }
+.tw-dashboard .tw-table { background: #282b30; padding-bottom: 9px; }
+.tw-dashboard .tw-table > overlay { margin: 0 15px; }
+.tw-dashboard .tw-table-heading {
+    padding: 0 15px;
+    background: #30363c;
+    border-bottom: 1px solid #5d646a;
+}
 .tw-dashboard .tw-heading { font: 700 18px 'Barlow Semi Condensed'; }
-.tw-dashboard .tw-today { color: #d7e8b5; }
+.tw-dashboard .tw-history-title { padding-left: 29px; }
+.tw-dashboard .tw-gains-title { font-size: 17px; }
+.tw-dashboard .tw-signal, .tw-dashboard .tw-today { color: #d7ecb6; }
+.tw-dashboard .tw-today {
+    padding: 3px 8px 3px 7px;
+    letter-spacing: -0.25px;
+    background: linear-gradient(315deg, transparent 3.54px, #202825 3.54px);
+}
+.tw-dashboard .tw-compact-heading .tw-gains-title { font-size: 15px; }
+.tw-dashboard .tw-compact-heading .tw-today { font-size: 12px; padding: 4px 6px 4px 4px; }
 .tw-dashboard .tw-stamp { color: #c1c7ce; }
 .tw-dashboard .tw-stamp, .tw-dashboard .tw-history .tw-origin,
 .tw-dashboard .tw-record { margin-right: 9px; }

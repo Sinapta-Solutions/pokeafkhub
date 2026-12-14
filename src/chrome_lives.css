@@ -154,6 +154,11 @@
     padding: 3px; min-width: 18px; min-height: 23px; border: 0; border-radius: 3px;
     color: #e7ebee; background: #363c42; box-shadow: none;
 }
+/* The two video slots reserve 54 px each for the footer. */
+.lives-watch-info.with-metrics { min-height: 48px; padding: 3px 5px; }
+.lives-watch-info.with-metrics button.lives-stream-control { min-height: 17px; }
+.lives-watch-info.with-metrics .lives-watch-state { font-size: 11px; }
+.lives-watch-metrics { color: #c8dfba; font: 500 11px 'IBM Plex Sans'; }
 .lives-watch-info button.lives-stream-control:hover,
 .lives-watch-info button.lives-stream-control:focus-visible { color: #151920; background: #cbff55; }
 .lives-watch-goal { color: #eff0f2; font: 700 11px 'IBM Plex Mono'; }

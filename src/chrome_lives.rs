@@ -43,7 +43,7 @@ mod dashboard;
 #[path = "chrome_lives_control.rs"]
 mod control;
 
-use crate::chrome_pages::{ErrorToast, heading, note};
+use crate::chrome_pages::{ErrorToast, heading, note, skeleton::{self, Cover, Shape}};
 use gtk::prelude::*;
 use gtk4 as gtk;
 use std::{
@@ -92,6 +92,7 @@ mod channel_surface {
 }
 
 pub(crate) const STYLE: &str = concat!(
+    include_str!("chrome_skeleton.css"), "\n",
     include_str!("chrome_lives.css"), "\n",
     include_str!("chrome_lives_channels.css"), "\n",
     include_str!("chrome_lives_dashboard.css"),
@@ -1001,6 +1002,12 @@ pub(crate) struct LivesPage {
     counts: [gtk::Label; 3],
     empty: EmptySlot,
     list_scroll: gtk::ScrolledWindow,
+    catalog_covers: [Cover; 3],
+    layout: Rc<dyn Fn(i32)>,
+    #[cfg(feature = "lives-media")]
+    chat_cover: Cover,
+    #[cfg(feature = "lives-media")]
+    single_video_cover: Cover,
     player: EmptySlot,
     #[cfg(feature = "lives-media")]
     previews: [idleterino::Preview; 2],
@@ -1891,6 +1898,22 @@ impl LivesPage {
     pub(crate) fn fixture_published_channel_view(&self) -> Option<webkit6::WebView> {
         self.published_channel().then(|| self.channel_pilot.borrow().as_ref().unwrap().view.clone())
     }
+    pub(crate) fn prepare_width(&self, width: i32) {
+        (self.layout)(width);
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        if width > 0 && idleterino::enabled() {
+            let padding = lives_inset(width, self.twitch_pair.get());
+            self.dashboard.layout(width - 2 * padding);
+        }
+    }
+
+    pub(crate) fn catalog_pending(&self, pending: bool) {
+        let pending = pending && !self.complete.get() && self.display_catalog.borrow().is_empty()
+            && self.manual.borrow()[self.account_index()].is_empty() && self.selection_buttons.borrow().is_empty();
+        if pending { self.catalog_covers[0].below_headers(&self.list); }
+        for cover in &self.catalog_covers { cover.set(pending); }
+    }
+
     pub(crate) fn catalog_waiting(&self) {
         self.empty.root.set_visible(false);
         self.list_scroll.set_visible(true);
@@ -2126,8 +2149,10 @@ impl LivesPage {
         self.viewers.borrow_mut().clear();
         self.selected.borrow_mut().take();
         self.set_video_hidden(false);
+        self.catalog_pending(false);
         self.complete.set(false);
         self.refresh();
+        self.catalog_pending(self.root.is_mapped());
     }
 
     #[cfg(test)]
@@ -2296,6 +2321,7 @@ impl LivesPage {
 
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
     pub(crate) fn show_game_wait(&self, connected: bool) {
+        self.catalog_pending(false);
         if !self.twitch_pair.get() || self.selected.borrow().is_some()
             || self.auto_scope.borrow().is_some() || !self.catalog.borrow().is_empty()
         {
@@ -2365,8 +2391,13 @@ impl LivesPage {
     fn show_selection(self: &Rc<Self>, _recover: bool) {
         let selection = self.selected.borrow();
         #[cfg(feature = "lives-media")]
-        self.twitch_pair.set(idleterino::enabled()
-            && selection.as_ref().map(|channel| channel.platform).or(self.filter.get()) != Some(Platform::Kick));
+        {
+            let pair = idleterino::enabled()
+                && selection.as_ref().map(|channel| channel.platform).or(self.filter.get()) != Some(Platform::Kick);
+            if self.twitch_pair.replace(pair) != pair {
+                self.prepare_width(self.root.width());
+            }
+        }
         self.video_toggle.set_visible(selection.is_some());
         #[cfg(feature = "lives-media")]
         self.video_resume.set_visible(selection.as_ref().is_some_and(|c| c.platform == Platform::Twitch));
@@ -2479,6 +2510,11 @@ impl LivesPage {
             self.cancel_selection_resume();
             self.invalidate_video_visibility();
             self.error.clear_action();
+        }
+        #[cfg(feature = "lives-media")]
+        if hidden {
+            self.previews[0].cover.set(false);
+            self.single_video_cover.set(false);
         }
         self.video_cover.set_visible(hidden);
         #[cfg(feature = "lives-media")]
@@ -4133,6 +4169,9 @@ impl LivesPage {
     #[cfg(feature = "lives-media")]
     fn attach_video(self: &Rc<Self>, player: &webkit6::WebView, account: u8) {
         self.player.root.add_overlay(player);
+        if !self.twitch_pair.get() {
+            self.single_video_cover.observe(player, &self.player.root);
+        }
         if self.video_cover.parent().is_some() {
             self.player.root.remove_overlay(&self.video_cover);
         }
@@ -4671,6 +4710,7 @@ impl LivesPage {
             }
             self.attach_video(&media.player, account);
             self.chat.root.add_overlay(&media.chat);
+            self.chat_cover.observe(&media.chat, &self.chat.root);
             self.observe_media_errors(&media.chat, account, "chat", "Não foi possível carregar o chat.");
             self.observe_chat_balance(&media.chat, account);
             *surface = Some((account, media));
@@ -4738,6 +4778,7 @@ impl LivesPage {
                 let prefs = &accounts[self.account_index()].saved.prefs;
                 prefs.favorites.union(&prefs.excluded).any(|name| !prefs.removed.contains(name))
             });
+        if has_channels || self.complete.get() { self.catalog_pending(false); }
         let empty = self.complete.get() && !has_channels;
         self.empty.root.set_visible(empty);
         self.list_scroll.set_visible(!empty);
@@ -5174,6 +5215,11 @@ impl LivesPage {
     }
 }
 
+fn lives_inset(width: i32, pair: bool) -> i32 {
+    let inset = crate::chrome_pages::content_inset(width);
+    if width < 760 || (pair && width <= 910) { inset } else { inset.max(width / 20) }
+}
+
 pub(crate) fn build(
     account: Rc<Cell<u8>>,
     open_official: Rc<OpenOfficial>,
@@ -5181,6 +5227,7 @@ pub(crate) fn build(
 ) -> Rc<LivesPage> {
     let root = gtk::Overlay::new();
     root.add_css_class("lives-page");
+    skeleton::first_layout(&root);
     crate::chrome_summary::fonts::install(&root);
     let scroll = gtk::ScrolledWindow::builder()
         .hexpand(true)
@@ -5346,13 +5393,18 @@ pub(crate) fn build(
         .build();
     let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
     list_scroll.set_child(Some(&list));
-    directory_body.append(&list_scroll);
+    let catalog_host = gtk::Overlay::new();
+    let catalog_body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    catalog_body.append(&list_scroll);
+    catalog_host.set_child(Some(&catalog_body));
+    let catalog_cover = Cover::new(&catalog_host, Shape::Rows);
+    directory_body.append(&catalog_host);
     let empty = EmptySlot::new(
         EmptyPanel::Channels,
         "Nenhum canal ao vivo",
         "Adicione um canal ou aguarde a atualização.",
     );
-    directory_body.append(&empty.root);
+    catalog_body.append(&empty.root);
 
     let form = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     let input = gtk::Entry::new();
@@ -5424,6 +5476,8 @@ pub(crate) fn build(
         "Nenhuma live selecionada",
         "O vídeo aparece ao selecionar um canal.",
     );
+    // Only cover the empty states. A mounted player or chat always sits above them.
+    let empty_video_cover = Cover::new(&player.root, Shape::Video);
     let video_cover = gtk::Box::new(gtk::Orientation::Vertical, 0);
     video_cover.add_css_class("lives-video-cover");
     let status = label("Vídeo oculto", "lives-empty-title");
@@ -5461,19 +5515,18 @@ pub(crate) fn build(
         videos.set_homogeneous(true);
         for (preview, frame) in [(&first, &media), (&next, &video_frame(&second))] {
             let tile = &preview.tile;
-            let picture = gtk::Overlay::new();
+            let picture = &preview.picture;
             picture.set_child(Some(frame));
-            picture.add_overlay(&preview.photo);
-            picture.set_clip_overlay(&preview.photo, true);
-            picture.add_overlay(&preview.loading);
-            picture.set_clip_overlay(&preview.loading, true);
-            tile.append(&picture);
+            tile.append(picture);
             tile.append(&preview.footer.root);
             tile.set_visible(preview.button == first.button);
             videos.append(tile);
         }
         [first, next]
     };
+    // A refresh of the Twitch pair can only dismiss the pair's own covers.
+    #[cfg(feature = "lives-media")]
+    let single_video_cover = Cover::new(&previews[0].picture, Shape::Video);
     #[cfg(not(feature = "lives-media"))]
     videos.append(&media);
     middle.set_hexpand(true);
@@ -5486,6 +5539,15 @@ pub(crate) fn build(
         "Chat em espera",
         "O chat aparece ao selecionar um canal.",
     );
+    let catalog_covers = [catalog_cover, empty_video_cover, Cover::new(&chat.root, Shape::Rows)];
+    #[cfg(feature = "lives-media")]
+    let chat_cover = {
+        let host = gtk::Overlay::new();
+        host.set_child(Some(&chat.root));
+        chat_body.append(&host);
+        Cover::new(&host, Shape::Rows)
+    };
+    #[cfg(not(feature = "lives-media"))]
     chat_body.append(&chat.root);
     let composer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     composer.add_css_class("lives-composer");
@@ -5550,14 +5612,15 @@ pub(crate) fn build(
     content.append(&checklist);
 
     let layout = twitch_pair.clone();
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    let restore_label = channel_tools.restore_label.clone();
     let last_layout = Cell::new((0, false));
     let directory_layout = directory.downgrade();
     let content = content.downgrade();
-    scroll.add_tick_callback(move |scroll, _| {
-        let width = scroll.width();
+    let arrange: Rc<dyn Fn(i32)> = Rc::new(move |width| {
         let pair = layout.get();
         if width <= 0 || last_layout.get() == (width, pair) {
-            return gtk::glib::ControlFlow::Continue;
+            return;
         }
         if last_layout.replace((width, pair)).1 != pair {
             let (from, to, left_title, right_title) = if pair {
@@ -5592,8 +5655,7 @@ pub(crate) fn build(
         });
         panels.set_orientation(direction);
         panels.set_spacing(if narrow { 10 } else { 0 });
-        let padding = crate::chrome_pages::content_inset(width)
-            .max(if narrow { 0 } else { width / 20 });
+        let padding = lives_inset(width, pair);
         if let Some(content) = content.upgrade() {
             content.set_margin_start(padding);
             content.set_margin_end(padding);
@@ -5601,6 +5663,8 @@ pub(crate) fn build(
         let inside = width - 2 * padding;
         let side = if narrow {
             0
+        } else if pair && width <= 910 {
+            (inside * 23 / 100).max(164)
         } else {
             (inside * 24 / 100).max(164)
         };
@@ -5614,6 +5678,9 @@ pub(crate) fn build(
         // Two 16:9 views and their 54 px captions share the narrow column.
         let video_height = 46 + 2 * ((if narrow { inside } else { side }) * 9 / 16 + 54);
         let height = if pair && !narrow { height.max(video_height) } else { height };
+        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+        // Reserve the caption before the first layout, including 20 px of directory insets.
+        restore_label.set_visible((if narrow { inside } else { side }) >= 245 + 20);
         directory.set_width_request(side);
         side_panel.set_width_request(side);
         directory.set_margin_end(gap);
@@ -5629,10 +5696,15 @@ pub(crate) fn build(
                 widget.add_css_class("wide");
             }
         }
-        gtk::glib::ControlFlow::Continue
     });
 
     let page = Rc::new(LivesPage {
+        layout: arrange,
+        catalog_covers,
+        #[cfg(feature = "lives-media")]
+        chat_cover,
+        #[cfg(feature = "lives-media")]
+        single_video_cover,
         root,
         error,
         list,
@@ -5840,14 +5912,23 @@ pub(crate) fn build(
     }
     page.set_video_hidden(false);
     page.show_auto_preference(false);
+    let weak = Rc::downgrade(&page);
+    scroll.hadjustment().connect_changed(move |adj| {
+        if let Some(page) = weak.upgrade() {
+            page.prepare_width(adj.page_size() as i32);
+        }
+    });
+    let weak = Rc::downgrade(&page);
+    page.root.connect_map(move |root| {
+        if let Some(page) = weak.upgrade() {
+            let width = root.parent().map_or(root.width(), |p| p.width());
+            page.prepare_width(width);
+        }
+    });
     {
         let weak = Rc::downgrade(&page);
         page.root.add_tick_callback(move |_, _| {
             if let Some((page, directory)) = weak.upgrade().zip(directory_layout.upgrade()) {
-                #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
-                if page.dashboard.root.is_mapped() {
-                    page.dashboard.layout(page.dashboard.root.width().min(page.root.width()));
-                }
                 let wide = page.root.width() >= 1180 && directory.width() >= 300;
                 if page.balance_inline.replace(wide) != wide {
                     page.channel_actions_width.set_mode(if wide {
@@ -6071,6 +6152,7 @@ pub(crate) fn build(
         }
     });
     page.refresh();
+    page.catalog_pending(true);
     page
 }
 

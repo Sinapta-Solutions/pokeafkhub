@@ -1641,6 +1641,7 @@ impl AccountLabels {
 }
 
 struct AccountPicker {
+    list: gtk::ListBox,
     button: gtk::MenuButton,
     current: AccountLabels,
     options: Vec<AccountLabels>,
@@ -1761,6 +1762,7 @@ impl AccountPicker {
         popover.add_controller(keys);
         button.set_popover(Some(&popover));
         let picker = Rc::new(Self {
+            list: list.clone(),
             button,
             current,
             options,
@@ -2872,11 +2874,12 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
         .filter(|_| chrome_lives::idleterino::enabled())
         .map(|(_,button)| {
             lives.attach_twitch_feed(&alerts, button);
+            chrome_pages::skeleton::first_layout(&alerts);
             (&lives.twitch_overview, button)
         });
     #[cfg(not(all(feature = "lives-media", feature = "dev-logs")))]
     let twitch = None;
-    let summary = crate::chrome_summary::build(
+    let summary = crate::chrome_summary::build_with_picker(
         dir,
         toolbar.account.clone(),
         {
@@ -2893,6 +2896,7 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
             Rc::new(move || show_page("jogo"))
         },
         twitch,
+        Some(&profiles.list),
     );
     pages.add_named(&summary, Some("resumo"));
     let settings = chrome_pages::frame("Ajustes");
@@ -3027,6 +3031,7 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
         .and_then(|item| item.downcast::<gtk::gdk::Monitor>().ok())
     {
         navigation.set_width_request(monitor.geometry().width());
+        lives.prepare_width(monitor.geometry().width());
         fit_toolbar(&layout, &bar, &row, &brand, &agenda, &feedback, &monitor);
         #[cfg(feature = "dev-logs")]
         log.window
@@ -3251,6 +3256,7 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
             if scope_missing {
                 lives.show_game_wait(statuses[focused].connected);
             }
+            lives.catalog_pending(!scope_missing && no_history && catalogs[focused].work.is_some());
             let mut notice = |message| {
                 if last_catalog_notice.replace(message) != Some(message) && !lives.error.root.is_visible() {
                     lives.error.inform(message);

@@ -1,3 +1,6 @@
+#[path = "chrome_skeleton.rs"]
+pub(crate) mod skeleton;
+
 use gtk::prelude::*;
 use gtk4 as gtk;
 use std::{cell::RefCell, rc::Rc, time::Duration};

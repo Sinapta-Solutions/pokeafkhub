@@ -75,6 +75,104 @@ fn symbol(kind: Kind, size: i32) -> gtk::DrawingArea {
     icon
 }
 
+// Pulso de transmissão · 11 × 11 masks from the approved panel.
+const CLOCK: [&str; 11] = [
+    "...#####...", "..#.....#..", ".#...#...#.", "#....#....#",
+    "#....#....#", "#....###..#", "#.........#", "#.........#",
+    ".#.......#.", "..#.....#..", "...#####...",
+];
+const UP: [&str; 11] = [
+    ".....#.....", "....###....", "...#####...", "..###.###..",
+    ".###...###.", "..#..#..#..", "....###....", "...#####...",
+    "..###.###..", ".###...###.", "..#.....#..",
+];
+const DOWN: [&str; 11] = [
+    "..#.....#..", ".###...###.", "..###.###..", "...#####...",
+    "....###....", "..#..#..#..", ".###...###.", "..###.###..",
+    "...#####...", "....###....", ".....#.....",
+];
+const CHEST: [&str; 11] = [
+    "...........", "..#######..", ".##.....##.", "##..###..##",
+    "###########", "....#.#....", "###########", "#..#...#..#",
+    "#..#...#..#", "###########", "...........",
+];
+const RADIO: [&str; 11] = [
+    "...........", ".#.......#.", "#..#...#..#", "#.#.....#.#",
+    "#.#.###.#.#", "#.#.###.#.#", "#..#.#.#..#", ".#...#...#.",
+    "....###....", "...#...#...", "...........",
+];
+const HISTORY: [&str; 11] = [
+    "....####...", "...#....#..", "#.#......#.", "##...#....#",
+    "####.#....#", ".....###..#", "..........#", "#.........#",
+    ".#.......#.", "..#.....#..", "...#####...",
+];
+
+fn decoration(width: i32, height: i32) -> gtk::DrawingArea {
+    gtk::DrawingArea::builder()
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .can_target(false)
+        .valign(gtk::Align::Center)
+        .content_width(width)
+        .content_height(height)
+        .build()
+}
+
+fn pixel(mask: [&'static str; 11], size: i32, class: &str) -> gtk::DrawingArea {
+    let icon = decoration(size, size);
+    icon.add_css_class(class);
+    icon.set_draw_func(move |w, cr, _, _| {
+        let color = w.color();
+        cr.set_source_rgb(color.red().into(), color.green().into(), color.blue().into());
+        cr.set_antialias(gtk::cairo::Antialias::None);
+        cr.scale(size as f64 / 11., size as f64 / 11.);
+        for (y, row) in mask.iter().enumerate() {
+            for (x, dot) in row.bytes().enumerate() {
+                if dot == b'#' {
+                    cr.rectangle(x as f64, y as f64, 1., 1.);
+                }
+            }
+        }
+        let _ = cr.fill();
+    });
+    icon
+}
+
+fn history_heading() -> gtk::Box {
+    let header = gtk::Box::new(Horizontal, 10);
+    // Keep the title box aligned with the timestamps, including its leading icon.
+    let heading = gtk::Overlay::new();
+    let text = label("Registros de bônus", "tw-heading");
+    text.add_css_class("tw-history-title");
+    heading.set_child(Some(&text));
+    let rewind = pixel(HISTORY, 19, "tw-signal");
+    rewind.set_halign(gtk::Align::Start);
+    heading.add_overlay(&rewind);
+    header.append(&heading);
+
+    let rule = decoration(73, 10);
+    rule.set_hexpand(true);
+    rule.add_css_class("tw-history-rule");
+    rule.set_draw_func(|_, cr, width, _| {
+        let start = f64::from(width - 63);
+        cr.set_source_rgb(93. / 255., 100. / 255., 106. / 255.);
+        cr.rectangle(0., 4., start - 10., 1.);
+        let _ = cr.fill();
+        cr.set_line_width(1.25);
+        for i in 0..7 {
+            let x = start + f64::from(i * 9 + 2);
+            let alpha = 0.22 + 0.64 * f64::from(7 - i) / 7.;
+            cr.set_source_rgba(198. / 255., 206. / 255., 206. / 255., alpha);
+            cr.move_to(x, 3.);
+            cr.line_to(x + 4., 7.);
+            cr.move_to(x + 4., 3.);
+            cr.line_to(x, 7.);
+            let _ = cr.stroke();
+        }
+    });
+    header.append(&rule);
+    header
+}
+
 struct Meter {
     area: gtk::DrawingArea,
     fraction: Rc<Cell<f64>>,
@@ -183,7 +281,7 @@ fn table(parent: &gtk::Box, header: &gtk::Box, list: &impl IsA<gtk::Widget>, emp
     scroll
 }
 
-fn channel_line(name: &gtk::Label, gains: &impl IsA<gtk::Widget>, next: &gtk::Label) -> gtk::Box {
+fn channel_line(name: &impl IsA<gtk::Widget>, gains: &impl IsA<gtk::Widget>, next: &gtk::Label) -> gtk::Box {
     let line = gtk::Box::new(Horizontal, 0);
     let grid = gtk::Grid::new();
     grid.set_column_homogeneous(true);
@@ -305,11 +403,21 @@ impl Dashboard {
         metrics.set_column_homogeneous(true);
         metrics.set_height_request(58);
         metrics.add_css_class("tw-metrics");
-        let totals = [("Tempo com bônus", 0, 12), ("Pontos ganhos", 12, 11), ("Pontos gastos", 23, 11), ("Baús", 34, 6)].map(|(title, x, width)| {
+        let totals = [
+            ("Tempo com bônus", CLOCK, "tw-xp", 0, 12),
+            ("Pontos ganhos", UP, "tw-signal", 12, 11),
+            ("Pontos gastos", DOWN, "tw-capture", 23, 11),
+            ("Baús", CHEST, "tw-drop", 34, 6),
+        ].map(|(title, mask, color, x, width)| {
             let block = gtk::Box::new(Vertical, 4);
+            block.set_vexpand(true);
             block.set_valign(gtk::Align::Center);
             block.add_css_class("tw-metric");
-            block.append(&cell(title, "tw-unit"));
+            block.set_height_request(40);
+            let caption = gtk::Box::new(Horizontal, 6);
+            caption.append(&pixel(mask, 14, color));
+            caption.append(&cell(title, "tw-metric-title"));
+            block.append(&caption);
             let value = cell("—", "tw-value");
             block.append(&value);
             metrics.attach(&block, x, 0, width, 1);
@@ -322,14 +430,21 @@ impl Dashboard {
         let tables = gtk::Box::new(Horizontal, 9);
         tables.set_margin_top(11);
         tables.set_homogeneous(true);
-        let gains = gtk::Box::new(Horizontal, 10);
+        let channel = gtk::Box::new(Horizontal, 10);
+        let name = cell("Canal", "tw-heading");
+        name.set_hexpand(false);
+        channel.append(&name);
+        channel.append(&pixel(RADIO, 16, "tw-signal"));
+        let gains = gtk::Box::new(Horizontal, 8);
         let title = cell("Ganhos de hoje", "tw-heading");
+        title.add_css_class("tw-gains-title");
         title.set_hexpand(false);
         gains.append(&title);
         let today = cell("—", "tw-today");
-        today.set_margin_end(9);
+        today.set_halign(gtk::Align::Start);
+        today.set_valign(gtk::Align::Center);
         gains.append(&today);
-        let headings = channel_line(&cell("Canal", "tw-heading"), &gains, &cell("Próximo bônus", "tw-heading"));
+        let headings = channel_line(&channel, &gains, &cell("Próximo bônus", "tw-heading"));
         let store = label("Loja", "tw-heading");
         store.set_xalign(0.5);
         store.set_width_request(STORE_WIDTH);
@@ -340,8 +455,7 @@ impl Dashboard {
         let left = table(&tables, &headings, &channels, &empty_channels, "Ganhos de hoje e próximos bônus");
         let records = gio::ListStore::new::<glib::BoxedAnyObject>();
         let history = history_list(&records);
-        let title = gtk::Box::new(Horizontal, 0);
-        title.append(&label("Registros de bônus", "tw-heading"));
+        let title = history_heading();
         let empty_records = label("Nenhum bônus registrado nos últimos 7 dias.", "tw-time-caption");
         let right = table(&tables, &title, &history, &empty_records, "Registros de bônus");
         root.append(&tables);
@@ -365,6 +479,13 @@ impl Dashboard {
         self.tables.set_orientation(if wide { Horizontal } else { Vertical });
         // Spend the odd pixel in the gap so that both scrollports stay identical.
         self.tables.set_spacing(if wide && width % 2 == 0 { 10 } else { 9 });
+        // Fit the title and daily total without borrowing space from the bonus column.
+        let table_width = if wide { (width - 9) / 2 } else { width };
+        if table_width < 620 {
+            self.tables.add_css_class("tw-compact-heading");
+        } else {
+            self.tables.remove_css_class("tw-compact-heading");
+        }
     }
 
     fn refresh_week(&self, a: &Account, t: u64) {
@@ -390,6 +511,16 @@ impl Dashboard {
         }).unwrap_or_else(|| std::array::from_fn(|_| "—".into()));
         for (label, value) in self.totals.iter().zip(values) {
             label.set_text(&value);
+            let attrs = gtk::pango::AttrList::new();
+            for unit in ["h", "min", "pts"] {
+                if let Some(start) = value.find(unit) {
+                    let mut scale = gtk::pango::AttrFloat::new_scale(0.8);
+                    scale.set_start_index(start as u32);
+                    scale.set_end_index((start + unit.len()) as u32);
+                    attrs.insert(scale);
+                }
+            }
+            label.set_attributes(Some(&attrs));
             label.set_tooltip_text(Some(&value));
         }
 
@@ -545,11 +676,10 @@ impl LivesPage {
             d.disconnected.set_visible(active.is_none());
             d.deck.set_visible(active.is_some());
             d.tables.set_visible(active.is_some());
+            if active.is_some() { skeleton::first_layout(&d.root); }
         }
         let Some((profile, a)) = active else { return };
-        let available = self.root.width();
-        let width = d.root.width();
-        d.layout(if width > 0 { width.min(available) } else { available });
+        self.prepare_width(self.root.width());
         let t = now();
         let stamp = (t / 60, a.saved.serial, a.saved.ledger.entries.len(), a.write_failed);
         if d.updated.replace(Some(stamp)) != Some(stamp) {

@@ -38,6 +38,8 @@ impl LivesPage {
         loading.add_css_class("lives-chat");
         loading.add_css_class("lives-empty-title");
         loading.set_wrap(true);
+        loading.set_can_target(false);
+        let cover = self.chat_cover.clone();
         loading.set_justify(gtk::Justification::Center);
 
         // Each document owns its cover, so a late finish cannot uncover another chat.
@@ -49,8 +51,10 @@ impl LivesPage {
                 && (view.is_loading() || view.uri().is_none());
             if pending && loading.parent().is_none() {
                 panel.add_overlay(&loading);
+                cover.set_document(true);
             } else if !pending && loading.parent().is_some() {
                 panel.remove_overlay(&loading);
+                cover.set(false);
             }
         };
         sync(view);

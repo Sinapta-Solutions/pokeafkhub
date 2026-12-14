@@ -65,7 +65,7 @@ fn install_css(widget: &impl IsA<gtk::Widget>) {
         let display = widget.display();
         let css = gtk::CssProvider::new();
         css.connect_parsing_error(|_, _, error| eprintln!("Estilo do resumo do Hub: {error}"));
-        css.load_from_data(SUMMARY_CSS);
+        css.load_from_data(&format!("{SUMMARY_CSS}\n{}", crate::chrome_pages::skeleton::STYLE));
         gtk::style_context_add_provider_for_display(
             &display,
             &css,
@@ -366,11 +366,13 @@ fn set_sprite(image: &gtk::Image, path: Option<String>) {
             false
         }
         Some(SpriteLoad::Loading(widgets)) => {
+            image.add_css_class("hub-avatar");
             widgets.push(image.downgrade());
             false
         }
         Some(SpriteLoad::Missing) => false,
         None => {
+            image.add_css_class("hub-avatar");
             cache.insert(path.clone(), SpriteLoad::Loading(vec![image.downgrade()]));
             true
         }
@@ -412,11 +414,11 @@ fn set_sprite(image: &gtk::Image, path: Option<String>) {
             let next = texture.as_ref().map_or(SpriteLoad::Missing, |texture| {
                 SpriteLoad::Ready(texture.clone())
             });
-            if let Some(SpriteLoad::Loading(widgets)) = cache.insert(path, next)
-                && let Some(texture) = texture
-            {
+            if let Some(SpriteLoad::Loading(widgets)) = cache.insert(path, next) {
                 for widget in widgets.into_iter().filter_map(|w| w.upgrade()) {
-                    widget.set_paintable(Some(&texture));
+                    widget.remove_css_class("hub-avatar");
+                    widget.add_css_class("hub-avatar-ready");
+                    widget.set_paintable(texture.as_ref());
                 }
             }
         });
@@ -2047,12 +2049,24 @@ impl SummaryState {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn build(
     dir: &Path,
     current: Rc<Cell<u8>>,
     select: Rc<dyn Fn(u8)>,
     show_game: Rc<dyn Fn()>,
     twitch: Option<(&gtk::Label, &gtk::Button)>,
+) -> gtk::Box {
+    build_with_picker(dir, current, select, show_game, twitch, None)
+}
+
+pub(crate) fn build_with_picker(
+    dir: &Path,
+    current: Rc<Cell<u8>>,
+    select: Rc<dyn Fn(u8)>,
+    show_game: Rc<dyn Fn()>,
+    twitch: Option<(&gtk::Label, &gtk::Button)>,
+    picker: Option<&gtk::ListBox>,
 ) -> gtk::Box {
     let root = column(0);
     root.add_css_class("hub-summary");
@@ -2062,6 +2076,7 @@ pub(crate) fn build(
     fonts::install(&root);
 
     let content = column(18);
+    content.set_valign(gtk::Align::Start);
     content.set_margin_top(18);
     content.set_margin_bottom(20);
     content.set_margin_start(10);
@@ -2076,8 +2091,9 @@ pub(crate) fn build(
     viewport.set_can_target(false);
     viewport.set_hexpand(true);
     viewport.set_vexpand(true);
-    surface.set_child(Some(&page_scroll));
-    surface.add_overlay(&viewport);
+    // The main child receives the real viewport width before GTK allocates the scroll layer.
+    surface.set_child(Some(&viewport));
+    surface.add_overlay(&page_scroll);
     let tips = gtk::Fixed::new();
     tips.add_css_class("resumo-timer-tips");
     tips.set_hexpand(true);
@@ -2337,6 +2353,19 @@ pub(crate) fn build(
     state.refresh(unix_now(), true);
     let sold_layout = Rc::downgrade(&state.sold);
     let collection_root = state.collection.root.clone();
+    if let Some(picker) = picker {
+        let weak = Rc::downgrade(&state);
+        let page = root.downgrade();
+        picker.connect_row_activated(move |_, _| {
+            if page.upgrade().is_some_and(|root| root.is_mapped())
+                && let Some(state) = weak.upgrade()
+                && state.loaded_account.get() != state.current.get()
+            {
+                state.refresh(unix_now(), false);
+            }
+        });
+    }
+    let weak = Rc::downgrade(&state);
     let weak_root = root.downgrade();
     gtk::glib::timeout_add_local(Duration::from_secs(1), move || {
         let Some(root) = weak_root.upgrade() else {
@@ -2348,133 +2377,123 @@ pub(crate) fn build(
         gtk::glib::ControlFlow::Continue
     });
 
+    crate::chrome_pages::skeleton::first_layout(&root);
+    root.connect_map(move |_| {
+        if let Some(state) = weak.upgrade() {
+            state.refresh(unix_now(), false);
+        }
+    });
     let page = root.downgrade();
+    let last_width = Cell::new(0);
     viewport.connect_resize(move |_, width, _| {
-        if width < 1 {
+        if width < 1 || last_width.replace(width) == width {
             return;
         }
-        let sold = sold_layout.clone();
-        let page = page.clone();
-        let content = content.clone();
-        let collection_root = collection_root.clone();
-        let collection_titles = collection_titles.clone();
-        let account_flow = account_flow.clone();
-        let badges = badges.clone();
-        let title = title.clone();
-        let title_track = title_track.clone();
-        let (top, finance_heading, ledgers, collections) = (
-            top.clone(),
-            finance_heading.clone(),
-            ledgers.clone(),
-            collections.clone(),
-        );
-        gtk::glib::idle_add_local_once(move || {
-            let Some(page) = page.upgrade() else { return };
-            let compact = width < 620;
-            let wide = width >= 1200;
-            let inset = crate::chrome_pages::content_inset(width);
-            let layout_width = (width - 2 * inset).max(0);
-            apply_layout_scale(page.upcast_ref(), layout_width, compact, wide);
-            let (ink, _) = title.layout().pixel_extents();
-            title_track.move_(&title, -f64::from(ink.x()), 0.0);
-            content.set_margin_start(inset);
-            content.set_margin_end(inset);
-            content.set_margin_top(inset.min(22));
-            content.set_margin_bottom(inset.min(22));
-            account_flow.set_max_children_per_line(if width < 370 {
-                1
-            } else if width < 805 {
-                2
-            } else {
-                4
-            });
-            let orientation = |threshold| {
-                if width < threshold {
-                    gtk::Orientation::Vertical
-                } else {
-                    gtk::Orientation::Horizontal
-                }
-            };
-            let stacked_header = layout_width <= 680;
-            top.set_spacing(if stacked_header { 7 } else { 22 });
-            top.set_orientation(if stacked_header {
+        let Some(page) = page.upgrade() else { return };
+        let compact = width < 620;
+        let wide = width >= 1200;
+        let inset = crate::chrome_pages::content_inset(width);
+        let layout_width = (width - 2 * inset).max(0);
+        apply_layout_scale(page.upcast_ref(), layout_width, compact, wide);
+        let (ink, _) = title.layout().pixel_extents();
+        title_track.move_(&title, -f64::from(ink.x()), 0.0);
+        content.set_margin_start(inset);
+        content.set_margin_end(inset);
+        content.set_margin_top(inset.min(22));
+        content.set_margin_bottom(inset.min(22));
+        account_flow.set_max_children_per_line(if width < 370 {
+            1
+        } else if width < 805 {
+            2
+        } else {
+            4
+        });
+        let orientation = |threshold| {
+            if width < threshold {
                 gtk::Orientation::Vertical
             } else {
                 gtk::Orientation::Horizontal
-            });
-            let badge_width = if stacked_header {
-                layout_width
-            } else {
-                (layout_width * 76 / 100).min(1010)
-            };
-            badges.set_size_request(badge_width, -1);
-            let mut sibling = badges.first_child();
-            while let Some(child) = sibling {
-                sibling = child.next_sibling();
-                if let Ok(tile) = child.downcast::<gtk::Box>() {
-                    let vertical = layout_width <= 530;
-                    tile.set_orientation(if vertical {
-                        gtk::Orientation::Vertical
-                    } else {
-                        gtk::Orientation::Horizontal
-                    });
-                    tile.set_spacing(if vertical { 2 } else { 7 });
-                }
             }
-            finance_heading.set_orientation(orientation(535));
-            ledgers.set_orientation(orientation(580));
-            collections.set_orientation(orientation(690));
-            collection_titles.set_mode(if width < 690 {
-                gtk::SizeGroupMode::None
-            } else {
-                gtk::SizeGroupMode::Vertical
-            });
-            let collection_width = if width < 690 {
-                0
-            } else {
-                (layout_width * 31 / 100).max(230)
-            };
-            collection_root.set_size_request(collection_width, -1);
-            if let Some(sold) = sold.upgrade() {
-                let width = layout_width - collection_width - if width < 690 { 0 } else { 10 };
-                let section = sold.title.first_child().unwrap();
-                let horizontal_width =
-                    |widget: &gtk::Widget| widget.measure(gtk::Orientation::Horizontal, -1).1;
-                let title_width = horizontal_width(&section)
-                    + horizontal_width(sold.filters.upcast_ref())
-                    + sold.title.spacing();
-                let direction = if width < title_width {
+        };
+        let stacked_header = layout_width <= 680;
+        top.set_spacing(if stacked_header { 7 } else { 22 });
+        top.set_orientation(if stacked_header {
+            gtk::Orientation::Vertical
+        } else {
+            gtk::Orientation::Horizontal
+        });
+        let badge_width = if stacked_header {
+            layout_width
+        } else {
+            (layout_width * 76 / 100).min(1010)
+        };
+        badges.set_size_request(badge_width, -1);
+        let mut sibling = badges.first_child();
+        while let Some(child) = sibling {
+            sibling = child.next_sibling();
+            if let Ok(tile) = child.downcast::<gtk::Box>() {
+                let vertical = layout_width <= 530;
+                tile.set_orientation(if vertical {
                     gtk::Orientation::Vertical
                 } else {
                     gtk::Orientation::Horizontal
-                };
-                sold.title.set_orientation(direction);
-                if let Some(title) = sold
-                    .title
-                    .first_child()
-                    .and_then(|section| section.last_child())
-                    && let Ok(title) = title.downcast::<gtk::Label>()
-                {
-                    let layout = title.layout();
-                    let (ink, _) = layout.pixel_extents();
-                    let margin = if direction == gtk::Orientation::Horizontal {
-                        // The enlarged tag artwork's bottom stroke occupies the last three pixels.
-                        (layout.pixel_size().1 - ink.y() - ink.height() - 3).max(0)
-                    } else {
-                        0
-                    };
-                    sold.filters.set_margin_bottom(margin);
-                }
-                let usable = (width - 24).max(0);
-                for (cell, share) in sold.header_cells.iter().zip([21, 13, 12, 15, 20, 19]) {
-                    cell.set_size_request(usable * share / 100, -1);
-                }
-                let capacity = ((width - 54) / 122).clamp(1, 8) as usize;
-                if sold.capacity.replace(capacity) != capacity {
-                    sold.render_cards();
-                }
+                });
+                tile.set_spacing(if vertical { 2 } else { 7 });
             }
+        }
+        finance_heading.set_orientation(orientation(535));
+        ledgers.set_orientation(orientation(580));
+        collections.set_orientation(orientation(690));
+        collection_titles.set_mode(if width < 690 {
+            gtk::SizeGroupMode::None
+        } else {
+            gtk::SizeGroupMode::Vertical
         });
+        let collection_width = if width < 690 {
+            0
+        } else {
+            (layout_width * 31 / 100).max(230)
+        };
+        collection_root.set_size_request(collection_width, -1);
+        if let Some(sold) = sold_layout.upgrade() {
+            let width = layout_width - collection_width - if width < 690 { 0 } else { 10 };
+            let section = sold.title.first_child().unwrap();
+            let horizontal_width =
+                |widget: &gtk::Widget| widget.measure(gtk::Orientation::Horizontal, -1).1;
+            let title_width = horizontal_width(&section)
+                + horizontal_width(sold.filters.upcast_ref())
+                + sold.title.spacing();
+            let direction = if width < title_width {
+                gtk::Orientation::Vertical
+            } else {
+                gtk::Orientation::Horizontal
+            };
+            sold.title.set_orientation(direction);
+            if let Some(title) = sold
+                .title
+                .first_child()
+                .and_then(|section| section.last_child())
+                && let Ok(title) = title.downcast::<gtk::Label>()
+            {
+                let layout = title.layout();
+                let (ink, _) = layout.pixel_extents();
+                let margin = if direction == gtk::Orientation::Horizontal {
+                    // The enlarged tag artwork's bottom stroke occupies the last three pixels.
+                    (layout.pixel_size().1 - ink.y() - ink.height() - 3).max(0)
+                } else {
+                    0
+                };
+                sold.filters.set_margin_bottom(margin);
+            }
+            let usable = (width - 24).max(0);
+            for (cell, share) in sold.header_cells.iter().zip([21, 13, 12, 15, 20, 19]) {
+                cell.set_size_request(usable * share / 100, -1);
+            }
+            let capacity = ((width - 54) / 122).clamp(1, 8) as usize;
+            if sold.capacity.replace(capacity) != capacity {
+                sold.render_cards();
+            }
+        }
     });
     root
 }

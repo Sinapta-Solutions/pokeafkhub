@@ -14,6 +14,28 @@ fn twitch_action(root: &impl IsA<gtk::Widget>, title: &str) -> gtk::Button {
 }
 
 #[test]
+#[ignore = "private GTK/WebKit, local document"]
+fn idleterino_direct_preserves_single_video_wait() {
+    use webkit6::prelude::*;
+    gtk::init().unwrap();
+    let _drain = DrainWebKit;
+    let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), None);
+    page.tabs[2].emit_clicked();
+    assert!(!page.twitch_pair.get());
+    let session = webkit6::NetworkSession::new_ephemeral();
+    let view = Media::new_view(&session);
+    page.attach_video(&view, 1);
+    view.set_visible(true);
+    view.load_html("<!doctype html><title>ready</title>", None);
+    assert!(view.is_loading());
+    page.refresh_previews();
+    assert!(page.single_video_cover.is_pending());
+    fixture_wait("local video document", &|| !view.is_loading());
+    assert!(!page.single_video_cover.is_pending());
+    page.player.root.remove_overlay(&view);
+}
+
+#[test]
 #[ignore = "private GTK/WebKit, two loopback origins"]
 fn idleterino_direct_switches_channels() {
     use webkit6::prelude::*;
@@ -45,7 +67,8 @@ fn idleterino_direct_switches_channels() {
         .child(&root)
         .build();
     window.present();
-    fixture_wait("allocated panels", &|| page.player.root.width() > 200);
+    fixture_wait("allocated panels", &|| page.player.root.width() >= 160);
+    eprintln!("TWITCH_PANELS page={} video={}", page.root.width(), page.player.root.width());
     fixture_confirm_twitch(&page, "fixture_viewer");
     crate::private_dir(&dir).unwrap();
     let lock = std::fs::File::create(dir.join("conta-1.lock")).unwrap();
@@ -174,11 +197,14 @@ fn idleterino_direct_switches_channels() {
         page.fixture_balance() == Some(741) && footer.status.text() == "Ganho agora"
     });
     assert!(footer.elapsed() <= 2);
+    assert!(footer.metrics.text().contains("+10 pts"));
+    assert!(!page.twitch_details.borrow()["alpha"].text().contains("+10 pts"));
     chat.evaluate_javascript(
         r#"document.querySelector('[data-test-selector="copo-balance-string"]').textContent='731'"#,
         None, None, gtk::gio::Cancellable::NONE, |result| { result.unwrap(); },
     );
     fixture_wait("balance decreased", &|| page.fixture_balance() == Some(731));
+    assert!(!footer.metrics.text().contains("+10 pts"));
     eprintln!("WATCH_BALANCE first=731 next=741 reset=true unrelated=ignored");
     let row = |i: usize| page.balance_rows.borrow()[i].0.text().to_string();
     assert_eq!(row(0), "731");
@@ -277,28 +303,54 @@ fn idleterino_direct_switches_channels() {
             }
         });
     }
-    player.evaluate_javascript(
-        "document.querySelector('video').remove(); document.title='missing'",
-        None, None, gtk::gio::Cancellable::NONE, |r| { r.unwrap(); },
-    );
-    fixture_wait("missing video behind photo", &|| player.title().as_deref() == Some("missing"));
+    // A title notification cannot confirm that the video was removed from this player.
+    let check_video = |step: &str, script: &str| {
+        let result = Rc::new(RefCell::new(None));
+        let reply = result.clone();
+        player.evaluate_javascript(script, None, None, gtk::gio::Cancellable::NONE, move |r| {
+            reply.replace(Some(r));
+        });
+        fixture_wait(step, &|| result.borrow().is_some());
+        let value = result.take().unwrap().expect(step);
+        assert!(value.is_boolean() && value.to_boolean(), "{step}");
+    };
+    let remove_video = "document.querySelector('video').remove(); !document.querySelector('video')";
+    let restored_video = "document.querySelectorAll('video').length === 1";
+    check_video("missing video behind photo", remove_video);
     page.video_resume.emit_clicked();
     page.invalidate_video_visibility();
     fixture_quiet(350);
     assert_eq!(loads.get(), 0, "ignore a stale recovery result");
     page.video_resume.emit_clicked();
     fixture_wait("resume the current player behind its photo", &|| {
-        loads.get() == 1 && !player.is_loading() && player.title().as_deref() != Some("missing")
+        loads.get() == 1 && !player.is_loading()
     });
     fixture_wait("frames after recovery", &|| {
         footer.elapsed() > 0 && footer.status.text().starts_with("Vídeo")
     });
+    check_video("video restored behind photo", restored_video);
     assert_eq!(chat_loads.get(), 0);
     assert_eq!(loads.get(), 1);
     assert_eq!(page.fixture_balance(), Some(731));
     assert!(!switch.is_active() && !player.can_target());
     switch.emit_clicked();
     assert!(player.can_target());
+    assert!(player.is_mapped() && player.opacity() == 1.0);
+    check_video("visible player scrolls without a scrollbar", r#"(() => {
+        const root = document.scrollingElement;
+        const before = root.scrollTop;
+        const spacer = document.createElement('div');
+        spacer.style.height = 'calc(100vh + 90px)';
+        document.body.append(spacer);
+        try {
+            root.scrollTop = before + 45;
+            return getComputedStyle(document.documentElement).scrollbarWidth === 'none'
+                && root.scrollTop === before + 45;
+        } finally {
+            root.scrollTop = before;
+            spacer.remove();
+        }
+    })()"#);
     eprintln!("DIRECT_PHOTO_RESUME stale=0 reloads=1 frames=true chat_loads=0");
     // The other chat is closed. A fresh row has to come from the account's reader.
     let beta = Channel::named(Platform::Twitch, "beta").unwrap();
@@ -409,11 +461,7 @@ fn idleterino_direct_switches_channels() {
     crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
     fixture_wait("current document can report manual balance", &|| page.fixture_auto_twitch_balance(1,"alpha")==Some(731));
     // The player still answers after losing its stream in a background tab.
-    player.evaluate_javascript(
-        "document.querySelector('video').remove(); document.title='missing'",
-        None, None, gtk::gio::Cancellable::NONE, |r| { r.unwrap(); },
-    );
-    fixture_wait("missing in the background", &|| player.title().as_deref()==Some("missing"));
+    check_video("missing in the background", remove_video);
     status.document_token=Some("stale".into());
     crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
     fixture_wait("confirmed loss of video", &|| page.fixture_stalled(&player));
@@ -431,9 +479,10 @@ fn idleterino_direct_switches_channels() {
     assert_eq!(loads.get(),1, "no retry for a different account session");
     page.fixture_account_session(1, session.clone());
     fixture_wait("background player reload without visiting Lives", &|| {
-        loads.get()==2 && !player.is_loading() && player.title().as_deref()!=Some("missing")
+        loads.get()==2 && !player.is_loading()
     });
     fixture_wait("frames restored under photo", &|| page.advancing_twitch(1,"alpha",std::time::Instant::now()));
+    check_video("video restored in the background", restored_video);
     assert_eq!(chat_loads.get(),0);
     assert_eq!(loads.get(),2);
     assert!(!page.root.is_mapped());
@@ -442,6 +491,7 @@ fn idleterino_direct_switches_channels() {
     page.root.set_visible(true);
     page.restore_selected_video();
     fixture_wait("same chat again", &|| chat.is_mapped() && chat.can_focus() && chat.can_target());
+    fixture_wait("restored footer allocated", &|| footer.root.is_mapped() && footer.root.width() > 0);
     assert_eq!(page.fixture_default_views(),Some((player.clone(), chat.clone())));
     eprintln!("TWITCH_MANUAL_PARKED balance=751 wrong_document=ignored returned=731");
     let profile=page.shown_twitch_profile().expect("current viewer in the same profile");
@@ -467,9 +517,72 @@ fn idleterino_direct_switches_channels() {
         let details=page.twitch_details.borrow();
         let detail=details["alpha"].tooltip_text().unwrap();
         assert!(detail.contains("300 → 350 pts") && detail.contains("1 min de vídeo"),"{detail}");
+        assert!(details["alpha"].text().contains("Novo preço"));
+        assert!(!details["alpha"].text().contains("min de vídeo"));
+        assert_eq!(footer.metrics.tooltip_text().as_deref(), Some("1 min de vídeo"));
+        assert_eq!(footer.metrics.text(), if footer.root.width() < 206 { "1 min" } else { "1 min de vídeo" });
+        let title = page.fixture_existing_stream_button("twitch", "alpha").child().unwrap();
+        assert_eq!(title.tooltip_text().as_ref(), Some(&detail));
         assert!(!details["beta"].text().contains("Novo preço"));
         eprintln!("TWITCH_PRICE_UPDATE channel=alpha 300..350 other_channel=unchanged");
     }
+    let previous_tier = {
+        let mut states = page.program.borrow_mut();
+        let data = states[0].channels.get_mut("alpha").unwrap();
+        data.gain_shown = 10;
+        let tier = std::mem::take(&mut data.tier);
+        states[0].saved.prefs.target = Some(program::Package { kind: program::Kind::Xp, hours: 1 });
+        tier
+    };
+    page.update_twitch_detail("alpha");
+    let full = "Faltam 309 pts · ~155 min\n+10 pts · 1 min de vídeo";
+    assert_eq!(footer.metrics.tooltip_text().as_deref(), Some(full));
+    assert_eq!(footer.metrics.text(), if footer.root.width() < 206 { "309 pts · ~155m\n+10 pts · 1 min" } else { full });
+    // Mapping the restored chat precedes allocation of the two-line footer.
+    let clock = footer.root.frame_clock().unwrap();
+    let frame = clock.frame_counter();
+    fixture_wait("restored footer and metrics allocated", &|| {
+        clock.frame_counter() > frame && footer.root.is_mapped() && footer.root.width() > 0
+            && footer.metrics.is_mapped() && footer.metrics.width() > 0 && footer.metrics.height() > 0
+    });
+    let bounds = footer.root.compute_bounds(&page.root).unwrap();
+    let width = bounds.width().round() as i32;
+    let height = bounds.height().round() as i32;
+    let request = footer.root.measure(gtk::Orientation::Horizontal, -1).0;
+    let requested_height = footer.root.measure(gtk::Orientation::Vertical, width).0;
+    let metrics = footer.metrics.layout();
+    let (text_width, text_height) = metrics.pixel_size();
+    eprintln!("TWITCH_FOOTER allocated={width}x{height} request={request}x{requested_height} metrics={}x{} text={text_width}x{text_height}",
+        footer.metrics.width(), footer.metrics.height());
+    let tile = page.previews[0].tile.compute_bounds(&page.root).unwrap();
+    let column = page.previews[0].tile.parent().unwrap().parent().unwrap();
+    let available = column.compute_bounds(&page.root).unwrap();
+    eprintln!("TWITCH_CONTROLS column={} tile={} footer={}", available.width(), tile.width(), width);
+    for button in [&footer.pause, &footer.sound] {
+        let rect = button.compute_bounds(&page.root).unwrap();
+        assert!(button.is_mapped() && rect.width() >= 20. && rect.height() >= 17.);
+        assert!(rect.x() >= available.x() && rect.x() + rect.width() <= available.x() + available.width(),
+            "control outside video column: {rect:?} vs {available:?}");
+    }
+    assert!(request <= width && tile.width() <= available.width());
+    assert!(!footer.caption.layout().is_ellipsized() && !footer.status.layout().is_ellipsized(),
+        "footer title: {} / {}", footer.caption.text(), footer.status.text());
+    assert_eq!((requested_height, height), (54, 54));
+    assert_eq!(metrics.line_count(), 2);
+    assert!(!metrics.is_ellipsized() && text_width <= footer.metrics.width() && text_height <= footer.metrics.height());
+    if let Some(dest) = std::env::var_os("FIXTURE_CAPTURE_DIR") {
+        fixture_quiet(100);
+        let file = std::path::PathBuf::from(dest).join("twitch-footer.png");
+        assert!(std::process::Command::new("/usr/bin/grim").arg(file).status().unwrap().success());
+    }
+    {
+        let mut states = page.program.borrow_mut();
+        states[0].saved.prefs.target = None;
+        let data = states[0].channels.get_mut("alpha").unwrap();
+        data.gain_shown = 0;
+        data.tier = previous_tier;
+    }
+    page.update_twitch_detail("alpha");
     assert!(page.twitch_menu.grab_focus());
     page.twitch_menu.popup();
     let pop=page.twitch_menu.popover().unwrap();
@@ -609,6 +722,7 @@ fn idleterino_direct_switches_channels() {
     eprintln!("TWITCH_HOME selection_changed=true delayed_balance_rejected=true");
     assert_eq!(footer.caption.text(), "beta");
     assert_ne!(footer.status.text(), "Ganho agora", "stale gain leaked to another account");
+    assert!(footer.metrics.text().is_empty() && !footer.metrics.is_visible());
     let (player_two, chat_two) = page.fixture_default_views().unwrap();
     assert_eq!(player_two.network_session(), Some(second.clone()));
     assert_eq!(chat_two.network_session(), Some(second));

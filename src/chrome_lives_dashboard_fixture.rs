@@ -166,6 +166,47 @@ fn idleterino_direct_dashboard_five_rows() {
     let store_x = heading_x("Loja");
     let gains_x = heading_x("Ganhos de hoje");
     let next_x = heading_x("Próximo bônus");
+    let dashboard = page.dashboard.root.upcast_ref::<gtk::Widget>();
+    let metrics = widgets(dashboard).filter(|w| w.has_css_class("tw-metric")).collect::<Vec<_>>();
+    assert_eq!(metrics.len(), 4);
+    for (title, tone) in [
+        ("Tempo com bônus", "tw-xp"), ("Pontos ganhos", "tw-signal"),
+        ("Pontos gastos", "tw-capture"), ("Baús", "tw-drop"),
+    ] {
+        let metric = metrics.iter().find(|m| widgets(m).any(|w| w.has_css_class("tw-metric-title")
+            && w.downcast_ref::<gtk::Label>().is_some_and(|l| l.text() == title))).unwrap();
+        let strip = bounds(&metric.parent().unwrap());
+        let rect = bounds(metric);
+        assert!(((rect.y() - strip.y()) * 2. + rect.height() - strip.height()).abs() <= 1.);
+        let caption = metric.first_child().unwrap();
+        let icon = caption.first_child().unwrap();
+        let value = metric.last_child().unwrap();
+        assert!(icon.is::<gtk::DrawingArea>() && icon.has_css_class(tone) && !icon.can_target());
+        assert_eq!((icon.width(), icon.height()), (14, 14));
+        assert!(value.has_css_class("tw-value"));
+        assert_eq!(bounds(&icon).x(), bounds(&value).x());
+        assert!(bounds(&caption).y() + bounds(&caption).height() <= bounds(&value).y());
+    }
+    for (scroll, panel, size) in [(a, &l, 16), (b, &r, 19)] {
+        let header = scroll.parent().unwrap().prev_sibling().unwrap();
+        assert!(header.has_css_class("tw-table-heading"));
+        let rect = bounds(&header);
+        assert_eq!((rect.x(), rect.width(), rect.height()), (panel.x(), panel.width(), 42.));
+        let icon = widgets(&header).find(|w| w.has_css_class("tw-signal")).unwrap();
+        assert!(icon.is::<gtk::DrawingArea>() && !icon.can_target());
+        assert_eq!((icon.width(), icon.height()), (size, size));
+    }
+    let rule = widgets(dashboard).find(|w| w.has_css_class("tw-history-rule")).unwrap();
+    assert!(rule.width() > 73 && !rule.can_target());
+    let total = widgets(dashboard).find(|w| w.has_css_class("tw-today")).unwrap();
+    let badge = bounds(&total);
+    assert!(badge.x() > gains_x && badge.x() + badge.width() <= next_x);
+    if l.width() >= 550. {
+        for w in widgets(dashboard).filter(|w| w.has_css_class("tw-heading") || w.has_css_class("tw-today")) {
+            let label = w.downcast::<gtk::Label>().unwrap();
+            assert!(!label.layout().is_ellipsized(), "{}", label.text());
+        }
+    }
     let mut expected = std::collections::BTreeSet::from(names);
     for row in widgets(a.upcast_ref()).filter(|w| w.has_css_class("tw-data-row")) {
         let cell = |class: &str| widgets(&row).find(|w| w.has_css_class(class)).unwrap();
@@ -206,14 +247,14 @@ fn idleterino_direct_dashboard_five_rows() {
         assert_eq!(bounds(&shop.parent().unwrap()).x(), store_x);
     }
     assert!(a.emit_by_name::<bool>("scroll-child",&[&gtk::ScrollType::PageForward,&false]));
-    fixture_quiet(280);
+    fixture_wait("left scroll reached end", &|| left.value() == left.upper() - left.page_size());
     assert_eq!(left.value(),left.upper()-left.page_size());
     assert_eq!(right.value(),0.);
     page.refresh_dashboard();
     fixture_quiet(120);
     assert_eq!(left.value(),66.);
     assert!(b.emit_by_name::<bool>("scroll-child",&[&gtk::ScrollType::PageForward,&false]));
-    fixture_quiet(280);
+    fixture_wait("right scroll reached end", &|| right.value() == 66.);
     assert_eq!(right.value(),66.);
     assert!(a.emit_by_name::<bool>("scroll-child",&[&gtk::ScrollType::PageBackward,&false]));
     fixture_wait("left scroll returned", &|| left.value() == 0.);
@@ -448,7 +489,6 @@ fn idleterino_direct_dashboard_five_rows() {
     // Age confirmed receipts instead of waiting for the wall clock to advance.
     use program::Kind::{Capture, Drop, Xp};
     const RESERVE_SECONDS: f64 = 48.0 * 3600.0;
-    let dashboard = page.dashboard.root.upcast_ref::<gtk::Widget>();
     let timers = |receipts: &[(program::Kind, u8, u64)], expected: [(&str, u64, &str); 3]| {
         let now = rewards::now();
         {
