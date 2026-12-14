@@ -226,6 +226,8 @@ impl Runtime {
             .env("WAYLAND_DISPLAY", parent_display)
             .env("WLR_BACKENDS", "wayland")
             .env("WLR_WL_OUTPUTS", "1")
+            // Keep game frames advancing behind opaque Hub pages.
+            .env("WLR_SCENE_DISABLE_VISIBILITY", "1")
             // Draw the pointer in the Hub frame instead of passing its image to the outer compositor.
             .env("WLR_NO_HARDWARE_CURSORS", "1")
             .env_remove("SWAYSOCK")
@@ -2088,6 +2090,7 @@ mod tests {
         assert_eq!(env("XDG_RUNTIME_DIR").as_deref(), Some(std::ffi::OsStr::new("/fixture/session")));
         assert_eq!(env("WLR_BACKENDS").as_deref(), Some(std::ffi::OsStr::new("wayland")));
         assert_eq!(env("WLR_WL_OUTPUTS").as_deref(), Some(std::ffi::OsStr::new("1")));
+        assert_eq!(env("WLR_SCENE_DISABLE_VISIBILITY").as_deref(), Some(std::ffi::OsStr::new("1")));
         assert_eq!(env("WLR_NO_HARDWARE_CURSORS").as_deref(), Some(std::ffi::OsStr::new("1")));
         assert_eq!(env("LD_LIBRARY_PATH").as_deref(), Some(std::ffi::OsStr::new("/fixture/lib")));
         assert_eq!(command.get_args().collect::<Vec<_>>(), [std::ffi::OsStr::new("--config"), std::ffi::OsStr::new("/fixture/sway.conf")]);
