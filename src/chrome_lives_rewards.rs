@@ -237,18 +237,30 @@ impl Account {
         }
     }
 
-    pub(super) fn ends(&self, kind: Kind, t: u64) -> Option<u64> {
-        let end = self.game_until[kind as usize]
-            .filter(|&end| end > t && self.game_sample.is_some_and(|s| s <= t && t - s < 600));
-        end.max({
-            self.saved
-                .ledger
-                .intervals(kind)
-                .into_iter()
-                .find(|&(start, end)| start <= t && t < end)
-                .map(|r| r.1)
-        })
+    fn game_end(&self, kind: Kind, t: u64) -> Option<u64> {
+        self.game_until[kind as usize]
+            .filter(|&end| end > t && self.game_sample[kind as usize].is_some_and(|s| s <= t && t - s < 600))
     }
+
+    fn purchase_end(&self, kind: Kind, t: u64) -> Option<u64> {
+        self.saved
+            .ledger
+            .intervals(kind)
+            .into_iter()
+            .find(|&(start, end)| start <= t && t < end)
+            .map(|r| r.1)
+    }
+
+    // Idleterino activeBonuses: the game's current timer takes precedence.
+    pub(super) fn display_end(&self, kind: Kind, t: u64) -> Option<u64> {
+        self.game_end(kind, t).or_else(|| self.purchase_end(kind, t))
+    }
+
+    // A shorter timer must never make a paid renewal eligible earlier.
+    pub(super) fn ends(&self, kind: Kind, t: u64) -> Option<u64> {
+        self.game_end(kind, t).max(self.purchase_end(kind, t))
+    }
+
     pub(super) fn room(&self, p: Package, t: u64) -> bool {
         self.ends(p.kind, t).unwrap_or(t).saturating_sub(t) + u64::from(p.hours) * 3600 <= RESERVE
     }
@@ -713,8 +725,12 @@ mod tests {
         assert!(!state.resolve(&a, Resolution::Reported));
         assert!(state.saved.ledger.entries[0].source.is_none());
         state.game_until[0] = Some(a.time + 15);
-        state.game_sample = Some(a.time);
+        state.game_sample[Kind::Xp as usize] = Some(a.time);
         assert_eq!(state.ends(Kind::Xp, a.time + 1), Some(a.time + 3600));
+        assert_eq!(state.display_end(Kind::Xp, a.time + 1), Some(a.time + 15));
+        state.game_until[0] = Some(a.time + 1800);
+        assert_eq!(state.display_end(Kind::Xp, a.time + 599), Some(a.time + 1800));
+        assert_eq!(state.display_end(Kind::Xp, a.time + 600), Some(a.time + 3600));
         let state = Account::load(&root, 1, "trainer", "second", "viewer").unwrap();
         assert!(state.saved.ledger.pending.is_none());
         assert_eq!(state.saved.ledger.entries.len(), 1);

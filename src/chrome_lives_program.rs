@@ -277,7 +277,7 @@ pub(super) struct Account {
     pub write_failed: bool,
     pub chest_notice: Option<Instant>,
     pub game_until: [Option<u64>; 3],
-    pub game_sample: Option<u64>,
+    pub game_sample: [Option<u64>; 3],
     pub scoped_since: u64,
     pub warned: [Option<u64>; 3],
     pub failed_shops: BTreeMap<String, Instant>,

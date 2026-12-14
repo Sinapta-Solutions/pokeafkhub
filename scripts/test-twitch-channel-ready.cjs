@@ -168,7 +168,7 @@ test("Turning the minimum setting off only releases the app's previous 160p pref
     assert.deepEqual(lowQualityCase({minimum:false}).storage,{});
 });
 
-function receiptChat() {
+function receiptChat(fetch) {
     const messages = [];
     const endpoint = "https://gql.twitch.tv/gql";
     const location = new URL("https://www.twitch.tv/popout/alpha/chat?darkpopout");
@@ -181,7 +181,7 @@ function receiptChat() {
             assert.ok(text.startsWith("fixture:"));
             messages.push(JSON.parse(text.slice("fixture:".length)));
         }}}},
-        fetch: () => pending,
+        fetch: fetch ?? (() => pending),
     };
     chat.window = chat;
     vm.runInNewContext(source, chat);
@@ -192,7 +192,7 @@ function receiptChat() {
         });
         assert.equal(chat.fetch(url, {method:"POST", body}), pending);
     };
-    return {messages, request, location};
+    return {messages, request, location, chat, endpoint};
 }
 
 test("Twitch chat pairs the exact batch position and never forwards unrelated input", async () => {
@@ -224,6 +224,7 @@ test("Twitch chat ignores other endpoints, mismatched operations, incomplete and
     request({...order, operationName:"Other"}, done);
     request({...order, variables:{input:{...input, channelLogin:"beta"}}}, done);
     request({...order, variables:{input:{...input, title:"Other reward"}}}, done);
+    request({...order, variables:{input:{...input, cost:1000000000}}}, done);
     assert.equal(messages.length, 0);
     request([order], [done, done]);
     request(order, {data:{redeemCustomReward:null}});
@@ -236,14 +237,105 @@ test("Twitch chat ignores other endpoints, mismatched operations, incomplete and
     assert.ok(!messages.some(m => m.ok));
 });
 
-test("Twitch chat requires the explicit success field on the matching redemption", async () => {
+test("Twitch chat requires positive evidence on the matching redemption", async () => {
     const {messages, request} = receiptChat();
     const order = { operationName:"RedeemCustomReward", variables:{input:{
         title:"pokeAFK +10% XP · 1h", cost:450, channelLogin:"alpha"
     }} };
-    for (const result of [{}, {error:false}, {error:""}, {error:0}, {error:null}])
+    for (const result of [{}, {error:false}, {error:""}, {error:0}, 1, {error:null}])
         request(order, {data:{redeemCustomReward:result}});
     await new Promise(setImmediate);
     assert.deepEqual(messages.filter(m => m.phase === "end").map(m => m.ok),
-        [false,false,false,false,true]);
+        [false,false,false,false,false,true]);
+});
+
+test("Twitch chat pairs one redeem alias with its own operation and rejects ambiguous receipts", async () => {
+    const {messages, request} = receiptChat();
+    const order = {operationName:"RedeemCustomReward", variables:{input:{
+        title:"pokeAFK +10% Captura · 3h", cost:1250, channelLogin:"alpha"
+    }}};
+    const alias = result => ({data:{redeemCommunityPointsCustomReward:result}});
+    const done = alias({error:null});
+    const confirmed = {redemption:{id:"confirmed"}};
+    request(order, done);
+    request(order, alias(confirmed));
+    request([{},order], [done, {}]);
+    for (const invalid of [
+        null, {}, {data:{}}, [done], {...done, errors:[{}]}, {...done, errors:""},
+        {...done, extensions:{operationName:"Other"}}, {...done, operationName:"Other"},
+        {...done, error:"rejected"}, alias({error:null, errors:[{}]}),
+        {data:{...done.data, redeemCustomReward:{error:null}}},
+        alias(null), alias([]), alias(""), alias(1), alias({}), alias({redemption:{id:" "}}),
+        alias({redemption:{id:1}}), alias({...confirmed, error:false}), alias({...confirmed, error:{}})
+    ]) request(order, invalid);
+    await new Promise(setImmediate);
+    const starts = messages.filter(m => m.phase === "start");
+    assert.deepEqual(starts[0].order, {slug:"alpha", offer:{
+        title:"pokeAFK +10% Captura · 3h", cost:1250, kind:"capture", hours:3, available:true
+    }});
+    const results = messages.filter(m => m.phase === "end");
+    assert.equal(results.length, starts.length);
+    assert.deepEqual(results.filter(m => m.ok).map(m => m.id), starts.slice(0,2).map(m => m.id));
+});
+
+test("Twitch chat reads a Request before fetch consumes it and returns the original response", async () => {
+    let sent = 0, pending, consumed;
+    const {messages, chat, endpoint} = receiptChat((resource, options) => {
+        assert.equal(messages.length, 1);
+        assert.equal(messages[0].phase, "reading");
+        assert.equal(messages[0].slug, "alpha");
+        sent++;
+        consumed = new Request(resource, options).text();
+        const response = Response.json([{data:{redeemCommunityPointsCustomReward:{error:null}}},
+            {data:{redeemCustomReward:{error:{code:"REJECTED"}}}}]);
+        Object.defineProperty(response, "url", {value:endpoint});
+        return pending = Promise.resolve(response);
+    });
+    const body = JSON.stringify(["Drop", "XP"].map(kind => ({operationName:"RedeemCustomReward",
+        variables:{input:{title:`pokeAFK +10% ${kind} · 1h`, cost:450, channelLogin:"alpha"}}})));
+    const resource = new Request(endpoint, {method:"POST", body});
+    assert.equal(chat.fetch(resource), pending);
+    assert.equal((await (await pending).json()).length, 2);
+    assert.equal(await consumed, body);
+    assert.equal(sent, 1);
+    await new Promise(setImmediate);
+    const starts = messages.filter(m => m.phase === "start");
+    assert.deepEqual(starts.map(m => m.order.offer.kind), ["drop","xp"]);
+    assert.ok(starts.every(m => m.request === messages[0].id));
+    assert.deepEqual(messages.filter(m => m.phase === "read"), [{phase:"read", id:messages[0].id}]);
+    assert.deepEqual(messages.filter(m => m.phase === "end"), starts.map((m,i) =>
+        ({phase:"end", id:m.id, ok:i === 0})));
+});
+
+test("Twitch chat honors Request overrides and closes failed fetches without confirming", async () => {
+    let pending;
+    const {messages, chat, endpoint} = receiptChat(() => pending);
+    const order = JSON.stringify({operationName:"RedeemCustomReward", variables:{input:{
+        title:"pokeAFK +10% XP · 1h", cost:450, channelLogin:"alpha"
+    }}});
+    const resource = new Request(endpoint, {method:"POST", body:order});
+    const done = {ok:true, url:endpoint, redirected:false,
+        clone:() => Response.json({data:{redeemCustomReward:{error:null}}})};
+    pending = Promise.resolve(done);
+    await chat.fetch(resource, {body:"{}"});
+    await chat.fetch(resource, {method:"PUT"});
+    await chat.fetch(endpoint, {method:"POST", body:"{RedeemCustomReward"});
+    await new Promise(setImmediate);
+    assert.deepEqual(messages, []);
+    const options = {body:order};
+    for (const reply of [
+        {...done, ok:false}, {...done, redirected:true}, {...done, url:endpoint + "/other"},
+        {...done, clone:() => new Response("{")}, {...done, clone:() => {throw new Error("consumed")}}
+    ]) {
+        pending = Promise.resolve(reply);
+        assert.equal(chat.fetch(resource, options), pending);
+    }
+    pending = Promise.reject(new Error("offline"));
+    await assert.rejects(chat.fetch(resource, options), /offline/);
+    await new Promise(setImmediate);
+    const starts = messages.filter(m => m.phase === "start");
+    assert.equal(starts.length, 6);
+    const results = messages.filter(m => m.phase === "end");
+    assert.equal(results.length, starts.length);
+    assert.ok(results.every(m => m.ok === false));
 });

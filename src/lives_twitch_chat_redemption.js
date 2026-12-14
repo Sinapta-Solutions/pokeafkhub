@@ -18,7 +18,7 @@
     const documentId = crypto.randomUUID();
     let serial = 0;
 
-    function orders(body) {
+    function orders(body, requestId) {
         if (typeof body !== 'string' || body.length > 262144 || !body.includes('RedeemCustomReward')) return [];
         const request = parse(body);
         const batch = Array.isArray(request);
@@ -27,7 +27,8 @@
         for (const [index, op] of operations.entries()) {
             if (op?.operationName !== 'RedeemCustomReward') continue;
             const input = op.variables?.input;
-            if (typeof input?.title !== 'string' || !Number.isSafeInteger(input.cost) || input.cost <= 0) continue;
+            if (typeof input?.title !== 'string' || !Number.isSafeInteger(input.cost)
+                || input.cost <= 0 || input.cost > 999999999) continue;
             if (input.channelLogin != null && input.channelLogin !== slug) continue;
             const title = input.title.trim().replace(/\s+/g, ' ');
             const match = /^pokeafk \+10% (Drop|XP|Captura|Capture) · (1|3|5|10)h$/i.exec(title);
@@ -35,36 +36,71 @@
             const kind = {drop:'drop', xp:'xp', captura:'capture', capture:'capture'}[match[1].toLowerCase()];
             const offer = { title, cost: input.cost, kind, hours: Number(match[2]), available: true };
             const id = documentId + '-' + (++serial);
-            report({phase:'start', id, order: {slug, offer}});
+            report({phase:'start', id, request:requestId, order: {slug, offer}});
             found.push({id, index, batch, count: operations.length});
         }
         return found;
     }
 
-    function finish(found, data) {
+    function hasErrors(value) {
+        return value.error != null || (value.errors != null && (!Array.isArray(value.errors) || value.errors.length > 0));
+    }
+
+    function confirmed(entry) {
+        if (!entry?.data || typeof entry.data !== 'object' || Array.isArray(entry.data) || hasErrors(entry)
+            || (entry.extensions?.operationName != null && entry.extensions.operationName !== 'RedeemCustomReward')
+            || (entry.operationName != null && entry.operationName !== 'RedeemCustomReward')) return false;
+        // Idleterino 0.3.90:455–496 accepts aliases. Require a unique receipt in this operation.
+        const keys = Object.keys(entry.data).filter(key => /redeem/i.test(key));
+        if (keys.length !== 1) return false;
+        const field = entry.data[keys[0]];
+        if (!field || typeof field !== 'object' || Array.isArray(field) || hasErrors(field)) return false;
+        if (field.error === null) return true;
+        const id = field.redemption?.id;
+        return typeof id === 'string' && id.trim().length > 0;
+    }
+
+    async function observe(result, pending) {
+        // Clone before the page consumes the response, even if the Request body is still being read.
+        const reply = await result.then(r => r.ok && !r.redirected && r.url === endpoint ? r.clone() : null)
+            .catch(() => null);
+        const found = await pending;
+        if (!found.length) return;
+        let data;
+        try {
+            data = await reply?.json();
+        } catch {
+            // A malformed response ends the pending orders without confirmation.
+        }
         for (const {id, index, batch, count} of found) {
             const entry = batch === Array.isArray(data) && (batch ? data.length === count && data[index] : data);
-            const redeemed = entry?.data?.redeemCustomReward;
-            const ok = !!redeemed && typeof redeemed === 'object' && !Array.isArray(redeemed)
-                && redeemed.error === null && (entry.errors == null || (Array.isArray(entry.errors) && !entry.errors.length));
-            report({phase:'end', id, ok});
+            report({phase:'end', id, ok:confirmed(entry)});
         }
     }
 
     window.fetch = function (resource, options) {
-        const result = original.apply(this, arguments);
+        let pending;
         try {
-            const url = resource instanceof Request ? resource.url : resource;
-            if (typeof options?.body !== 'string' || options.method?.toUpperCase() !== 'POST'
-                || new URL(url, href).href !== endpoint) return result;
-            const found = orders(options.body);
-            if (found.length) {
-                result.then(r => r.ok && !r.redirected && r.url === endpoint ? r.clone().json() : null)
-                    .then(data => finish(found, data), () => finish(found, null));
+            const request = resource instanceof Request ? resource : null;
+            if ((options?.method ?? request?.method)?.toUpperCase() === 'POST'
+                && new URL(request?.url ?? resource, href).href === endpoint) {
+                if (typeof options?.body === 'string') {
+                    const found = orders(options.body);
+                    if (found.length) pending = found;
+                } else if (request && options?.body == null) {
+                    // Bind the original document and start time before the page sends the request.
+                    const body = request.clone().text();
+                    const id = documentId + '-' + (++serial);
+                    report({phase:'reading', id, slug});
+                    pending = body.then(text => orders(text, id)).catch(() => [])
+                        .finally(() => report({phase:'read', id}));
+                }
             }
         } catch {
             // An unrecognized payload cannot confirm an order. Leave the page's fetch untouched.
         }
+        const result = original.apply(this, arguments);
+        if (pending) observe(result, pending);
         return result;
     };
 })();

@@ -55,11 +55,12 @@ impl Account {
             at > self.scoped_since
                 && at <= time
                 && time - at < 600
-                && self.game_sample.is_none_or(|old| at > old)
+                && self.game_sample.iter().flatten().all(|&old| at > old)
         }) else {
             return;
         };
-        for kind in KINDS {
+        'kind: for kind in KINDS {
+            let mut until = None;
             for boost in &data.boosts {
                 let Some(name) = boost.label.trim().strip_prefix("Live: +10% ") else {
                     continue;
@@ -69,12 +70,15 @@ impl Account {
                 {
                     continue;
                 }
-                if let Some(t) = duration(&boost.time) {
-                    self.game_until[kind as usize] = Some(seen + t);
-                }
+                // A partially rendered timer must not release a paid renewal.
+                let Some(t) = duration(&boost.time) else {
+                    continue 'kind;
+                };
+                until = Some(seen + t);
             }
+            self.game_until[kind as usize] = until;
+            self.game_sample[kind as usize] = Some(seen);
         }
-        self.game_sample = Some(seen);
         self.update_outside(seen);
     }
 }
@@ -550,7 +554,7 @@ impl LivesPage {
                 let new_day = a.roll_day();
                 a.refresh_effects(dir, slot, t);
                 for kind in KINDS {
-                    if let Some(end) = a.ends(kind, t).filter(|end| end.saturating_sub(t) <= 300)
+                    if let Some(end) = a.display_end(kind, t).filter(|end| end.saturating_sub(t) <= 300)
                         && a.saved.prefs.notify_bonus
                         && a.warned[kind as usize].is_none_or(|prev| prev.abs_diff(end) > 45)
                     {
@@ -612,4 +616,51 @@ fn boost_clock_rejects_an_unverified_duration() {
     ] {
         assert_eq!(duration(s), None)
     }
+}
+
+#[test]
+fn incomplete_game_clock_keeps_the_last_valid_renewal_guard() {
+    let dir = std::env::temp_dir().join(format!("pk-boost-{}", gtk::glib::uuid_string_random()));
+    crate::private_dir(&dir).unwrap();
+    let mut account = Account::default();
+    let sample = |a: &mut Account, at: u64, time: &str| {
+        let effect = serde_json::json!({"label":"XP", "value":"×1", "source":"game"});
+        let data = serde_json::json!({
+            "effects": vec![effect; 5], "effects_at": at,
+            "boosts": [
+                {"label":"Live: +10% Captura", "description":"", "time":time},
+                {"label":"Live: +10% XP", "description":"", "time":"03:00:00"}
+            ]
+        });
+        std::fs::write(dir.join("resumo-1-jogo.json"), data.to_string()).unwrap();
+        a.refresh_effects(&dir, 1, at);
+    };
+    sample(&mut account, 1000, "03:00:00");
+    sample(&mut account, 1020, "");
+    assert_eq!(account.game_sample[Kind::Capture as usize], Some(1000));
+    assert_eq!(account.game_sample[Kind::Xp as usize], Some(1020));
+    assert_eq!(account.display_end(Kind::Xp, 1020), Some(11820));
+    assert_eq!(account.ends(Kind::Capture, 1599), Some(11800));
+    assert_eq!(account.ends(Kind::Capture, 1600), None);
+    // Only XP is fresh. It must still prevent a second purchase.
+    let at = Instant::now();
+    account.partners.insert("alpha".into());
+    let live = account.channels.entry("alpha".into()).or_default();
+    live.balance = Some(1000);
+    live.balance_at = Some(at);
+    live.replace_offers(vec![program::Offer {
+        package: program::Package { kind: Kind::Xp, hours: 1 },
+        title: "pokeAFK +10% XP · 1h".into(),
+        cost: 300,
+        available: true,
+    }], at);
+    account.saved.prefs.authorized = account.all_offers(at);
+    account.saved.prefs.automatic = true;
+    account.saved.prefs.enabled = [true, false, false];
+    assert!(account.next_auto(at, 1600).is_none());
+    assert_eq!(account.next_auto(at, 1620).unwrap().offer.package.kind, Kind::Xp);
+    sample(&mut account, 1601, "02:49:59");
+    assert_eq!(account.display_end(Kind::Capture, 1601), Some(11800));
+    std::fs::remove_file(dir.join("resumo-1-jogo.json")).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }

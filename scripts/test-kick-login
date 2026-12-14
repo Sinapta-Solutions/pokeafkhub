@@ -40,7 +40,7 @@ if [[ ${1:-} != --inside ]]; then
     exit "$result"
   fi
   expected=1
-  if [[ ",$features," == *,dev-logs,* ]]; then expected=16; fi
+  if [[ ",$features," == *,dev-logs,* ]]; then expected=17; fi
   [[ $(grep -Ec '^test result: ok\. 1 passed; 0 failed;' "$scratch/test.log") == "$expected" ]]
   exit
 fi
@@ -104,7 +104,8 @@ class Document(BaseHTTPRequestHandler):
             if op.get("fixtureCase") == "delay":
                 time.sleep(0.9)
             error = {"code": "REFUSED"} if op.get("fixtureCase") == "error" else None
-            return {"data": {"redeemCustomReward": {"error": error}}}
+            key = "redeemCommunityPointsCustomReward" if op.get("fixtureCase") == "alias" else "redeemCustomReward"
+            return {"data": {key: {"error": error}}}
 
         body = json.dumps([reply(op) for op in request] if isinstance(request, list) else reply(request)).encode()
         self.send_response(200)
@@ -250,6 +251,9 @@ if [[ ",$features," == *,dev-logs,* ]]; then
     --exact --ignored --nocapture --test-threads=1
   FIXTURE_IDLETERINO=1 FIXTURE_LOCAL_LOADS=1 \
     "$test_bin" chrome_lives::tests::idleterino_direct_chat_receipts \
+    --exact --ignored --nocapture --test-threads=1
+  FIXTURE_IDLETERINO=1 FIXTURE_LOCAL_LOADS=1 \
+    "$test_bin" chrome_lives::tests::idleterino_direct_chat_three_hour_bonus \
     --exact --ignored --nocapture --test-threads=1
   FIXTURE_IDLETERINO=1 FIXTURE_LOCAL_LOADS=1 \
     "$test_bin" chrome_lives::tests::idleterino_direct_repeat_releases_rotation \

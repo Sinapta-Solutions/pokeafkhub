@@ -1357,7 +1357,7 @@ impl LivesPage {
         details.push(format!("Auto {auto} · Renovação de bônus {renewal}"));
         let now = rewards::now();
         for k in KINDS {
-            if let Some(end) = a.ends(k, now) {
+            if let Some(end) = a.display_end(k, now) {
                 let mins = (end - now).div_ceil(60);
                 details.push(format!(
                     "{} · {} h {:02} min",

@@ -61,7 +61,11 @@
 .tw-dashboard .tw-heading { font: 700 18px 'Barlow Semi Condensed'; }
 .tw-dashboard .tw-today { color: #d7e8b5; }
 .tw-dashboard .tw-stamp { color: #c1c7ce; }
-.tw-dashboard .tw-record { font-weight: 600; }
+.tw-dashboard .tw-stamp, .tw-dashboard .tw-history .tw-origin,
+.tw-dashboard .tw-record { margin-right: 9px; }
+.tw-dashboard .tw-marker { font-weight: 600; }
+.tw-dashboard .tw-record { min-width: 98px; font-weight: 600; }
+.tw-dashboard .tw-debit { min-width: 84px; font-weight: 600; }
 .tw-dashboard .tw-next { color: #d9dde3; }
 .tw-dashboard .tw-next.tw-ready { color: #c9ff47; font-weight: 600; }
 .tw-dashboard .tw-table scrolledwindow,

@@ -193,7 +193,7 @@ impl LivesPage {
             a.owner = Rc::new(());
             a.scoped_since = rewards::now();
             a.game_until = [None; 3];
-            a.game_sample = None;
+            a.game_sample = [None; 3];
             a.outside.clear();
             a.warned = [None; 3];
             for live in a.channels.values_mut() {

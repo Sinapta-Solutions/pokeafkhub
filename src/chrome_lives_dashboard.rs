@@ -200,50 +200,56 @@ fn channel_line(name: &gtk::Label, gains: &impl IsA<gtk::Widget>, next: &gtk::La
 
 fn history_list(records: &gio::ListStore) -> gtk::ListView {
     let factory = gtk::SignalListItemFactory::new();
-    factory.connect_bind(|_, item| {
+    let stamps = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
+    let origins = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
+    let rewards = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
+    let amounts = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
+    factory.connect_bind(move |_, item| {
         let item = item.downcast_ref::<gtk::ListItem>().unwrap();
         let record = item.item().and_downcast::<glib::BoxedAnyObject>().unwrap();
         let e = record.borrow::<Record>();
         let date = glib::DateTime::from_unix_local(e.time as i64).ok();
         let daily = e.kind == RecordKind::Daily;
-        let clock = date.as_ref().and_then(|d| d.format(if daily { "%d/%m" } else { "%H:%M" }).ok());
+        let clock = date.as_ref().and_then(|d| d.format(if daily { "%d/%m" } else { "%d/%m %H:%M" }).ok());
         let line = gtk::Box::new(Horizontal, 7);
         line.set_height_request(ROW_HEIGHT);
         line.add_css_class("tw-data-row");
         let time = label(clock.as_deref().unwrap_or("—"), "tw-stamp");
-        time.set_width_request(76);
+        time.set_hexpand(true);
+        stamps.add_widget(&time);
         line.append(&time);
-        line.append(&cell(&e.slug, "tw-origin"));
-        let cost = grouped_digits(e.amount);
-        let detail = match &e.kind {
-            RecordKind::Bonus(package) => {
-                let kind = package.kind;
-                line.append(&symbol(kind, 15));
-                let bonus = label(&format!("{} +{} h", kind.label(), package.hours), "tw-record");
-                bonus.add_css_class(tone(kind));
-                line.append(&bonus);
-                if e.amount > 0 { format!(" · {cost} pts") } else { String::new() }
-            }
-            RecordKind::Observed(estimate) => {
-                if let Some(p) = estimate {
-                    let hint = label(&format!("≈ {} {} h", p.kind.label(), p.hours), "tw-record");
-                    hint.add_css_class(tone(p.kind));
-                    line.append(&hint);
-                }
-                line.append(&label(&format!("−{cost} pts"), "tw-record"));
-                if estimate.is_some() {
-                    " · Bônus estimado pelo preço do canal.".into()
-                } else {
-                    " · Gasto observado na Twitch. Bônus não identificado.".into()
-                }
-            }
-            RecordKind::Daily => {
-                line.append(&label(&format!("Sem detalhes · −{cost} pts"), "tw-record"));
-                " · Gastos do dia sem detalhes individuais.".into()
-            }
+        let origin = cell(&e.slug, "tw-origin");
+        origins.add_widget(&origin);
+        line.append(&origin);
+        let (package, detail) = match &e.kind {
+            RecordKind::Bonus(p) => (Some(p), ""),
+            RecordKind::Observed(Some(p)) => (Some(p), " · Bônus estimado pelo preço do canal."),
+            RecordKind::Observed(None) => (None, " · Gasto observado na Twitch. Bônus não identificado."),
+            RecordKind::Daily => (None, " · Gastos do dia sem detalhes individuais."),
         };
+        if let RecordKind::Bonus(p) = &e.kind {
+            line.append(&symbol(p.kind, 15));
+        } else {
+            let marker = label(if package.is_some() { "≈" } else { "" }, "tw-marker");
+            marker.set_width_request(15);
+            marker.set_xalign(0.5);
+            line.append(&marker);
+        }
+        let bonus = label("Sem detalhes", "tw-record");
+        if let Some(p) = package {
+            bonus.set_text(&format!("{} +{} h", p.kind.label(), p.hours));
+            bonus.add_css_class(tone(p.kind));
+        }
+        bonus.set_hexpand(true);
+        rewards.add_widget(&bonus);
+        line.append(&bonus);
+        let cost = if e.amount > 0 { format!("−{} pts", grouped_digits(e.amount)) } else { "—".into() };
+        let amount = label(&cost, "tw-debit");
+        amount.set_xalign(1.);
+        amounts.add_widget(&amount);
+        line.append(&amount);
         if let Some(stamp) = date.and_then(|d| d.format(if daily { "%d/%m/%Y" } else { "%d/%m/%Y %H:%M" }).ok()) {
-            line.set_tooltip_text(Some(&format!("{stamp} · {}{detail}", e.slug)));
+            line.set_tooltip_text(Some(&format!("{stamp} · {} · {} · {cost}{detail}", e.slug, bonus.text())));
         }
         item.set_child(Some(&line));
     });
@@ -542,10 +548,10 @@ impl LivesPage {
             d.refresh_week(a, t);
         }
         for (kind, (label, bar)) in ORDER.into_iter().zip(&d.timers) {
-            let seconds = a.ends(kind, t).unwrap_or(t).saturating_sub(t);
+            let seconds = a.display_end(kind, t).unwrap_or(t).saturating_sub(t);
             let minutes = seconds.div_ceil(60);
             let text = if minutes == 0 {
-                if a.game_sample.is_some_and(|s| s <= t && t - s < 600) ||
+                if a.game_sample[kind as usize].is_some_and(|s| s <= t && t - s < 600) ||
                     a.saved.ledger.entries.iter().any(|e| e.time <= t && e.package.kind == kind)
                 {
                     "Inativo".into()
@@ -618,5 +624,15 @@ impl LivesPage {
             }
             previous = Some(row.line.clone().upcast());
         }
+    }
+}
+
+#[cfg(test)]
+impl Dashboard {
+    pub(super) fn fixture_timer_fractions(&self) -> [f64; 3] {
+        self.timers.each_ref().map(|(_, meter)| {
+            assert!(meter.area.is_mapped());
+            meter.fraction.get()
+        })
     }
 }

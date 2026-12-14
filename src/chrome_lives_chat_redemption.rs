@@ -8,8 +8,16 @@ use webkit6::{WebView, prelude::*};
 #[derive(Deserialize)]
 #[serde(tag = "phase", rename_all = "lowercase", deny_unknown_fields)]
 enum Event {
+    Reading {
+        id: String,
+        slug: String,
+    },
+    Read {
+        id: String,
+    },
     Start {
         id: String,
+        request: Option<String>,
         order: rewards::Purchase,
     },
     End {
@@ -18,9 +26,10 @@ enum Event {
     },
 }
 
+#[derive(Clone)]
 struct Pending {
     target: store::Target,
-    order: rewards::Purchase,
+    order: Option<rewards::Purchase>,
     started: Instant,
     login_generation: u64,
 }
@@ -111,34 +120,53 @@ impl LivesPage {
             else {
                 return;
             };
+            let begin = |slug: &str| {
+                let target = page.store_target(account, slug)?;
+                page.current_receipt_chat(&target, &view).then(|| Pending {
+                    target,
+                    started: Instant::now(),
+                    login_generation: page.login_generation.get(),
+                    order: None,
+                })
+            };
+            let mut waiting = pending.borrow_mut();
+            waiting.retain(|_, p| p.started.elapsed().as_secs() < 120);
             match event {
-                Event::Start { id, order } => {
-                    if !order.valid() || id.is_empty() || id.len() > 64 {
+                Event::Reading { id, slug } => {
+                    if waiting.len() < 16
+                        && !id.is_empty()
+                        && id.len() <= 64
+                        && let Some(p) = begin(&slug)
+                    {
+                        waiting.entry(id).or_insert(p);
+                    }
+                }
+                Event::Read { id } => {
+                    waiting.remove(&id);
+                }
+                Event::Start { id, request, order } => {
+                    if !order.valid() || id.is_empty() || id.len() > 64 || waiting.len() >= 16 {
                         return;
                     }
-                    let Some(target) = page.store_target(account, &order.slug) else {
-                        return;
+                    let context = match request {
+                        Some(key) => waiting
+                            .get(&key)
+                            .filter(|p| p.order.is_none() && p.target.channel.name == order.slug)
+                            .cloned(),
+                        None => begin(&order.slug),
                     };
-                    if !page.current_receipt_chat(&target, &view) {
-                        return;
-                    }
-                    let mut waiting = pending.borrow_mut();
-                    waiting.retain(|_, p| p.started.elapsed().as_secs() < 120);
-                    if waiting.len() < 16 {
-                        waiting.entry(id).or_insert(Pending {
-                            target,
-                            order,
-                            started: Instant::now(),
-                            login_generation: page.login_generation.get(),
-                        });
+                    if let Some(mut p) = context {
+                        p.order = Some(order);
+                        waiting.entry(id).or_insert(p);
                     }
                 }
                 Event::End { id, ok } => {
-                    let Some(p) = pending.borrow_mut().remove(&id) else {
+                    let Some(p) = waiting.remove(&id) else {
                         return;
                     };
+                    drop(waiting);
+                    let Some(order) = p.order else { return };
                     if !ok
-                        || p.started.elapsed().as_secs() >= 120
                         || p.login_generation != page.login_generation.get()
                         || !page.current_receipt_chat(&p.target, &view)
                     {
@@ -146,7 +174,7 @@ impl LivesPage {
                     }
                     match p.target.checked(&page, || {
                         page.program.borrow_mut()[page.account_index()]
-                            .record_chat_receipt(&p.order, p.started)
+                            .record_chat_receipt(&order, p.started)
                     }) {
                         Some(true) => page.refresh_dashboard(),
                         Some(false) => page.error.show(

@@ -1,6 +1,16 @@
 #[test]
 #[ignore = "isolated GTK/WebKit, synthetic loopback chat receipts only"]
 fn idleterino_direct_chat_receipts() {
+    chat_receipt_scenario(false);
+}
+
+#[test]
+#[ignore = "isolated GTK/WebKit, synthetic loopback chat receipts only"]
+fn idleterino_direct_chat_three_hour_bonus() {
+    chat_receipt_scenario(true);
+}
+
+fn chat_receipt_scenario(three_hours: bool) {
     use crate::chrome_lives_auto::Scope;
     use program::Kind::{Capture, Xp};
     use webkit6::{NetworkSession, WebView, prelude::*};
@@ -57,13 +67,14 @@ fn idleterino_direct_chat_receipts() {
     fixture_wait("Lives mapped", &|| page.root.is_mapped());
     let list = ["https://www.twitch.tv/alpha".to_owned()];
     page.set_catalog(&list, &[], true);
+    let (hours, cost) = if three_hours { (3, 1250) } else { (1, 450) };
     let partner = || {
         page.twitch_partners(1, Some((scope.clone(), &list)));
         assert!(page.store_target(1, "alpha").is_some());
         let offers = [(Xp, "XP"), (Capture, "Captura")].map(|(kind, label)| program::Offer {
-            package: program::Package { kind, hours: 1 },
-            title: format!("pokeAFK +10% {label} · 1h"),
-            cost: 450,
+            package: program::Package { kind, hours },
+            title: format!("pokeAFK +10% {label} · {hours}h"),
+            cost,
             available: true,
         });
         page.program.borrow_mut()[0]
@@ -101,14 +112,14 @@ fn idleterino_direct_chat_receipts() {
             Some(value)
         );
     };
-    read_balance(1500);
+    read_balance(if three_hours { 2000 } else { 1500 });
 
     // Read the response in the page too, so a broken fetch cannot pass a negative case.
     let post = |name: &str, id: &str, case: &str| {
         let mut op = serde_json::json!({
             "operationName": "RedeemCustomReward",
-            "variables": {"input": {"title": format!("pokeAFK +10% {name} · 1h"),
-                "cost": 450, "channelID": "123", "rewardID": id}}
+            "variables": {"input": {"title": format!("pokeAFK +10% {name} · {hours}h"),
+                "cost": cost, "channelID": "123", "rewardID": id}}
         });
         if !case.is_empty() {
             op["fixtureCase"] = case.into();
@@ -118,11 +129,19 @@ fn idleterino_direct_chat_receipts() {
             if (location.origin !== 'http://127.0.0.1:18766' || !document.querySelector('textarea'))
                 throw Error('wrong chat');
             document.title = 'pending';
-            void window.fetch('/gql', {{method:'POST', body:JSON.stringify([{op}])}})
+            void ((init) => {{
+                if ('{case}' !== 'alias') return window.fetch('/gql', init);
+                const req = new Request(new URL('/gql', location.href), init);
+                // Hold the observer's copy while the real page receives its response.
+                req.clone = () => ({{text: () => new Promise(resolve => {{
+                    window.releaseReceipt = () => resolve(init.body);
+                }})}});
+                return window.fetch(req);
+            }})({{method:'POST', body:JSON.stringify([{op}])}})
                 .then(async response => {{
                     if (!response.ok) throw Error('HTTP');
                     const [reply] = await response.json();
-                    const error = reply.data.redeemCustomReward.error;
+                    const error = (reply.data.redeemCustomReward ?? reply.data.redeemCommunityPointsCustomReward).error;
                     document.title = error === null ? 'ok-{id}' : error ? 'rejected' : 'invalid';
                 }}).catch(() => document.title = 'failed');
         "#
@@ -180,11 +199,40 @@ fn idleterino_direct_chat_receipts() {
         assert!(ledger.pending.is_none());
         assert_eq!(ledger.entries.len(), kinds.len());
         for (entry, &kind) in ledger.entries.iter().zip(kinds) {
-            assert_eq!(entry.package, program::Package { kind, hours: 1 });
-            assert_eq!(entry.source, Some(("alpha".into(), 450)));
+            assert_eq!(entry.package, program::Package { kind, hours });
+            assert_eq!(entry.source, Some(("alpha".into(), cost)));
         }
         assert_eq!(page.rewards.sends.get(), 0);
     };
+    if three_hours {
+        post("Captura", "c3", "alias");
+        read_balance(750);
+        assert!(page.program.borrow()[0].saved.ledger.entries.is_empty());
+        chat.evaluate_javascript(
+            "window.releaseReceipt(); void 0",
+            None,
+            None,
+            gtk::gio::Cancellable::NONE,
+            |ok| assert!(ok.is_ok()),
+        );
+        fixture_wait("confirmed 3h Capture after early balance", &|| {
+            page.program.borrow()[0].saved.ledger.entries.len() == 1
+        });
+        read_balance(750);
+        let restored =
+            program::Account::load(&dir, 1, &scope.character, &scope.session, "fixture_viewer")
+                .unwrap();
+        check(&restored, &[Capture]);
+        let at = restored.saved.ledger.entries[0].time;
+        assert_eq!(restored.display_end(Capture, at + 60), Some(at + 10800));
+        let week = report::Report::week(&restored, at + 60).unwrap();
+        assert_eq!(week.records.len(), 1);
+        assert_eq!(week.sums.spent, 1250);
+        assert_eq!(week.hours, [0, 3, 0]);
+        eprintln!("TWITCH_CHAT_RECEIPTS Request alias=Capture hours=3 remaining_minutes=179 spent=1250 records=1 shop_sends=0");
+        window.close();
+        return;
+    }
     post("XP", "x1", "error");
     fixture_quiet(200);
     check(&page.program.borrow()[0], &[]);

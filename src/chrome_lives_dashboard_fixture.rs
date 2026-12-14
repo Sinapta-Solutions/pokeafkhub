@@ -46,12 +46,18 @@ fn idleterino_direct_dashboard_five_rows() {
         }
         let saved = &mut account.saved;
         saved.daily.insert(day, names.iter().enumerate().map(|(i, n)| {
-            (n.to_string(), program::Day{ earned:10*(i+1) as u64, spent:40, chests:1, ..Default::default() })
+            (n.to_string(), program::Day{ earned:10*(i+1) as u64, chests:1, ..Default::default() })
         }).collect());
-        saved.ledger.entries = names.iter().enumerate().map(|(i,n)| rewards::Entry{
-            time: t-(7-i as u64)*120,
-            package:program::Package { kind: program::KINDS[i%3],hours:1 },
-            source:Some((n.to_string(),40)),
+        saved.ledger.entries = names.iter().enumerate().map(|(i,n)| {
+            let time = t-(7-i as u64)*120;
+            let date = gtk::glib::DateTime::from_unix_local(time as i64).unwrap();
+            saved.daily.entry(date.format("%F").unwrap().to_string()).or_default()
+                .entry(n.to_string()).or_default().spent = 40;
+            rewards::Entry {
+                time,
+                package:program::Package { kind: program::KINDS[i%3],hours:1 },
+                source:Some((n.to_string(),40)),
+            }
         }).collect();
         saved.serial += 1;
     }
@@ -227,8 +233,9 @@ fn idleterino_direct_dashboard_five_rows() {
     let mut account = load();
     account.saved = program::Saved { serial: account.saved.serial, ..Default::default() };
     account.partners = ["alpha".into(), "beta".into()].into();
-    let today = gtk::glib::DateTime::now_local().unwrap().format("%F").unwrap().to_string();
-    account.saved.daily.entry(today).or_default().insert(
+    let today = gtk::glib::DateTime::now_local().unwrap();
+    let date = format!("{:02}/{:02}", today.day_of_month(), today.month());
+    account.saved.daily.entry(today.format("%F").unwrap().to_string()).or_default().insert(
         "beta".into(), program::Day { spent: 900, ..Default::default() },
     );
     assert!(account.save());
@@ -242,12 +249,19 @@ fn idleterino_direct_dashboard_five_rows() {
             let labels: Vec<_> = widgets(&row).filter(|w| w.is_mapped())
                 .filter_map(|w| w.downcast::<gtk::Label>().ok()).map(|l| l.text()).collect();
             let (index, cost) = labels.iter().find_map(|s| match s.as_str() {
-                "alpha" => Some((0, "450 pts")),
-                "beta" => Some((1, "900 pts")),
+                "alpha" => Some((0, "−450 pts")),
+                "beta" => Some((1, "−900 pts")),
                 _ => None,
             }).unwrap_or_else(|| panic!("Canal ausente: {labels:?}"));
-            assert!(labels.iter().any(|s| s.strip_suffix(cost).is_some_and(|prefix|
-                !prefix.ends_with(|c: char| c.is_ascii_digit()))), "{labels:?}");
+            for expected in [cost, "Sem detalhes"] {
+                assert!(labels.iter().any(|s| s.as_str() == expected), "{labels:?}");
+            }
+            if index == 1 {
+                assert!(labels.iter().any(|s| s.as_str() == date.as_str()), "{labels:?}");
+            } else {
+                assert!(labels.iter().any(|s| s.len() == 11 && s.starts_with(&format!("{date} "))
+                    && s.as_bytes()[8] == b':'), "{labels:?}");
+            }
             counts[index] += 1;
         }
         assert_eq!(counts, [alpha_count, 1]);
@@ -273,10 +287,157 @@ fn idleterino_direct_dashboard_five_rows() {
     assert_eq!(week.sums.spent, 1800);
     assert_eq!(week.hours, [0; 3]);
 
+    // A confirmed reward and a price estimate share the list, but only one grants hours.
+    let yesterday = today.add_days(-1).unwrap();
+    let at = gtk::glib::DateTime::from_local(
+        yesterday.year(), yesterday.month(), yesterday.day_of_month(), 23, 27, 0.,
+    ).unwrap();
+    let time = at.to_unix() as u64;
+    {
+        let mut accounts = page.program.borrow_mut();
+        let saved = &mut accounts[0].saved;
+        let day = saved.daily.entry(at.format("%F").unwrap().to_string()).or_default();
+        day.insert("eograde".into(), program::Day { spent: 1250, ..Default::default() });
+        day.insert("gamma".into(), program::Day {
+            spent: 300,
+            debits: vec![program::Debit {
+                time: time - 60, amount: 300, observed_at: None,
+                estimate: Some(program::Package { kind: program::Kind::Xp, hours: 1 }),
+            }],
+            ..Default::default()
+        });
+        saved.ledger.entries.push(rewards::Entry {
+            time, source: Some(("eograde".into(), 1250)),
+            package: program::Package { kind: program::Kind::Capture, hours: 3 },
+        });
+        saved.serial += 1;
+    }
+    page.refresh_dashboard();
+    fixture_quiet(150);
+    let shows = |root: &gtk::Widget, text: &str| widgets(root).any(|w| {
+        w.is_mapped() && w.downcast_ref::<gtk::Label>().is_some_and(|l| l.text() == text)
+    });
+    let date = format!("{:02}/{:02}", at.day_of_month(), at.month());
+    for (slug, clock, bonus, cost) in [
+        ("eograde", "23:27", "Captura +3 h", "−1.250 pts"),
+        ("gamma", "23:26", "XP +1 h", "−300 pts"),
+    ] {
+        let row = widgets(b.upcast_ref()).find(|w| w.has_css_class("tw-data-row") && shows(w, slug)).unwrap();
+        assert!(shows(&row, &format!("{date} {clock}")));
+        assert!(shows(&row, bonus) && shows(&row, cost), "{slug}");
+        assert_eq!(shows(&row, "≈"), slug == "gamma");
+        let tooltip = row.tooltip_text().unwrap();
+        for text in [slug, clock, bonus, cost] {
+            assert!(tooltip.contains(text), "{tooltip}");
+        }
+        assert_eq!(tooltip.contains("estimado"), slug == "gamma");
+    }
+    assert!(shows(page.dashboard.root.upcast_ref(), "−3.350 pts"));
+    assert!(shows(page.dashboard.root.upcast_ref(), "3 h"));
+    assert!(!shows(page.dashboard.root.upcast_ref(), "1 h"));
+    let mut columns = None;
+    for row in widgets(b.upcast_ref()).filter(|w| w.is_mapped() && w.has_css_class("tw-data-row")) {
+        let fields = ["tw-stamp", "tw-origin", "tw-record", "tw-debit"].map(|class| {
+            let field = widgets(&row).find(|w| w.has_css_class(class)).unwrap();
+            let label = field.downcast::<gtk::Label>().unwrap();
+            assert!(!label.layout().is_ellipsized(), "{}", label.text());
+            label
+        });
+        let positions = fields.each_ref().map(|label| bounds(label.upcast_ref()).x());
+        let [stamp, origin, _, _] = positions;
+        assert_eq!(stamp, heading_x("Registros de bônus"));
+        assert!(origin - stamp >= fields[0].layout().pixel_size().0 as f32 + 16., "{positions:?}");
+        assert_eq!(fields[3].xalign(), 1.);
+        assert_eq!(*columns.get_or_insert(positions), positions);
+    }
+    capture("history");
+
+    // Age confirmed receipts instead of waiting for the wall clock to advance.
+    use program::Kind::{Capture, Drop, Xp};
+    const RESERVE_SECONDS: f64 = 48.0 * 3600.0;
+    let dashboard = page.dashboard.root.upcast_ref::<gtk::Widget>();
+    let timers = |receipts: &[(program::Kind, u8, u64)], expected: [(&str, u64, &str); 3]| {
+        let now = rewards::now();
+        {
+            let mut accounts = page.program.borrow_mut();
+            let saved = &mut accounts[0].saved;
+            saved.daily.clear();
+            saved.ledger.entries.clear();
+            for &(kind, hours, age_minutes) in receipts {
+                let time = now - age_minutes * 60;
+                let date = gtk::glib::DateTime::from_unix_local(time as i64).unwrap();
+                let (slug, cost) = match kind {
+                    Drop => ("alpha", 200),
+                    Xp => ("beta", 300),
+                    Capture => ("eograde", 1250),
+                };
+                saved.daily.entry(date.format("%F").unwrap().to_string()).or_default()
+                    .entry(slug.into()).or_default().spent += cost;
+                saved.ledger.entries.push(rewards::Entry {
+                    time, package: program::Package { kind, hours }, source: Some((slug.into(), cost)),
+                });
+            }
+            saved.serial += 1;
+        }
+        page.refresh_dashboard();
+        let elapsed = rewards::now() - now;
+        let fractions = page.dashboard.fixture_timer_fractions();
+        for (i, name) in ["Drop", "XP", "Captura"].into_iter().enumerate() {
+            let (text, minutes, weekly) = expected[i];
+            let card = widgets(dashboard).find(|w| w.has_css_class("tw-card")
+                && shows(w, &format!("{name} +10%"))).unwrap();
+            assert!(shows(&card, text) && shows(&card, "48 h"), "{name}: {text}");
+            let seconds = minutes * 60;
+            let range = seconds.saturating_sub(elapsed) as f64 / RESERVE_SECONDS
+                ..=seconds as f64 / RESERVE_SECONDS;
+            assert!(range.contains(&fractions[i]), "{name}: {} fora de {range:?}", fractions[i]);
+            assert!(widgets(dashboard).any(|w| w.has_css_class("tw-hours")
+                && shows(&w, weekly) && shows(&w.parent().unwrap(), name)), "{name}: {weekly}");
+        }
+    };
+    timers(&[], [("Sem registro", 0, "—"); 3]);
+    timers(&[(Drop, 1, 180), (Xp, 1, 180), (Capture, 3, 180)],
+        [("Inativo", 0, "1 h"), ("Inativo", 0, "1 h"), ("Inativo", 0, "3 h")]);
+    let active = |age| [(Drop, 1, age), (Xp, 5, age), (Capture, 3, age)];
+    timers(&active(0),
+        [("1 h 00 min", 60, "1 h"), ("5 h 00 min", 300, "5 h"), ("3 h 00 min", 180, "3 h")]);
+    timers(&active(1),
+        [("0 h 59 min", 59, "1 h"), ("4 h 59 min", 299, "5 h"), ("2 h 59 min", 179, "3 h")]);
+    vertical.set_value(vertical.value() + f64::from(bounds(dashboard).y()));
+    fixture_quiet(180);
+    for card in widgets(dashboard).filter(|w| w.has_css_class("tw-card")) {
+        let rect = bounds(&card);
+        assert!(rect.y() >= 0. && rect.y() + rect.height() <= page.root.height() as f32, "{rect:?}");
+    }
+    capture("timers-capture-3h-after-1min");
+
+    let now = rewards::now();
+    {
+        let mut accounts = page.program.borrow_mut();
+        accounts[0].game_sample[Capture as usize] = Some(now);
+        accounts[0].game_until[Capture as usize] = Some(now + 31 * 60);
+    }
+    page.refresh_dashboard();
+    let capture_card = widgets(dashboard).find(|w| w.has_css_class("tw-card")
+        && shows(w, "Captura +10%")).unwrap();
+    assert!(shows(&capture_card, "0 h 31 min"));
+    assert!(page.program.borrow()[0].ends(Capture, now).unwrap() > now + 170 * 60);
+    page.program.borrow_mut()[0].game_sample[Capture as usize] = Some(now - 600);
+    page.refresh_dashboard();
+    assert!(shows(&capture_card, "2 h 59 min"));
+
+    let mut stacked = vec![(Capture, 10, 5), (Capture, 10, 4), (Capture, 10, 3), (Capture, 10, 2)];
+    stacked.extend(active(1));
+    stacked.extend([(Drop, 1, 0), (Xp, 3, 0), (Capture, 10, 0)]);
+    timers(&stacked,
+        [("1 h 59 min", 119, "2 h"), ("7 h 59 min", 479, "8 h"), ("48 h 00 min", 2880, "53 h")]);
+
     page.select_account(2);
     page.refresh_dashboard();
     fixture_quiet(200);
     assert!(!a.is_mapped() && !b.is_mapped());
+    assert!(!widgets(dashboard).any(|w| w.is_mapped()
+        && (w.has_css_class("tw-card") || w.has_css_class("tw-hours"))));
     assert_eq!((left.value(),right.value()),(0.,0.));
     assert_eq!(page.rewards.sends.get(),0);
     eprintln!("DASHBOARD five full rows on each side, independent scroll, no stale account, no purchases");
