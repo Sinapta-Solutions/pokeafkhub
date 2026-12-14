@@ -147,6 +147,31 @@
 .resumo-record-list,
 .resumo-record-list > row { color: @resumo_text; background: transparent; padding: 0; }
 .hub-summary button:focus-visible { outline: 1px solid @resumo_violet; outline-offset: -2px; }
+.hub-summary button.resumo-twitch {
+    background: #252a30; color: @resumo_text; border: 0; border-radius: 0; box-shadow: none;
+    border-top: 1px solid #4d555d; border-bottom: 1px solid #4d555d;
+    min-height: 46px; padding: 0 16px 0 0; font: 500 14px "IBM Plex Sans";
+}
+.hub-summary button.resumo-twitch:hover { color: @resumo_green; }
+.hub-summary button.resumo-twitch:focus-visible { outline: 2px solid @resumo_green; outline-offset: 2px; }
+.resumo-twitch-flag { color: @resumo_violet; min-width: 70px; }
+.resumo-twitch-brand { font: 650 17px "Tektur"; }
+.resumo-twitch-gap { margin-left: 10px; }
+.resumo-twitch-gap.resumo-wide { margin-left: 23px; }
+.resumo-twitch-playing, .resumo-twitch-total { font: 700 23px "Barlow Semi Condensed"; }
+.resumo-twitch-playing { color: @resumo_green; }
+.resumo-twitch-total { color: @resumo_text; }
+.resumo-twitch-caption { margin-left: 5px; }
+.resumo-twitch-balance, .resumo-twitch-gain { font: 600 14px "IBM Plex Mono"; }
+.resumo-twitch-gain { color: #d8f6ab; }
+.resumo-twitch-action {
+    border-left: 1px solid #63666e; padding-left: 18px; color: @resumo_green; font: 650 14px "Tektur";
+}
+.hub-summary button.resumo-twitch.resumo-narrow { padding-right: 8px; }
+.resumo-twitch-flag.resumo-narrow { min-width: 48px; }
+.resumo-twitch-gap.resumo-narrow { margin-left: 8px; }
+.resumo-twitch-action.resumo-narrow { padding-left: 6px; }
+.resumo-twitch-balance.resumo-narrow, .resumo-twitch-gain.resumo-narrow { font-size: 12px; }
 .resumo-effect.resumo-narrow { padding-left: 3px; padding-right: 3px; border-left: 0; }
 .resumo-effect-last.resumo-narrow { padding-right: 0; }
 .hub-summary flowboxchild { padding: 0; }

@@ -335,3 +335,122 @@ fn skeleton_first_paint_to_ready_geometry() {
     settings.set_gtk_enable_animations(animations);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+#[test]
+#[ignore = "isolated GTK display, no account or provider"]
+fn summary_twitch_footer_follows_both_panels_and_opens_lives() {
+    gtk::init().unwrap();
+    let dir = std::env::temp_dir().join(format!("hub-footer-{}", glib::uuid_string_random()));
+    crate::private_dir(&dir).unwrap();
+    let tab = gtk::Button::new();
+    let visits = Rc::new(Cell::new(0));
+    tab.connect_clicked({
+        let visits = visits.clone();
+        move |_| visits.set(visits.get() + 1)
+    });
+    for (width, height) in [
+        (1920, 1024),
+        (2376, 1287),
+        (1440, 960),
+        (1280, 900),
+        (800, 860),
+        (768, 860),
+        (720, 860),
+        (690, 860),
+        (640, 860),
+        (620, 860),
+        (390, 820),
+    ] {
+        let status = crate::chrome_summary::TwitchOverview::new();
+        let page = crate::chrome_summary::build(
+            &dir,
+            Rc::new(Cell::new(1)),
+            Rc::new(|_| {}),
+            Rc::new(|| {}),
+            Some((&status, &tab)),
+        );
+        let window = gtk::Window::builder()
+            .decorated(false)
+            .default_width(width)
+            .default_height(height)
+            .child(&page)
+            .build();
+        window.present();
+        paint(250);
+        assert!(!status.button.is_mapped());
+        let title = find(page.upcast_ref(), "resumo-bonus-name")
+            .unwrap()
+            .downcast::<gtk::Label>()
+            .unwrap();
+        let info = find(page.upcast_ref(), "resumo-bonus-tip").unwrap();
+        if width == 800 {
+            assert!(capture(page.upcast_ref(), width, "summary-header"));
+            assert!(!title.layout().is_ellipsized(), "{}", title.text());
+            let rect = info.compute_bounds(&page).unwrap();
+            assert!(rect.x() + rect.width() <= width as f32);
+        }
+        status.playing.set_text("2");
+        status.total.set_text("/10");
+        status.balance.set_text("12.480 pts");
+        status.gain.set_text("+1.240 hoje");
+        status.button.set_visible(true);
+        paint(100);
+        let scroll = find(page.upcast_ref(), "resumo-page-scroll")
+            .unwrap()
+            .downcast::<gtk::ScrolledWindow>()
+            .unwrap();
+        let v = scroll.vadjustment();
+        v.set_value(v.upper() - v.page_size());
+        paint(80);
+        let footer = status.button.compute_bounds(&page).unwrap();
+        eprintln!("TWITCH_FOOTER width={width} bounds={footer:?}");
+        assert!(capture(page.upcast_ref(), width, "twitch-footer"));
+        assert_eq!(page.width(), width);
+        if width >= 800 {
+            assert_eq!(footer.height(), 48.);
+        }
+        if width == 620 || width == 640 {
+            assert!(
+                status.balance.compute_bounds(&page).unwrap().y()
+                    > status.playing.compute_bounds(&page).unwrap().y()
+            );
+        }
+        assert!(!scroll.vscrollbar().is_mapped());
+        for class in ["resumo-collection-cards", "resumo-sales"] {
+            let bounds = find(page.upcast_ref(), class)
+                .unwrap()
+                .compute_bounds(&page)
+                .unwrap();
+            assert!(
+                footer.y() >= bounds.y() + bounds.height(),
+                "{class} {bounds:?}"
+            );
+        }
+        let inset = crate::chrome_pages::content_inset(width) as f32;
+        assert!((footer.x() - inset).abs() < 1.);
+        assert!((footer.width() + inset * 2. - width as f32).abs() < 1.);
+        assert!(footer.y() + footer.height() <= height as f32);
+        for label in [
+            &status.playing,
+            &status.total,
+            &status.balance,
+            &status.gain,
+        ] {
+            assert!(
+                label.is_mapped() && !label.layout().is_ellipsized(),
+                "{width}: {}",
+                label.text()
+            );
+        }
+        let before = visits.get();
+        tab.set_sensitive(false);
+        status.button.emit_clicked();
+        assert_eq!(visits.get(), before);
+        tab.set_sensitive(true);
+        status.button.emit_clicked();
+        assert_eq!(visits.get(), before + 1);
+        window.close();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

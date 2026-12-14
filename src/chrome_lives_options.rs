@@ -3,6 +3,14 @@ use super::program::{Account, Gains, HOURS, KINDS, Package, Preferences};
 use super::*;
 use std::{cmp::Reverse, time::Instant};
 
+struct TwitchHome {
+    playing: usize,
+    total: usize,
+    balance: String,
+    gain: String,
+    details: String,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Profile {
     pub account: u8,
@@ -1482,7 +1490,7 @@ impl LivesPage {
 
     // Idleterino renderer/app.js:53–82 and platforms/twitch.js:1417–1423.
     // Reuse the selected account's live readings. This surface never starts a player.
-    fn twitch_home(&self) -> Option<(String, String)> {
+    fn twitch_home(&self) -> Option<TwitchHome> {
         let slot = self.account.get();
         let states = self.program.try_borrow().ok()?;
         let a = states.get(usize::from(slot.checked_sub(1)?))?;
@@ -1529,13 +1537,12 @@ impl LivesPage {
             let suffix = if known < live { " parciais" } else { "" };
             format!("{} pts{suffix}", grouped_digits(total))
         };
-        let gain = grouped_digits(a.earned_today()?);
-        let line = format!("Twitch   {n}/{live} em reprodução   ·   {sum}   ·   +{gain} hoje   ›");
+        let gain = format!("+{} hoje", grouped_digits(a.earned_today()?));
         let mut details = vec![format!(
             "Twitch · Conta {slot}\n{n} em reprodução · {live} ao vivo"
         )];
         details.extend(playing);
-        details.push(format!("Saldos atuais {known}/{live} · +{gain} hoje"));
+        details.push(format!("Saldos atuais {known}/{live} · {gain}"));
         let auto = if self.auto.is_active() {
             "ligado"
         } else {
@@ -1563,24 +1570,55 @@ impl LivesPage {
                 ));
             }
         }
-        Some((line, details.join("\n")))
+        Some(TwitchHome {
+            playing: n,
+            total: live,
+            balance: sum,
+            gain,
+            details: details.join("\n"),
+        })
     }
 
     pub(crate) fn refresh_twitch_overview(&self) {
-        let label = &self.twitch_overview;
-        if let Some((line, details)) = self.twitch_home() {
-            if label.text() != line {
-                label.set_text(&line);
+        let view = &self.twitch_overview;
+        let Some(home) = self.twitch_home() else {
+            if view.button.get_visible() || !view.total.text().is_empty() {
+                view.button.set_visible(false);
+                view.button.set_tooltip_text(None);
+                view.button
+                    .update_property(&[gtk::accessible::Property::Label("Abrir Lives")]);
+                for label in [&view.playing, &view.total, &view.balance, &view.gain] {
+                    label.set_text("");
+                }
             }
-            if label.tooltip_text().as_deref() != Some(&details) {
-                label.set_tooltip_text(Some(&details));
+            return;
+        };
+        let playing = home.playing.to_string();
+        let total = format!("/{}", home.total);
+        let mut changed = false;
+        for (label, value) in [
+            (&view.playing, playing.as_str()),
+            (&view.total, total.as_str()),
+            (&view.balance, home.balance.as_str()),
+            (&view.gain, home.gain.as_str()),
+        ] {
+            if label.text() != value {
+                label.set_text(value);
+                changed = true;
             }
-            label.set_visible(true);
-        } else if label.is_visible() || !label.text().is_empty() {
-            label.set_visible(false);
-            label.set_text("");
-            label.set_tooltip_text(None);
         }
+        if changed {
+            let name = format!(
+                "Abrir Lives · Twitch, {} de {} em reprodução, {}, {}",
+                home.playing, home.total, home.balance, home.gain,
+            );
+            view.button
+                .update_property(&[gtk::accessible::Property::Label(&name)]);
+        }
+        if view.button.tooltip_text().as_deref() != Some(home.details.as_str()) {
+            view.button.set_tooltip_text(Some(&home.details));
+        }
+        view.button.set_visible(true);
     }
 
     #[cfg(test)]

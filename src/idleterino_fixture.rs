@@ -766,14 +766,21 @@ fn idleterino_direct_switches_channels() {
         page.fixture_held_chat_balance() == Some(731)
     });
     page.refresh_twitch_overview();
-    assert!(page.twitch_overview.tooltip_text().is_some_and(|t| t.contains("Conta 1")));
+    let overview = &page.twitch_overview;
+    assert!(overview.button.tooltip_text().is_some_and(|t| t.contains("Conta 1")));
+    let overview_cleared = || {
+        !overview.button.get_visible()
+            && overview.button.tooltip_text().is_none()
+            && [&overview.playing, &overview.total, &overview.balance, &overview.gain]
+                .iter().all(|value| value.text().is_empty())
+    };
     let second = webkit6::NetworkSession::new_ephemeral();
     page.fixture_account_session(2, second.clone());
     page.refresh_twitch_points(&scope, &urls, start + std::time::Duration::from_secs(240));
     assert!(page.points.running());
     assert!(page.select_account(2));
     assert!(page.program.borrow()[1].outside.is_empty());
-    assert!(page.twitch_overview.text().is_empty() && page.twitch_overview.tooltip_text().is_none());
+    assert!(overview_cleared());
     assert!(!listed("extra"));
     assert!(!page.set_twitch_option(&profile,|p|p.limit=1));
     assert_eq!(page.program.borrow()[1].saved.prefs.limit,2);
@@ -781,7 +788,7 @@ fn idleterino_direct_switches_channels() {
     page.fixture_select_stream("twitch", "beta");
     page.fixture_deliver_chat_balance();
     page.refresh_twitch_overview();
-    assert!(page.twitch_overview.text().is_empty() && page.twitch_overview.tooltip_text().is_none());
+    assert!(overview_cleared());
     eprintln!("TWITCH_HOME selection_changed=true delayed_balance_rejected=true");
     assert_eq!(footer.caption.text(), "beta");
     assert_ne!(footer.status.text(), "Ganho agora", "stale gain leaked to another account");

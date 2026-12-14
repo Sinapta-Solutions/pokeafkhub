@@ -229,13 +229,13 @@ fn runtime_auto_two_platforms_same_account() {
         assert!(!h.lives.root.is_mapped());
         let status = &h.lives.twitch_overview;
         wait("Auto scope in Summary before opening Lives", &|| {
-            status.is_visible() && status.text().contains("2/3 em reprodução")
-                && status.tooltip_text().is_some_and(|t| t.contains("Auto ligado")
+            status.button.is_visible() && status.playing.text() == "2" && status.total.text() == "/3"
+                && status.button.tooltip_text().is_some_and(|t| t.contains("Auto ligado")
                     && t.contains("alpha  ·  731 pts") && t.contains("beta  ·  521 pts"))
         });
         assert_eq!(loads.get(), 0);
         assert!(!h.lives.root.is_mapped());
-        eprintln!("TWITCH_STARTUP before_lives=true status={:?} loads=0",status.text());
+        eprintln!("TWITCH_STARTUP before_lives=true status={}{} loads=0", status.playing.text(), status.total.text());
     }
     for name in ["lives", "alertas", "ajustes", "resumo", "jogo"] {
         nav(name);
@@ -601,35 +601,37 @@ fn runtime_auto_two_platforms_same_account() {
                 let status = &h.lives.twitch_overview;
                 let tab = &h.nav.iter().find(|(name,_)| *name == "lives").unwrap().1;
                 let details = || tab.tooltip_text().unwrap_or_default().to_string();
-                eprintln!("TWITCH_HOME initial={:?} tooltip={:?}", status.text(), details());
+                eprintln!("TWITCH_HOME initial={}{} tooltip={:?}", status.playing.text(), status.total.text(), details());
                 wait("current Twitch balances in Summary", &|| {
-                    status.is_mapped() && status.text().contains("2/3") &&
+                    status.button.is_mapped() && status.playing.text() == "2" && status.total.text() == "/3" &&
                     details().contains("alpha  ·  741 pts") && details().contains("beta  ·  531 pts")
                 });
-                assert_eq!(status.tooltip_text(), tab.tooltip_text());
+                assert_eq!(status.button.tooltip_text(), tab.tooltip_text());
                 assert!(details().starts_with("Twitch · Conta 1\n"));
                 assert!(!details().contains("Kick"));
-                assert!(status.text().contains("+20 hoje"), "{}", status.text());
+                assert_eq!(status.gain.text(), "+20 hoje");
                 assert!(details().contains("Renovação de bônus desligada"));
                 // The same reader now sees the third, unopened channel (417).
-                wait("all three balances including the unopened chat", &|| status.text().contains("1.689 pts"));
+                wait("all three balances including the unopened chat", &|| status.balance.text() == "1.689 pts");
                 assert!(details().contains("Saldos atuais 3/3"));
-                let open = status.parent().unwrap().downcast::<gtk::Button>().unwrap();
-                open.emit_clicked();
+                status.button.emit_clicked();
                 wait("Twitch activity opens Lives", &|| h.lives.root.is_mapped());
                 nav("resumo");
-                wait("back to Summary", &|| current_route() && status.is_mapped());
+                wait("back to Summary", &|| current_route() && status.button.is_mapped());
                 let settle = Instant::now() + Duration::from_millis(240);
                 while Instant::now() < settle { step(); }
                 assert_eq!(loads.get(), 0);
-                assert!(!status.layout().is_ellipsized(), "summary clipped at {}", h.pages.width());
+                for field in [&status.playing, &status.total, &status.balance, &status.gain] {
+                    assert!(field.is_mapped() && !field.layout().is_ellipsized(), "summary clipped at {}", h.pages.width());
+                }
                 let root=h.pages.child_by_name("resumo").unwrap();
                 let snap=gtk::Snapshot::new();
                 h.pages.snapshot_child(&root, &snap);
                 let img=h.page.renderer().unwrap().render_texture(&snap.to_node().unwrap(), None);
                 let path = PathBuf::from(std::env::var_os("FIXTURE_CAPTURE_DIR").unwrap());
                 img.save_to_png(path.join("summary-twitch.png")).unwrap();
-                eprintln!("TWITCH_HOME width={} line={:?} points_and_frames_in_background=true", root.width(), status.text());
+                eprintln!("TWITCH_HOME width={} playing={}{} balance={} gain={} points_and_frames_in_background=true",
+                    root.width(), status.playing.text(), status.total.text(), status.balance.text(), status.gain.text());
             }
             #[cfg(feature = "dev-logs")]
             if phase == "alertas" {

@@ -1146,7 +1146,7 @@ pub(crate) struct LivesPage {
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
     dashboard: dashboard::Dashboard,
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
-    pub(crate) twitch_overview: gtk::Label,
+    pub(crate) twitch_overview: crate::chrome_summary::TwitchOverview,
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
     twitch_feed: gtk::ListBox,
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
@@ -5973,9 +5973,7 @@ pub(crate) fn build(
         #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
         twitch_menu: gtk::MenuButton::new(),
         #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
-        twitch_overview: gtk::Label::builder()
-            .visible(false).ellipsize(gtk::pango::EllipsizeMode::End)
-            .margin_start(9).margin_end(9).build(),
+        twitch_overview: crate::chrome_summary::TwitchOverview::new(),
         #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
         twitch_feed: gtk::ListBox::new(),
         #[cfg(all(feature = "lives-media", feature = "dev-logs"))]

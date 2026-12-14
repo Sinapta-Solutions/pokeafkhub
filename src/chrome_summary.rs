@@ -2086,13 +2086,159 @@ impl SummaryState {
     }
 }
 
+pub(crate) struct TwitchOverview {
+    pub(crate) button: gtk::Button,
+    pub(crate) playing: gtk::Label,
+    pub(crate) total: gtk::Label,
+    pub(crate) balance: gtk::Label,
+    pub(crate) gain: gtk::Label,
+}
+
+impl TwitchOverview {
+    #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+    pub(crate) fn new() -> Self {
+        Self {
+            button: gtk::Button::builder().visible(false).hexpand(true).build(),
+            playing: label("", "resumo-twitch-playing"),
+            total: label("", "resumo-twitch-total"),
+            balance: label("", "resumo-twitch-balance"),
+            gain: label("", "resumo-twitch-gain"),
+        }
+    }
+
+    fn attach(&self, lives: &gtk::Button) -> gtk::Box {
+        use gtk::gdk::prelude::GdkCairoContextExt;
+
+        let band = row(0);
+        let decoration = |width, height| {
+            gtk::DrawingArea::builder()
+                .accessible_role(gtk::AccessibleRole::Presentation)
+                .can_target(false)
+                .content_width(width)
+                .content_height(height)
+                .build()
+        };
+        let flag = decoration(0, 46);
+        flag.add_css_class("resumo-twitch-flag");
+        flag.set_draw_func(|area, cr, width, height| {
+            let (w, h) = (f64::from(width), f64::from(height));
+            cr.set_source_color(&area.color());
+            cr.move_to(0.0, 0.0);
+            cr.line_to(w, 0.0);
+            cr.line_to(w - 13.0, h);
+            cr.line_to(0.0, h);
+            cr.close_path();
+            let _ = cr.fill();
+            cr.set_source_rgb(48.0 / 255.0, 35.0 / 255.0, 65.0 / 255.0);
+            let start = (w - 34.0) / 2.0;
+            for (i, bar) in [8.0, 16.0, 6.0, 22.0, 12.0, 4.0].into_iter().enumerate() {
+                let width = if i == 5 { 2.0 } else { 3.0 };
+                cr.rectangle(start + i as f64 * 5.0, (h - bar) / 2.0, width, bar);
+            }
+            let _ = cr.fill();
+        });
+        band.append(&flag);
+
+        let lines = row(0);
+        let playback = row(0);
+        let points = row(0);
+        points.set_halign(gtk::Align::End);
+        lines.append(&playback);
+        lines.append(&points);
+        band.append(&lines);
+        let brand = row(9);
+        brand.set_margin_start(11);
+        let svg = include_str!("../runtime/lives/twitch.svg").replace("#9146FF", "#d0b3ff");
+        match gtk::gdk_pixbuf::Pixbuf::from_read(std::io::Cursor::new(svg.into_bytes())) {
+            Ok(pixels) => {
+                let mark = gtk::Image::new();
+                mark.set_paintable(Some(&gtk::gdk::Texture::for_pixbuf(&pixels)));
+                mark.set_pixel_size(21);
+                brand.append(&mark);
+            }
+            Err(error) => eprintln!("Marca da Twitch no Resumo: {error}"),
+        }
+        brand.append(&label("Twitch", "resumo-twitch-brand"));
+        playback.append(&brand);
+        playback.append(&self.playing);
+        playback.append(&self.total);
+        playback.append(&label("em reprodução", "resumo-twitch-caption"));
+
+        let crosses = decoration(0, 9);
+        crosses.set_hexpand(true);
+        crosses.set_valign(gtk::Align::Center);
+        crosses.set_draw_func(|_, cr, width, _| {
+            cr.set_line_width(1.6);
+            for (i, x) in (0..width - 8).step_by(18).enumerate() {
+                let x = f64::from(x);
+                let alpha = 0.72 * [1.0, 0.72, 0.46][i % 3];
+                cr.set_source_rgba(120.0 / 255.0, 128.0 / 255.0, 138.0 / 255.0, alpha);
+                cr.move_to(x + 1.0, 1.0);
+                cr.line_to(x + 8.0, 8.0);
+                cr.move_to(x + 8.0, 1.0);
+                cr.line_to(x + 1.0, 8.0);
+                let _ = cr.stroke();
+            }
+        });
+        playback.append(&crosses);
+        clipped(&self.balance);
+        clipped(&self.gain);
+        points.append(&self.balance);
+        points.append(&self.gain);
+
+        let action = row(10);
+        action.set_valign(gtk::Align::Center);
+        action.add_css_class("resumo-twitch-action");
+        action.append(&label("Lives", "resumo-twitch-lives"));
+        let arrow = decoration(19, 18);
+        arrow.set_valign(gtk::Align::Center);
+        arrow.set_draw_func(|area, cr, _, _| {
+            cr.set_source_color(&area.color());
+            cr.set_line_width(2.0);
+            cr.move_to(1.0, 9.0);
+            cr.line_to(16.0, 9.0);
+            cr.move_to(10.0, 2.0);
+            cr.line_to(17.0, 9.0);
+            cr.line_to(10.0, 16.0);
+            let _ = cr.stroke();
+        });
+        action.append(&arrow);
+        points.append(&action);
+        for item in [
+            self.playing.upcast_ref::<gtk::Widget>(),
+            crosses.upcast_ref(),
+            self.balance.upcast_ref(),
+            self.gain.upcast_ref(),
+            action.upcast_ref(),
+        ] {
+            item.add_css_class("resumo-twitch-gap");
+        }
+
+        self.button.set_child(Some(&band));
+        self.button.add_css_class("resumo-twitch");
+        self.button.set_margin_top(3);
+        self.button.set_cursor_from_name(Some("pointer"));
+        self.button
+            .bind_property("tooltip-text", lives, "tooltip-text")
+            .sync_create()
+            .build();
+        let lives = lives.downgrade();
+        self.button.connect_clicked(move |_| {
+            if let Some(button) = lives.upgrade().filter(|b| b.is_sensitive()) {
+                button.emit_clicked();
+            }
+        });
+        lines
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn build(
     dir: &Path,
     current: Rc<Cell<u8>>,
     select: Rc<dyn Fn(u8)>,
     show_game: Rc<dyn Fn()>,
-    twitch: Option<(&gtk::Label, &gtk::Button)>,
+    twitch: Option<(&TwitchOverview, &gtk::Button)>,
 ) -> gtk::Box {
     build_with_picker(dir, current, select, show_game, twitch, None)
 }
@@ -2102,7 +2248,7 @@ pub(crate) fn build_with_picker(
     current: Rc<Cell<u8>>,
     select: Rc<dyn Fn(u8)>,
     show_game: Rc<dyn Fn()>,
-    twitch: Option<(&gtk::Label, &gtk::Button)>,
+    twitch: Option<(&TwitchOverview, &gtk::Button)>,
     picker: Option<&gtk::ListBox>,
 ) -> gtk::Box {
     let root = column(0);
@@ -2163,25 +2309,7 @@ pub(crate) fn build_with_picker(
     content.append(&top);
 
     let automation = column(5);
-    let automation_title = heading("Automações");
-    if let Some((activity, lives)) = twitch {
-        let open = gtk::Button::builder().child(activity).hexpand(true)
-            .halign(gtk::Align::End).valign(gtk::Align::Center).build();
-        open.add_css_class("resumo-control");
-        open.set_cursor_from_name(Some("pointer"));
-        activity.bind_property("visible", &open, "visible").sync_create().build();
-        for target in [&open, lives] {
-            activity.bind_property("tooltip-text", target, "tooltip-text").sync_create().build();
-        }
-        let lives = lives.downgrade();
-        open.connect_clicked(move |_| {
-            if let Some(button) = lives.upgrade().filter(|b| b.is_sensitive()) {
-                button.emit_clicked();
-            }
-        });
-        automation_title.append(&open);
-    }
-    automation.append(&automation_title);
+    automation.append(&heading("Automações"));
     let account_flow = flow(4, 6);
     let mut cards = Vec::new();
     for slot in 1..=4 {
@@ -2259,6 +2387,11 @@ pub(crate) fn build_with_picker(
     collections.append(&sold.root);
     collections.set_margin_top(6);
     content.append(&collections);
+    let twitch_lines = twitch.map(|(overview, lives)| {
+        let lines = overview.attach(lives);
+        content.append(&overview.button);
+        lines
+    });
 
     let error = crate::chrome_pages::ErrorToast::new();
     surface.add_overlay(&error.root);
@@ -2453,19 +2586,25 @@ pub(crate) fn build_with_picker(
                 gtk::Orientation::Horizontal
             }
         };
-        let stacked_header = layout_width <= 680;
-        top.set_spacing(if stacked_header { 7 } else { 22 });
+        let badge_width = (layout_width * 76 / 100).min(1010);
+        let header_gap = 22;
+        let stacked_header = layout_width <= 680
+            || title_track.measure(gtk::Orientation::Horizontal, -1).0 + header_gap + badge_width
+                > layout_width;
+        top.set_spacing(if stacked_header { 7 } else { header_gap });
         top.set_orientation(if stacked_header {
             gtk::Orientation::Vertical
         } else {
             gtk::Orientation::Horizontal
         });
-        let badge_width = if stacked_header {
-            layout_width
-        } else {
-            (layout_width * 76 / 100).min(1010)
-        };
-        badges.set_size_request(badge_width, -1);
+        badges.set_size_request(
+            if stacked_header {
+                layout_width
+            } else {
+                badge_width
+            },
+            -1,
+        );
         let mut sibling = badges.first_child();
         while let Some(child) = sibling {
             sibling = child.next_sibling();
@@ -2480,6 +2619,14 @@ pub(crate) fn build_with_picker(
             }
         }
         finance_heading.set_orientation(orientation(535));
+        if let Some(lines) = &twitch_lines {
+            // Allow room for the partial-balance suffix, including the page insets.
+            lines.set_orientation(if layout_width < 720 {
+                gtk::Orientation::Vertical
+            } else {
+                gtk::Orientation::Horizontal
+            });
+        }
         ledgers.set_orientation(orientation(580));
         collections.set_orientation(orientation(690));
         collection_titles.set_mode(if width < 690 {
