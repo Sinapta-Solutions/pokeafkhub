@@ -41,6 +41,8 @@
 }
 .tw-dashboard .tw-capacity { padding: 0 14px 15px; }
 .tw-dashboard .tw-unit { color: #c1c7ce; font: 12px 'IBM Plex Sans'; }
+.lives-panel-rule { color: #334042; }
+.tw-dashboard .tw-history-rule { color: #c6cece; }
 .tw-dashboard .tw-week .lives-panel-title {
     padding-left: 14px;
     font: 700 18px 'Barlow Semi Condensed';

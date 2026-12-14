@@ -12,6 +12,11 @@ const positivePrice = value => Number.isSafeInteger(value) && value > 0;
 
 function validSalesRequest(request) {
     const fields = Object.keys(request).sort().join(",");
+    if (request.phase === "loot_cancel" || request.testId !== undefined) {
+        return ["loot_prepare", "loot_confirm", "loot_cancel"].includes(request.phase)
+            && fields === "action,origin,phase,testId" && typeof request.testId === "string"
+            && /^\d{1,10}-\d{1,20}-\d{1,20}$/.test(request.testId);
+    }
     if (!salesPhases.has(request.phase)) return false;
     if (request.phase !== "protect") return fields === "action,origin,phase";
     const settings = request.settings;
@@ -763,19 +768,59 @@ const lootCount = () => {
     return count;
 };
 
-async function prepareLoot(origin) {
+async function prepareLoot(origin, testId) {
     requireNoPendingMarket();
     lootSale = null;
     const count = lootCount();
     if (count === 0) return { count };
-    lootSale = { count };
-    return { count, pointer: await pointAfterNotice(saleControl('[data-loot="loot"]', lootBatch()), origin) };
+    const button = saleControl('[data-loot="loot"]', lootBatch());
+    const pointer = await pointAfterNotice(button, origin);
+    const order = { count };
+    lootSale = order;
+    if (testId) {
+        order.testId = testId;
+        order.check = checkHubCharacter;
+        // The game's click handler renders its dialog synchronously on this exact button.
+        button.addEventListener("click", event => {
+            if (event.isTrusted && event.button === 0 && lootSale === order) bindLootDialog(order);
+        }, { once: true });
+    }
+    return { count, pointer };
 }
 
-async function confirmLoot(origin) {
+function bindLootDialog(order) {
+    const dialogs = saleElements(".mart-mw .mart-confirm");
+    const dialog = dialogs[0];
+    if (dialogs.length !== 1 || !dialog.closest(".mart-mw .mart-batches > .mart-batch:first-child")) return;
+    const yes = saleElements(".mart-confirm-acts > button[data-loot-yes]", dialog);
+    const no = saleElements(".mart-confirm-acts > button[data-loot-no]", dialog);
+    if (yes.length !== 1 || no.length !== 1 || yes[0] === no[0]) return;
+    order.dialog = { dialog, yes: yes[0], no: no[0], text: dialog.textContent };
+    dialog.addEventListener("click", () => { order.dialog = null; }, { capture: true, once: true });
+}
+
+function ownedLootDialog(testId) {
+    const order = lootSale;
+    const owned = order?.dialog;
+    if (!testId || order?.testId !== testId || !owned || !order.check) throw new Error(screenChanged);
+    order.check();
+    const { dialog, yes, no, text } = owned;
+    const quote = priceAtEnd(saleControl("p:first-of-type", dialog).textContent);
+    if (marketHasPending() !== 1 || saleControl(".mart-mw .mart-confirm") !== dialog
+        || !lootBatch().contains(dialog) || dialog.textContent !== text
+        || lootCount() !== order.count || !quote || onlyUiInteger(quote.beforePrice) !== order.count
+        || saleControl("[data-loot-yes]", dialog) !== yes || saleControl("[data-loot-no]", dialog) !== no
+        || no.matches("[data-loot-yes]")) throw new Error(screenChanged);
+    return owned;
+}
+
+async function confirmLoot(origin, testId) {
     await observeStableScreen(() => saleElements("[data-loot-yes]", lootBatch()).length === 1,
         "O jogo não mostrou o resumo do lote de loot.", 240);
-    return reachableControl(origin, () => lootConfirmation(origin));
+    return reachableControl(origin, () => {
+        if (testId || lootSale?.testId) ownedLootDialog(testId);
+        return lootConfirmation(origin);
+    });
 }
 
 function lootConfirmation(origin) {
@@ -788,9 +833,9 @@ function lootConfirmation(origin) {
     const pattern = new RegExp("(?:^|,\\s*)(.+?)\\s*×\\s*(" + uiDigits + ")(?=,\\s|$)", "gu");
     const rows = [...text.matchAll(pattern)];
     const lines = rows.map(([, name, quantity]) => ({ name, quantity: onlyUiInteger(quantity) }));
-    lootSale = { count, amount: quote.amount, lines: rows.map(row => row[0]).join("") === text
+    Object.assign(lootSale, { amount: quote.amount, lines: rows.map(row => row[0]).join("") === text
         && lines.every(row => row.quantity > 0) && lines.reduce((total, row) => total + row.quantity, 0) === count
-        ? lines : undefined };
+        ? lines : undefined });
     return { pointer: pointFor(saleControl("[data-loot-yes]", lootBatch()), origin) };
 }
 
@@ -858,8 +903,15 @@ async function runSales(request) {
         case "pokemon_confirm": return confirmPokemon(request.origin);
         case "pokemon_special": return confirmPokemon(request.origin, true);
         case "pokemon_result": return pokemonResult();
-        case "loot_prepare": return prepareLoot(request.origin);
-        case "loot_confirm": return confirmLoot(request.origin);
+        case "loot_prepare": return prepareLoot(request.origin, request.testId);
+        case "loot_confirm": return confirmLoot(request.origin, request.testId);
+        case "loot_cancel": {
+            const { no } = ownedLootDialog(request.testId);
+            lootSale = null;
+            click(no, request.origin);
+            await until(() => !marketHasPending(), screenPending);
+            return { cancelled: true };
+        }
         case "loot_result": return lootResult();
         default: throw new Error("Etapa de vendas desconhecida.");
     }

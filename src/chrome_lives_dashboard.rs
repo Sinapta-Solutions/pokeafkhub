@@ -151,24 +151,9 @@ fn history_heading() -> gtk::Box {
 
     let rule = decoration(73, 10);
     rule.set_hexpand(true);
+    rule.set_valign(gtk::Align::Fill);
     rule.add_css_class("tw-history-rule");
-    rule.set_draw_func(|_, cr, width, _| {
-        let start = f64::from(width - 63);
-        cr.set_source_rgb(93. / 255., 100. / 255., 106. / 255.);
-        cr.rectangle(0., 4., start - 10., 1.);
-        let _ = cr.fill();
-        cr.set_line_width(1.25);
-        for i in 0..7 {
-            let x = start + f64::from(i * 9 + 2);
-            let alpha = 0.22 + 0.64 * f64::from(7 - i) / 7.;
-            cr.set_source_rgba(198. / 255., 206. / 255., 206. / 255., alpha);
-            cr.move_to(x, 3.);
-            cr.line_to(x + 4., 7.);
-            cr.move_to(x + 4., 3.);
-            cr.line_to(x, 7.);
-            let _ = cr.stroke();
-        }
-    });
+    rule.set_draw_func(|area, cr, width, height| draw_heading_rule(area, cr, width, height, true));
     header.append(&rule);
     header
 }

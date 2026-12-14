@@ -113,6 +113,15 @@ pub(crate) struct HuntTarget {
     pub sprite: Option<String>,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MissingCalculator {
+    character: String,
+    document_token: String,
+    #[serde(default)]
+    observed_at: u64,
+}
+
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Telemetry {
@@ -120,6 +129,8 @@ pub(crate) struct Telemetry {
     pub boosts: Vec<Boost>,
     pub hunt: Option<Hunt>,
     pub hunt_target: Option<HuntTarget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing_calculator: Option<MissingCalculator>,
     pub effects_at: Option<u64>,
     pub hunt_at: Option<u64>,
     pub hunt_target_at: Option<u64>,
@@ -146,6 +157,12 @@ impl Telemetry {
             && self.hunt.as_ref().is_none_or(|h| {
                 h.details.len() <= 6 && h.details.iter().all(|s| valid_text(s, 300))
             })
+            && self.missing_calculator.as_ref().is_none_or(|reading| {
+                !reading.character.trim().is_empty()
+                    && valid_text(&reading.character, 80)
+                    && (1..=128).contains(&reading.document_token.len())
+                    && reading.document_token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
             && self.hunt_target.as_ref().is_none_or(|target| {
                 !target.name.is_empty()
                     && valid_text(&target.name, 80)
@@ -164,6 +181,40 @@ pub(crate) struct DashboardData {
     pub hunt: Option<Hunt>,
     pub effects_at: Option<u64>,
     pub hunt_at: Option<u64>,
+    pub missing_calculator: Option<MissingCalculator>,
+}
+
+#[cfg(feature = "lives-media")]
+impl DashboardData {
+    pub(crate) fn calculator_missing_for(
+        &self,
+        dir: &Path,
+        account: u8,
+        status: &crate::chrome_restock::Status,
+        now: u64,
+    ) -> bool {
+        let Some(reading) = &self.missing_calculator else {
+            return false;
+        };
+        let (Some(session), Some(href)) = (&status.session, &status.document_href) else {
+            return false;
+        };
+        if !status.connected
+            || status.character.as_ref() != Some(&reading.character)
+            || status.document_token.as_ref() != Some(&reading.document_token)
+            || now.checked_sub(reading.observed_at).is_none_or(|age| age >= 90)
+        {
+            return false;
+        }
+        let scope = crate::chrome_lives_auto::Scope {
+            account,
+            character: reading.character.clone(),
+            session: session.clone(),
+            document_href: href.clone(),
+            document_token: reading.document_token.clone(),
+        };
+        crate::chrome_restock::with_live_document(dir, &scope, || ()).is_some()
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -320,6 +371,11 @@ pub(crate) fn telemetry(dir: &Path, account: u8, latest: Telemetry) -> io::Resul
         Err(error) if error.kind() == io::ErrorKind::NotFound => Telemetry::default(),
         Err(error) => return Err(error),
     };
+    // Unlike the cached counters, an absent panel invalidates the warning.
+    current.missing_calculator = latest.missing_calculator.map(|mut reading| {
+        reading.observed_at = now();
+        reading
+    });
     if !latest.effects.is_empty() {
         current.effects = latest.effects;
         current.boosts = latest.boosts;
@@ -366,6 +422,7 @@ fn read_with_period(
     if let Some(telemetry) = read_telemetry(dir, account)? {
         data.effects = telemetry.effects;
         data.boosts = telemetry.boosts;
+        data.missing_calculator = telemetry.missing_calculator;
         // shortcut: session counts are not species history, restore when the historical source is verified.
         data.effects_at = telemetry.effects_at;
         data.hunt_at = telemetry.hunt_at;
@@ -376,6 +433,61 @@ fn read_with_period(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "lives-media")]
+    fn calculator_host(dir: &Path) -> (File, crate::chrome_restock::Status) {
+        let host = File::create(dir.join("conta-1.lock")).unwrap();
+        host.try_lock().unwrap();
+        let mut status = crate::chrome_restock::Status::default();
+        status.connected = true;
+        status.character = Some("Atlas".into());
+        status.session = Some(format!("{}:1", std::process::id()));
+        status.document_href = Some("https://pokeafk.io/".into());
+        status.document_token = Some("doc-1".into());
+        crate::chrome_restock::fixture_write_live_document(dir, 1, &status).unwrap();
+        (host, status)
+    }
+
+    #[cfg(feature = "lives-media")]
+    fn handoff_before_status_update(dir: &Path, status: &crate::chrome_restock::Status) {
+        let mut next = status.clone();
+        next.document_token = Some("doc-2".into());
+        crate::chrome_restock::fixture_write_live_document(dir, 1, &next).unwrap();
+        write(&dir.join("conta-1-status.json"), status).unwrap();
+        assert_eq!(&crate::chrome_restock::load_lives_status(dir, 1), status);
+    }
+
+    #[cfg(feature = "lives-media")]
+    #[test]
+    fn missing_calculator_requires_a_fresh_matching_scope() {
+        let dir = std::env::temp_dir().join(format!("pokehub-calculator-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let summary = |token: &str| serde_json::from_value::<Telemetry>(serde_json::json!({
+            "missing_calculator": {"character": "Atlas", "document_token": token}
+        })).unwrap();
+        assert!(!summary("").valid());
+        assert!(!summary("bad token").valid());
+        assert!(summary("doc-1").valid());
+        telemetry(&dir, 1, summary("doc-1")).unwrap();
+        let saved = read_period(&dir, 1, 0).unwrap();
+        let (host, status) = calculator_host(&dir);
+        let current = |time| saved.calculator_missing_for(&dir, 1, &status, time);
+        assert!(current(now()));
+        assert!(!current(now() + 90));
+        let mut next = status.clone();
+        next.character = Some("Luna".into());
+        assert!(!saved.calculator_missing_for(&dir, 1, &next, now()));
+        handoff_before_status_update(&dir, &status);
+        assert!(!current(now()));
+        crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
+        assert!(current(now()));
+        drop(host);
+        assert_eq!(crate::chrome_restock::load_status(&dir, 1), status);
+        assert!(!current(now()));
+        telemetry(&dir, 1, Telemetry::default()).unwrap();
+        assert!(read_telemetry(&dir, 1).unwrap().unwrap().missing_calculator.is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn summary_keeps_unverified_shiny_counts_unavailable() {
@@ -436,8 +548,13 @@ mod tests {
         gtk::init().unwrap();
         let dir = std::env::temp_dir().join(format!("pokehub-39-gtk-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
+        #[cfg(feature = "lives-media")]
+        let (host, status) = calculator_host(&dir);
         record_collection(&dir, 1, [12, 4]).unwrap();
         telemetry(&dir, 1, Telemetry {
+            missing_calculator: Some(MissingCalculator {
+                character: "Atlas".into(), document_token: "doc-1".into(), observed_at: 0,
+            }),
             hunt: Some(Hunt { shiny_seen: Some(7), shiny_caught: Some(3), details: vec![] }),
             ..Default::default()
         }).unwrap();
@@ -462,6 +579,13 @@ mod tests {
             }
         };
         check(page.upcast_ref(), ["12", "4"]);
+        let warning = find(page.upcast_ref(), "resumo-calculator")
+            .unwrap().downcast::<gtk::MenuButton>().unwrap();
+        assert_eq!(warning.is_visible(), cfg!(feature = "lives-media"));
+        assert!(warning.first_child().unwrap().can_focus());
+        assert!(warning.prev_sibling().unwrap().has_css_class("resumo-protection-shiny"));
+        let help = warning.popover().unwrap().child().unwrap().downcast::<gtk::Label>().unwrap();
+        assert!(help.text().contains("Calculadora Simples"));
         fn accounts(widget: &gtk::Widget, out: &mut Vec<gtk::Button>) {
             if widget.has_css_class("resumo-account") {
                 out.push(widget.clone().downcast::<gtk::Button>().unwrap());
@@ -475,6 +599,21 @@ mod tests {
         buttons[1].emit_clicked();
         assert_eq!(current.get(), 2);
         check(page.upcast_ref(), ["6", "2"]);
+        assert!(!warning.is_visible());
+        #[cfg(feature = "lives-media")]
+        {
+            buttons[0].emit_clicked();
+            assert!(warning.is_visible());
+            handoff_before_status_update(&dir, &status);
+            buttons[0].emit_clicked();
+            assert!(!warning.is_visible(), "stale status after document handoff");
+            crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
+            buttons[0].emit_clicked();
+            assert!(warning.is_visible());
+            drop(host);
+            buttons[0].emit_clicked();
+            assert!(!warning.is_visible(), "host exited with connected status on disk");
+        }
         let restarted = crate::chrome_summary::build(&dir, Rc::new(Cell::new(2)), Rc::new(|_| {}), Rc::new(|| {}), None);
         check(restarted.upcast_ref(), ["6", "2"]);
         fs::remove_dir_all(dir).unwrap();

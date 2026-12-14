@@ -797,7 +797,7 @@ pub(super) struct Footer {
 
 impl Footer {
     pub(super) fn new() -> Self {
-        let root = gtk::Box::new(gtk::Orientation::Horizontal, 9);
+        let root = gtk::Box::new(gtk::Orientation::Horizontal, 5);
         root.add_css_class("lives-watch-info");
         root.set_visible(false);
         let dial = gtk::Overlay::new();
@@ -832,30 +832,33 @@ impl Footer {
         let hint = "Estimativa de 10 pontos a cada 5 minutos de vídeo. Só o aumento do saldo confirma o ganho.";
         dial.set_tooltip_text(Some(hint));
         goal.update_property(&[gtk::accessible::Property::Label(hint)]);
-        root.append(&dial);
-        let info = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        info.set_valign(gtk::Align::Center);
-        info.set_hexpand(true);
-        let caption = label("", "lives-stream");
+        let cycle = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        cycle.set_valign(gtk::Align::Center);
+        dial.set_halign(gtk::Align::Center);
+        cycle.append(&dial);
         let status = label("", "lives-watch-state");
-        let heading = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        caption.set_hexpand(true);
-        for line in [&caption, &status] {
-            line.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            heading.append(line);
-        }
-        info.append(&heading);
+        status.set_xalign(0.5);
+        status.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        cycle.append(&status);
+        root.append(&cycle);
+
+        let info = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        info.set_valign(gtk::Align::Start);
+        info.set_hexpand(true);
         root.append(&info);
-        let controls = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-        controls.set_valign(gtk::Align::Center);
+        let heading = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        let caption = label("", "lives-stream");
+        caption.set_hexpand(true);
+        caption.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        heading.append(&caption);
         let pause = gtk::Button::new();
         let sound = gtk::Button::new();
         for b in [&pause, &sound] {
             b.add_css_class("lives-stream-control");
             b.set_cursor_from_name(Some("pointer"));
-            controls.append(b);
+            heading.append(b);
         }
-        root.append(&controls);
+        info.append(&heading);
         #[cfg(feature = "dev-logs")]
         let metrics = {
             let metrics = label("", "lives-watch-metrics");
@@ -863,23 +866,6 @@ impl Footer {
             metrics.set_lines(2);
             metrics.set_visible(false);
             info.append(&metrics);
-            let bar = root.downgrade();
-            metrics.connect_visible_notify(move |line| {
-                let Some(bar) = bar.upgrade() else { return };
-                if line.is_visible() {
-                    bar.add_css_class("with-metrics");
-                    bar.set_spacing(5);
-                    heading.set_orientation(gtk::Orientation::Horizontal);
-                    heading.set_spacing(5);
-                    controls.set_orientation(gtk::Orientation::Vertical);
-                } else {
-                    bar.remove_css_class("with-metrics");
-                    bar.set_spacing(9);
-                    heading.set_orientation(gtk::Orientation::Vertical);
-                    heading.set_spacing(0);
-                    controls.set_orientation(gtk::Orientation::Horizontal);
-                }
-            });
             let line = metrics.clone();
             root.connect_hide(move |_| {
                 line.set_visible(false);
@@ -927,7 +913,27 @@ impl Footer {
         if self.metrics.tooltip_text().as_deref() != hint {
             self.metrics.set_tooltip_text(hint);
         }
-        let text = if (1..206).contains(&self.root.width()) { compact } else { text };
+        // The video column caps at 373 px. Measure the space left beside the cycle.
+        let width = self.metrics.parent().unwrap().width();
+        let fits = |value: &str| {
+            self.metrics.create_pango_layout(Some(value)).pixel_size().0 <= width
+        };
+        let inline;
+        let text = if text.is_empty() || width == 0 {
+            text
+        } else if self.root.width() >= 350 && text.contains('\n') {
+            let full = text.replace('\n', " · ");
+            inline = if fits(&full) {
+                full
+            } else {
+                compact.replace('\n', " · ")
+            };
+            inline.as_str()
+        } else if self.root.width() < 206 || !fits(text) {
+            compact
+        } else {
+            text
+        };
         if self.metrics.text() != text {
             self.metrics.set_text(text);
             self.metrics.set_visible(!text.is_empty());

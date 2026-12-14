@@ -639,7 +639,10 @@ impl Control {
         now: u64,
     ) -> Option<Routine> {
         if job.requires_hunt_return() || job == Job::VerifyReturn {
-            let idle_check = matches!(job, Job::Inspect | Job::Review(_) | Job::SalePreview)
+            let checking = matches!(job, Job::Inspect | Job::Review(_) | Job::SalePreview);
+            #[cfg(feature = "dev-logs")]
+            let checking = checking || job == Job::TestLoot(0);
+            let idle_check = checking
                 && visit.closed
                 && visit.activity().is_none()
                 && previous_activity.is_none();
@@ -1209,6 +1212,16 @@ struct TestPurchase {
 }
 
 impl TestPurchase {
+    fn quote(self, request: &Value) -> Result<u64, String> {
+        request["total"]
+            .as_u64()
+            .filter(|&price| {
+                price > 0 && price <= self.max_total && request["name"] == self.item.name()
+                    && request["quantity"] == 1 && request["before"] == self.stock
+            })
+            .ok_or_else(|| "O estoque ou preço mudou. A compra de teste foi interrompida.".into())
+    }
+
     fn allowed(self, control: Control) -> bool {
         let (kind, target) = match self.item {
             TestItem::Ball => (control.prefs.ball_kind, control.prefs.ball_target),
@@ -1224,6 +1237,109 @@ impl TestPurchase {
     }
 }
 
+#[cfg(feature = "dev-logs")]
+const MAX_TEST_LOOT: u8 = 10;
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum TestRequest {
+    #[serde(rename = "test")]
+    Legacy(TestPurchase),
+    #[cfg(feature = "dev-logs")]
+    Buy(TestPurchase),
+    #[cfg(feature = "dev-logs")]
+    Quote { item: TestItem, expires: u64 },
+    #[cfg(feature = "dev-logs")]
+    Loot { cap: u8, expires: u64 },
+}
+
+#[derive(Serialize, Deserialize)]
+struct TestTicket {
+    character: String,
+    session: String,
+    #[serde(flatten)]
+    request: TestRequest,
+}
+
+impl TestRequest {
+    fn job(self) -> Job {
+        match self {
+            #[cfg(feature = "dev-logs")]
+            Self::Loot { cap, .. } => Job::TestLoot(cap),
+            #[cfg(feature = "dev-logs")]
+            Self::Quote { .. } => Job::Inspect,
+            _ => Job::TestPurchase,
+        }
+    }
+
+    fn review(self) -> Option<Review> {
+        match self {
+            #[cfg(feature = "dev-logs")]
+            Self::Loot { cap: 0, .. } | Self::Quote { .. } => None,
+            #[cfg(feature = "dev-logs")]
+            Self::Loot { .. } => Some(Review::Sale),
+            _ => Some(Review::Purchase),
+        }
+    }
+
+    fn purchase(self) -> Option<TestPurchase> {
+        match self {
+            Self::Legacy(test) => Some(test),
+            #[cfg(feature = "dev-logs")]
+            Self::Buy(test) => Some(test),
+            #[cfg(feature = "dev-logs")]
+            _ => None,
+        }
+    }
+
+    fn valid(self, control: Control) -> bool {
+        if self.purchase().is_some_and(|test| test.stock >= 100_000 || test.max_total == 0) {
+            return false;
+        }
+        match self {
+            Self::Legacy(test) => test.allowed(control),
+            #[cfg(feature = "dev-logs")]
+            Self::Buy(TestPurchase { expires, .. }) | Self::Quote { expires, .. }
+            | Self::Loot { cap: 0..=MAX_TEST_LOOT, expires } => {
+                !control.enabled && !control.sales_enabled()
+                    && UNIX_EPOCH.elapsed().is_ok_and(|now| {
+                        (1..=90).contains(&expires.saturating_sub(now.as_secs()))
+                    })
+            }
+            #[cfg(feature = "dev-logs")]
+            Self::Loot { .. } => false,
+        }
+    }
+
+    fn allowed(self, control: Control) -> bool {
+        !control.paused && control.review.is_none() && !control.return_pending && self.valid(control)
+    }
+
+    fn running(self, control: Control) -> bool {
+        control.return_pending && control.review == self.review()
+            && control.paused == self.review().is_some() && self.valid(control)
+    }
+
+    fn finish(self, control: &mut Control, unconfirmed: bool) {
+        if !unconfirmed && self.review().is_some() && control.review == self.review() {
+            control.paused = false;
+            control.review = None;
+        }
+    }
+}
+
+#[cfg(feature = "dev-logs")]
+pub fn queue_test_quote(dir: &Path, account: u8, item: TestItem) -> Result<(), String> {
+    queue_test(dir, account, TestRequest::Quote { item, expires: epoch_seconds() + 90 })
+}
+
+#[cfg(feature = "dev-logs")]
+pub fn queue_test_loot(dir: &Path, account: u8, cap: u8) -> Result<(), String> {
+    if cap > MAX_TEST_LOOT {
+        return Err(format!("Informe um limite de 0 a {MAX_TEST_LOOT} itens de loot."));
+    }
+    queue_test(dir, account, TestRequest::Loot { cap, expires: epoch_seconds() + 90 })
+}
+
 pub fn queue_test_purchase(
     dir: &Path,
     account: u8,
@@ -1231,8 +1347,20 @@ pub fn queue_test_purchase(
     stock: u32,
     max_total: u64,
 ) -> Result<(), String> {
-    if !(1..=4).contains(&account) || stock >= 100_000 || max_total == 0 {
+    if stock >= 100_000 || max_total == 0 {
         return Err("Conta, estoque ou teto da compra de teste inválido.".into());
+    }
+    let test = TestPurchase { item, stock, max_total, expires: epoch_seconds() + 90 };
+    #[cfg(feature = "dev-logs")]
+    let request = TestRequest::Buy(test);
+    #[cfg(not(feature = "dev-logs"))]
+    let request = TestRequest::Legacy(test);
+    queue_test(dir, account, request)
+}
+
+fn queue_test(dir: &Path, account: u8, request: TestRequest) -> Result<(), String> {
+    if !(1..=4).contains(&account) {
+        return Err("Conta inválida.".into());
     }
     let _admission = chrome_update::admit(dir).map_err(|e| e.to_string())?;
     let lock = fs::File::options()
@@ -1247,29 +1375,24 @@ pub fn queue_test_purchase(
     let character = status.character.ok_or("A conta está desconectada.")?;
     let session = status.session.ok_or("A conta está desconectada.")?;
     let path = test_file(dir, account);
-    let test = TestPurchase {
-        item,
-        stock,
-        max_total,
-        expires: UNIX_EPOCH.elapsed().map_err(|e| e.to_string())?.as_secs() + 90,
-    };
     edit_control(dir, account, &character, |control| {
-        if !status.connected || status.busy || control.paused || control.enabled || path.exists() {
+        if !status.connected || status.busy || status.paused || identity_busy(dir, &character)
+            || path.try_exists().map_err(|e| e.to_string())?
+        {
             return Err("A conta precisa estar conectada, livre e com Auto desligado.".into());
         }
-        item.set_target(&mut control.prefs, stock + 1);
-        Ok(())
+        #[cfg(not(feature = "dev-logs"))]
+        let TestRequest::Legacy(test) = request;
+        #[cfg(not(feature = "dev-logs"))]
+        test.item.set_target(&mut control.prefs, test.stock + 1);
+        if !request.allowed(*control) {
+            return Err("Confira as pendências e desligue o Auto antes do teste.".into());
+        }
+        atomic_write(&path, &TestTicket {
+            character: character.clone(), session, request,
+        }).map_err(|e| e.to_string())
     })?;
-    atomic_write(
-        &path,
-        &json!({"character": character, "session": session, "test": test}),
-    )
-    .map_err(|e| e.to_string())?;
-    println!(
-        "Conta {account} · teste de uma {}, meta {} e teto ₽{max_total}.",
-        item.name(),
-        stock + 1
-    );
+    println!("Conta {account} · pedido de teste enviado. Confira o resultado no Hub.");
     Ok(())
 }
 
@@ -1278,17 +1401,17 @@ fn claim_test(
     account: u8,
     character: &str,
     session: &str,
-) -> io::Result<Option<TestPurchase>> {
+) -> io::Result<Option<TestRequest>> {
     let path = test_file(dir, account);
     match fs::read(&path) {
         Ok(bytes) => {
             // Consume the request before sending any browser action, including after a reconnect.
             fs::remove_file(&path)?;
-            let request: Value = serde_json::from_slice(&bytes)?;
-            if request["character"] != character || request["session"] != session {
+            let ticket: TestTicket = serde_json::from_slice(&bytes)?;
+            if ticket.character != character || ticket.session != session {
                 return Ok(None);
             }
-            Ok(Some(serde_json::from_value(request["test"].clone())?))
+            Ok(Some(ticket.request))
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
@@ -4412,6 +4535,38 @@ fn run_cycle(
     result
 }
 
+#[cfg(feature = "dev-logs")]
+fn ask_test_loot(
+    id: &str,
+    mut request: Value,
+    unconfirmed: &Cell<bool>,
+    mut ask: impl FnMut(Value) -> Result<Value, String>,
+) -> Result<Value, String> {
+    let confirming = request["phase"] == "loot_confirm";
+    if confirming || request["phase"] == "loot_prepare" {
+        request["testId"] = json!(id);
+    }
+    let result = ask(request);
+    if confirming && !unconfirmed.get() && let Err(error) = &result {
+        // The sheet opened, but no confirmation was dispatched. Cancel only our own dialog.
+        match ask(json!({"action":"sale", "phase":"loot_cancel", "testId":id})) {
+            Ok(reply) if reply == json!({"cancelled":true}) => {}
+            _ => {
+                unconfirmed.set(true);
+                return Err(format!("{error} · O cancelamento do loot não foi confirmado."));
+            }
+        }
+    }
+    result
+}
+
+#[cfg(feature = "dev-logs")]
+fn loot_test_preview(count: &Value, cap: u8) -> Result<Option<Value>, String> {
+    let count = count.as_u64().filter(|&n| n <= MAX_SAFE_JS_INTEGER && cap <= MAX_TEST_LOOT)
+        .ok_or("A cotação do loot não foi confirmada.")?;
+    Ok((count == 0 || count > u64::from(cap)).then(|| json!({"count":count, "preview":true})))
+}
+
 fn run_sales(
     sales: Sales,
     preview: bool,
@@ -4494,7 +4649,9 @@ fn run_sales(
             let count = offer["count"]
                 .as_u64()
                 .ok_or("A cotação do loot não foi confirmada.")?;
-            let message = if count == 0 {
+            let message = if offer["preview"] == true {
+                format!("{count} itens de loot · venda não realizada")
+            } else if count == 0 {
                 "Sem loot para vender".to_owned()
             } else {
                 ask(json!({"action":"sale", "phase":"loot_confirm"}))?;
@@ -4561,6 +4718,8 @@ enum Job {
     Sale,
     VerifyReturn,
     TestPurchase,
+    #[cfg(feature = "dev-logs")]
+    TestLoot(u8),
     SalePreview,
     Vote,
 }
@@ -4575,6 +4734,7 @@ impl Job {
             Self::Sale => "Vendas",
             Self::VerifyReturn => "Conferência do retorno",
             Self::TestPurchase => "Compra de teste",
+            Self::TestLoot(_) => "Teste de loot",
             Self::SalePreview => "Checar vendas",
             Self::Vote => "TopIdle",
         }
@@ -4591,6 +4751,8 @@ fn run_job(
     mut run: impl FnMut(CycleStage) -> Result<String, String>,
 ) -> Result<String, String> {
     let stage = match job {
+        #[cfg(feature = "dev-logs")]
+        Job::TestLoot(_) => CycleStage::Sales,
         Job::Sale | Job::SalePreview => CycleStage::Sales,
         Job::Inspect | Job::Review(_) | Job::TestPurchase | Job::Refill => CycleStage::Purchase,
         Job::VerifyReturn | Job::Vote => return Ok(String::new()),
@@ -4619,10 +4781,7 @@ impl Job {
     }
 
     fn requires_hunt_return(self) -> bool {
-        matches!(
-            self,
-            Self::Inspect | Self::Review(_) | Self::Refill | Self::Sale | Self::TestPurchase | Self::SalePreview
-        )
+        !matches!(self, Self::Vote | Self::VerifyReturn)
     }
 }
 
@@ -4991,10 +5150,14 @@ fn serve_bridge(
                     if scheduled.is_none() && live.manual.is_none() && !has_test && !has_vote {
                         return Ok((None, None, queue_notice));
                     }
-                    let test = claim_test(dir, account, &character, &session)
-                        .map_err(|e| e.to_string())?
-                        .filter(|test| !control.paused && test.allowed(*control));
-                    let mut job = test.map(|_| Job::TestPurchase).or(live.manual.take());
+                    let test = if live.manual.is_none() && has_test {
+                        claim_test(dir, account, &character, &session)
+                            .map_err(|e| e.to_string())?
+                            .filter(|test| test.allowed(*control))
+                    } else {
+                        None
+                    };
+                    let mut job = test.map(TestRequest::job).or_else(|| live.manual.take());
                     if job.is_none()
                         && has_vote
                         && claim_vote(dir, account, &session).map_err(|e| e.to_string())?
@@ -5007,7 +5170,10 @@ fn serve_bridge(
                             control.return_pending = true;
                             control.return_activity = None;
                         }
-                        if let Some(routine) = job.auto_routine() {
+                        if let Some(review) = test.and_then(TestRequest::review) {
+                            control.paused = true;
+                            control.review = Some(review);
+                        } else if let Some(routine) = job.auto_routine() {
                             // An interrupted round must keep its identity and routine blocked.
                             control.paused = true;
                             control.review = Some(routine.into());
@@ -5103,6 +5269,8 @@ fn serve_bridge(
                 Job::VerifyReturn => "Conferindo retorno à Hunt…",
                 Job::Refill => "Verificando reposição…",
                 Job::TestPurchase => "Testando a compra de uma unidade…",
+                #[cfg(feature = "dev-logs")]
+                Job::TestLoot(_) => "Conferindo o lote de loot…",
                 Job::SalePreview => "Conferindo proteção e favoritos…",
                 Job::Vote => "Abrindo a tela de votação…",
             }
@@ -5145,7 +5313,7 @@ fn serve_bridge(
                 };
                 let current = control_for(dir, account, controls.get(&character));
                 match test {
-                    Some(test) => test.allowed(current),
+                    Some(test) => test.purchase().is_some() && test.running(current),
                     None => current.enabled && current.prefs == control.prefs,
                 }
             };
@@ -5154,14 +5322,25 @@ fn serve_bridge(
                     return false;
                 };
                 let current = control_for(dir, account, controls.get(&character));
-                current.sales == control.sales && (job == Job::SalePreview || current.runs_sales())
+                current.sales == control.sales && match test {
+                    #[cfg(feature = "dev-logs")]
+                    Some(test @ TestRequest::Loot { .. }) => test.running(current),
+                    Some(_) => false,
+                    None => job == Job::SalePreview || current.runs_sales(),
+                }
             };
             let mut prefs = control.prefs;
-            if let Some(test) = test {
+            let purchase = test.and_then(TestRequest::purchase);
+            if let Some(test) = purchase {
                 prefs.ball_target = 0;
                 prefs.potion_target = 0;
                 prefs.revive_target = 0;
                 test.item.set_target(&mut prefs, test.stock + 1);
+            }
+            #[cfg(feature = "dev-logs")]
+            if let Some(TestRequest::Quote { item, .. }) = test {
+                prefs = Preferences::default();
+                item.set_target(&mut prefs, 1);
             }
             let mut spent = None;
             let mut pending_toasts = Vec::new();
@@ -5214,8 +5393,9 @@ fn serve_bridge(
                                 {
                                     return Err("O PC repetiu a preparação do mesmo lote.".into());
                                 }
-                                let cleanup = matches!(phase, "pc_cleanup" | "pc_closed");
-                                if !cleanup && !sales_unchanged() {
+                                let cleanup = matches!(phase, "pc_cleanup" | "pc_closed" | "loot_cancel");
+                                let receipt = phase == "loot_result" && test.is_some();
+                                if !cleanup && !receipt && !sales_unchanged() {
                                     return Err(
                                         "A configuração de vendas mudou durante o ciclo.".into()
                                     );
@@ -5233,6 +5413,22 @@ fn serve_bridge(
                                         | "loot_confirm"
                                 );
                                 let mut result = bridge.send(request.clone())?;
+                                #[cfg(feature = "dev-logs")]
+                                if let Some(TestRequest::Loot { cap, .. }) = test {
+                                    if phase == "loot_prepare" {
+                                        // Check the entire batch before clicking Sell All.
+                                        if let Some(preview) = loot_test_preview(&result["count"], cap)? {
+                                            return Ok(preview);
+                                        }
+                                        prepared_count = result["count"].as_u64();
+                                    } else if receipt && (prepared_count.is_none()
+                                        || result["quantity"].as_u64() != prepared_count
+                                        || result["partial"] == true
+                                        || !result["amount"].as_u64().is_some_and(|n| (1..=MAX_SAFE_JS_INTEGER).contains(&n)))
+                                    {
+                                        return Err("Faltou conferir a venda de loot.".into());
+                                    }
+                                }
                                 if matches!(
                                     phase,
                                     "protect"
@@ -5402,11 +5598,23 @@ fn serve_bridge(
                                 )
                             }
                         };
+                        let sales = if test.is_some() {
+                            Sales { loot: true, ..Sales::default() }
+                        } else {
+                            control.sales
+                        };
+                        #[cfg(feature = "dev-logs")]
+                        let loot_id = matches!(job, Job::TestLoot(1..))
+                            .then(|| format!("{}-{revision}-{}", std::process::id(), bridge.sequence));
                         run_sales(
-                            control.sales,
+                            sales,
                             job == Job::SalePreview,
                             &unconfirmed,
                             |request| {
+                                #[cfg(feature = "dev-logs")]
+                                if let Some(id) = &loot_id {
+                                    return ask_test_loot(id, request, &unconfirmed, |step| ask(bridge, step));
+                                }
                                 #[cfg(feature = "dev-logs")]
                                 let collecting = request["phase"] == "pc_collection";
                                 let result = ask(bridge, request);
@@ -5423,23 +5631,10 @@ fn serve_bridge(
                         prefs,
                         !matches!(job, Job::Inspect | Job::Review(_)),
                         |request| {
-                            let quoted = if let Some(test) = test
+                            let quoted = if let Some(test) = purchase
                                 && request["action"] == "buy"
                             {
-                                let total = request["total"]
-                                    .as_u64()
-                                    .filter(|&price| price > 0 && price <= test.max_total);
-                                if request["name"] != test.item.name()
-                                    || request["quantity"] != 1
-                                    || request["before"] != test.stock
-                                    || total.is_none()
-                                {
-                                    return Err(
-                                    "O estoque ou preço mudou. A compra de teste foi interrompida."
-                                        .into(),
-                                );
-                                }
-                                total
+                                Some(test.quote(&request)?)
                             } else {
                                 None
                             };
@@ -5456,7 +5651,7 @@ fn serve_bridge(
                             if quoting && let Some(stock) = result.get("stock") {
                                 status.quotes = serde_json::from_value(stock.clone())
                                     .map_err(|_| "A cotação do estoque não pôde ser validada.")?;
-                                if chrome_dashboard::record_market(
+                                if test.is_none() && chrome_dashboard::record_market(
                                     dir,
                                     account,
                                     result["balance"].as_u64(),
@@ -5478,7 +5673,10 @@ fn serve_bridge(
                                     return Err("O Poké Mart ainda não está disponível.".into());
                                 }
                             }
-                            if quoted.is_some() {
+                            if quoted.is_some() && result["quantity"] != 0 {
+                                if result["quantity"] != 1 {
+                                    return Err("A loja não confirmou o resultado da operação.".into());
+                                }
                                 spent = quoted;
                             }
                             Ok(result)
@@ -5521,7 +5719,16 @@ fn serve_bridge(
                     result
                 })
             };
-            if job == Job::TestPurchase && spent.is_none() && answer.is_ok() {
+            #[cfg(feature = "dev-logs")]
+            if let Some(TestRequest::Quote { item, .. }) = test && answer.is_ok() {
+                answer = status.quotes.get(item.name())
+                    .map(|quote| format!("{} · estoque {} · ₽{} por unidade", item.name(), quote.stock, quote.price))
+                    .ok_or_else(|| "A cotação do item não foi confirmada.".to_owned());
+            }
+            if job == Job::TestPurchase && spent.is_none()
+                && answer.as_ref().is_ok_and(|message| !message.contains("Saldo insuficiente")
+                    && !message.starts_with(LIMITED_AT_CHECKOUT))
+            {
                 answer = Err(format!(
                     "Compra de teste não realizada · {}",
                     answer.unwrap_or_default()
@@ -5582,14 +5789,18 @@ fn serve_bridge(
                     epoch_seconds(),
                 );
                 let failed = current_routine.filter(|_| status.failed);
-                current.finished(
-                    control,
-                    epoch_seconds(),
-                    job,
-                    failed,
-                    unconfirmed.get(),
-                    defer_auto,
-                );
+                if let Some(test) = test {
+                    test.finish(current, unconfirmed.get());
+                } else {
+                    current.finished(
+                        control,
+                        epoch_seconds(),
+                        job,
+                        failed,
+                        unconfirmed.get(),
+                        defer_auto,
+                    );
+                }
                 let queue_notice = if job.auto_routine().is_some() {
                     current.note_queue_transition(current.queued_during(
                         control,
@@ -5633,7 +5844,7 @@ fn serve_bridge(
                 let notice = FailureNotice::for_routine(routine, current.review);
                 status.failure_notice = Some(notice);
                 status.message = notice.title().into();
-                if matches!(job, Job::Refill | Job::Sale | Job::TestPurchase)
+                if (job.auto_routine().is_some() || test.and_then(TestRequest::review).is_some())
                     && let Some(state) = dir.parent()
                 {
                     let checkout_failed = result_message.contains(CHECKOUT_DIAGNOSTIC);
@@ -5958,6 +6169,10 @@ pub fn native_main(origin: &str) -> Result<(), String> {
     }
     result
 }
+
+#[cfg(test)]
+#[path = "chrome_summary_automation_fixture.rs"]
+mod summary_automation;
 
 #[cfg(test)]
 mod tests {
@@ -8331,6 +8546,156 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "dev-logs")]
+    #[test]
+    fn one_shot_checks_stock_price_expiry_and_both_switches() {
+        let purchase = TestPurchase {
+            item: TestItem::Ball, stock: 12, max_total: 5, expires: epoch_seconds() + 90,
+        };
+        let test = TestRequest::Buy(purchase);
+        let mut control = Control::default();
+        control.prefs.ball_target = 999;
+        assert!(test.allowed(control));
+        assert!(!test.allowed(Control { paused: true, ..control }));
+        assert!(!test.allowed(Control { review: Some(Review::Sale), ..control }));
+        assert!(!test.allowed(Control { return_pending: true, ..control }));
+        assert!(!test.allowed(Control { enabled: true, ..control }));
+        assert!(!test.allowed(Control { sales_enabled: Some(true), ..control }));
+        assert!(!TestRequest::Buy(TestPurchase { expires: 0, ..purchase }).allowed(control));
+        let mut active = Control {
+            paused: true, review: test.review(), return_pending: true, ..control
+        };
+        assert!(test.running(active));
+        assert!(!TestRequest::Buy(TestPurchase { expires: 0, ..purchase }).running(active));
+        active.confirm_return();
+        test.finish(&mut active, true);
+        assert!(active.paused && active.review == Some(Review::Purchase));
+        test.finish(&mut active, false);
+        assert_eq!(active, control);
+        let mut order = json!({"name":"Poké Ball","before":12,"quantity":1,"total":5});
+        assert_eq!(purchase.quote(&order).unwrap(), 5);
+        for (key, bad) in [("before", 11), ("quantity", 2), ("total", 6), ("total", 0)] {
+            let previous = order[key].take();
+            order[key] = json!(bad);
+            assert!(purchase.quote(&order).is_err());
+            order[key] = previous;
+        }
+    }
+
+    #[cfg(feature = "dev-logs")]
+    #[test]
+    fn one_shot_queue_preserves_settings_and_consumes_only_once() -> io::Result<()> {
+        let dir = env::temp_dir().join(format!("pokehub-one-shot-{}-{}",
+            std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos()));
+        fs::create_dir(&dir)?;
+        let status = Status {
+            connected: true, character: Some("A".into()), session: Some("s".into()),
+            ..Status::default()
+        };
+        atomic_write(&status_file(&dir, 1), &status)?;
+        edit_control(&dir, 1, "A", |control| {
+            control.prefs.ball_target = 42;
+            control.sales.pokemon = true;
+            control.sales_enabled = Some(false);
+            Ok(())
+        }).unwrap();
+        let saved = fs::read(dir.join("identidades.json"))?;
+        queue_test_purchase(&dir, 1, TestItem::Ball, 3, 5).unwrap();
+        assert!(queue_test_loot(&dir, 1, 1).is_err());
+        assert!(matches!(claim_test(&dir, 1, "A", "s")?, Some(TestRequest::Buy(_))));
+        assert!(claim_test(&dir, 1, "A", "s")?.is_none());
+        queue_test_quote(&dir, 1, TestItem::Potion).unwrap();
+        assert!(claim_test(&dir, 1, "A", "other")?.is_none());
+        assert!(claim_test(&dir, 1, "A", "s")?.is_none());
+        queue_test_loot(&dir, 1, 0).unwrap();
+        let loot = claim_test(&dir, 1, "A", "s")?.unwrap();
+        assert_eq!(loot.job(), Job::TestLoot(0));
+        assert_eq!(loot.review(), None);
+        assert_eq!(fs::read(dir.join("identidades.json"))?, saved);
+        fs::remove_dir_all(dir)
+    }
+
+    #[cfg(feature = "dev-logs")]
+    #[test]
+    fn expired_loot_cancels_only_before_a_possible_confirmation() {
+        let test = TestRequest::Loot { cap: 2, expires: 0 };
+        for (attempted, cancellation, blocked) in [
+            (false, Ok(json!({"cancelled":true})), false),
+            (false, Err("failed".to_owned()), true),
+            (false, Ok(json!({"cancelled":false})), true),
+            (false, Ok(json!({"cancelled":"true"})), true),
+            (false, Ok(json!({"cancelled":true,"error":"ambiguous"})), true),
+            (false, Ok(json!({})), true),
+            (false, Ok(Value::Null), true),
+            (true, Ok(json!({"cancelled":true})), true),
+        ] {
+            let mut active = Control {
+                paused: true, review: test.review(), return_pending: true, ..Control::default()
+            };
+            assert!(!test.running(active));
+            let unconfirmed = Cell::new(false);
+            let mut phases = vec![];
+            let result = ask_test_loot("1-2-3", json!({"action":"sale","phase":"loot_confirm"}),
+                &unconfirmed, |request| {
+                    assert_eq!(request["testId"], "1-2-3");
+                    phases.push(request["phase"].as_str().unwrap().to_owned());
+                    match request["phase"].as_str() {
+                        Some("loot_confirm") => {
+                            unconfirmed.set(attempted);
+                            Err("expired".into())
+                        }
+                        Some("loot_cancel") => cancellation.clone(),
+                        _ => panic!("unexpected step: {request}"),
+                    }
+                });
+            let error = result.unwrap_err();
+            assert_eq!(error, if blocked && !attempted {
+                "expired · O cancelamento do loot não foi confirmado."
+            } else { "expired" });
+            test.finish(&mut active, unconfirmed.get());
+            assert_eq!(active.paused, blocked);
+            assert_eq!(active.review, blocked.then_some(Review::Sale));
+            if attempted {
+                assert_eq!(phases, ["loot_confirm"]);
+            } else {
+                assert_eq!(phases, ["loot_confirm", "loot_cancel"]);
+            }
+        }
+    }
+
+    #[cfg(feature = "dev-logs")]
+    #[test]
+    fn loot_test_checks_the_whole_batch_before_any_confirmation() {
+        for bad in [json!(1.5), json!(-1), json!("1"), Value::Null] {
+            assert!(loot_test_preview(&bad, 2).is_err());
+        }
+        assert!(loot_test_preview(&json!(1), 11).is_err());
+        for (count, cap, sell) in [(0, 2, false), (2, 0, false), (3, 2, false), (2, 2, true)] {
+            let mut clicked = false;
+            let mut left = false;
+            let result = run_sales(Sales { loot: true, ..Sales::default() }, false,
+                &Cell::new(false), |request| match request["phase"].as_str() {
+                    None if request["action"] == "open" => Ok(json!({"opened":true})),
+                    None if request["action"] == "leave" => { left = true; Ok(json!({})) }
+                    Some("sell_tab" | "loot_tab") => Ok(json!({})),
+                    Some("loot_prepare") => {
+                        if let Some(preview) = loot_test_preview(&json!(count), cap)? {
+                            return Ok(preview);
+                        }
+                        clicked = true;
+                        Ok(json!({"count":count}))
+                    }
+                    Some("loot_confirm") if clicked && sell => Ok(json!({})),
+                    Some("loot_result") if clicked && sell =>
+                        Ok(json!({"message":"Loot vendido","quantity":count})),
+                    _ => panic!("Etapa inesperada: {request}"),
+                }).unwrap();
+            assert_eq!(clicked, sell);
+            assert_eq!(result.toast.is_some(), sell);
+            assert!(left);
+        }
+    }
+
     #[test]
     fn test_purchase_requires_the_same_poke_ball_target_and_auto_off() {
         let expires = UNIX_EPOCH.elapsed().unwrap().as_secs() + 90;
@@ -8736,6 +9101,20 @@ mod tests {
         };
         assert!(auto_due.return_check_due(100, None, false));
         assert!(!auto_due.return_check_due(99, None, false));
+    }
+
+    #[test]
+    #[cfg(feature = "dev-logs")]
+    fn loot_quote_only_releases_an_idle_closed_visit() {
+        let visit = MarketVisit { closed: true, ..MarketVisit::default() };
+        for (cap, previous, pending) in [
+            (0, None, false), (0, Some(ActivityKind::Hunt), true), (1, None, true),
+        ] {
+            let mut control = Control { return_pending: true, ..Control::default() };
+            let job = TestRequest::Loot { cap, expires: epoch_seconds() + 90 }.job();
+            control.finish_return(job, &visit, previous, false, 100);
+            assert_eq!(control.return_pending, pending);
+        }
     }
 
     #[test]

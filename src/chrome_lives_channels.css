@@ -1,15 +1,3 @@
-.lives-page .tw-channel-refresh {
-    min-width: 30px;
-    min-height: 28px;
-    padding: 0;
-    border: 1px solid #626a71;
-    border-bottom: 3px solid #b7c9a5;
-    border-radius: 0 8px 0 0;
-    box-shadow: none;
-    background: #22292e;
-    color: #f4f5ee;
-}
-
 .tw-channel-tools entry.search,
 .tw-channel-tools .tw-restore > button {
     min-width: 0;
@@ -54,11 +42,14 @@
 .tw-channel .lives-channel:hover { background: #ffffff0a; }
 .tw-channel .lives-viewers { color: #c6ccd3; font: 600 11px 'IBM Plex Mono'; }
 .tw-channel .lives-audience { color: #c6ccd3; margin-right: 2px; }
-.tw-channel .tw-channel-line { min-height: 25px; padding-left: 14px; }
-.lives-panels:not(.wide) .tw-channel .tw-channel-line { padding-left: 2px; }
+.tw-channel .tw-channel-line { min-height: 24px; }
+.tw-accordion .lives-platform { padding-right: 4px; }
+.tw-accordion .tw-chevron { color: #efdcff; }
 .tw-channel .tw-points { color: #e8dfbf; font: 600 13px 'IBM Plex Mono'; }
 .tw-channel .tw-unit { color: #c6cbd0; font: 11px 'IBM Plex Sans'; }
 .lives-page .tw-channel .twitch-channel-detail { margin: 0; }
+.lives-page .tw-accordion .tw-menu > button,
+.lives-page .tw-accordion button.tw-channel-refresh,
 .lives-page .tw-channel button.tw-channel-action {
     min-width: 22px;
     min-height: 22px;
@@ -72,13 +63,21 @@
 }
 .lives-page .tw-channel button.tw-pin:checked { color: #cdff63; }
 .lives-page .tw-channel button.tw-skip:checked { color: #ffd291; }
-.lives-page .tw-channel-refresh:hover,
+.lives-page .tw-accordion .lives-platform:hover .tw-chevron,
+.lives-page .tw-accordion .lives-platform:focus-visible .tw-chevron,
+.lives-page .tw-accordion .tw-menu > button:hover,
+.lives-page .tw-accordion .tw-menu > button:checked,
+.lives-page .tw-accordion .tw-menu > button:focus-visible,
+.lives-page .tw-accordion button.tw-channel-refresh:hover,
+.lives-page .tw-accordion button.tw-channel-refresh:focus-visible,
 .lives-page .tw-channel button.tw-channel-action:hover,
 .lives-page .tw-channel button.tw-channel-action:focus-visible {
     color: #1d2025;
     background: #c9ff47;
     border-color: #c9ff47;
 }
+.lives-page .tw-accordion .tw-menu > button:focus-visible,
+.lives-page .tw-accordion button.tw-channel-refresh:focus-visible,
 .lives-page .tw-channel button.tw-channel-action:focus-visible {
     outline: 1px solid #c9ff47;
     outline-offset: -1px;

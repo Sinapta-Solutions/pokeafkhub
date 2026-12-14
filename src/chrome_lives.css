@@ -121,6 +121,17 @@
 .lives-section-title { font: 700 25px 'Barlow Semi Condensed'; }
 .lives-check-plate { color: #383e43; }
 .lives-check-card:hover .lives-check-plate { color: #d8d7ce; }
+.lives-check-card:not(:first-child) .lives-caption { margin-right: 84px; }
+.lives-check-card.twitch:not(:first-child) .lives-caption { margin-right: 72px; }
+.lives-check-card.twitch .lives-caption {
+    color: #d8dce0;
+    font-size: 13px;
+    line-height: 1.15;
+}
+.lives-check-card.twitch:focus-visible .lives-check-plate { color: #c9ff47; }
+.lives-check-card.twitch:hover,
+.lives-check-card.twitch:focus-visible,
+.lives-check-card.twitch:focus-visible .lives-caption,
 .lives-check-card:hover .lives-caption { color: #272c31; }
 .lives-check-title { font: 700 19px 'Barlow Semi Condensed'; }
 .lives-step { font: 600 36px 'IBM Plex Mono'; line-height: 1; }
@@ -134,6 +145,8 @@
     font: 600 10px 'IBM Plex Mono';
 }
 .lives-filter.selected .lives-count { color: #212925; }
+.lives-check-card.twitch:focus-visible .lives-step,
+.lives-check-card.twitch:focus-visible .lives-check-title,
 .lives-check-card:hover .lives-step,
 .lives-check-card:hover .lives-check-title { color: #272c31; }
 .lives-checklist.wide .lives-step { font-size: 45px; }
@@ -149,20 +162,17 @@
 .lives-watching .lives-empty-title.video { font-size: 16px; }
 .lives-panels.wide .lives-watching .lives-empty-title.video { font-size: 19px; }
 .lives-watching { background-color: #111316; }
-.lives-watch-info { background: #282b30; padding: 8px 7px; }
+/* Each video slot reserves 54 px for its caption and two lines of detail. */
+.lives-watch-info { background: #282b30; min-height: 54px; padding: 0 5px; }
 .lives-watch-info button.lives-stream-control {
-    padding: 3px; min-width: 18px; min-height: 23px; border: 0; border-radius: 3px;
+    padding: 3px; min-width: 18px; min-height: 18px; border: 0; border-radius: 0;
     color: #e7ebee; background: #363c42; box-shadow: none;
 }
-/* The two video slots reserve 54 px each for the footer. */
-.lives-watch-info.with-metrics { min-height: 48px; padding: 3px 5px; }
-.lives-watch-info.with-metrics button.lives-stream-control { min-height: 17px; }
-.lives-watch-info.with-metrics .lives-watch-state { font-size: 11px; }
 .lives-watch-metrics { color: #c8dfba; font: 500 11px 'IBM Plex Sans'; }
 .lives-watch-info button.lives-stream-control:hover,
-.lives-watch-info button.lives-stream-control:focus-visible { color: #151920; background: #cbff55; }
+.lives-watch-info button.lives-stream-control:focus-visible { color: #151920; background: #c9ff47; }
 .lives-watch-goal { color: #eff0f2; font: 700 11px 'IBM Plex Mono'; }
-.lives-watch-state { color: #c8cbd1; font: 500 12px 'IBM Plex Sans'; }
+.lives-watch-state { color: #c8cbd1; font: 500 11px 'IBM Plex Sans'; }
 .lives-watch-state.warming { color: #91d2ff; }
 .lives-watch-state.earned { color: #cbff55; }
 .lives-watch-state.late { color: #ffa6a6; }
@@ -190,16 +200,28 @@
 .lives-login.connected { background: #323e36; }
 .lives-login-check { color: #d9f5a6; }
 
-.lives-view-mode { padding: 0 10px; font: 600 12px 'IBM Plex Sans'; }
-.lives-view-mode:checked { background: #293735; color: #cbff55; border-bottom-color: #cbff55; }
-.lives-thumb-badge { margin: 8px; padding: 3px 6px; background: rgba(16,18,22,.88); color: #eff0f2; font: 600 10px 'IBM Plex Mono'; }
-
-.tw-menu > button {
-    padding: 0; min-width: 30px; min-height: 28px;
-    border: 1px solid #737b81; border-bottom: 3px solid #af90d3;
-    border-radius: 0 8px 0 0; color: #efdcff; background: #372a44;
+.lives-page button.lives-thumb-action {
+    min-width: 22px;
+    min-height: 22px;
+    margin: 8px;
+    padding: 0;
+    border: 1px solid transparent;
+    border-radius: 0;
+    box-shadow: none;
+    background: rgba(16,18,22,.88);
+    color: #eff0f2;
 }
-.tw-menu > button:hover, .tw-menu > button:checked { background: #513261; }
+.lives-page button.lives-thumb-action:hover,
+.lives-page button.lives-thumb-action:focus-visible {
+    color: #1d2025;
+    background: #c9ff47;
+    border-color: #c9ff47;
+}
+.lives-page button.lives-thumb-action:focus-visible {
+    outline: 1px solid #c9ff47;
+    outline-offset: -1px;
+}
+
 .tw-panel > contents {
     padding: 14px; color: #eff0f2; background: #22262b; border: 1px solid #656e74;
     border-radius: 0 10px 0 0; font: 13px 'IBM Plex Sans';

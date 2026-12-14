@@ -1980,13 +1980,30 @@ fn run() -> Result<(), String> {
         Some("--testar-reviver") => Some(chrome_restock::TestItem::Reviver),
         _ => None,
     };
+    let test_account = |arg: &std::ffi::OsStr| {
+        arg.to_str().and_then(|arg| arg.parse::<u8>().ok()).ok_or("Conta inválida.")
+    };
+    #[cfg(feature = "dev-logs")]
+    if let [_, account] = args.as_slice()
+        && let Some(item) = test_item
+    {
+        return chrome_restock::queue_test_quote(
+            &profiles.with_file_name("automacao"), test_account(account)?, item,
+        );
+    }
+    #[cfg(feature = "dev-logs")]
+    if let [mode, account, cap] = args.as_slice()
+        && mode == "--testar-loot"
+    {
+        let cap = cap.to_str().and_then(|arg| arg.parse().ok()).ok_or("Limite de loot inválido.")?;
+        return chrome_restock::queue_test_loot(
+            &profiles.with_file_name("automacao"), test_account(account)?, cap,
+        );
+    }
     if let [_, account, stock, total] = args.as_slice()
         && let Some(item) = test_item
     {
-        let account = account
-            .to_str()
-            .and_then(|arg| arg.parse().ok())
-            .ok_or("Conta inválida.")?;
+        let account = test_account(account)?;
         let stock = stock
             .to_str()
             .and_then(|arg| arg.parse().ok())

@@ -29,6 +29,7 @@
     let publishingIdentity = false;
     let portrait = null;
     let lastSummary = null;
+    let reportedMissingCalculator = false;
     let publishedSummaryAt = 0;
     const liveDiscovery = globalThis.PokeafkLiveDiscovery?.create() ?? null;
     const LIVE_DISCOVERY_ERROR_CODES = new Set([
@@ -206,6 +207,27 @@
             if (retry) publishIdentity();
         });
     };
+    const calculatorScopes = new WeakMap();
+    const missingCalculator = () => {
+        const cards = [...document.querySelectorAll(
+            '.mc > .mc-main > .mc-hero[data-section="capture"] + .mc-page > .mc-stats'
+            + ' > .mc-stat.is-text.has-art:first-child:has(> .mc-stat-art > .mc-calc-ic)',
+        )].filter(isVisible);
+        if (cards.length !== 1) return null;
+        const [card] = cards;
+        const character = readCharacter();
+        // A panel left mounted across a trainer or document change belongs to the old scope.
+        if (!calculatorScopes.has(card)) calculatorScopes.set(card, { character, document_token: documentToken });
+        const scope = calculatorScopes.get(card);
+        if (!character || scope?.character !== character || scope.document_token !== documentToken) {
+            calculatorScopes.set(card, null);
+            return null;
+        }
+        const title = card.querySelector(":scope > .mc-stat-x > small");
+        const value = card.querySelector(":scope > .mc-stat-x > b");
+        return isVisible(title) && isVisible(value) && normalize(title.textContent) === "Sua calculadora"
+            && normalize(value.textContent) === "Nenhuma" ? scope : null;
+    };
     const publishSummary = () => {
         if (!isCurrentDocument()) return;
         const text = element => normalize(element?.innerText || element?.textContent).slice(0, 300);
@@ -244,8 +266,11 @@
         const level = onlyUiInteger(opponent?.querySelector(".lv")?.textContent);
         const target = name && Number.isInteger(level) && level > 0 && level <= 0xffffffff
             ? { name, level, sprite: null } : null;
-        if (effects.length !== 5 && !hunt && !target) return;
-        const latest = { effects: effects.length === 5 ? effects : [], boosts, hunt, hunt_target: target };
+        const missing = missingCalculator();
+        if (effects.length !== 5 && !hunt && !target && !missing && !reportedMissingCalculator) return;
+        const latest = {
+            effects: effects.length === 5 ? effects : [], boosts, hunt, hunt_target: target, missing_calculator: missing,
+        };
         const serialized = JSON.stringify(latest);
         if (serialized === lastSummary && Date.now() - publishedSummaryAt < 60_000) return;
         const token = documentToken;
@@ -254,6 +279,7 @@
         }).then(reply => {
             if (reply?.ok && isCurrentDocument() && token === documentToken) {
                 lastSummary = serialized;
+                reportedMissingCalculator = !!missing;
                 publishedSummaryAt = Date.now();
             }
         }).catch(() => {});

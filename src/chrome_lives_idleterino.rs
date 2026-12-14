@@ -247,6 +247,9 @@ pub(super) struct Preview {
     pub(super) cover: Cover,
     pub(super) thumbnail: Cover,
     pub(super) footer: watch::Footer,
+    pub(super) mode: gtk::ToggleButton,
+    pub(super) official: gtk::Button,
+    target: RefCell<Option<(u8, Channel)>>,
     pub(super) photo: gtk::Button,
     pub(super) image: gtk::Picture,
     pub(super) button: gtk::Button,
@@ -272,11 +275,7 @@ impl Preview {
         image.set_content_fit(gtk::ContentFit::Cover);
         image.set_can_shrink(true);
         surface.add_overlay(&image);
-        let badge = label("PRÉVIA", "lives-thumb-badge");
-        badge.set_halign(gtk::Align::Start);
-        badge.set_valign(gtk::Align::Start);
         let thumbnail = Cover::new(&surface, Shape::Video);
-        surface.add_overlay(&badge);
         photo.set_child(Some(&surface));
         let loading = label("", "lives-video-cover");
         loading.add_css_class("lives-empty-title");
@@ -291,7 +290,27 @@ impl Preview {
         picture.add_overlay(&loading);
         picture.set_clip_overlay(&loading, true);
         let cover = Cover::new(&picture, Shape::Video);
+        let mode = gtk::ToggleButton::new();
+        let official = gtk::Button::new();
+        #[cfg(feature = "dev-logs")]
+        official.set_child(Some(&options::channel_icon(options::ChannelIcon::Open)));
+        official.set_tooltip_text(Some("Abrir no canal oficial"));
+        for (control, edge) in [
+            (mode.upcast_ref::<gtk::Button>(), gtk::Align::Start),
+            (&official, gtk::Align::End),
+        ] {
+            control.add_css_class("lives-thumb-action");
+            control.set_cursor_from_name(Some("pointer"));
+            control.set_halign(edge);
+            control.set_valign(gtk::Align::Start);
+            control.set_visible(false);
+            picture.add_overlay(control);
+            picture.set_clip_overlay(control, true);
+        }
         Self {
+            mode,
+            official,
+            target: RefCell::new(None),
             picture,
             cover,
             thumbnail,
@@ -304,14 +323,93 @@ impl Preview {
         }
     }
 
+    fn clear_actions(&self) {
+        self.target.take();
+        self.mode.set_visible(false);
+        self.official.set_visible(false);
+    }
+
+    pub(super) fn action_target(&self, page: &LivesPage) -> Option<(u8, Channel)> {
+        let (account, channel) = self.target.borrow().clone()?;
+        (self.mode.is_mapped()
+            && page.twitch_pair.get()
+            && account == page.shown_account.get()
+            && account == page.account.get()
+            && (page.selected.borrow().as_ref() == Some(&channel)
+                || page.direct_players.borrow().contains_key(&(account, channel.url()))))
+            .then_some((account, channel))
+    }
+
+    pub(super) fn toggle_mode(&self, page: &Rc<LivesPage>) {
+        let Some((account, channel)) = self.action_target(page) else { return };
+        let key = (account, channel.url());
+        let changed = if self.mode.is_active() {
+            page.live_videos.borrow_mut().insert(key)
+        } else {
+            page.live_videos.borrow_mut().remove(&key)
+        };
+        // Rebinding a tile can also emit toggled. Only a new choice changes its display.
+        if !changed { return; }
+        if page.selected.borrow().as_ref() == Some(&channel) {
+            if page.video_cover.is_visible() {
+                page.set_video_hidden(false);
+            }
+            self.present_focused(page, &channel);
+        } else {
+            self.present(page, &channel, self.player().as_ref(), false);
+        }
+    }
+
+    fn bind_actions(&self, page: &LivesPage, channel: &Channel) -> bool {
+        let account = page.shown_account.get();
+        let video = page.live_videos.borrow().contains(&(account, channel.url()));
+        self.target.replace(Some((account, channel.clone())));
+        self.mode.set_active(video);
+        let (action, icon) = if video {
+            ("Ver foto", "image-x-generic-symbolic")
+        } else {
+            ("Ver vídeo", "camera-video-symbolic")
+        };
+        if self.mode.tooltip_text().as_deref() != Some(action) {
+            self.mode.set_icon_name(icon);
+            self.mode.set_tooltip_text(Some(action));
+            self.mode.update_property(&[gtk::accessible::Property::Label(action)]);
+        }
+        let title = format!("Abrir {} no canal oficial", channel.name);
+        self.official.update_property(&[gtk::accessible::Property::Label(&title)]);
+        self.mode.set_visible(true);
+        self.official.set_visible(true);
+        video
+    }
+
+    fn present_focused(&self, page: &LivesPage, channel: &Channel) {
+        let media = page.media.borrow();
+        let player = media
+            .as_ref()
+            .filter(|(account, _)| {
+                *account == page.shown_account.get()
+                    && page.loaded_channel.borrow().as_ref() == Some(channel)
+            })
+            .map(|(_, media)| &media.player);
+        self.present(page, channel, player, true);
+        let loading = !page.video_cover.is_visible()
+            && player.is_some_and(|view| view.is_visible() && view.is_loading());
+        self.loading_channel(loading.then_some(channel));
+        self.footer.caption.add_css_class("selected");
+    }
+
     fn present(
         &self,
         page: &LivesPage,
         channel: &Channel,
         player: Option<&WebView>,
-        photos: bool,
         focused: bool,
     ) {
+        let video = self.bind_actions(page, channel);
+        if focused {
+            page.video_toggle.set_visible(video);
+        }
+        let photos = !video && !(focused && page.video_cover.is_visible());
         self.footer.bind(page, &channel.name, player);
         let Some(view) = player else {
             self.photo.set_visible(false);
@@ -330,7 +428,7 @@ impl Preview {
         self.photo.set_visible(photos);
         if !photos { self.thumbnail.set(false); }
         if photos {
-            let action = if focused { "Ver vídeos" } else { "Abrir chat" };
+            let action = if focused { "Ver vídeo" } else { "Abrir chat" };
             let title = format!(
                 "{action} · {} · Foto atualizada a cada 5 minutos",
                 channel.name
@@ -360,6 +458,7 @@ impl Preview {
             park(&view, stage, 320, 180);
         }
         self.button.set_visible(false);
+        self.clear_actions();
         self.loading_channel(None);
         self.thumbnail.set(false);
         self.photo.set_visible(false);
@@ -474,9 +573,9 @@ impl LivesPage {
             tiles.swap(0, 1);
         }
         self.previews[1].tile.set_visible(next.is_some());
-        self.live_pictures.set_visible(active && first.is_some());
-        let photos = active && !self.live_pictures.is_active();
-        self.video_toggle.set_visible(selected.is_some() && !photos);
+        if focus.is_none() {
+            self.video_toggle.set_visible(selected.is_some());
+        }
         // Release both old positions before a swap. No page or URI is reloaded.
         for (slot, target) in self.previews.iter().zip(tiles) {
             if slot.player().as_ref() != target.and_then(|(_, v, _)| v)
@@ -487,6 +586,7 @@ impl LivesPage {
         }
         for (slot, target) in self.previews.iter().zip(tiles) {
             let Some((channel, view, pending)) = target else {
+                slot.clear_actions();
                 slot.loading_channel(None);
                 slot.thumbnail.set(false);
                 slot.photo.set_visible(false);
@@ -496,7 +596,7 @@ impl LivesPage {
             };
             if pending {
                 slot.loading_channel(Some(channel));
-                slot.present(self, channel, None, false, false);
+                slot.present(self, channel, None, false);
                 continue;
             }
             if let Some(view) = view {
@@ -504,7 +604,7 @@ impl LivesPage {
                 let Some(stage) = stage.as_ref() else {
                     continue;
                 };
-                slot.present(self, channel, Some(view), photos, false);
+                slot.present(self, channel, Some(view), false);
                 slot.footer.caption.remove_css_class("selected");
                 if slot.player().is_none() {
                     stage.remove_overlay(view);
@@ -517,24 +617,7 @@ impl LivesPage {
                     slot.button.set_visible(true);
                 }
             } else {
-                let media = self.media.borrow();
-                let player = media
-                    .as_ref()
-                    .filter(|(a, _)| {
-                        *a == account && self.loaded_channel.borrow().as_ref() == Some(channel)
-                    })
-                    .map(|(_, media)| &media.player);
-                slot.present(
-                    self,
-                    channel,
-                    player,
-                    photos && !self.video_cover.is_visible(),
-                    true,
-                );
-                let loading = !self.video_cover.is_visible()
-                    && player.is_some_and(|view| view.is_visible() && view.is_loading());
-                slot.loading_channel(loading.then_some(channel));
-                slot.footer.caption.add_css_class("selected");
+                slot.present_focused(self, channel);
             }
         }
         #[cfg(feature = "dev-logs")]

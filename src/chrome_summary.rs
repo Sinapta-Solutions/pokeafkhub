@@ -1414,6 +1414,7 @@ struct Collection {
     root: gtk::Box,
     title: gtk::Box,
     shiny: [gtk::Label; 2],
+    calculator: gtk::MenuButton,
     stock: [[gtk::Label; 3]; 2],
 }
 
@@ -1428,6 +1429,20 @@ impl Collection {
         cards.add_css_class("resumo-collection-cards");
         cards.set_vexpand(true);
         cards.set_homogeneous(true);
+        let help = label(
+            "A Calculadora Simples libera o histórico detalhado de cada espécie em Mecânicas → Captura → Gerenciar captura.",
+            "resumo-timer-help-copy",
+        );
+        help.set_wrap(true);
+        help.set_max_width_chars(32);
+        let calculator = info_tip("Calculadora ausente", &help);
+        calculator.add_css_class("resumo-calculator");
+        calculator.set_halign(gtk::Align::Start);
+        let caption = label("Calculadora ausente", "resumo-calculator-text");
+        caption.set_wrap(true);
+        caption.set_max_width_chars(11);
+        calculator.set_child(Some(&caption));
+        calculator.set_visible(false);
         let make_stat = |class, tier, columns: [&str; 2], percent| {
             let card = row(8);
             card.add_css_class("resumo-stat");
@@ -1441,6 +1456,9 @@ impl Collection {
                 values[2].set_css_classes(&["resumo-minor"]);
                 values[2].set_ellipsize(gtk::pango::EllipsizeMode::End);
                 left.append(&values[2]);
+            } else {
+                left.set_spacing(1);
+                left.append(&calculator);
             }
             card.append(&left);
             for (index, name) in columns.into_iter().enumerate() {
@@ -1462,11 +1480,13 @@ impl Collection {
             root,
             title,
             shiny: [seen, caught],
+            calculator,
             stock: [t1, t2],
         }
     }
 
-    fn render(&self, data: &DashboardData, orders: &[OrderEntry]) {
+    fn render(&self, data: &DashboardData, orders: &[OrderEntry], calculator_missing: bool) {
+        self.calculator.set_visible(calculator_missing);
         let counts = data
             .hunt
             .as_ref()
@@ -1949,6 +1969,8 @@ impl SummaryState {
             self.loaded_account.set(account);
             self.last_refresh.set(now);
             let mut control_error = None;
+            #[cfg(feature = "lives-media")]
+            let mut selected_status = None;
             for (index, card) in self.cards.iter().enumerate() {
                 let slot = index as u8 + 1;
                 let status = chrome_restock::load_status(&self.dir, slot);
@@ -1972,6 +1994,10 @@ impl SummaryState {
                     None
                 };
                 card.update(slot, control, &status, hunt, account == slot);
+                #[cfg(feature = "lives-media")]
+                if slot == account {
+                    selected_status = Some(status);
+                }
             }
             let period = self.hours.get() * 3600;
             let result = chrome_dashboard::read_period(
@@ -2015,7 +2041,14 @@ impl SummaryState {
             let orders = std::mem::take(&mut data.orders);
             self.metrics
                 .render(&orders, period.min(data.elapsed), available);
-            self.collection.render(&data, &orders);
+            #[cfg(feature = "lives-media")]
+            let calculator_missing = selected_status.as_ref().is_some_and(|status| {
+                data.calculator_missing_for(&self.dir, account, status, now)
+            });
+            // shortcut: keep the notice neutral until document authority is available without media.
+            #[cfg(not(feature = "lives-media"))]
+            let calculator_missing = false;
+            self.collection.render(&data, &orders, calculator_missing);
             if force || account_changed || orders != *self.last_orders.borrow() {
                 self.sales.render(&orders, false);
                 self.purchases.render(&orders, true);

@@ -80,19 +80,32 @@ fn idleterino_direct_dashboard_five_rows() {
     no_bars(&page.list_scroll);
     assert!(page.input.tooltip_text().unwrap().contains("vírgula"));
     assert!(page.channel_tools.refresh.is_sensitive());
+    let tools = &page.channel_tools;
+    let chevron = widgets(tools.accordion.upcast_ref()).find(|w| w.has_css_class("tw-chevron")).unwrap();
+    let gear = page.twitch_menu.first_child().unwrap().downcast::<gtk::Button>().unwrap();
     let button = twitch_action(&page.list, "Remover alpha");
+    assert!(!widgets(page.list.upcast_ref()).any(|w| {
+        w.has_css_class("lives-official") || w.tooltip_text().as_deref() == Some("Abrir no canal oficial")
+    }), "Twitch links belong on the previews");
     let samples = [
         ("channels", button.clone()),
         ("pin", twitch_action(&page.list, "Fixar alpha")),
         ("skip", twitch_action(&page.list, "Pular alpha")),
-        ("link", twitch_action(&button.parent().unwrap().parent().unwrap(), "Abrir no canal oficial")),
+        ("refresh", tools.refresh.clone()),
+        ("gear", gear.clone()),
+        ("disclosure", tools.disclosure.clone()),
     ];
     for (name, action) in samples {
+        let glyph = if action == tools.disclosure { chevron.clone() } else { action.child().unwrap() };
         action.set_state_flags(gtk::StateFlags::PRELIGHT, false);
         fixture_quiet(170);
         capture(name);
-        assert!(action.child().unwrap().color().green() < 0.3);
+        assert!(glyph.color().green() < 0.3, "{name} hover");
         action.unset_state_flags(gtk::StateFlags::PRELIGHT);
+        assert!(action.grab_focus());
+        window.set_focus_visible(true);
+        fixture_quiet(170);
+        assert!(action.has_focus() && glyph.color().green() < 0.3, "{name} keyboard focus");
     }
     let bounds = |w:&gtk::Widget| w.compute_bounds(&page.root).unwrap();
     eprintln!("DASHBOARD window={}x{} inner={}x{} outer_width={}/{}",window.width(),window.height(),
@@ -101,22 +114,60 @@ fn idleterino_direct_dashboard_five_rows() {
     let video = page.player.root.width();
     eprintln!("TWITCH_SIZE chat={center} video={video} directory={} search={} restore={}", page.list.width(),page.channel_tools.search.width(),page.channel_tools.restore.width());
     assert!(center as f64 > 1.75 * video as f64);
+    let cy = |r: &gtk::graphene::Rect| r.y() + r.height() / 2.;
+    let list = bounds(page.list.upcast_ref());
+    let header = bounds(tools.accordion.upcast_ref());
+    let arrow = bounds(&chevron);
+    let mut right = header.x();
+    for control in [tools.refresh.upcast_ref(), gear.upcast_ref(), &chevron] {
+        let r = bounds(control);
+        assert_eq!((r.width(), r.height()), (24., 24.));
+        assert!((cy(&r) - cy(&header)).abs() <= 0.5);
+        assert!(r.x() >= right && r.x() + r.width() <= header.x() + header.width());
+        right = r.x() + r.width();
+    }
     for slug in names {
-        let trash = twitch_action(&page.list, &format!("Remover {slug}"));
-        let row = trash.parent().unwrap().parent().unwrap();
-        let link = twitch_action(&row,"Abrir no canal oficial");
-        let a = bounds(link.upcast_ref());
-        let b = bounds(trash.upcast_ref());
-        eprintln!("ROW {slug} link={a:?} trash={b:?}");
-        assert_eq!((a.width(),a.height()),(24.,24.));
-        assert_eq!((b.width(),b.height()),(24.,24.));
-        assert_eq!(a.x(),b.x());
-        assert!(a.y()<b.y());
-        for action in ["Fixar", "Pular"] {
-            let control=twitch_action(&row,&format!("{action} {slug}"));
-            let r=bounds(control.upcast_ref());
-            assert_eq!((r.width(),r.height()),(24.,24.));
-            assert_eq!(b.y(),r.y());
+        let select = page.fixture_existing_stream_button("twitch", slug);
+        let row = select.parent().unwrap().parent().unwrap();
+        let cell = |class: &str| {
+            let w = widgets(&row).find(|w| w.has_css_class(class)).unwrap();
+            assert!(w.is_mapped());
+            let r = bounds(&w);
+            assert!(r.width() > 0. && r.x() >= list.x() && r.x() + r.width() <= list.x() + list.width(),
+                "{slug} {class} {r:?} outside {list:?}");
+            r
+        };
+        let name = cell("lives-name");
+        let points = cell("tw-points");
+        let [pin, skip, trash] = ["Fixar", "Pular", "Remover"].map(|action| {
+            let control = twitch_action(&row, &format!("{action} {slug}"));
+            let r = bounds(control.upcast_ref());
+            assert!(control.is_mapped());
+            assert_eq!((r.width(), r.height()), (24., 24.));
+            assert!(r.x() >= list.x() && r.x() + r.width() <= list.x() + list.width());
+            r
+        });
+        eprintln!("ROW {slug} name={name:?} points={points:?} pin={pin:?} skip={skip:?} trash={trash:?}");
+        assert!(pin.x() + 24. <= skip.x() && skip.x() + 24. <= trash.x());
+        assert_eq!((cy(&pin), cy(&skip)), (cy(&trash), cy(&trash)));
+        assert_eq!(arrow.x() + arrow.width() / 2., trash.x() + trash.width() / 2.);
+        let mut last = points;
+        if viewers.contains_key(&format!("https://www.twitch.tv/{slug}")) {
+            last = cell("lives-viewers");
+            assert!(points.x() + points.width() <= last.x());
+            assert!((cy(&points) - cy(&last)).abs() <= 1.);
+        }
+        if width >= 1440 || page.list.width() >= 280 {
+            assert!(name.x() + name.width() <= points.x());
+            assert!((cy(&name) - cy(&trash)).abs() <= 1.);
+        } else {
+            assert!(name.y() + name.height() <= points.y());
+        }
+        if page.list.width() >= 210 {
+            assert!(last.x() + last.width() <= pin.x());
+            assert!((cy(&points) - cy(&pin)).abs() <= 1.);
+        } else {
+            assert!(last.y() + last.height() <= pin.y());
         }
     }
     page.channel_tools.search.set_text("alp");

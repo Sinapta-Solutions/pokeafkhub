@@ -113,6 +113,8 @@
 .resumo-stat-value.resumo-wide { font-size: 28px; }
 .resumo-stat-value.resumo-narrow { font-size: 23px; }
 .resumo-stat-shiny .resumo-stat-value { color: #fce8ac; }
+.resumo-calculator > button { color: #fce8ac; }
+.resumo-calculator-text { font: 600 11px "Barlow Semi Condensed"; }
 .resumo-stat-label { font-size: 9px; color: @resumo_muted; }
 .resumo-sales { background: #262f28; border: 1px solid #445546; padding: 5px 6px; }
 .resumo-species { background: #29332c; border: 1px solid #556458; padding: 2px 4px; min-width: 0; min-height: 21px; }

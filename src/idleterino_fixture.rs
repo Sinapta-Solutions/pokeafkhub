@@ -89,18 +89,23 @@ fn idleterino_direct_switches_channels() {
     crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
     page.set_auto_scope(1, Some((&scope.character, &scope.session)));
     page.fixture_select_stream("twitch", "alpha");
-    let (switch, _) = page.fixture_preview_mode();
-    assert!(switch.is_visible());
-    assert_eq!(switch.label().as_deref(), Some("Ver vídeos"));
+    let ([switch, peer], _, [link, other_link]) = page.fixture_preview_mode();
+    assert!(switch.is_mapped() && !peer.is_mapped());
+    assert!(link.is_mapped() && !other_link.is_mapped());
+    assert_eq!(switch.tooltip_text().as_deref(), Some("Ver vídeo"));
     assert!(!switch.is_active());
     switch.emit_clicked();
-    assert_eq!(switch.label().as_deref(), Some("Ver fotos"));
+    assert_eq!(switch.tooltip_text().as_deref(), Some("Ver foto"));
     let mut previous: Option<(webkit6::WebView, webkit6::WebView)> = None;
     for (slug, balance) in [("alpha", 731), ("beta", 521), ("alpha", 731)] {
         if previous.is_some() {
             page.fixture_existing_stream_button("twitch", slug)
                 .emit_clicked();
             assert_eq!(page.fixture_balance(), None);
+            assert_eq!(switch.is_active(), slug == "alpha", "mode follows each channel");
+            if !switch.is_active() {
+                switch.emit_clicked();
+            }
         }
         let (player, chat) = page.fixture_default_views().unwrap();
         assert_eq!(player.network_session(), Some(session.clone()));
@@ -412,6 +417,23 @@ fn idleterino_direct_switches_channels() {
                 .success()
         );
     }
+    let tools = &page.channel_tools;
+    let chevron = tools.disclosure.child().unwrap().last_child().unwrap();
+    let bounds = |w: &gtk::Widget| w.compute_bounds(&page.root).unwrap();
+    let arrow = bounds(&chevron);
+    let list = bounds(page.list.upcast_ref());
+    for slug in ["alpha", "beta"] {
+        let [pin, skip, trash] = ["Fixar", "Pular", "Remover"].map(|action| {
+            let button = twitch_action(&page.list, &format!("{action} {slug}"));
+            let rect = bounds(button.upcast_ref());
+            assert_eq!((rect.width(), rect.height()), (24., 24.));
+            assert!(rect.x() >= list.x() && rect.x() + rect.width() <= list.x() + list.width());
+            rect
+        });
+        assert!(pin.x() + 24. <= skip.x() && skip.x() + 24. <= trash.x());
+        assert_eq!((pin.y(), skip.y()), (trash.y(), trash.y()));
+        assert_eq!(arrow.x() + arrow.width() / 2., trash.x() + 12.);
+    }
     eprintln!("ROWS first=521 t59=430 t60=521 current=731 same_media=true");
     set_old();
     page.refresh_twitch_points(&scope, &urls, start + std::time::Duration::from_secs(120));
@@ -491,6 +513,11 @@ fn idleterino_direct_switches_channels() {
     page.root.set_visible(true);
     page.restore_selected_video();
     fixture_wait("same chat again", &|| chat.is_mapped() && chat.can_focus() && chat.can_target());
+    if let Ok(width) = std::env::var("FIXTURE_WIDTH") {
+        let width = width.parse::<i32>().unwrap();
+        window.set_default_size(width, window.height());
+        fixture_wait("footer at requested page width", &|| page.root.width() == width);
+    }
     fixture_wait("restored footer allocated", &|| footer.root.is_mapped() && footer.root.width() > 0);
     assert_eq!(page.fixture_default_views(),Some((player.clone(), chat.clone())));
     eprintln!("TWITCH_MANUAL_PARKED balance=751 wrong_document=ignored returned=731");
@@ -537,8 +564,7 @@ fn idleterino_direct_switches_channels() {
     page.update_twitch_detail("alpha");
     let full = "Faltam 309 pts · ~155 min\n+10 pts · 1 min de vídeo";
     assert_eq!(footer.metrics.tooltip_text().as_deref(), Some(full));
-    assert_eq!(footer.metrics.text(), if footer.root.width() < 206 { "309 pts · ~155m\n+10 pts · 1 min" } else { full });
-    // Mapping the restored chat precedes allocation of the two-line footer.
+    // Mapping the restored chat precedes allocation of the footer.
     let clock = footer.root.frame_clock().unwrap();
     let frame = clock.frame_counter();
     fixture_wait("restored footer and metrics allocated", &|| {
@@ -552,23 +578,42 @@ fn idleterino_direct_switches_channels() {
     let requested_height = footer.root.measure(gtk::Orientation::Vertical, width).0;
     let metrics = footer.metrics.layout();
     let (text_width, text_height) = metrics.pixel_size();
-    eprintln!("TWITCH_FOOTER allocated={width}x{height} request={request}x{requested_height} metrics={}x{} text={text_width}x{text_height}",
-        footer.metrics.width(), footer.metrics.height());
+    eprintln!("TWITCH_FOOTER allocated={width}x{height} request={request}x{requested_height} metrics={}x{} text={text_width}x{text_height} lines={}",
+        footer.metrics.width(), footer.metrics.height(), metrics.line_count());
     let tile = page.previews[0].tile.compute_bounds(&page.root).unwrap();
     let column = page.previews[0].tile.parent().unwrap().parent().unwrap();
     let available = column.compute_bounds(&page.root).unwrap();
     eprintln!("TWITCH_CONTROLS column={} tile={} footer={}", available.width(), tile.width(), width);
+    let name = footer.caption.compute_bounds(&page.root).unwrap();
+    let status = footer.status.compute_bounds(&page.root).unwrap();
+    let detail = footer.metrics.compute_bounds(&page.root).unwrap();
+    assert!(status.y() >= name.y() + name.height() && detail.y() >= name.y() + name.height());
+    let mut end = name.x() + name.width();
     for button in [&footer.pause, &footer.sound] {
         let rect = button.compute_bounds(&page.root).unwrap();
-        assert!(button.is_mapped() && rect.width() >= 20. && rect.height() >= 17.);
+        assert!(button.is_mapped() && rect.width() >= 24. && rect.height() >= 24.);
+        assert!(rect.x() >= end && rect.y() == name.y() && rect.y() + rect.height() <= detail.y(),
+            "control outside heading: {rect:?} vs {name:?}");
         assert!(rect.x() >= available.x() && rect.x() + rect.width() <= available.x() + available.width(),
             "control outside video column: {rect:?} vs {available:?}");
+        end = rect.x() + rect.width();
     }
     assert!(request <= width && tile.width() <= available.width());
     assert!(!footer.caption.layout().is_ellipsized() && !footer.status.layout().is_ellipsized(),
         "footer title: {} / {}", footer.caption.text(), footer.status.text());
     assert_eq!((requested_height, height), (54, 54));
-    assert_eq!(metrics.line_count(), 2);
+    if page.root.width() >= 1750 {
+        assert!(footer.root.width() >= 350, "desktop footer too narrow: {width}");
+    }
+    if footer.root.width() >= 350 {
+        assert_eq!(metrics.line_count(), 1);
+        assert_eq!(footer.metrics.text(), "Faltam 309 pts · ~155 min · +10 pts · 1 min de vídeo");
+    } else {
+        assert_eq!(metrics.line_count(), 2);
+        let full_width = footer.metrics.create_pango_layout(Some(full)).pixel_size().0;
+        let compact = footer.root.width() < 206 || full_width > footer.metrics.width();
+        assert_eq!(footer.metrics.text(), if compact { "309 pts · ~155m\n+10 pts · 1 min" } else { full });
+    }
     assert!(!metrics.is_ellipsized() && text_width <= footer.metrics.width() && text_height <= footer.metrics.height());
     if let Some(dest) = std::env::var_os("FIXTURE_CAPTURE_DIR") {
         fixture_quiet(100);

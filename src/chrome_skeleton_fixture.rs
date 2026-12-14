@@ -125,9 +125,11 @@ fn skeleton_first_paint_to_ready_geometry() {
     for (width, motion) in [
         (1280, true),
         (390, false),
+        (800, false),
         (1024, false),
         (1440, true),
         (1920, true),
+        (2376, true),
     ] {
         settings.set_gtk_enable_animations(motion);
         let account = Rc::new(Cell::new(1));
@@ -144,7 +146,7 @@ fn skeleton_first_paint_to_ready_geometry() {
         );
         let window = gtk::Window::builder()
             .default_width(width)
-            .default_height(820)
+            .default_height(if width == 2376 { 1287 } else { 820 })
             .decorated(false)
             .child(&summary)
             .build();
@@ -219,11 +221,24 @@ fn skeleton_first_paint_to_ready_geometry() {
             if width == 1280 {
                 assert!(find(&restore, "tw-restore-label").unwrap().is_mapped());
             }
-            targets.extend([search, restore]);
+            let header = find(&directory, "tw-accordion").unwrap();
+            let controls = ["tw-channel-refresh", "tw-menu", "tw-chevron"]
+                .map(|class| find(&header, class).unwrap());
+            let mut right = 0.;
+            for control in &controls {
+                assert!(control.is_mapped());
+                let rect = control.compute_bounds(&header).unwrap();
+                assert_eq!((rect.width(), rect.height()), (24., 24.), "{width} {control:?}");
+                assert!(rect.x() >= right && rect.x() + rect.width() <= header.width() as f32);
+                assert!((rect.y() + 12. - header.height() as f32 / 2.).abs() <= 0.5);
+                right = rect.x() + rect.width();
+            }
+            targets.extend([search, restore, header]);
+            targets.extend(controls);
         }
         #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
         if crate::chrome_lives::idleterino::enabled() {
-            assert_eq!(targets.len(), 4);
+            assert_eq!(targets.len(), 8);
         }
         let bounds = || {
             targets.iter().map(|w| w.compute_bounds(&lives.root).unwrap()).collect::<Vec<_>>()
@@ -247,7 +262,7 @@ fn skeleton_first_paint_to_ready_geometry() {
             lives.update_catalog_with_history(
                 &["https://www.twitch.tv/example".into()],
                 &[],
-                &Default::default(),
+                &[("https://www.twitch.tv/example".into(), 1_205)].into(),
                 true,
                 None,
                 None,
@@ -263,6 +278,37 @@ fn skeleton_first_paint_to_ready_geometry() {
         assert!(!cover.get_visible());
         assert!(capture(lives.root.upcast_ref(), width, "lives-ready"));
         check_scrollers(lives.root.upcast_ref(), "lives-ready");
+        if let Some(header) = find(&directory, "tw-accordion") {
+            let row = find(&directory, "tw-channel").expect("ready Twitch row");
+            assert!(find(&row, "lives-official").is_none());
+            let [name, points, viewers] = ["lives-name", "tw-points", "lives-viewers"].map(|class| {
+                let widget = find(&row, class).unwrap();
+                assert!(widget.is_mapped());
+                let rect = widget.compute_bounds(&directory).unwrap();
+                assert!(rect.x() >= 0. && rect.x() + rect.width() <= directory.width() as f32);
+                rect
+            });
+            assert!(points.x() + points.width() <= viewers.x());
+            if lives.root.width() >= 1600 {
+                assert!(name.x() + name.width() <= points.x());
+                for r in [points, viewers] {
+                    assert!((name.y() + name.height() / 2. - r.y() - r.height() / 2.).abs() <= 1.);
+                }
+            }
+            let disclosure = find(&header, "lives-platform")
+                .unwrap()
+                .downcast::<gtk::Button>()
+                .unwrap();
+            assert!(disclosure.grab_focus());
+            disclosure.emit_clicked();
+            assert!(find(&directory, "tw-channel").is_none());
+            assert_eq!(
+                gtk::prelude::GtkWindowExt::focus(&window).as_ref(),
+                Some(disclosure.upcast_ref::<gtk::Widget>())
+            );
+            disclosure.emit_clicked();
+            assert!(find(&directory, "tw-channel").is_some());
+        }
         ready();
         lives.catalog_pending(true);
         assert!(!cover.get_visible(), "valid catalog refresh");

@@ -314,10 +314,11 @@ function renderLoot(count) {
       </section><section class="mart-batch"><button data-loot="stones">S</button></section></div>`);
     $("[data-loot=loot]").onclick = () => {
         $(".mart-batch").insertAdjacentHTML("beforeend", `<div class="mart-confirm"><p>L ${group(count)} · loot <b>${money(24690)}</b>?</p>
-          <button data-loot-yes>Y</button></div>`);
-        $(".mart-confirm button").insertAdjacentHTML("beforebegin",
+          <div class="mart-confirm-acts"><button data-loot-yes>Y</button><button data-loot-no>N</button></div></div>`);
+        $(".mart-confirm-acts").insertAdjacentHTML("beforebegin",
             `<p class="mw-sub">Pó de Estrela ×${group(count - 1)}, Pepita ×${group(1)}</p>`);
         $("[data-loot-yes]").onclick = () => { soldCount++; renderLoot(0); };
+        $("[data-loot-no]").onclick = () => $(".mart-confirm").remove();
     };
 }
 const waitFor = async predicate => {
@@ -397,6 +398,24 @@ const confirmInDocument = (documentToken, character,
         equal([summary.hunt.shiny_seen, summary.hunt.shiny_caught, summary.hunt_target.level], [12345, 2345, 50], "summary");
 
         if (locale === "pt-BR") {
+            equal(summary.missing_calculator, null, "closed Capture panel");
+            openModal(`<div class="mc"><div class="mc-main"><div class="mc-hero" data-section="capture"></div>
+                <div class="mc-page"><div class="mc-stats"><div class="mc-stat is-text has-art">
+                <span class="mc-stat-art"><svg class="mc-calc-ic" aria-label="Calculadora Simples"></svg></span>
+                <span class="mc-stat-x"><small>Sua calculadora</small><b>Nenhuma</b></span>
+                </div></div></div></div></div>`);
+            const calculator = async () => {
+                await Promise.resolve();
+                pulses.get(5000)();
+                return messages.findLast(message => message.type.endsWith("summary")).summary.missing_calculator;
+            };
+            equal(await calculator(), { character: "Évoli训练", document_token: liveDocumentToken }, "no calculator");
+            $(".mc-stat-x b").textContent = "Simples";
+            equal(await calculator(), null, "equipped calculator");
+            $(".mc-stat-x b").textContent = "Nenhuma";
+            $(".mc-stat-x small").textContent = "Outra informação";
+            equal(await calculator(), null, "unrelated stat");
+            close();
             const openScreen = (name, body = "") => {
                 openModal(body);
                 const root = modal.querySelector(".sheet");
@@ -1006,6 +1025,46 @@ const confirmInDocument = (documentToken, character,
             "return target still present after PC");
 
 
+        if (locale === "pt-BR") {
+            const testId = "1-2-3", before = soldCount;
+            const cancel = () => ask("sale", { phase: "loot_cancel", testId });
+            expect(validSalesRequest({ action: "sale", origin: location.origin, phase: "loot_cancel", testId }),
+                "missing owned loot cancellation");
+            expect(!validSalesRequest({ action: "sale", origin: location.origin, phase: "loot_cancel" }),
+                "accepted unscoped loot cancellation");
+            for (const mode of ["expired", "not-sent", "replaced", "changed", "header", "document", "uncertain", "untrusted"]) {
+                renderLoot(2);
+                let changed = false;
+                checkHubCharacter = () => { if (changed) throw new Error("stale document"); };
+                const offer = await sale("loot_prepare", { testId });
+                at(offer, "[data-loot=loot]").click();
+                checkHubCharacter = undefined;
+                // A headless fixture click is synthetic. Exercise the post-trusted-click binding separately.
+                if (mode !== "untrusted") bindLootDialog(lootSale);
+                if (mode === "not-sent" || mode === "uncertain") {
+                    at(await sale("loot_confirm", { testId }), "[data-loot-yes]");
+                }
+                if (mode === "replaced") $(".mart-confirm").replaceWith($(".mart-confirm").cloneNode(true));
+                if (mode === "changed") $(".mart-confirm p").textContent = "3 · loot ₽24690?";
+                if (mode === "header") $(".mart-batch-h .mw-sub").textContent = "3 · loot";
+                if (mode === "document") changed = true;
+                if (mode === "uncertain") {
+                    $("[data-loot-yes]").onclick = null;
+                    $("[data-loot-yes]").click();
+                }
+                let cancelled = 0;
+                $("[data-loot-no]").addEventListener("click", () => cancelled++);
+                expect((await ask("sale", { phase: "loot_cancel", testId: "9-9-9" })).error, "foreign ticket");
+                const reply = await cancel();
+                const ours = mode === "expired" || mode === "not-sent";
+                equal(cancelled, ours ? 1 : 0, "cancel scope " + mode);
+                if (ours) {
+                    expect(reply.ok?.cancelled && !marketHasPending(), "expired dialog still open");
+                    at(await ok("leave", {desktop:"locate", resume:"hunt", return_to:{name:"hunt", title:"Route A"}}), ".close");
+                } else expect(reply.error, "unsafe dialog accepted: " + mode);
+                equal(soldCount, before, "cancellation sold loot");
+            }
+        }
         renderLoot(12345);
         at(await sale("loot_prepare"), "[data-loot=loot]").click();
         const lootQuote = $(".mart-confirm p");

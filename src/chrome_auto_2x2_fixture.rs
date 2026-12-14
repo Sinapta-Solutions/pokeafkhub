@@ -286,8 +286,18 @@ fn runtime_auto_two_platforms_same_account() {
         wait("Lives ready to focus Auto", &|| h.lives.root.is_mapped());
         let mut first_chat = None;
         let mut second_chat = None;
-        let (switch, photos) = h.lives.fixture_preview_mode();
-        assert!(!switch.is_active());
+        let (modes, photos, links) = h.lives.fixture_preview_mode();
+        let check_modes = |video: [bool; 2]| {
+            for (index, mode) in modes.iter().enumerate() {
+                assert!(mode.is_mapped() && links[index].is_mapped());
+                assert_eq!(mode.is_active(), video[index]);
+                assert_eq!(photos[index].is_mapped(), !video[index]);
+                let action = if video[index] { "Ver foto" } else { "Ver vídeo" };
+                assert_eq!(mode.tooltip_text().as_deref(), Some(action));
+            }
+            assert_eq!(loads.get(), 0);
+        };
+        assert!(modes.iter().all(|mode| !mode.is_active()));
         let mut captures = 0;
         let snapshot = |frame: usize, tiles: [gtk::graphene::Rect; 2]| {
             let snapshot = gtk::Snapshot::new();
@@ -319,7 +329,7 @@ fn runtime_auto_two_platforms_same_account() {
                 let [_, (preview, source)] = h.lives.fixture_watching();
                 assert_eq!(source.as_ref(), Some(old));
                 assert!(preview.is_mapped());
-                if switch.is_active() {
+                if modes[1].is_active() {
                     preview.emit_clicked();
                 } else {
                     assert!(photos[1].is_mapped());
@@ -331,7 +341,12 @@ fn runtime_auto_two_platforms_same_account() {
             if slug == "alpha" { assert_eq!(first_chat.get_or_insert_with(|| chat.clone()), &chat); }
             else { second_chat = Some(chat.clone()); }
             assert!(chat.can_target());
-            assert_eq!(player.can_target(), switch.is_active());
+            assert_eq!(player.can_target(), modes[0].is_active());
+            if captures == 4 {
+                check_modes([true, false]);
+                modes[1].emit_clicked();
+                check_modes([true, true]);
+            }
             wait("focused chat", &|| !chat.is_loading() && chat.uri().as_deref() == Some(
                 format!("http://127.0.0.1:18766/popout/{slug}/chat.html?darkpopout").as_str()));
             let end = Instant::now() + Duration::from_millis(2200);
@@ -343,6 +358,15 @@ fn runtime_auto_two_platforms_same_account() {
             assert_eq!(secondary.as_ref(), Some(other_view));
             assert!(second.is_mapped());
             let [center, top, bottom] = h.lives.fixture_watching_geometry();
+            for (mode, link) in modes.iter().zip(&links) {
+                let tile = mode.parent().unwrap();
+                let left = mode.compute_bounds(&tile).unwrap();
+                let right = link.compute_bounds(&tile).unwrap();
+                assert_eq!((left.width(), left.height()), (24., 24.));
+                assert_eq!((right.width(), right.height()), (24., 24.));
+                assert_eq!(left.y(), right.y());
+                assert!(left.x() < right.x() && right.x() > tile.width() as f32 / 2.);
+            }
             let footers = h.lives.fixture_watch_info();
             for ((name, state, seconds, rect), (expected, video)) in footers.iter().zip([(slug, top), (other, bottom)]) {
                 assert_eq!(name, expected);
@@ -356,8 +380,8 @@ fn runtime_auto_two_platforms_same_account() {
             }
             assert!(footers[0].3.y() + footers[0].3.height() <= bottom.y() + 1.);
             eprintln!("TWITCH_COLUMN chat={center:?} top={top:?} bottom={bottom:?}");
-            if !switch.is_active() {
-                assert!(switch.is_mapped() && photos.iter().all(|p| p.is_mapped()));
+            if !modes[0].is_active() {
+                check_modes([false, false]);
                 assert!([&player, other_view].iter().all(|v| v.is_mapped() && v.opacity() == 0.0 && !v.can_target()));
                 // The 5-minute CDN bucket can change during a swap. Compare the
                 // channel-specific pixels, not the addresses of refreshed textures.
@@ -398,8 +422,18 @@ fn runtime_auto_two_platforms_same_account() {
                     assert!(other_view.is_muted() && player.is_muted());
                     eprintln!("TWITCH_AUDIO lower=1 upper=1 exclusive=true muted=true");
                 }
-                switch.emit_clicked();
-                assert!(switch.is_active() && !photos.iter().any(|p| p.is_mapped()));
+                modes[0].emit_clicked();
+                check_modes([true, false]);
+                assert_eq!((player.opacity(), other_view.opacity()), (1.0, 0.0));
+                modes[0].emit_clicked();
+                check_modes([false, false]);
+                modes[1].emit_clicked();
+                check_modes([false, true]);
+                assert_eq!((player.opacity(), other_view.opacity()), (0.0, 1.0));
+                assert_eq!(h.lives.fixture_current_channel().as_deref(), Some(slug));
+                assert_eq!(h.lives.fixture_default_views(), Some((player.clone(), chat.clone())));
+                modes[0].emit_clicked();
+                check_modes([true, true]);
                 assert!(player.can_target() && !other_view.can_target());
                 let end = Instant::now() + Duration::from_millis(700);
                 while Instant::now() < end { step(); }
@@ -435,8 +469,12 @@ fn runtime_auto_two_platforms_same_account() {
             assert_eq!(views.values().filter(|v| v.can_target()).count(), 1);
             assert!(views.values().all(|v| v.parent().is_some()));
             if captures == 2 {
-                switch.emit_clicked();
-                assert!(!switch.is_active() && photos.iter().all(|p| p.is_mapped()));
+                for mode in &modes { mode.emit_clicked(); }
+                check_modes([false, false]);
+            } else if captures == 4 {
+                // The lower video must follow alpha into the upper tile on selection.
+                modes[0].emit_clicked();
+                check_modes([false, true]);
             }
         }
         // A second click releases only the manually selected channel. The other
@@ -459,8 +497,10 @@ fn runtime_auto_two_platforms_same_account() {
         assert_eq!(Some(&same_chat), first_chat.as_ref());
         eprintln!("TWITCH_RELEASE manual=none peer_frames=advanced player_loads=0 same_chat=true");
         h.lives.fixture_video_toggle().emit_clicked();
-        switch.emit_clicked();
-        assert!(!switch.is_active() && photos.iter().all(|p| p.is_mapped()));
+        modes[0].emit_clicked();
+        check_modes([false, true]);
+        modes[1].emit_clicked();
+        check_modes([false, false]);
         #[cfg(feature = "dev-logs")]
         {
             assert!(!h.lives.start_twitch_trial(2),"another account cannot count this pair");
@@ -632,10 +672,11 @@ fn runtime_auto_two_platforms_same_account() {
         let chat = first_chat.as_ref().unwrap();
         assert!(chat.is_mapped() && chat.can_focus() && chat.can_target());
         assert_eq!(loads.get(), 0, "navigation must preserve both players and chats");
-        assert!(!switch.is_active() && photos.iter().all(|p| p.is_mapped()));
+        check_modes([false, false]);
         assert_eq!(views.values().filter(|v| v.can_target()).count(), 0);
         photos[0].emit_clicked();
-        assert!(switch.is_active() && views["https://www.twitch.tv/alpha"].can_target());
+        check_modes([true, false]);
+        assert!(views["https://www.twitch.tv/alpha"].can_target());
         assert_eq!(loads.get(), 0);
         #[cfg(feature = "dev-logs")]
         {

@@ -18,21 +18,44 @@ pub(super) struct ChannelTools {
     pub(super) restore: gtk::MenuButton,
     pub(super) restore_label: gtk::Label,
     pub(super) refresh: gtk::Button,
+    pub(super) accordion: gtk::Overlay,
+    pub(super) disclosure: gtk::Button,
+    chevron: gtk::CenterBox,
+    width: Cell<i32>,
     profile: RefCell<Option<Profile>>,
-    rows: RefCell<Vec<(String, gtk::Box)>>,
+    rows: RefCell<Vec<(String, gtk::Box, gtk::Box)>>,
 }
 
 impl ChannelTools {
+    pub(super) fn layout(&self, width: i32) {
+        self.width.set(width);
+        self.restore_label.set_visible(width >= 245);
+        for (_, item, line) in self.rows.borrow().iter() {
+            self.layout_row(item, line);
+        }
+    }
+
+    fn layout_row(&self, item: &gtk::Box, line: &gtk::Box) {
+        let width = self.width.get();
+        let direction = |inline| {
+            if inline { gtk::Orientation::Horizontal } else { gtk::Orientation::Vertical }
+        };
+        let inline = width >= 280;
+        item.set_spacing(if inline { 6 } else { 0 });
+        item.set_orientation(direction(inline));
+        line.set_orientation(direction(width >= 210));
+    }
+
     fn filter(&self) {
         let query = self.search.text().trim().to_ascii_lowercase();
-        for (slug, item) in self.rows.borrow().iter() {
+        for (slug, item, _) in self.rows.borrow().iter() {
             item.set_visible(slug.contains(&query));
         }
     }
 
     pub(super) fn focused_action(&self) -> Option<(String, usize)> {
-        self.rows.borrow().iter().find_map(|(slug, item)| {
-            let mut child = item.last_child()?.last_child()?;
+        self.rows.borrow().iter().find_map(|(slug, _, line)| {
+            let mut child = line.last_child()?.last_child()?;
             for index in 0..3 {
                 if child.has_focus() {
                     return Some((slug.clone(), index));
@@ -49,8 +72,8 @@ impl ChannelTools {
         let rows = self.rows.borrow();
         let mut action = rows
             .iter()
-            .find(|(name, _)| *name == slug)
-            .and_then(|(_, item)| item.last_child()?.last_child());
+            .find(|(name, _, _)| *name == slug)
+            .and_then(|(_, _, line)| line.last_child()?.last_child());
         for _ in 0..index {
             action = action.and_then(|w| w.prev_sibling());
         }
@@ -66,6 +89,7 @@ pub(super) enum ChannelIcon {
     Skip,
     Remove,
     Open,
+    Chevron(bool),
 }
 
 pub(super) fn channel_icon(icon: ChannelIcon) -> gtk::DrawingArea {
@@ -114,6 +138,11 @@ pub(super) fn channel_icon(icon: ChannelIcon) -> gtk::DrawingArea {
                 path(&[(5.2, 6.), (6.2, 21.), (17.8, 21.), (18.8, 6.)]);
                 path(&[(10., 10.), (10., 17.)]);
                 path(&[(14., 10.), (14., 17.)]);
+            }
+            ChannelIcon::Chevron(open) => {
+                cr.set_line_width(2.5);
+                let (edge, tip) = if open { (15., 9.) } else { (9., 15.) };
+                path(&[(5., edge), (12., tip), (19., edge)]);
             }
             ChannelIcon::Open => {
                 cr.set_line_width(2.1);
@@ -270,13 +299,12 @@ impl LivesPage {
         true
     }
 
-    pub(super) fn setup_twitch_menu(self: &Rc<Self>, header: &gtk::Overlay) {
-        self.setup_channel_tools(header);
+    pub(super) fn setup_twitch_menu(self: &Rc<Self>) {
+        self.setup_channel_tools();
         let menu = &self.twitch_menu;
         menu.set_icon_name("emblem-system-symbolic");
         menu.set_halign(gtk::Align::End);
         menu.set_valign(gtk::Align::Center);
-        menu.set_margin_end(12);
         menu.set_cursor_from_name(Some("pointer"));
         menu.add_css_class("tw-menu");
         menu.set_tooltip_text(Some("Opções da Twitch"));
@@ -297,7 +325,15 @@ impl LivesPage {
             }
         });
         menu.set_popover(Some(&panel));
-        header.add_overlay(menu);
+        let tools = &self.channel_tools;
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        actions.set_halign(gtk::Align::End);
+        actions.set_valign(gtk::Align::Center);
+        // The right inset, the 24 px disclosure and one action gap.
+        actions.set_margin_end(5 + 24 + 4);
+        actions.append(&tools.refresh);
+        actions.append(menu);
+        tools.accordion.add_overlay(&actions);
     }
 
     fn fill_twitch_options(self: &Rc<Self>, pop: &gtk::Popover) {
@@ -483,7 +519,7 @@ impl LivesPage {
             );
             caption(
                 body,
-                "O Auto mantém até dois canais em outras telas. Escolha um deles para abrir o chat. Ver vídeos troca as fotos pelos players.",
+                "O Auto mantém até dois canais em outras telas. Escolha um deles para abrir o chat. Use o botão de cada prévia para alternar entre foto e vídeo.",
             );
             caption(
                 body,
@@ -743,8 +779,37 @@ impl LivesPage {
         true
     }
 
-    fn setup_channel_tools(self: &Rc<Self>, header: &gtk::Overlay) {
+    fn setup_channel_tools(self: &Rc<Self>) {
         let tools = &self.channel_tools;
+        let platform = Platform::Twitch;
+        let caption = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        caption.append(&platform.icon());
+        let brand = label(platform.title(), "lives-platform-name");
+        brand.set_hexpand(true);
+        brand.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        caption.append(&brand);
+        tools.chevron.set_size_request(24, 24);
+        tools.chevron.set_valign(gtk::Align::Center);
+        tools.chevron.add_css_class("tw-chevron");
+        tools.chevron.set_margin_start(2 * (24 + 4) - 4);
+        caption.append(&tools.chevron);
+        let header = &tools.disclosure;
+        header.set_child(Some(&caption));
+        header.add_css_class("lives-platform");
+        header.add_css_class(platform.class());
+        header.set_cursor_from_name(Some("pointer"));
+        header.update_property(&[gtk::accessible::Property::Label(platform.title())]);
+        let weak = Rc::downgrade(self);
+        header.connect_clicked(move |button| {
+            if let Some(page) = weak.upgrade().filter(|_| button.is_mapped()) {
+                let expanded = &page.expanded[platform.index()];
+                expanded.set(!expanded.get());
+                page.refresh();
+            }
+        });
+        tools.accordion.add_css_class("tw-accordion");
+        tools.accordion.set_child(Some(header));
+
         let search = &tools.search;
         tools.bar.set_spacing(6);
         tools.bar.add_css_class("tw-channel-tools");
@@ -801,7 +866,6 @@ impl LivesPage {
         refresh.update_property(&[gtk::accessible::Property::Label("Atualizar saldos")]);
         refresh.set_halign(gtk::Align::End);
         refresh.set_valign(gtk::Align::Center);
-        refresh.set_margin_end(50);
         let weak = Rc::downgrade(self);
         refresh.connect_clicked(move |b| {
             if let Some(page) = weak.upgrade()
@@ -812,7 +876,6 @@ impl LivesPage {
                 page.points.request_refresh();
             }
         });
-        header.add_overlay(refresh);
     }
 
     pub(super) fn sync_channel_tools(&self) {
@@ -820,6 +883,10 @@ impl LivesPage {
         tools.rows.borrow_mut().clear();
         let visible = idleterino::enabled() && self.filter.get() != Some(Platform::Kick);
         tools.bar.set_visible(visible);
+        tools.accordion.set_visible(visible);
+        let open = self.expanded[Platform::Twitch.index()].get();
+        tools.disclosure.update_state(&[gtk::accessible::State::Expanded(Some(open))]);
+        tools.chevron.set_center_widget(Some(&channel_icon(ChannelIcon::Chevron(open))));
         tools.refresh.set_visible(visible);
         self.twitch_menu.set_visible(visible);
         let profile = self.shown_twitch_profile();
@@ -988,20 +1055,21 @@ impl LivesPage {
     pub(super) fn append_twitch_line(
         self: &Rc<Self>,
         item: &gtk::Box,
+        row: &gtk::Box,
         slug: &str,
-        reading: &gtk::Box,
+        stats: &gtk::Box,
     ) {
         item.add_css_class("tw-channel");
+        row.set_hexpand(true);
         let line = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         line.add_css_class("tw-channel-line");
-        let info = gtk::Box::new(gtk::Orientation::Horizontal, 5);
-        info.set_hexpand(true);
-        info.append(reading);
-        line.append(&info);
+        line.set_hexpand(false);
+        self.channel_tools.layout_row(item, &line);
+        stats.set_valign(gtk::Align::Center);
+        line.append(stats);
         let detail = label("", "twitch-channel-detail");
-        detail.set_hexpand(true);
         detail.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        info.append(&detail);
+        row.append(&detail);
         // The selection button and the balance already have their own action/amount hints.
         let title = self
             .selection_buttons
@@ -1020,12 +1088,17 @@ impl LivesPage {
             .borrow_mut()
             .insert(slug.to_owned(), detail);
         self.update_twitch_detail(slug);
-        self.channel_actions(&line, slug);
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        buttons.set_hexpand(true);
+        buttons.set_halign(gtk::Align::End);
+        self.channel_actions(&buttons, slug);
+        buttons.set_visible(buttons.first_child().is_some());
+        line.append(&buttons);
         item.append(&line);
         self.channel_tools
             .rows
             .borrow_mut()
-            .push((slug.to_owned(), item.clone()));
+            .push((slug.to_owned(), item.clone(), line));
     }
 
     pub(super) fn append_saved_twitch_channels(self: &Rc<Self>) {
@@ -1041,12 +1114,15 @@ impl LivesPage {
             let item = gtk::Box::new(gtk::Orientation::Vertical, 0);
             let name = label(slug, "lives-name");
             name.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            item.append(&name);
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            name.set_hexpand(true);
+            row.append(&name);
+            item.append(&row);
             let status = gtk::Box::new(gtk::Orientation::Horizontal, 0);
             let caption = label("Fora da lista", "lives-caption");
             caption.set_ellipsize(gtk::pango::EllipsizeMode::End);
             status.append(&caption);
-            self.append_twitch_line(&item, slug, &status);
+            self.append_twitch_line(&item, &row, slug, &status);
             self.list.append(&item);
         }
     }

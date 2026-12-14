@@ -306,6 +306,32 @@ fn show_login_identity(button: &gtk::Button, platform: Platform, username: Optio
     button.update_property(&[gtk::accessible::Property::Label(&description)]);
 }
 
+fn draw_heading_rule(area: &gtk::DrawingArea, cr: &gtk::cairo::Context, width: i32, height: i32, with_line: bool) {
+    let ink = area.color();
+    let (r, g, b) = (f64::from(ink.red()), f64::from(ink.green()), f64::from(ink.blue()));
+    let y = f64::from(height) / 2.0;
+    // Short headers give up crosses before they give up the line.
+    let count = if with_line { (width / 16).clamp(1, 11) } else { 11 };
+    let mut end = f64::from(width) - 3.0;
+    cr.set_line_width(1.0);
+    for i in 0..count {
+        if end < 3.0 { break; }
+        let n = if i % 3 == 0 { 2.0 } else { 1.4 };
+        cr.set_source_rgba(r, g, b, 0.20 + f64::from(i % 3) * 0.16);
+        cr.move_to(end - n, y - n);
+        cr.line_to(end + n, y + n);
+        cr.move_to(end + n, y - n);
+        cr.line_to(end - n, y + n);
+        let _ = cr.stroke();
+        end -= 10.0;
+    }
+    if with_line && end > 0.0 {
+        cr.set_source_rgba(r, g, b, 0.32);
+        cr.rectangle(0.0, y - 0.5, end, 1.0);
+        let _ = cr.fill();
+    }
+}
+
 fn panel(title: &str, cut_left: bool, cut_right: bool) -> (gtk::Box, gtk::Overlay, gtk::Label) {
     let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let header = gtk::Overlay::new();
@@ -322,25 +348,47 @@ fn panel(title: &str, cut_left: bool, cut_right: bool) -> (gtk::Box, gtk::Overla
         }
         cr.close_path();
         let _ = cr.fill();
-        cr.set_line_width(1.0);
-        for i in 0..11 {
-            let x = w - 49.0 - 10.0 * f64::from(i);
-            if x < if cut_left { 95.0 } else { 126.0 } {
-                break;
-            }
-            let n = if i % 3 == 0 { 2.0 } else { 1.4 };
-            cr.set_source_rgba(0.2, 0.25, 0.26, 0.20 + f64::from(i % 3) * 0.16);
-            cr.move_to(x - n, 22.0 - n);
-            cr.line_to(x + n, 22.0 + n);
-            cr.move_to(x + n, 22.0 - n);
-            cr.line_to(x - n, 22.0 + n);
-            let _ = cr.stroke();
-        }
     });
     header.set_child(Some(&plate));
     let title = label(title, "lives-panel-title");
     title.set_valign(gtk::Align::Center);
     header.add_overlay(&title);
+
+    let rule = gtk::DrawingArea::builder()
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .can_target(false)
+        .build();
+    rule.add_css_class("lives-panel-rule");
+    let owner = panel.downgrade();
+    // Only the paired Twitch layout marks the last (video) panel as lives-watching.
+    let twitch = move || owner.upgrade().is_some_and(|panel| {
+        panel.has_css_class("tw-week") || panel.parent()
+            .and_then(|panels| panels.last_child())
+            .is_some_and(|side| side.has_css_class("lives-watching"))
+    });
+    let with_line = twitch.clone();
+    rule.set_draw_func(move |area, cr, width, height| {
+        draw_heading_rule(area, cr, width, height, with_line());
+    });
+    header.add_overlay(&rule);
+    let caption = title.clone();
+    header.connect_get_child_position(move |header, child| {
+        if child != rule.upcast_ref::<gtk::Widget>() { return None; }
+        if !twitch() {
+            // Keep the original X centers (95/126 through width - 49) outside Twitch.
+            let x = if cut_left { 92 } else { 123 };
+            return Some(gtk::gdk::Rectangle::new(x, 0, (header.width() - 46 - x).max(0), header.height()));
+        }
+        let natural = |w: &gtk::Widget| w.measure(gtk::Orientation::Horizontal, -1).1;
+        let start = natural(caption.upcast_ref()) - caption.margin_end() + 10;
+        // End-aligned overlays include their own margins, even for the two directory buttons.
+        let actions = std::iter::successors(child.next_sibling(), |w| w.next_sibling())
+            .filter(|w| w.get_visible() && w.halign() == gtk::Align::End)
+            .map(|w| natural(&w))
+            .max().unwrap_or(0);
+        let end = header.width() - (actions + 10).max(15);
+        Some(gtk::gdk::Rectangle::new(start, 0, (end - start).max(0), header.height()))
+    });
     panel.append(&header);
     (panel, header, title)
 }
@@ -817,62 +865,71 @@ fn checklist() -> gtk::Box {
     {
         let card = gtk::Overlay::new();
         card.add_css_class("lives-check-card");
-        let plate = gtk::DrawingArea::new();
-        plate.set_content_height(74);
-        plate.add_css_class("lives-check-plate");
-        plate.set_draw_func(|widget, cr, width, height| {
-            let (w, h) = (f64::from(width), f64::from(height));
-            let color = widget.color();
-            cr.set_source_rgb(
-                color.red().into(),
-                color.green().into(),
-                color.blue().into(),
-            );
-            cr.move_to(0.0, 0.0);
-            for (x, y) in [
-                (w, 0.0),
-                (w, h - 14.0),
-                (w - 14.0, h),
-                (14.0, h),
-                (0.0, h - 14.0),
-            ] {
-                cr.line_to(x, y);
-            }
-            cr.close_path();
-            let _ = cr.fill();
-        });
-        card.set_child(Some(&plate));
-        let stamp = gtk::Overlay::new();
-        stamp.set_can_target(false);
-        stamp.set_overflow(gtk::Overflow::Hidden);
         let stamp_data = [
             include_bytes!("../runtime/lives/check-0.svg").as_slice(),
             include_bytes!("../runtime/lives/check-1.svg").as_slice(),
             include_bytes!("../runtime/lives/check-2.svg").as_slice(),
             include_bytes!("../runtime/lives/check-3.svg").as_slice(),
         ][index];
-        {
-            let watermark = gtk::DrawingArea::new();
-            let surface = gtk::gdk_pixbuf::Pixbuf::from_read(std::io::Cursor::new(stamp_data)).ok();
-            if let Some(surface) = surface {
-                use gtk::gdk::prelude::GdkCairoContextExt;
-                watermark.set_draw_func(move |_, cr, width, height| {
-                    let size = (f64::from(width) * 0.40).clamp(74.0, 110.0);
-                    cr.rectangle(0.0, 0.0, f64::from(width), f64::from(height));
-                    cr.clip();
-                    cr.translate(f64::from(width) - size * 0.74, -size * 0.30);
-                    cr.scale(
-                        size / f64::from(surface.width()),
-                        size / f64::from(surface.height()),
-                    );
-                    cr.set_source_pixbuf(&surface, 0.0, 0.0);
-                    cr.source().set_filter(gtk::cairo::Filter::Nearest);
-                    let _ = cr.paint_with_alpha(0.17);
-                });
-                stamp.set_child(Some(&watermark));
-                card.add_overlay(&stamp);
+        let stamp = gtk::gdk_pixbuf::Pixbuf::from_read(std::io::Cursor::new(stamp_data)).ok();
+        let plate = gtk::DrawingArea::new();
+        plate.set_content_height(74);
+        plate.add_css_class("lives-check-plate");
+        plate.set_draw_func(move |widget, cr, width, height| {
+            use gtk::gdk::prelude::GdkCairoContextExt;
+            let Some(card) = widget.parent() else { return };
+            let twitch = card.has_css_class("twitch");
+            let (w, h) = (f64::from(width), f64::from(height));
+            cr.move_to(0.0, 0.0);
+            if twitch {
+                cr.line_to(w - 14.0, 0.0);
+                cr.line_to(w, 14.0);
+            } else {
+                cr.line_to(w, 0.0);
             }
-        }
+            cr.line_to(w, h - 14.0);
+            cr.line_to(w - 14.0, h);
+            cr.line_to(14.0, h);
+            cr.line_to(0.0, h - 14.0);
+            cr.close_path();
+            cr.set_source_color(&widget.color());
+            let _ = cr.fill_preserve();
+            let Some(stamp) = &stamp else { return };
+            if !twitch {
+                cr.new_path();
+                cr.rectangle(0.0, 0.0, w, h);
+            }
+            cr.clip();
+            let (size, x, y) = if !twitch {
+                let size = (w * 0.40).clamp(74.0, 110.0);
+                (size, w - size * 0.74, -size * 0.30)
+            } else if index == 0 {
+                let size = if width < 220 { 36.0 } else { 64.0 };
+                (size, w - size - 8.0, h - size - 5.0)
+            } else if width >= 276 {
+                // Reserve 172 px for the caption and 72 px for the step.
+                let size = (w - 244.0).min(64.0);
+                (size, w - size - 72.0, (h - size) / 2.0)
+            } else {
+                (24.0, w - 48.0, 1.0)
+            };
+            cr.translate(x, y);
+            cr.scale(
+                size / f64::from(stamp.width()),
+                size / f64::from(stamp.height()),
+            );
+            cr.set_source_pixbuf(stamp, 0.0, 0.0);
+            let mask = cr.source();
+            mask.set_filter(gtk::cairo::Filter::Nearest);
+            let highlight = gtk::StateFlags::PRELIGHT | gtk::StateFlags::FOCUS_VISIBLE;
+            if twitch && card.state_flags().intersects(highlight) {
+                cr.set_source_color(&card.color());
+                let _ = cr.mask(&mask);
+            } else {
+                let _ = cr.paint_with_alpha(0.17);
+            }
+        });
+        card.set_child(Some(&plate));
         let heading = label(title, "lives-check-title");
         heading.set_halign(gtk::Align::Start);
         heading.set_valign(gtk::Align::Start);
@@ -886,7 +943,9 @@ fn checklist() -> gtk::Box {
         description.set_lines(2);
         description.set_ellipsize(gtk::pango::EllipsizeMode::End);
         description.set_margin_start(13);
-        description.set_margin_end(if index == 0 { 12 } else { 84 });
+        if index == 0 {
+            description.set_margin_end(12);
+        }
         description.set_valign(gtk::Align::Start);
         description.set_margin_top(38);
         card.add_overlay(&description);
@@ -900,6 +959,35 @@ fn checklist() -> gtk::Box {
         }
         row.append(&card);
     }
+    // The preceding Twitch dashboard is hidden when the filter switches to Kick.
+    row.connect_parent_notify(|row| {
+        let Some(dashboard) = row
+            .prev_sibling()
+            .filter(|w| w.has_css_class("tw-dashboard"))
+        else {
+            return;
+        };
+        let weak = row.downgrade();
+        let sync = move |dashboard: &gtk::Widget| {
+            let Some(row) = weak.upgrade() else { return };
+            let twitch = dashboard.get_visible();
+            let mut child = row.first_child();
+            while let Some(card) = child {
+                card.set_focusable(twitch);
+                if twitch {
+                    card.add_css_class("twitch");
+                } else {
+                    card.remove_css_class("twitch");
+                }
+                if let Some(plate) = card.first_child() {
+                    plate.queue_draw();
+                }
+                child = card.next_sibling();
+            }
+        };
+        sync(&dashboard);
+        dashboard.connect_visible_notify(sync);
+    });
     row
 }
 
@@ -1014,7 +1102,7 @@ pub(crate) struct LivesPage {
     #[cfg(feature = "lives-media")]
     twitch_pair: Rc<Cell<bool>>,
     #[cfg(feature = "lives-media")]
-    live_pictures: gtk::ToggleButton,
+    live_videos: RefCell<std::collections::BTreeSet<(u8, String)>>,
     #[cfg(feature = "lives-media")]
     watches: RefCell<Vec<watch::Watch>>,
     chat: EmptySlot,
@@ -1038,7 +1126,7 @@ pub(crate) struct LivesPage {
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
     twitch_menu: gtk::MenuButton,
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
-    channel_tools: options::ChannelTools,
+    channel_tools: Rc<options::ChannelTools>,
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
     dashboard: dashboard::Dashboard,
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
@@ -1198,7 +1286,7 @@ pub(crate) struct LivesPage {
     selection_buttons: RefCell<Vec<(Channel, gtk::Button)>>,
     #[cfg(test)]
     fixture_list_builds: Cell<u32>,
-    audience_rows: RefCell<Vec<(Channel, gtk::Box, gtk::Label, gtk::Button)>>,
+    audience_rows: RefCell<Vec<(Channel, gtk::Box, gtk::Label, Option<gtk::Button>)>>,
 }
 
 impl LivesPage {
@@ -1830,8 +1918,12 @@ impl LivesPage {
     #[cfg(all(test, feature = "lives-media"))]
     pub(crate) fn fixture_video_toggle(&self)->gtk::Button { self.video_toggle.clone() }
     #[cfg(all(test, feature = "lives-media"))]
-    pub(crate) fn fixture_preview_mode(&self) -> (gtk::ToggleButton, [gtk::Button; 2]) {
-        (self.live_pictures.clone(), self.previews.each_ref().map(|slot| slot.photo.clone()))
+    pub(crate) fn fixture_preview_mode(&self) -> ([gtk::ToggleButton; 2], [gtk::Button; 2], [gtk::Button; 2]) {
+        (
+            self.previews.each_ref().map(|slot| slot.mode.clone()),
+            self.previews.each_ref().map(|slot| slot.photo.clone()),
+            self.previews.each_ref().map(|slot| slot.official.clone()),
+        )
     }
     #[cfg(all(test, feature = "lives-media"))]
     pub(crate) fn fixture_hold_chat_balance(&self) { self.chat_balance_test_hold.set(true); }
@@ -2232,7 +2324,7 @@ impl LivesPage {
                 let count = viewers.get(&channel.url());
                 if let Some(count) = count { value.set_label(&grouped_digits(u64::from(*count))); }
                 metric.set_visible(count.is_some());
-                open.set_hexpand(count.is_none());
+                if let Some(open) = open { open.set_hexpand(count.is_none()); }
             }
             if restored { self.show_selection(false); }
             #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
@@ -2246,11 +2338,16 @@ impl LivesPage {
         let focused = self.selection_buttons.borrow().iter().find(|(_, button)|
             current.as_ref().is_some_and(|widget| widget == button.upcast_ref::<gtk::Widget>()))
             .map(|(channel, _)| channel.clone());
-        let official = |button: &gtk::Button| button.parent()?.last_child()?.last_child();
+        let official = |button: &gtk::Button| button.parent()?.last_child()?.last_child()
+            .filter(|widget| widget.has_css_class("lives-official"));
         let focused_official = self.selection_buttons.borrow().iter().find(|(_, button)|
             current.as_ref().is_some_and(|widget| official(button).as_ref() == Some(widget)))
             .map(|(channel, _)| channel.clone());
         let header = |platform: Platform| {
+            #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+            if platform == Platform::Twitch && idleterino::enabled() {
+                return Some(self.channel_tools.disclosure.clone().upcast::<gtk::Widget>());
+            }
             let mut child = self.list.first_child();
             while let Some(widget) = child {
                 child = widget.next_sibling();
@@ -4854,7 +4951,13 @@ impl LivesPage {
             if filter.is_some_and(|scope| scope != p) {
                 continue;
             }
-            if filter.is_none() {
+            #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+            let twitch_group = p == Platform::Twitch && idleterino::enabled();
+            #[cfg(not(all(feature = "lives-media", feature = "dev-logs")))]
+            let twitch_group = false;
+            if twitch_group {
+                if !self.expanded[p.index()].get() { continue; }
+            } else if filter.is_none() {
                 let open = self.expanded[p.index()].get();
                 let header = gtk::Button::new();
                 let caption = gtk::Box::new(gtk::Orientation::Horizontal, 4);
@@ -5063,9 +5166,9 @@ impl LivesPage {
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         actions.set_hexpand(false);
         actions.set_halign(gtk::Align::Fill);
-        let open = gtk::Button::new();
-        open.set_valign(gtk::Align::Center);
-        if !twitch_row {
+        let open = (!twitch_row).then(|| {
+            let open = gtk::Button::new();
+            open.set_valign(gtk::Align::Center);
             let arrow = gtk::DrawingArea::new();
             arrow.set_content_width(13);
             arrow.set_content_height(13);
@@ -5092,25 +5195,21 @@ impl LivesPage {
                 let _ = cr.stroke();
             });
             open.set_child(Some(&arrow));
-        }
-        #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
-        if twitch_row {
-            open.set_child(Some(&options::channel_icon(options::ChannelIcon::Open)));
-            open.add_css_class("tw-channel-action");
-        }
-        open.add_css_class("lives-official");
-        open.set_cursor_from_name(Some("pointer"));
-        open.set_tooltip_text(Some("Abrir no canal oficial"));
-        let accessible = format!("Abrir {} no canal oficial", channel.name);
-        open.update_property(&[gtk::accessible::Property::Label(&accessible)]);
-        let weak = Rc::downgrade(self);
-        let url = channel.url();
-        open.connect_clicked(move |button| {
-            if let Some(page) = weak.upgrade().filter(|page| {
-                page.shown_account.get() == page.account.get() && button.is_ancestor(&page.list)
-            }) {
-                (page.open_official)(page.account.get(), url.clone(), &page.error);
-            }
+            open.add_css_class("lives-official");
+            open.set_cursor_from_name(Some("pointer"));
+            open.set_tooltip_text(Some("Abrir no canal oficial"));
+            let accessible = format!("Abrir {} no canal oficial", channel.name);
+            open.update_property(&[gtk::accessible::Property::Label(&accessible)]);
+            let weak = Rc::downgrade(self);
+            let url = channel.url();
+            open.connect_clicked(move |button| {
+                if let Some(page) = weak.upgrade().filter(|page| {
+                    page.shown_account.get() == page.account.get() && button.is_ancestor(&page.list)
+                }) {
+                    (page.open_official)(page.account.get(), url.clone(), &page.error);
+                }
+            });
+            open
         });
         let viewers = live.then(|| self.viewers.borrow().get(&channel.url()).copied()).flatten();
         if live {
@@ -5136,20 +5235,22 @@ impl LivesPage {
             });
             metric.append(&eye);
             let value = label(&viewers.map(|v| grouped_digits(u64::from(v))).unwrap_or_default(), "lives-viewers");
+            if twitch_row {
+                value.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            }
             metric.append(&value);
             metric.set_tooltip_text(Some("Espectadores"));
             metric.set_visible(viewers.is_some());
             actions.append(&metric);
             self.audience_rows.borrow_mut().push((channel.clone(), metric, value, open.clone()));
         }
-        open.set_halign(gtk::Align::End);
-        if twitch_row { open.set_valign(gtk::Align::Center); }
-        open.set_hexpand(viewers.is_none());
-        actions.append(&open);
-        if !twitch_row {
+        if let Some(open) = open {
+            open.set_halign(gtk::Align::End);
+            open.set_hexpand(viewers.is_none());
+            actions.append(&open);
             self.channel_actions_width.add_widget(&actions);
+            row.append(&actions);
         }
-        row.append(&actions);
         item_root.append(&row);
         let compact_balance = balance_strip_state(points);
         if !twitch_row {
@@ -5164,7 +5265,8 @@ impl LivesPage {
             inline_balance.set_ellipsize(gtk::pango::EllipsizeMode::End);
             reading.append(&label("pts", "tw-unit"));
             reading.set_tooltip_text(Some(&description));
-            self.append_twitch_line(&item_root, &channel.name, &reading);
+            actions.prepend(&reading);
+            self.append_twitch_line(&item_root, &row, &channel.name, &actions);
         }
         self.balance_rows.borrow_mut().push((inline_balance, compact_balance));
         self.list.append(&item_root);
@@ -5371,16 +5473,12 @@ pub(crate) fn build(
     directory_body.append(&filters);
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
     let channel_tools = {
-        let tools = options::ChannelTools::default();
+        let tools = Rc::new(options::ChannelTools::default());
         if idleterino::enabled() {
             _directory_title.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            _directory_title.set_margin_end(88);
-            let title = _directory_title.clone();
-            tools.bar.connect_visible_notify(move |bar| {
-                title.set_margin_end(if bar.is_visible() { 88 } else { 0 });
-            });
             directory_body.set_spacing(8);
             directory_body.append(&tools.bar);
+            directory_body.append(&tools.accordion);
         }
         tools
     };
@@ -5426,19 +5524,6 @@ pub(crate) fn build(
 
     let (middle, middle_header, middle_title) = panel("// AO VIVO", true, true);
     let (side_panel, _side_header, side_title) = panel("// CHAT", true, false);
-    #[cfg(feature = "lives-media")]
-    let live_pictures = {
-        let toggle = gtk::ToggleButton::with_label("Ver vídeos");
-        toggle.set_cursor_from_name(Some("pointer"));
-        toggle.set_halign(gtk::Align::End);
-        toggle.set_valign(gtk::Align::Center);
-        toggle.set_margin_end(12);
-        toggle.add_css_class("lives-video-action");
-        toggle.add_css_class("lives-view-mode");
-        toggle.set_visible(false);
-        _side_header.add_overlay(&toggle);
-        toggle
-    };
     let twitch_pair = Rc::new(Cell::new(false));
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     actions.set_halign(gtk::Align::End);
@@ -5613,7 +5698,7 @@ pub(crate) fn build(
 
     let layout = twitch_pair.clone();
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
-    let restore_label = channel_tools.restore_label.clone();
+    let list_tools = channel_tools.clone();
     let last_layout = Cell::new((0, false));
     let directory_layout = directory.downgrade();
     let content = content.downgrade();
@@ -5679,8 +5764,8 @@ pub(crate) fn build(
         let video_height = 46 + 2 * ((if narrow { inside } else { side }) * 9 / 16 + 54);
         let height = if pair && !narrow { height.max(video_height) } else { height };
         #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
-        // Reserve the caption before the first layout, including 20 px of directory insets.
-        restore_label.set_visible((if narrow { inside } else { side }) >= 245 + 20);
+        // Both the search bar and the rows use the panel's inner width from first allocation.
+        list_tools.layout((if narrow { inside } else { side }) - 20);
         directory.set_width_request(side);
         side_panel.set_width_request(side);
         directory.set_margin_end(gap);
@@ -5718,7 +5803,7 @@ pub(crate) fn build(
         #[cfg(feature = "lives-media")]
         twitch_pair,
         #[cfg(feature = "lives-media")]
-        live_pictures,
+        live_videos: RefCell::default(),
         #[cfg(feature = "lives-media")]
         watches: RefCell::new(Vec::new()),
         chat,
@@ -5907,7 +5992,7 @@ pub(crate) fn build(
     });
     #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
     if idleterino::enabled() {
-        page.setup_twitch_menu(&_directory_header);
+        page.setup_twitch_menu();
         page.refresh_dashboard();
     }
     page.set_video_hidden(false);
@@ -5948,31 +6033,35 @@ pub(crate) fn build(
         });
     }
     #[cfg(feature = "lives-media")]
-    page.live_pictures.connect_toggled({
+    for (index, preview) in page.previews.iter().enumerate() {
         let weak = Rc::downgrade(&page);
-        move |button| if let Some(page) = weak.upgrade() {
-            button.set_label(if button.is_active() { "Ver fotos" } else { "Ver vídeos" });
-            if page.video_cover.is_visible() && page.twitch_pair.get() {
-                page.set_video_hidden(false);
+        preview.mode.connect_toggled(move |_| {
+            if let Some(page) = weak.upgrade() {
+                page.previews[index].toggle_mode(&page);
             }
-            page.refresh_previews();
-        }
-    });
-    #[cfg(feature = "lives-media")]
-    for preview in &page.previews {
+        });
+        let weak = Rc::downgrade(&page);
+        preview.official.connect_clicked(move |button| {
+            if let Some(page) = weak.upgrade()
+                && button.is_mapped()
+                && let Some((account, channel)) = page.previews[index].action_target(&page)
+            {
+                (page.open_official)(account, channel.url(), &page.error);
+            }
+        });
         for (control,sound) in [(&preview.footer.sound,true),(&preview.footer.pause,false)] {
             let weak=Rc::downgrade(&page);
             control.connect_clicked(move |button| {
                 if let Some(page)=weak.upgrade(){page.player_control(button,sound);}
             });
         }
-        let weak = Rc::downgrade(&page);
         let button = preview.button.downgrade();
+        let mode = preview.mode.downgrade();
         preview.photo.connect_clicked(move |_| {
             if let Some(button) = button.upgrade().filter(|button| button.is_visible()) {
                 button.emit_clicked();
-            } else if let Some(page) = weak.upgrade() {
-                page.live_pictures.set_active(true);
+            } else if let Some(mode) = mode.upgrade() {
+                mode.set_active(true);
             }
         });
         let weak = Rc::downgrade(&page);
@@ -6135,6 +6224,10 @@ pub(crate) fn build(
         tab.connect_clicked(move |_| {
             if let Some(page) = weak.upgrade() {
                 page.filter.set(filter);
+                #[cfg(all(feature = "lives-media", feature = "dev-logs"))]
+                if filter == Some(Platform::Twitch) && idleterino::enabled() {
+                    page.expanded[Platform::Twitch.index()].set(true);
+                }
                 page.refresh();
             }
         });
@@ -11734,13 +11827,30 @@ mod tests {
         {
             assert!(page.video_resume.is_visible() && page.video_resume.is_mapped());
             if idleterino::enabled() {
-                assert!(page.live_pictures.is_mapped() && !page.live_pictures.is_active());
+                let slot = &page.previews[0];
+                assert!(slot.mode.is_mapped() && !slot.mode.is_active());
+                assert!(slot.official.is_mapped());
+                slot.official.emit_clicked();
+                assert_eq!(click.take(), Some((1, twitch[0].clone())));
+                account.set(2);
+                slot.official.emit_clicked();
+                assert!(click.borrow().is_none());
+                account.set(1);
                 assert!(!page.video_toggle.is_visible());
                 let icon = page.player.title.prev_sibling().unwrap();
                 assert_eq!((icon.width(), icon.height()), (28, 28));
-                page.live_pictures.emit_clicked();
+                slot.mode.emit_clicked();
                 paint();
                 assert!(page.video_toggle.is_mapped());
+                page.fixture_existing_stream_button("twitch", "twitch2").emit_clicked();
+                assert!(!slot.mode.is_active());
+                slot.official.emit_clicked();
+                assert_eq!(click.take(), Some((1, twitch[1].clone())));
+                twitch_button.emit_clicked();
+                paint();
+                assert!(slot.mode.is_active());
+                slot.official.emit_clicked();
+                assert_eq!(click.take(), Some((1, twitch[0].clone())));
             }
         }
         for action in [&page.video_toggle, &page.chest] {
