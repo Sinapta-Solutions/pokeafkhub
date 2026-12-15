@@ -554,7 +554,7 @@ async function verifyAwayRecovery() {
         const staleLiveDocument = await confirmInDocument("stale-document", "Évoli训练", liveRequest);
         equal(staleLiveDocument, { id: 21, error: "live_discovery.scope.document_changed" },
             "live document guard diagnostic");
-        pulses.get(5000)();
+        await pulses.get(5000)();
         const summary = messages.findLast(message => message.type.endsWith("summary")).summary;
         equal([summary.hunt.shiny_seen, summary.hunt.shiny_caught, summary.hunt_target.level], [12345, 2345, 50], "summary");
 
@@ -568,7 +568,7 @@ async function verifyAwayRecovery() {
                 </div></div></div></div></div>`);
             const calculator = async () => {
                 await Promise.resolve();
-                pulses.get(5000)();
+                await pulses.get(5000)();
                 return messages.findLast(message => message.type.endsWith("summary")).summary.missing_calculator;
             };
             equal(await calculator(), { character: "Évoli训练", document_token: liveDocumentToken }, "no calculator");

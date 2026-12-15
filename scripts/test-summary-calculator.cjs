@@ -164,3 +164,40 @@ test("summary follows the visible HUD and keeps calculator warnings scoped to th
     assert.equal(frames.at(-1).character, "Atlas");
     assert.equal(partners.length, 2, "a navigation cannot replay the previous observation");
 });
+
+test("native Mechanics closes its own panel and requires all five effects and a confirmed publication", async () => {
+    const source = fs.readFileSync(path.join(__dirname, "../extension/content.js"), "utf8");
+    const steps = source.slice(source.indexOf("let quietUntil ="), source.indexOf("const summaryEffects ="));
+    for (const [count, accepted] of [[4, true], [5, false], [5, true]]) {
+        const launcher = {}, boosts = {}, close = {}, diagnostics = [];
+        const panel = { isConnected: true, querySelector: s => s.includes("close") ? close : null,
+            querySelectorAll: () => [boosts] };
+        let shown = null, down;
+        const context = vm.createContext({
+            document: { visibilityState:"visible", querySelector: () => null,
+                querySelectorAll: () => shown ? [shown] : [],
+                addEventListener: (key, fn) => { if (key === "pointerdown") down = fn; } },
+            failedDirectMechanics: { character:"A", token:"session", href:"game" },
+            nativeMechanicsVisit:null, lastNativeMechanicsVisit:null, documentToken:"session", documentHref:"game",
+            isCurrentDocument:()=>true, readCharacter:()=>"A", lastIdentity:true, handlingRequest:true,
+            reloading:false, drawer:null, marketHasPending:()=>false, mechanicsBlocker:()=>null, sendingSummary:null,
+            textElements:()=>[launcher], enabled:()=>true, ORIGIN:"game", pointFor:()=>({x:5, y:7}),
+            readEffects:()=>({effects:Array(count)}), publishSummary:async()=>accepted,
+            summaryDiagnostic:code=>diagnostics.push(code)
+        });
+        const step = vm.runInContext(steps + '\nstep => nativeMechanicsStep({step, document_token:"session", document_href:"game"}, "A")', context);
+        for (const [name, element] of [["open",launcher], ["boosts",boosts], ["close",close]]) {
+            assert.ok((await step(name)).pointer, name);
+            down({isTrusted:true, pointerType:"mouse", button:0, clientX:5, clientY:7, composedPath:()=>[element]});
+            shown = element === close ? null : panel;
+        }
+        if (count === 5 && accepted) {
+            assert.equal((await step("verify")).done, true);
+            assert.equal(diagnostics.at(-1), null);
+            assert.equal((await step("open")).done, true);
+        } else {
+            await assert.rejects(step("verify"), /summary_effects/);
+            assert.ok(diagnostics.at(-1));
+        }
+    }
+});

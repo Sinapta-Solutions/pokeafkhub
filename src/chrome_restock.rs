@@ -3243,13 +3243,36 @@ fn click_inside_hub(
 fn cursor_inside_host(pid: u32) -> Option<(i32, i32)> {
     let windows: Vec<HostWindow> =
         serde_json::from_str(&crate::hypr(&["-j", "clients"]).ok()?).ok()?;
+    let workspace = super::active_workspace().ok()?;
     let host = windows
         .into_iter()
-        .find(|window| window.pid == pid && window.class == "wlroots" && window.mapped)?;
+        .find(|window| {
+            window.pid == pid
+                && window.class == "wlroots"
+                && window.mapped
+                && window.workspace.id == workspace.id
+        })?;
     let pointer: Value = serde_json::from_str(&crate::hypr(&["-j", "cursorpos"]).ok()?).ok()?;
-    let x = i32::try_from(pointer["x"].as_i64()?).ok()? - host.at[0];
-    let y = i32::try_from(pointer["y"].as_i64()?).ok()? - host.at[1];
-    ((0..host.size[0]).contains(&x) && (0..host.size[1]).contains(&y)).then_some((x, y))
+    let pointer = [
+        i32::try_from(pointer["x"].as_i64()?).ok()?,
+        i32::try_from(pointer["y"].as_i64()?).ok()?,
+    ];
+    cursor_restore_position(workspace.id, host.workspace.id, host.at, host.size, pointer)
+}
+
+fn cursor_restore_position(
+    active_workspace: i32,
+    host_workspace: i32,
+    origin: [i32; 2],
+    size: [i32; 2],
+    pointer: [i32; 2],
+) -> Option<(i32, i32)> {
+    if active_workspace != host_workspace {
+        return None;
+    }
+    let x = pointer[0].checked_sub(origin[0])?;
+    let y = pointer[1].checked_sub(origin[1])?;
+    ((0..size[0]).contains(&x) && (0..size[1]).contains(&y)).then_some((x, y))
 }
 
 pub fn register_hosts(
@@ -3763,7 +3786,8 @@ impl<W: Write> Bridge<'_, W> {
     fn read_reply(&self, request: &Value) -> Result<Value, String> {
         let timeout = if request["action"] == "sale" {
             Duration::from_secs(90)
-        } else if request["action"] == "live_discovery" || request["action"] == "recover_game" {
+        } else if request["action"] == "live_discovery" || request["action"] == "recover_game"
+            || request["action"] == "summary_effects" {
             Duration::from_secs(2)
         } else {
             REPLY_TIMEOUT
@@ -5562,6 +5586,50 @@ fn should_repark_manual_online(
         && profile_character != Some(state.character.as_str())
 }
 
+fn effects_idle(control: Control, now: u64) -> bool {
+    !control.paused && !control.return_pending && control.review.is_none()
+        && control.scheduled(now + 2).is_none()
+}
+
+fn inspect_effects(
+    dir: &Path, account: u8, status: &Status, bridge: &mut Bridge<'_, impl Write>,
+) -> Result<(), String> {
+    for step in ["open", "boosts", "close", "verify"] {
+        let started = Instant::now();
+        let reply = bridge.exchange(&json!({
+            "action": "summary_effects", "origin": GAME, "step": step,
+            "document_href": status.document_href, "document_token": status.document_token
+        }))?;
+        if reply == json!({"done":true}) {
+            return Ok(());
+        }
+        if step == "boosts" && reply == json!({"skip":true}) {
+            continue;
+        }
+        if step == "verify" || reply.as_object().is_none_or(|v| v.len() != 1) {
+            return Err(SCREEN_PANEL.into());
+        }
+        let pointer = reply.get("pointer").ok_or(SCREEN_PANEL)?;
+        click_inside_hub(dir, account, pointer.clone(), || {
+            let live = bridge.identity.lock().map_err(|e| e.to_string())?;
+            let _guard = try_lock_control(dir).map_err(|e| e.to_string())?;
+            let saved = read_controls(dir).map_err(|e| e.to_string())?;
+            if !live.matches_binding(bridge.revision, status)
+                || live.manual.is_some()
+                || !effects_idle(control_for(dir, account, saved.get(&bridge.character)), epoch_seconds())
+                || test_file(dir, account).try_exists().unwrap_or(true)
+                || vote_file(dir, account).try_exists().unwrap_or(true)
+                || started.elapsed() > Duration::from_millis(500)
+            {
+                return Err(SCREEN_PANEL.into());
+            }
+            Ok(())
+        })?;
+        thread::sleep(Duration::from_millis(250));
+    }
+    Err(SCREEN_PANEL.into())
+}
+
 fn serve_bridge(
     dir: &Path,
     account: u8,
@@ -5579,6 +5647,7 @@ fn serve_bridge(
         );
     }
     activity(dir, account, "info", "Extensão", "Extensão conectada.");
+    let mut next_effects = Instant::now();
     let mut last_return_probe: Option<Instant> = None;
     let mut idle_return_delay = RETURN_CHECK_DELAY;
     let mut stalled_documents = BTreeMap::<String, (String, FailureNotice)>::new();
@@ -5905,6 +5974,7 @@ fn serve_bridge(
         let mut admission = None;
         let mut seat_job_guard = None;
         let mut intervals = None;
+        let mut probe_effects = false;
         let mut live_discovery = None;
         let work = if !offline_blocked && let Some(profile) = profile
             && let Some(character) = profile.character
@@ -6057,6 +6127,14 @@ fn serve_bridge(
                         }
                     }
                     if scheduled.is_none() && live.manual.is_none() && !has_test && !has_vote {
+                        if now_instant >= next_effects && effects_idle(*control, now)
+                            && status.connected && !status.busy && status.document_token.is_some()
+                            && status.document_href.is_some() && dir.join("desktop.json").is_file()
+                        {
+                            next_effects = now_instant + Duration::from_secs(5);
+                            seat_job_guard = try_seat_job(dir).map_err(|e| e.to_string())?;
+                            probe_effects = seat_job_guard.is_some();
+                        }
                         return Ok((None, None, queue_notice));
                     }
                     let test = if live.manual.is_none() && has_test {
@@ -6122,6 +6200,10 @@ fn serve_bridge(
         } else {
             None
         };
+        if probe_effects && inspect_effects(dir, account, &status, bridge).is_err() {
+            activity(dir, account, "aviso", "Resumo", "Leitura de Mecânicas interrompida.");
+            next_effects = Instant::now() + Duration::from_secs(45);
+        }
         if let Some(ticket) = live_discovery.take() {
             let character = bridge.character.clone();
             let result = match run_live_discovery(dir, account, &character, &ticket, bridge) {
@@ -7288,6 +7370,22 @@ mod tests {
     }
 
     #[test]
+    fn mechanics_waits_for_a_quiet_interval() {
+        let mut control = Control::default();
+        assert!(effects_idle(control, 100));
+        control.paused = true;
+        assert!(!effects_idle(control, 100));
+        control.paused = false;
+        control.return_pending = true;
+        assert!(!effects_idle(control, 100));
+        control.return_pending = false;
+        control.enabled = true;
+        control.purchase_due = Some(102);
+        assert!(!effects_idle(control, 100));
+        assert!(effects_idle(control, 99));
+    }
+
+    #[test]
     fn background_observations_match_the_active_character_and_document_before_writing() {
         let mut link = LiveIdentity::default();
         let mut msg = json!({"type":PARTNERS_TYPE,"character":"A","href":GAME,
@@ -7335,6 +7433,16 @@ mod tests {
         assert!(valid_live_catalog_times(Some(&LiveCatalogTimes { twitch: Some(8_000), kick: None, ..Default::default() }), &[LiveDiscoveryPlatform::Kick], 10_000, 10_000));
     }
     use super::*;
+
+    #[test]
+    fn cursor_restore_ignores_hidden_host_and_uses_local_position() {
+        let origin = [12, 51];
+        let size = [2376, 1287];
+        let pointer = [748, 345];
+        assert_eq!(cursor_restore_position(1, 3, origin, size, pointer), None);
+        assert_eq!(cursor_restore_position(3, 3, origin, size, pointer), Some((736, 294)));
+        assert_eq!(cursor_restore_position(3, 3, origin, size, [2388, 1338]), None);
+    }
 
     #[cfg(feature = "dev-logs")]
     #[test]

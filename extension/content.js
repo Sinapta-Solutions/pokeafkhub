@@ -32,6 +32,9 @@
     let reloading = false;
     let localWorkerFailureActive = false;
     let drawer = null;
+    let failedDirectMechanics = null;
+    let nativeMechanicsVisit = null;
+    let lastNativeMechanicsVisit = null;
     let hadCharacter = false;
     let lastIdentity = null;
     let workerSupportsLives = false;
@@ -84,6 +87,9 @@
             lastIdentity = null;
             lastSummary = null;
             lastPartnersAt = Date.now();
+            failedDirectMechanics = null;
+            nativeMechanicsVisit = null;
+            lastNativeMechanicsVisit = null;
             announcePage();
         }
         return true;
@@ -386,11 +392,178 @@
         if (value) finish(value);
     });
     let quietUntil = 0;
+    const mechanicsPanel = () => {
+        const windows = document.querySelectorAll('.modal.open [data-win="mechanics"]');
+        return windows.length === 1 ? windows[0] : null;
+    };
+    const clearNativeMechanics = () => {
+        nativeMechanicsVisit = null;
+    };
     for (const event of ["pointerdown", "keydown", "wheel"]) {
         document.addEventListener(event, input => {
-            if (input.isTrusted) quietUntil = Date.now() + 5000;
+            if (!input.isTrusted) return;
+            const now = Date.now();
+            quietUntil = now + 5000;
+            const visit = nativeMechanicsVisit;
+            if (!visit) return;
+            const path = typeof input.composedPath === "function" ? input.composedPath() : [];
+            const expected = visit.expected;
+            if (event === "pointerdown" && expected && now <= expected.until
+                && input.button === 0 && input.isPrimary !== false && input.pointerType === "mouse"
+                && Math.abs(input.clientX - expected.x) <= 4 && Math.abs(input.clientY - expected.y) <= 4
+                && path.includes(expected.element)) {
+                visit.expected = null;
+                visit.proof = { step: expected.step, at: now, quietUntil };
+                visit.expiresAt = now + 12000;
+                return;
+            }
+            clearNativeMechanics();
         }, { capture: true, passive: true });
     }
+    const sameMechanicsIdentity = (left, character, request) => left?.character === character
+        && left.token === request.document_token && left.href === request.document_href;
+    const nativeMechanicsSafe = (character, request, visit, panel, proofStep) => {
+        const now = Date.now();
+        if (nativeMechanicsVisit && (now > nativeMechanicsVisit.expiresAt
+            || !sameMechanicsIdentity(nativeMechanicsVisit, character, request))) clearNativeMechanics();
+        if (!sameMechanicsIdentity(failedDirectMechanics, character, request)
+            || !isCurrentDocument() || documentHref !== request.document_href
+            || documentToken !== request.document_token || readCharacter() !== character || !lastIdentity) {
+            summaryDiagnostic("summary_effects_identity_changed");
+            return false;
+        }
+        const currentVisit = nativeMechanicsVisit;
+        if (visit && currentVisit !== visit) return false;
+        const proof = proofStep && currentVisit?.proof?.step === proofStep ? currentVisit.proof : null;
+        if (proofStep && (!proof || now - proof.at >= 8000)) {
+            clearNativeMechanics();
+            return false;
+        }
+        const ownQuiet = proof && proof.quietUntil === quietUntil && now - proof.at < 5000;
+        if (document.visibilityState !== "visible" || !handlingRequest || reloading
+            || drawer?.isOpen?.() || marketHasPending() || (now < quietUntil && !ownQuiet)
+            || document.querySelector(':is(input, textarea, [contenteditable]):focus')) {
+            summaryDiagnostic("summary_effects_game_busy");
+            return false;
+        }
+        const blocker = mechanicsBlocker(panel);
+        if (blocker) {
+            summaryDiagnostic(blocker);
+            return false;
+        }
+        if (panel && (mechanicsPanel() !== panel || !panel.isConnected)) {
+            summaryDiagnostic("summary_effects_panel");
+            return false;
+        }
+        return true;
+    };
+    const nativeMechanicsStep = async (request, character) => {
+        if (!failedDirectMechanics || !sameMechanicsIdentity(failedDirectMechanics, character, request)) {
+            return { done: true };
+        }
+        if (nativeMechanicsVisit && (Date.now() > nativeMechanicsVisit.expiresAt
+            || !sameMechanicsIdentity(nativeMechanicsVisit, character, request))) clearNativeMechanics();
+        let visit = nativeMechanicsVisit;
+        if (request.step === "open") {
+            if (visit) return { done: true };
+            if (sameMechanicsIdentity(lastNativeMechanicsVisit, character, request)
+                && Date.now() - lastNativeMechanicsVisit.at < 45000) return { done: true };
+            if (sendingSummary?.token === documentToken
+                || !nativeMechanicsSafe(character, request, null, null, null)) return { done: true };
+            const launchers = textElements("button.ha-launch.mc-launch", enabled);
+            if (launchers.length !== 1 || mechanicsPanel()) return { done: true };
+            const pointer = pointFor(launchers[0], ORIGIN, false);
+            nativeMechanicsVisit = {
+                character, token: request.document_token, href: request.document_href,
+                panel: null, expected: {
+                    step: "open", element: launchers[0], x: pointer.x, y: pointer.y, until: Date.now() + 2000,
+                },
+                proof: null, expiresAt: Date.now() + 12000,
+            };
+            return { pointer };
+        }
+        if (!visit || !sameMechanicsIdentity(visit, character, request)) return { done: true };
+        if (request.step === "boosts") {
+            if (visit.proof?.step !== "open") return { done: true };
+            let panel = mechanicsPanel();
+            if (!nativeMechanicsSafe(character, request, visit, panel, "open")) return { done: true };
+            if (!panel) {
+                panel = await waitForMechanics(mechanicsPanel);
+                if (!nativeMechanicsSafe(character, request, visit, panel, "open")) return { done: true };
+            }
+            if (!panel) {
+                summaryDiagnostic("summary_effects_mechanics_unavailable");
+                clearNativeMechanics();
+                throw new Error("summary_effects_mechanics_unavailable");
+            }
+            visit.panel = panel;
+            const close = panel.querySelector(':scope > .band > button.close[aria-label="Fechar"]');
+            if (!close || !enabled(close)) {
+                summaryDiagnostic("summary_effects_panel");
+                clearNativeMechanics();
+                throw new Error("summary_effects_panel");
+            }
+            if (panel.querySelector(".mc-mults")) {
+                visit.proof = { ...visit.proof, step: "boosts" };
+                return { skip: true };
+            }
+            const tabs = panel.querySelectorAll('button.mc-rail-i[data-mc-go="boosts"]');
+            if (tabs.length !== 1 || !enabled(tabs[0])) {
+                summaryDiagnostic("summary_effects_boosts_unavailable");
+                clearNativeMechanics();
+                throw new Error("summary_effects_boosts_unavailable");
+            }
+            const pointer = pointFor(tabs[0], ORIGIN, false);
+            visit.expected = { step: "boosts", element: tabs[0], x: pointer.x, y: pointer.y, until: Date.now() + 2000 };
+            visit.proof = null;
+            return { pointer };
+        }
+        if (request.step === "close") {
+            const panel = visit.panel;
+            if (visit.proof?.step !== "boosts" || !panel
+                || !nativeMechanicsSafe(character, request, visit, panel, "boosts")) return { done: true };
+            const close = panel.querySelector(':scope > .band > button.close[aria-label="Fechar"]');
+            if (!close || !enabled(close)) {
+                summaryDiagnostic("summary_effects_panel");
+                clearNativeMechanics();
+                throw new Error("summary_effects_panel");
+            }
+            const sample = readEffects(panel);
+            visit.sampleComplete = sample.effects.length === 5;
+            visit.sampleDelivered = await publishSummary(false, sample);
+            if (!visit.sampleComplete || !visit.sampleDelivered) {
+                summaryDiagnostic("summary_effects_values_unavailable");
+            }
+            if (!nativeMechanicsSafe(character, request, visit, panel, "boosts")) return { done: true };
+            const pointer = pointFor(close, ORIGIN, false);
+            visit.expected = { step: "close", element: close, x: pointer.x, y: pointer.y, until: Date.now() + 2000 };
+            visit.proof = null;
+            return { pointer };
+        }
+        if (request.step === "verify") {
+            const openPanel = mechanicsPanel();
+            const guardPanel = openPanel === visit.panel ? visit.panel : null;
+            if (visit.proof?.step !== "close"
+                || !nativeMechanicsSafe(character, request, visit, guardPanel, "close")) return { done: true };
+            if (openPanel || document.querySelector(".modal.open")) {
+                summaryDiagnostic("summary_effects_panel");
+                clearNativeMechanics();
+                throw new Error("summary_effects_panel");
+            }
+            if (visit.sampleComplete !== true || visit.sampleDelivered !== true) {
+                summaryDiagnostic("summary_effects_values_unavailable");
+                clearNativeMechanics();
+                throw new Error("summary_effects_values_unavailable");
+            }
+            summaryDiagnostic(null);
+            lastNativeMechanicsVisit = {
+                character, token: request.document_token, href: request.document_href, at: Date.now(),
+            };
+            clearNativeMechanics();
+            return { done: true };
+        }
+        return { done: true };
+    };
     const summaryEffects = async (character, tick) => {
         const visible = readEffects(document);
         if (visible.effects.length === 5) {
@@ -415,6 +588,9 @@
             summaryDiagnostic("summary_effects_game_busy");
             return visible;
         }
+        if (sameMechanicsIdentity(failedDirectMechanics, character, {
+            document_token: documentToken, document_href: documentHref,
+        })) return visible;
         if (lastVisit?.character === character && lastVisit.token === documentToken
             && Date.now() - lastVisit.at < 45000) return visible;
         const blocker = mechanicsBlocker();
@@ -435,10 +611,6 @@
         // The game can mount the mechanics sheet on the next microtask or paint.
         lastVisit = { character, token: documentToken, at: Date.now() };
         launchers[0].click();
-        const mechanicsPanel = () => {
-            const windows = document.querySelectorAll('.modal.open [data-win="mechanics"]');
-            return windows.length === 1 ? windows[0] : null;
-        };
         const safeVisit = panel => {
             if (!isCurrentDocument() || lastVisit.token !== documentToken || readCharacter() !== character) {
                 summaryDiagnostic("summary_effects_identity_changed");
@@ -464,9 +636,11 @@
         const panel = await waitForMechanics(mechanicsPanel);
         if (!safeVisit(panel)) return visible;
         if (!panel) {
+            failedDirectMechanics = { character, token: documentToken, href: documentHref, at: Date.now() };
             summaryDiagnostic("summary_effects_mechanics_unavailable");
             return visible;
         }
+        failedDirectMechanics = null;
         const close = panel.querySelector(':scope > .band > button.close[aria-label="Fechar"]');
         if (!close || !enabled(close)) {
             summaryDiagnostic("summary_effects_panel");
@@ -500,30 +674,37 @@
         }
     };
     let sendingSummary = null;
-    const publishSummary = async (tick = false) => {
-        if (!isCurrentDocument()) return;
+    const publishSummary = async (tick = false, effectsOverride = null) => {
+        if (!isCurrentDocument()) return false;
         const character = readCharacter();
         if (tick) void publishPartners(character);
         if (!character) {
             if (tick) summaryDiagnostic(document.visibilityState !== "visible"
                 ? "summary_effects_hidden"
                 : "summary_effects_not_ready");
-            return;
+            return false;
         }
         if (sendingSummary?.token === documentToken) {
-            sendingSummary.again = true;
-            return;
+            if (tick) {
+                sendingSummary.again = true;
+                return false;
+            }
+            const previous = sendingSummary.promise;
+            const published = previous ? await previous : false;
+            if (!isCurrentDocument() || readCharacter() !== character) return false;
+            return effectsOverride ? publishSummary(false, effectsOverride) : published;
         }
         const visiblePanel = selector => {
             const panels = [...document.querySelectorAll(selector)].filter(isVisible);
             return panels.length === 1 ? panels[0] : null;
         };
         const token = documentToken;
-        const pending = { token, again: false };
+        const pending = { token, again: false, promise: null };
         sendingSummary = pending;
-        try {
-            const { effects, boosts } = await summaryEffects(character, tick);
-            if (token !== documentToken || readCharacter() !== character) return;
+        const publication = (async () => {
+            try {
+            const { effects, boosts } = effectsOverride || await summaryEffects(character, tick);
+            if (token !== documentToken || readCharacter() !== character) return false;
             const text = summaryText;
             const analyzer = visiblePanel(".ha-widget:not(.aw-widget) .ha-body");
             const shiny = analyzer?.querySelector(".ha-tiles .ha-shiny");
@@ -551,12 +732,12 @@
             const target = name && Number.isInteger(level) && level > 0 && level <= 0xffffffff
                 ? { name, level, sprite: null } : null;
             const missing = missingCalculator();
-            if (effects.length !== 5 && !hunt && !target && !missing && !reportedMissingCalculator) return;
+            if (effects.length !== 5 && !hunt && !target && !missing && !reportedMissingCalculator) return false;
             const latest = {
                 effects: effects.length === 5 ? effects : [], boosts, hunt, hunt_target: target, missing_calculator: missing,
             };
             const serialized = JSON.stringify([character, latest]);
-            if (serialized === lastSummary && Date.now() - publishedSummaryAt < 60_000) return;
+            if (serialized === lastSummary && Date.now() - publishedSummaryAt < 60_000) return true;
             const reply = await chrome.runtime.sendMessage({
                 type: SUMMARY_TYPE, token, href: documentHref, character, summary: latest,
             });
@@ -564,15 +745,21 @@
                 lastSummary = serialized;
                 reportedMissingCalculator = !!missing;
                 publishedSummaryAt = Date.now();
+                return true;
             }
-        } catch {
-            // Leave the sample unconfirmed for the next tick.
-        } finally {
-            if (sendingSummary === pending) {
-                sendingSummary = null;
-                if (pending.again) void publishSummary();
+            return false;
+            } catch {
+                // Leave the sample unconfirmed for the next tick.
+                return false;
+            } finally {
+                if (sendingSummary === pending) {
+                    sendingSummary = null;
+                    if (pending.again) void publishSummary();
+                }
             }
-        }
+        })();
+        pending.promise = publication;
+        return publication;
     };
     const clearReconnect = () => {
         reconnect?.observer.disconnect();
@@ -592,6 +779,13 @@
     };
     const validRequest = request => {
         if (!isRecord(request) || request.origin !== ORIGIN) return false;
+        if (request.action === "summary_effects") {
+            return hasExactKeys(request, ["action", "origin", "document_token", "document_href", "step"])
+                && validGameHref(request.document_href) && request.document_href === documentHref
+                && typeof request.document_token === "string" && request.document_token.length > 0
+                && request.document_token.length <= 128 && request.document_token === documentToken
+                && ["open", "boosts", "close", "verify"].includes(request.step);
+        }
         if (request.action === "recover_game") {
             return hasExactKeys(request, ["action", "origin", "document_href", "document_token"])
                 && request.document_href === documentHref && request.document_token === documentToken;
@@ -772,7 +966,7 @@
             return false;
         }
         handlingRequest = true;
-        Promise.resolve().then(() => {
+        Promise.resolve().then(async () => {
             requireCharacter();
             if (message.request.action === "recover_game") {
                 const overlay = reconnectOverlay();
@@ -786,6 +980,9 @@
                 return JSON.stringify({ ok: { reloading: true } });
             }
             checkHubCharacter = requireCharacter;
+            if (message.request.action === "summary_effects") {
+                return JSON.stringify({ ok: await nativeMechanicsStep(message.request, message.character) });
+            }
             if (message.request.action === "live_discovery") {
                 if (!liveDiscovery) {
                     throw requestError("live_discovery.content.unavailable",

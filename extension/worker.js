@@ -675,12 +675,36 @@ function validRequestEnvelope(message) {
             && /^[A-Za-z0-9-]{1,64}$/u.test(request.scan_id)
             && hasExactKeys(request, [...fields, "step", "scan_id"]);
     }
+    if (request.action === "summary_effects") {
+        const fields = ["action", "origin", "document_href", "document_token", "step"];
+        return isGameUrl(request.document_href) && typeof request.document_token === "string"
+            && request.document_token.length > 0 && request.document_token.length <= 128
+            && ["open", "boosts", "close", "verify"].includes(request.step)
+            && hasExactKeys(request, fields);
+    }
     return ["open", "buy", "leave", "sale", "vote"].includes(request.action);
 }
 
-function validContentReply(reply, id) {
+function validSummaryEffectsResult(result, step) {
+    if (hasExactKeys(result, ["done"])) return result.done === true;
+    if (step === "boosts" && hasExactKeys(result, ["skip"])) return result.skip === true;
+    if (["open", "boosts", "close"].includes(step) && hasExactKeys(result, ["pointer"])) {
+        const pointer = result.pointer;
+        return hasExactKeys(pointer, ["x", "y", "width", "height"])
+            && [pointer.x, pointer.y, pointer.width, pointer.height].every(Number.isFinite)
+            && pointer.width > 0 && pointer.height > 0
+            && pointer.x >= 0 && pointer.x < pointer.width
+            && pointer.y >= 0 && pointer.y < pointer.height;
+    }
+    return false;
+}
+
+function validContentReply(reply, id, request) {
     if (!isRecord(reply) || reply.id !== id) return null;
-    if (hasExactKeys(reply, ["id", "ok"])) return { id, ok: reply.ok };
+    if (hasExactKeys(reply, ["id", "ok"])) {
+        if (request?.action === "summary_effects" && !validSummaryEffectsResult(reply.ok, request.step)) return null;
+        return { id, ok: reply.ok };
+    }
     if (hasExactKeys(reply, ["id", "error"]) && typeof reply.error === "string") {
         return { id, error: reply.error };
     }
@@ -695,6 +719,7 @@ function liveDiscoveryErrorCode(error) {
 
 async function sendToGame(id, character, request) {
     const liveDiscovery = request.action === "live_discovery";
+    const summaryEffects = request.action === "summary_effects";
     const findGameTab = () => uniqueGameTab(liveDiscovery);
     let tab = await findGameTab();
     let session = documentSessions.get(tab.id);
@@ -717,6 +742,17 @@ async function sendToGame(id, character, request) {
         if (liveDiscovery) throw new Error("live_discovery.scope.document_changed");
         throw new Error("A página do PokéAFK mudou antes do pedido.");
     }
+    const verifySummaryBinding = async currentTab => {
+        if (!summaryEffects) return;
+        if (request.document_href !== session.href || request.document_token !== session.token
+            || identity?.tabId !== tab.id || identity?.character !== character
+            || identity?.token !== session.token || identity?.href !== session.href
+            || await currentDocumentId(currentTab) !== session.documentId
+            || documentSessions.get(tab.id) !== session) {
+            throw new Error("A página do PokéAFK mudou antes do pedido.");
+        }
+    };
+    await verifySummaryBinding(current);
     if (request.action !== "vote" && current.active !== true) {
         if (liveDiscovery) throw new Error("live_discovery.game.hidden");
         throw new Error("Deixe a aba do PokéAFK ativa para continuar.");
@@ -756,11 +792,12 @@ async function sendToGame(id, character, request) {
         if (liveDiscovery) throw new Error("live_discovery.scope.document_changed");
         throw new Error("A página do PokéAFK mudou durante o pedido.");
     }
+    await verifySummaryBinding(latest);
     if (request.action !== "vote" && latest.active !== true) {
         if (liveDiscovery) throw new Error("live_discovery.game.hidden");
         throw new Error("Deixe a aba do PokéAFK ativa para continuar.");
     }
-    const result = validContentReply(reply, id);
+    const result = validContentReply(reply, id, request);
     if (!result) {
         if (liveDiscovery) throw new Error("live_discovery.bridge.content_reply_invalid");
         throw new Error("A página do jogo retornou uma resposta inválida.");

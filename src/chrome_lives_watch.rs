@@ -1089,6 +1089,7 @@ impl LivesPage {
         {
             return;
         }
+        let first_probe = watch.next_follow_probe.is_none();
         watch.next_follow_probe = Some(now + Duration::from_secs(15));
         let (page, player) = (Rc::downgrade(self), view.downgrade());
         let (owner, slug) = (owner.clone(), slug.to_owned());
@@ -1112,6 +1113,16 @@ impl LivesPage {
                     return;
                 };
                 if !matches!(status.as_str(), "#ready" | "#following") {
+                    if first_probe && let Some(page) = page.upgrade()
+                        && let Some(dir) = page.auto_dir.as_deref()
+                    {
+                        let message = if status.as_str() == "#absent" {
+                            "O player não exibiu o botão Seguir."
+                        } else {
+                            "O player não permitiu identificar o botão Seguir."
+                        };
+                        crate::chrome_activity::emit(dir, None, "info", "lives.follow.probe", message);
+                    }
                     return;
                 }
                 let (Some(page), Some(view)) = (page.upgrade(), player.upgrade()) else {

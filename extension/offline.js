@@ -5,6 +5,7 @@ const alertBox = document.querySelector("[role=alert]");
 const page = /^#([0-9a-f]{32})\/(7|4|9|10)$/.exec(location.hash);
 if (page) {
     const ticket = page[1], art = Number(page[2]);
+    const buttonLabel = button.firstChild;
     document.querySelector("main").classList.add("v" + art);
     illustrate(art, document.querySelector("canvas"));
 
@@ -22,10 +23,33 @@ if (page) {
     setInterval(ready, 2000);
     button.addEventListener("click", async () => {
         button.disabled = true;
+        button.setAttribute("aria-busy", "true");
+        buttonLabel.nodeValue = "Voltando ao jogo…";
         alertBox.textContent = "";
-        if (await relay("manual")) await new Promise(resolve => setTimeout(resolve, 5000));
-        button.disabled = false;
-        alertBox.textContent = "Não foi possível voltar ao jogo. Tente novamente.";
+        let navigating = false;
+        let timeout;
+        const pagehide = () => {
+            navigating = true;
+            clearTimeout(timeout);
+        };
+        window.addEventListener("pagehide", pagehide, {once:true});
+        if (!await relay("manual")) {
+            window.removeEventListener("pagehide", pagehide);
+            if (navigating) return;
+            button.disabled = false;
+            button.removeAttribute("aria-busy");
+            buttonLabel.nodeValue = "Voltar ao jogo";
+            alertBox.textContent = "Não foi possível solicitar a volta. Tente novamente.";
+            return;
+        }
+        if (navigating) return;
+        timeout = setTimeout(() => {
+            window.removeEventListener("pagehide", pagehide);
+            button.disabled = false;
+            button.removeAttribute("aria-busy");
+            buttonLabel.nodeValue = "Voltar ao jogo";
+            alertBox.textContent = "A volta ainda não foi confirmada. Você pode tentar novamente.";
+        }, 45000);
     });
 } else {
     button.disabled = true;
