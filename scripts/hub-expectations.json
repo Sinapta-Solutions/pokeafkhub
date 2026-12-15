@@ -319,7 +319,7 @@
   },
   {
     "id": "player-manual",
-    "expect": "Só o canal selecionado retoma vídeo e chat. Um canal removido não pode iniciar atrasado.",
+    "expect": "O canal selecionado carrega, confirma vídeo e chat juntos e atualiza o saldo de 650 para 660 ao retomar o mesmo vídeo. Um canal removido não pode iniciar atrasado.",
     "lives": [
       "chrome_lives::tests::manual_twitch_retired_channel_cannot_start_late",
       "chrome_lives::tests::manual_twitch_confirmed_channel_resumes_in_place",

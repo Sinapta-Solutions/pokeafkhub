@@ -6554,6 +6554,10 @@ mod tests {
         assert!(channel_page_override(Platform::Twitch).is_none());
         assert!(uses_official_first(Platform::Twitch), "normal selection must use the channel page");
         page.fixture_select_alpha();
+        fixture_wait("selected channel started loading", &|| page.fixture_channel_pilot_load_starts.get() > 0);
+        fixture_wait("selected channel finished loading", &|| page.channel_pilot.borrow().as_ref()
+            .is_some_and(|pilot| !pilot.view.is_loading()));
+        fixture_wait("native video and chat published together", &|| page.published_channel());
         fixture_wait("confirmed channel owns the visible balance", &|| page.published_channel() && page.fixture_balance() == Some(650));
         let native = page.fixture_published_channel_view().unwrap();
         let (player, popout) = page.fixture_default_views().unwrap();
