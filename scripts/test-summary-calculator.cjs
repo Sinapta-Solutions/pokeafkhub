@@ -287,6 +287,7 @@ test("native Mechanics follows its owned modal when the game replaces the sheet 
     const firstPanel = makePanel(closeFirst), patchedPanel = makePanel(closeAfterPatch);
     let shown = null, down, sampledPanel = null, pointerCalls = 0;
     const context = vm.createContext({
+        setTimeout,
         document: { visibilityState:"visible", querySelector: () => null,
             querySelectorAll: () => shown ? [shown] : [],
             addEventListener: (key, fn) => { if (key === "pointerdown") down = fn; } },
@@ -304,18 +305,19 @@ test("native Mechanics follows its owned modal when the game replaces the sheet 
     const pointerDown = element => down({isTrusted:true, pointerType:"mouse", button:0, clientX:5, clientY:7,
         composedPath:()=>[element]});
     assert.ok((await step("open")).pointer);
-    pointerDown(launcher);
-    shown = firstPanel;
+    setTimeout(() => { pointerDown(launcher); shown = firstPanel; }, 850);
+    assert.deepEqual({ ...await step("boosts") }, { locate:true });
+    assert.equal(pointerCalls, 1);
     assert.ok((await step("boosts")).pointer);
-    pointerDown(boosts);
-    shown = patchedPanel;
+    setTimeout(() => { pointerDown(boosts); shown = patchedPanel; }, 100);
+    assert.deepEqual({ ...await step("close") }, { locate:true });
+    assert.equal(pointerCalls, 2);
     const closeResult = await step("close");
     assert.equal(closeResult.pointer.x, 5);
     assert.equal(closeResult.pointer.element, closeAfterPatch, "close targets the refreshed control, not its detached predecessor");
     assert.equal(sampledPanel, patchedPanel, "effects are read from the current mechanics sheet");
     assert.equal(pointerCalls, 3, "only the owned launcher, boosts tab and current close received pointers");
-    pointerDown(closeAfterPatch);
-    shown = null;
+    setTimeout(() => { pointerDown(closeAfterPatch); shown = null; }, 100);
     assert.equal((await step("verify")).done, true);
     assert.equal(diagnostics.at(-1), null);
 });

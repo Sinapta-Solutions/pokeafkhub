@@ -446,7 +446,7 @@ async function verifyCollectionVisit(token) {
         <section data-pc-zone="box"><span class="t5-count">3</span>
         <button class="t5-mon t1" data-pc="a">A</button><button class="t5-mon t1" data-pc="b">B</button>
         <button class="t5-mon t2" data-pc="c">C</button></section>`);
-    hud.insertAdjacentHTML("beforeend", '<button class="hud-pmenu-btn">Menu</button><div id="hud-pmenu" hidden><button data-act="catchManage">Gerenciar captura</button></div>');
+    hud.insertAdjacentHTML("beforeend", '<button class="hud-pmenu-btn" data-act="playerMenu" aria-expanded="false">Menu</button><div id="hud-pmenu" hidden><button data-act="catchManage">Gerenciar captura</button></div>');
     const menu = $("#hud-pmenu");
     $(".hud-pmenu-btn").onclick = () => { menu.hidden = !menu.classList.toggle("open"); };
     const name = $(".target .name").title;
@@ -480,10 +480,11 @@ async function verifyCollectionVisit(token) {
         list();
         setTimeout(list, 40);
     };
-    const probe = () => confirmInDocument(token, "Évoli训练", {
-        action: "summary_effects", step: "open", origin: location.origin,
+    const sampleStep = step => confirmInDocument(token, "Évoli训练", {
+        action: "summary_effects", step, origin: location.origin,
         document_token: token, document_href: location.href,
     });
+    const probe = () => sampleStep("open");
     equal(await probe(), { id: 21, ok: { done: true } }, "collection visit");
     const sample = frame();
     equal(sample?.collection_missing_calculator, false, "unlocked species history");
@@ -510,12 +511,75 @@ async function verifyCollectionVisit(token) {
         };
     };
     pc.onclick = () => slowPage(1);
+    const slowStarted = Date.now();
     await probe();
+    expect(Date.now() - slowStarted < 8000, "a slow direct visit must finish within the host reply budget");
     equal(pages, 3, "PC budget elapsed during pagination");
     expect(messages.some(m => m.type === "pokeafk.hub.dev.activity" && m.code === "summary_collection_pc_page"),
         "incomplete PC page has a scoped diagnostic");
     expect(modal.hidden, "PC closed after read deadline");
     equal(frame()?.pc_counts, null, "incomplete PC is unavailable");
+    await new Promise(resolve => setTimeout(resolve, 61000));
+    const normalMenu = $(".hud-pmenu-btn").onclick;
+    $(".hud-pmenu-btn").onclick = null;
+    pc.onclick = null;
+    await probe();
+    $(".hud-pmenu-btn").onclick = normalMenu;
+    locked = false;
+    pc.onclick = () => sheet("pc", '<section data-pc-zone="box"><span class="t5-count">0</span></section>');
+    let reply = await probe();
+    let dropRow = true, retried = false, repainted = false;
+    let clicks = 0;
+    while (reply.ok?.locate && clicks++ < 15) {
+        if (retried && shiny && query === name && !repainted && $(".cmg-tr")) {
+            // A fresh dexLog can rebuild the list while the host releases the overlay.
+            list();
+            repainted = true;
+        }
+        if (repainted && !shiny && !query && $(".cmg-tr")) list();
+        const point = await sampleStep("point");
+        expect(point.ok?.pointer, "collection location missing at " + clicks + JSON.stringify(point));
+        const { x, y } = point.ok.pointer;
+        const control = document.elementFromPoint(x,y);
+        const input = new PointerEvent("pointerdown", { bubbles:true, button:0, isPrimary:true,
+            pointerType:"mouse", clientX:x, clientY:y });
+        Object.defineProperty(input, "fixtureMouse", { value: true });
+        // Covered game windows can deliver the click after the host resumes the probe.
+        const delayed = control.closest(".cmg-tr");
+        if (delayed && dropRow) {
+            dropRow = false;
+            reply = await sampleStep("continue");
+            expect(reply.ok?.locate, "a missed history click must trigger owned panel cleanup");
+            continue;
+        }
+        setTimeout(() => {
+            // The game replaces the trainer HUD as experience updates.
+            let delivered = control;
+            if (control.matches(".hud-pmenu-btn")) {
+                delivered = control.cloneNode(true);
+                delivered.onclick = control.onclick;
+                control.replaceWith(delivered);
+            }
+            delivered.dispatchEvent(input);
+            delivered.click();
+        }, delayed ? 250 : 0);
+        await new Promise(resolve => setTimeout(resolve, 120));
+        reply = await sampleStep("continue");
+        if (reply.ok?.done && !dropRow && !retried) {
+            retried = true;
+            expect(!Object.hasOwn(frame(), "species_history"), "lost click cannot reset the previous history");
+            equal(frame()?.pc_counts, [0, 0], "PC survives an interrupted history read");
+            expect(modal.hidden && menu.hidden && !shiny && !query, "missed click restored owned panel");
+            await new Promise(resolve => setTimeout(resolve, 12000));
+            reply = await probe();
+            expect(reply.ok?.locate, "retry incomplete collection before the next minute");
+            clicks = 0;
+        }
+    }
+    equal(reply, { id: 21, ok: { done: true } }, "native visit");
+    equal(frame()?.pc_counts, [0, 0], "native PC");
+    equal(frame()?.species_history, { name, seen:1245, caught:0 }, "native species");
+    expect(retried && repainted && clicks >= 7 && modal.hidden && menu.hidden && !shiny && !query, "native read restored panels");
     equal([boughtCount, soldCount, restoreCount], [0, 0, 0], "collection query left Hunt intact");
     renderHud();
 }
@@ -650,7 +714,7 @@ async function verifyAwayRecovery() {
         if (locale === "pt-BR") {
             equal(summary.missing_calculator, null, "closed Capture panel");
             await verifyCollectionVisit(liveDocumentToken);
-            output.textContent += "collection visit and species history PASS\n";
+            output.textContent += "collection visit and species history PASS\nnative PC and species controls PASS\n";
             await verifyAwayRecovery();
             openModal(`<div class="mc"><div class="mc-main"><div class="mc-hero" data-section="capture"></div>
                 <div class="mc-page"><div class="mc-stats"><div class="mc-stat is-text has-art">

@@ -688,7 +688,7 @@ function validRequestEnvelope(message) {
         const fields = ["action", "origin", "document_href", "document_token", "step"];
         return isGameUrl(request.document_href) && typeof request.document_token === "string"
             && request.document_token.length > 0 && request.document_token.length <= 128
-            && ["open", "boosts", "close", "verify"].includes(request.step)
+            && ["open", "boosts", "close", "verify", "point", "continue"].includes(request.step)
             && hasExactKeys(request, fields);
     }
     return ["open", "buy", "leave", "sale", "vote"].includes(request.action);
@@ -697,7 +697,8 @@ function validRequestEnvelope(message) {
 function validSummaryEffectsResult(result, step) {
     if (hasExactKeys(result, ["done"])) return result.done === true;
     if (step === "boosts" && hasExactKeys(result, ["skip"])) return result.skip === true;
-    if (["open", "boosts", "close"].includes(step) && hasExactKeys(result, ["pointer"])) {
+    if (["open", "continue", "boosts", "close"].includes(step) && hasExactKeys(result, ["locate"])) return result.locate === true;
+    if (["open", "boosts", "close", "point"].includes(step) && hasExactKeys(result, ["pointer"])) {
         const pointer = result.pointer;
         return hasExactKeys(pointer, ["x", "y", "width", "height"])
             && [pointer.x, pointer.y, pointer.width, pointer.height].every(Number.isFinite)

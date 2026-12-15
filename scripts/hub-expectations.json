@@ -391,7 +391,7 @@
   },
   {
     "id": "consulta-do-pc-e-da-especie",
-    "expect": "A consulta da coleção usa somente a janela reservada e a espécie atual, sem repetir a leitura ao fechar Mecânicas.",
+    "expect": "A consulta da coleção usa somente a janela reservada e a espécie atual, inclusive após o jogo redesenhar o menu, sem repetir a leitura ao fechar Mecânicas.",
     "node": [
       "collection fields accept only fresh, scoped, exact observations for one summary frame",
       "native open runs the collection visit before legacy Mechanics eligibility and never repeats it on verify"
@@ -399,7 +399,7 @@
   },
   {
     "id": "historico-por-especie",
-    "expect": "O histórico Shiny corresponde à espécie atual. As contagens do PC e da espécie expiram separadamente e são isoladas por conta e documento. Página incompleta do PC gera diagnóstico local sem dados do jogador.",
+    "expect": "O histórico Shiny só aparece para a espécie atual e conserva a validade original entre combates. As contagens do PC e da espécie expiram separadamente e são isoladas por conta e documento. Página incompleta do PC gera diagnóstico local sem dados do jogador.",
     "rust": [
       "chrome_dashboard::tests::summary_current_count_samples_keep_independent_scope_and_age",
       "chrome_dashboard::tests::summary_legacy_pc_fallback_requires_matching_character_and_no_current_probe"
@@ -433,6 +433,14 @@
       "accepted wake times out neutrally and leaves one manual retry available",
       "repeated wake cannot navigate the same document twice",
       "rejects malformed tickets and art values"
+    ]
+  },
+  {
+    "id": "mecanicas-localizacao",
+    "expect": "O Hub libera o ponteiro antes de localizar o próximo botão do PC ou da ficha, mede novamente após um clique atrasado e mantém o prazo de 500 ms.",
+    "rust": [
+      "chrome_restock::tests::collection_yields_overlay_before_locating_a_button",
+      "chrome_restock::tests::mechanics_relocates_after_a_delayed_background_click"
     ]
   },
   {
@@ -477,10 +485,11 @@
   },
   {
     "id": "jogo",
-    "expect": "O Chromium exercita sete idiomas, navegação, retorno com avisos sobrepostos e adiamento seguro do mercado após recarga.",
+    "expect": "O Chromium confere a leitura da coleção e do histórico Shiny pelo ponteiro, sete idiomas, navegação, retorno com avisos sobrepostos e adiamento seguro do mercado após recarga.",
     "jogo": [
       "seven game languages in a disposable Chromium document",
       "collection visit and species history PASS",
+      "native PC and species controls PASS",
       "a new game document preserves safe market deferral",
       "reload, identity, persistent panels, notice and Hunt PASS"
     ]

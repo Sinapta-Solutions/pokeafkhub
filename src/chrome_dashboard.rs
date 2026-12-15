@@ -570,9 +570,11 @@ fn telemetry_from_observation_inner(
             previous.character != character || previous.document_token != token
         })
     });
-    let target_changed = identity.is_some()
-        && current.hunt_target.as_ref().map(|target| &target.name)
-            != latest.hunt_target.as_ref().map(|target| &target.name);
+    // Between battles the HUD may briefly have no opponent. Keep the timestamp
+    // unchanged and only expose the reading when its species is on screen.
+    let target_changed = latest.hunt_target.as_ref().is_some_and(|target| {
+        current.species_history.value().is_some_and(|history| history.name != target.name)
+    });
     if identity_changed {
         current.species_history = SummaryReading::Unavailable;
         current.species_history_at = None;
@@ -728,7 +730,9 @@ fn read_with_period(
         data.effects = telemetry.effects;
         data.boosts = telemetry.boosts;
         data.missing_calculator = telemetry.missing_calculator;
-        data.species_history = telemetry.species_history.value().cloned();
+        data.species_history = telemetry.species_history.value()
+            .filter(|history| telemetry.hunt_target.as_ref().is_some_and(|t| t.name == history.name))
+            .cloned();
         data.species_history_at = telemetry.species_history_at;
         data.pc_counts = telemetry.pc_counts.value().copied();
         data.pc_counts_at = telemetry.pc_counts_at;
@@ -897,6 +901,17 @@ mod tests {
         assert_eq!(retained.pc_counts.value(), Some(&[0, 0]));
         assert_eq!(retained.species_history_at, first_history_at);
         assert_eq!(retained.pc_counts_at, first_pc_at);
+
+        // A HUD gap between opponents hides the reading until the same species returns.
+        telemetry_from_observation(&dir, 1, Telemetry::default(), "Atlas", "doc-1").unwrap();
+        assert!(read_telemetry(&dir, 1).unwrap().unwrap().hunt_target.is_none());
+        assert!(read_with_period(&dir, 1, None).unwrap().species_history.is_none());
+        telemetry_from_observation(&dir, 1, Telemetry {
+            hunt_target: Some(target("Pikachu")), ..Default::default()
+        }, "Atlas", "doc-1").unwrap();
+        let resumed = read_telemetry(&dir, 1).unwrap().unwrap();
+        assert_eq!(resumed.species_history_at, first_history_at);
+        assert_eq!(resumed.species_history.value().unwrap().seen, 0);
 
         // A confirmed target change invalidates only species-specific history.
         telemetry_from_observation(&dir, 1, Telemetry {

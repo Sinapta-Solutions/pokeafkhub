@@ -3215,6 +3215,16 @@ fn click_inside_hub(
     point: Value,
     authorize: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
+    let lease = reserve_game_pointer(dir)?;
+    dispatch_game_click(&lease, dir, account, point, authorize)
+}
+
+struct GamePointer {
+    _access: fs::File,
+    _lock: fs::File,
+}
+
+fn reserve_game_pointer(dir: &Path) -> Result<GamePointer, String> {
     let lock = fs::File::options()
         .write(true)
         .create(true)
@@ -3233,6 +3243,16 @@ fn click_inside_hub(
         }
         thread::sleep(Duration::from_millis(40));
     }
+    Ok(GamePointer { _access: access, _lock: lock })
+}
+
+fn dispatch_game_click(
+    _lease: &GamePointer,
+    dir: &Path,
+    account: u8,
+    point: Value,
+    authorize: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     let desktop: Desktop =
         serde_json::from_slice(&fs::read(dir.join("desktop.json")).map_err(|e| e.to_string())?)
             .map_err(|_| "A sessão gráfica do Hub não está disponível.")?;
@@ -3818,8 +3838,9 @@ impl<W: Write> Bridge<'_, W> {
     fn read_reply(&self, request: &Value) -> Result<Value, String> {
         let timeout = if request["action"] == "sale" {
             Duration::from_secs(90)
-        } else if request["action"] == "summary_effects" && request["step"] == "open" {
-            // The read-only PC and species visit may take 6 s plus 1 s for cleanup.
+        } else if request["action"] == "summary_effects"
+            && matches!(request["step"].as_str(), Some("open" | "continue" | "boosts" | "close" | "verify")) {
+            // Reading a page or waiting for a background click can take longer than locating a control.
             Duration::from_secs(8)
         } else if request["action"] == "live_discovery" || request["action"] == "recover_game"
             || request["action"] == "summary_effects" {
@@ -5628,41 +5649,98 @@ fn effects_idle(control: Control, now: u64) -> bool {
         && control.scheduled(now + 2).is_none()
 }
 
+fn locate_effects_control(
+    bridge: &mut Bridge<'_, impl Write>, status: &Status, step: &str,
+) -> Result<(Instant, Value), String> {
+    let request = json!({
+        "action": "summary_effects", "origin": GAME, "step": step,
+        "document_href": status.document_href, "document_token": status.document_token
+    });
+    let started = Instant::now();
+    let reply = bridge.exchange(&request)?;
+    // Waiting for the previous click must never extend the life of a pointer.
+    if matches!(step, "boosts" | "close") && reply == json!({"locate":true}) {
+        let started = Instant::now();
+        return Ok((started, bridge.exchange(&request)?));
+    }
+    Ok((started, reply))
+}
+
 fn inspect_effects(
     dir: &Path, account: u8, status: &Status, bridge: &mut Bridge<'_, impl Write>,
 ) -> Result<(), String> {
-    for step in ["open", "boosts", "close", "verify"] {
-        let started = Instant::now();
-        let reply = bridge.exchange(&json!({
-            "action": "summary_effects", "origin": GAME, "step": step,
-            "document_href": status.document_href, "document_token": status.document_token
-        }))?;
+    let mut step = "open";
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        let report = |phase: &str, error: &str| {
+            #[cfg(feature = "dev-logs")]
+            {
+                let cause = match error {
+                    "summary_pointer_expired" => "Posição vencida",
+                    "summary_control_busy" => "Controle ocupado",
+                    "summary_effects_game_busy" => "Interação não confirmada",
+                    "A página do jogo retornou uma resposta inválida." => "Resposta inválida",
+                    "O painel não respondeu. Confira o resultado no jogo antes de repetir." => "Tempo esgotado",
+                    _ => screen_failure(error).unwrap_or("Leitura interrompida"),
+                };
+                activity(dir, account, "aviso", "Resumo", &format!("Consulta · {step} · {phase} · {cause}"));
+            }
+            #[cfg(not(feature = "dev-logs"))]
+            let _ = (phase, error);
+        };
+        // Yield the overlay before measuring an in-flight control. The initial
+        // probe and passive waits must leave the Hub interactive.
+        let lease = matches!(step, "point" | "boosts" | "close")
+            .then(|| reserve_game_pointer(dir))
+            .transpose()
+            .inspect_err(|error| report("liberar", error))?;
+        let (started, reply) = locate_effects_control(bridge, status, step)
+            .inspect_err(|error| report("localizar", error))?;
         if reply == json!({"done":true}) {
             return Ok(());
         }
-        if step == "boosts" && reply == json!({"skip":true}) {
+        if matches!(step, "open" | "continue") && reply == json!({"locate":true}) {
+            step = "point";
             continue;
         }
-        if step == "verify" || reply.as_object().is_none_or(|v| v.len() != 1) {
+        if step == "boosts" && reply == json!({"skip":true}) {
+            step = "close";
+            continue;
+        }
+        if matches!(step, "verify" | "continue") || reply.as_object().is_none_or(|v| v.len() != 1) {
             return Err(SCREEN_PANEL.into());
         }
         let pointer = reply.get("pointer").ok_or(SCREEN_PANEL)?;
-        click_inside_hub(dir, account, pointer.clone(), || {
+        let lease = match lease {
+            Some(lease) => lease,
+            None => reserve_game_pointer(dir).inspect_err(|error| report("liberar", error))?,
+        };
+        dispatch_game_click(&lease, dir, account, pointer.clone(), || {
             let live = bridge.identity.lock().map_err(|e| e.to_string())?;
-            let _guard = try_lock_control(dir).map_err(|e| e.to_string())?;
+            let _guard = try_lock_control(dir).map_err(|_| "summary_control_busy")?;
             let saved = read_controls(dir).map_err(|e| e.to_string())?;
             if !live.matches_binding(bridge.revision, status)
                 || live.manual.is_some()
                 || !effects_idle(control_for(dir, account, saved.get(&bridge.character)), epoch_seconds())
                 || test_file(dir, account).try_exists().unwrap_or(true)
                 || vote_file(dir, account).try_exists().unwrap_or(true)
-                || started.elapsed() > Duration::from_millis(500)
             {
                 return Err(SCREEN_PANEL.into());
             }
+            if started.elapsed() > Duration::from_millis(500) {
+                return Err("summary_pointer_expired".into());
+            }
             Ok(())
-        })?;
-        thread::sleep(Duration::from_millis(250));
+        }).inspect_err(|error| report("acionar", error))?;
+        drop(lease);
+        step = match step {
+            "open" => "boosts",
+            "boosts" => "close",
+            "close" => "verify",
+            "point" => "continue",
+            _ => return Err(SCREEN_PANEL.into()),
+        };
+        thread::sleep(Duration::from_millis(if step == "continue" { 120 } else { 250 }));
     }
     Err(SCREEN_PANEL.into())
 }
@@ -7435,6 +7513,88 @@ mod summary_automation;
 mod tests {
     fn request_live_discovery(dir: &std::path::Path, account: u8) -> Result<super::LiveDiscoveryTicket, super::LiveDiscoveryRequestError> {
         super::request_live_discovery(dir, account, &super::load_status(dir, account))
+    }
+
+    #[test]
+    fn collection_yields_overlay_before_locating_a_button() {
+        struct Probe(fs::File);
+        impl Write for Probe {
+            fn write(&mut self, frame: &[u8]) -> io::Result<usize> {
+                let request: Value = serde_json::from_slice(&frame[4..]).unwrap();
+                match request["request"]["step"].as_str().unwrap() {
+                    "open" => {
+                        self.0.try_lock_shared().unwrap();
+                        self.0.unlock().unwrap();
+                    }
+                    "point" => assert!(matches!(self.0.try_lock_shared(), Err(TryLockError::WouldBlock))),
+                    step => panic!("unexpected probe {step}"),
+                }
+                Ok(frame.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+        let dir = env::temp_dir().join(format!("pokehub-summary-pointer-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let mut link = LiveIdentity::default();
+        link.update(AccountIdentity {
+            character: Some("Fixture".into()), href: Some(GAME.into()),
+            token: Some("first".into()), email: None, avatar: None, level: None, lives: Default::default(),
+        });
+        let revision = link.revision;
+        let identity = Mutex::new(link);
+        let (send, replies) = std::sync::mpsc::channel();
+        let mut bridge = Bridge {
+            identity: &identity, revision, character: "Fixture".into(),
+            output: Probe(chrome_dashboard::overlay_access(&dir).unwrap()), replies, sequence: 0,
+            #[cfg(feature = "dev-logs")]
+            failure: None,
+            #[cfg(feature = "dev-logs")]
+            last_stage: None,
+            #[cfg(feature = "dev-logs")]
+            failure_evidence: None,
+        };
+        for (id, value) in [(1, json!({"locate":true})), (2, json!({"done":true}))] {
+            send.send(Reply { id, ok: Some(value), error: None }).unwrap();
+        }
+        inspect_effects(&dir, 1, &Status::default(), &mut bridge).unwrap();
+        assert_eq!(bridge.sequence, 2);
+        bridge.output.0.try_lock_shared().unwrap();
+        drop(bridge);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mechanics_relocates_after_a_delayed_background_click() {
+        let mut link = LiveIdentity::default();
+        link.update(AccountIdentity {
+            character: Some("Fixture".into()), href: Some(GAME.into()),
+            token: Some("first".into()), email: None, avatar: None, level: None, lives: Default::default(),
+        });
+        let revision = link.revision;
+        let identity = Mutex::new(link);
+        let (send, replies) = std::sync::mpsc::channel();
+        let mut bridge = Bridge {
+            identity: &identity, revision, character: "Fixture".into(),
+            output: Vec::new(), replies, sequence: 0,
+            #[cfg(feature = "dev-logs")]
+            failure: None,
+            #[cfg(feature = "dev-logs")]
+            last_stage: None,
+            #[cfg(feature = "dev-logs")]
+            failure_evidence: None,
+        };
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(600));
+            for (id, value) in [(1, json!({"locate":true})), (2, json!({"pointer":{"x":4}}))] {
+                send.send(Reply { id, ok: Some(value), error: None }).unwrap();
+            }
+        });
+        let (started, reply) = locate_effects_control(&mut bridge, &Status::default(), "boosts").unwrap();
+        sender.join().unwrap();
+        assert_eq!(bridge.sequence, 2);
+        assert_eq!(reply["pointer"]["x"], 4);
+        assert!(started.elapsed() < Duration::from_millis(500));
     }
 
     #[test]

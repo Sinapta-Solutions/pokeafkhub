@@ -25,7 +25,9 @@ test("seven game languages in a disposable Chromium document", () => {
             window.setInterval = (callback, delay) => { pulses.set(delay, callback); };
         `;
         // file: has an opaque origin. The fixture keeps the real script's document and account validation.
-        const content = source("content.js").replace('"https://pokeafk.io"', "location.origin");
+        const content = source("content.js").replace('"https://pokeafk.io"', "location.origin")
+            // The disposable page supplies the same proof object as Chromium's pointer callback.
+            .replace('if (!input.isTrusted) return;', 'if (!input.isTrusted && !input.fixtureMouse) return;');
         fs.writeFileSync(html, `<!doctype html><meta charset="utf-8"><main></main><pre></pre>
             <script>${mockChrome}</script><script>${source("shop.js")}</script><script>${source("sales.js")}</script>
             <script>${source("live-discovery.js")}</script>

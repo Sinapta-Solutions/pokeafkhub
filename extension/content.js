@@ -49,7 +49,8 @@
     const COLLECTION_CLEANUP_BUDGET = 1000;
     const COLLECTION_PC_BUDGET = 2800;
     const COLLECTION_MAX_PAGES = 256;
-    let lastCollectionAttemptAt = 0;
+    let nextCollectionAt = 0;
+    let collectionRetry = false;
     let collectionVisit = null;
     let collectionPublication = null;
     const liveDiscovery = globalThis.PokeafkLiveDiscovery?.create() ?? null;
@@ -407,26 +408,36 @@
     const clearNativeMechanics = () => {
         nativeMechanicsVisit = null;
     };
+    // Updating trainer XP can replace the entire menu before the pointer arrives.
+    const collectionMenuControl = (element, selector) => {
+        if (element.isConnected || !selector) return element;
+        const buttons = textElements(selector, enabled);
+        return buttons.length === 1 ? buttons[0] : null;
+    };
     for (const event of ["pointerdown", "keydown", "wheel"]) {
         document.addEventListener(event, input => {
             if (!input.isTrusted) return;
             const now = Date.now();
             quietUntil = now + 5000;
-            if (collectionVisit) {
-                collectionVisit.interrupted = true;
-                collectionVisit.interruptedCode = "summary_collection_user_input";
-            }
-            const visit = nativeMechanicsVisit;
+            const visit = collectionVisit || nativeMechanicsVisit;
             if (!visit) return;
             const path = typeof input.composedPath === "function" ? input.composedPath() : [];
             const expected = visit.expected;
             if (event === "pointerdown" && expected && now <= expected.until
                 && input.button === 0 && input.isPrimary !== false && input.pointerType === "mouse"
                 && Math.abs(input.clientX - expected.x) <= 4 && Math.abs(input.clientY - expected.y) <= 4
-                && path.includes(expected.element)) {
+                && path.includes(visit.resolveControl ? visit.resolveControl()
+                    : collectionMenuControl(expected.element, expected.menuSelector))) {
                 visit.expected = null;
                 visit.proof = { step: expected.step, at: now, quietUntil };
+                if (visit === collectionVisit) visit.lastClickQuiet = quietUntil;
                 visit.expiresAt = now + 12000;
+                return;
+            }
+            if (visit === collectionVisit) {
+                visit.interrupted = true;
+                visit.interruptedCode = "summary_collection_user_input";
+                visit.expected = null;
                 return;
             }
             if (now > visit.expiresAt) clearNativeMechanics();
@@ -489,10 +500,41 @@
         clearNativeMechanics();
         throw new Error(code);
     };
+    // An obscured game can deliver the authorized click on a later frame.
+    const waitForBackgroundPointer = async visit => {
+        const until = visit.expected?.until ?? 0;
+        while (visit.expected && !visit.interrupted && Date.now() < until) {
+            await new Promise(resolve => setTimeout(resolve, 25));
+        }
+    };
     const nativeMechanicsStep = async (request, character) => {
         if (request.step === "open" && !collectionVisit) {
-            const collected = await runCollectionSample(character, request);
-            if (collected) return { done: true };
+            const result = runCollectionSample(character, request);
+            const started = collectionVisit;
+            if (started) {
+                return new Promise(resolve => {
+                    started.reply = resolve;
+                    const finish = () => {
+                        if (collectionVisit === started) collectionVisit = null;
+                        started.reply({ done: true });
+                    };
+                    result.then(finish, () => {
+                        summaryDiagnostic("summary_effects_panel");
+                        finish();
+                    });
+                });
+            }
+            if (await result) return { done: true };
+        }
+        if (collectionVisit || request.step === "point" || request.step === "continue") {
+            const visit = collectionVisit;
+            try {
+                return await collectionStep(visit, request, character);
+            } catch (error) {
+                const stage = visit?.historyStage || visit?.pcStage;
+                if (stage) reportDrawerLocalError(stage);
+                throw error;
+            }
         }
         if (!failedDirectMechanics || !sameMechanicsIdentity(failedDirectMechanics, character, request)) {
             return { done: true };
@@ -501,6 +543,13 @@
             || !sameMechanicsIdentity(nativeMechanicsVisit, character, request))) clearNativeMechanics();
         let visit = nativeMechanicsVisit;
         if (request.step !== "open" && !visit) throw new Error("summary_effects_game_busy");
+        if (visit?.expected && request.step !== "open") {
+            await waitForBackgroundPointer(visit);
+            if (nativeMechanicsVisit !== visit) throw new Error("summary_effects_game_busy");
+            if (!visit.interrupted && !visit.expected && (request.step === "boosts" || request.step === "close")) {
+                return { locate: true };
+            }
+        }
         if (visit?.interrupted) return stopNativeMechanics(visit);
         if (request.step === "open") {
             if (visit) return { done: true };
@@ -749,6 +798,8 @@
         if (!validHistory || !validCounts || !validMissingCalculator || !fresh) {
             return { species_history: null, pc_counts: null };
         }
+        // Missing leaves the previous reading on its own clock. Null explicitly clears it.
+        if (sample.historyPending && counts && !history) return { pc_counts: counts };
         return {
             species_history: history && targetName === history.name ? history : null,
             pc_counts: counts,
@@ -756,7 +807,95 @@
                 ? { collection_missing_calculator: sample.collection_missing_calculator } : {}),
         };
     };
-    const collectionBlocker = panel => {
+    // The host authorizes each position separately, after any slow page read.
+    const collectionStep = async (visit, request, character) => {
+        if (!visit?.resume || visit.interrupted || !sameMechanicsIdentity(visit, character, request)) {
+            throw new Error("summary_effects_game_busy");
+        }
+        if (request.step === "point" && !visit.expected && !visit.proof) {
+            const { menuSelector } = visit;
+            const element = visit.resolveControl ? visit.resolveControl() : collectionMenuControl(visit.control, menuSelector);
+            if (!element && visit.resolveControl && !visit.cleanupMode && visit.wrapper?.isConnected
+                && collectionSafe(visit, collectionHistoryWindow())) {
+                // A point request can return only a pointer or done. Resolve the cleanup step here.
+                const cleanup = await new Promise(resolve => {
+                    visit.reply = resolve;
+                    visit.resume("missed");
+                });
+                return cleanup.locate ? collectionStep(visit, request, character) : cleanup;
+            }
+            if (!element) throw new Error("summary_effects_panel");
+            const panel = element.closest('[data-win="pc"], [data-win="capman"]');
+            if (!element.isConnected || !collectionSafe(visit, panel)
+                || (visit.away && ordinaryAwayClose() !== element)) throw new Error("summary_effects_panel");
+            const pointer = pointFor(element, ORIGIN, !!panel);
+            if (element.matches('button[data-act="catchManage"]')) {
+                const menu = element.closest("#hud-pmenu.open");
+                if (!menu) throw new Error("summary_effects_panel");
+                visit.listChanged = false;
+                visit.listObserver = new MutationObserver(records => {
+                    for (const { addedNodes } of records) {
+                        for (const node of addedNodes) {
+                            const view = node.matches?.(".cmg") ? node : node.querySelector?.(".cmg");
+                            if (!view) continue;
+                            if (visit.initialList && visit.initialList !== view) visit.listChanged = true;
+                            visit.initialList = view;
+                        }
+                    }
+                });
+                visit.listObserver.observe(document.body, { childList: true, subtree: true });
+            }
+            visit.expected = { step: "point", element, menuSelector, x: pointer.x, y: pointer.y, until: Date.now() + 750 };
+            if (visit.away) dismissedAway.add(visit.away);
+            return { pointer };
+        }
+        if (request.step === "continue") await waitForBackgroundPointer(visit);
+        // Keep the host exchange open for cleanup of our own sheet after a lost click.
+        if (request.step === "continue" && visit.expected && !visit.interrupted && !visit.cleanupMode
+            && visit.wrapper?.isConnected && (visit.control.closest(".modal") === visit.wrapper
+                || (visit.resolveControl && collectionHistoryWindow()?.closest(".modal") === visit.wrapper))) {
+            visit.expected = null;
+            return new Promise(resolve => {
+                visit.reply = resolve;
+                visit.resume("missed");
+            });
+        }
+        if (request.step !== "continue" || visit.interrupted || visit.proof?.step !== "point"
+            || Date.now() - visit.proof.at > 2000) throw new Error("summary_effects_game_busy");
+        return new Promise(resolve => {
+            visit.reply = resolve;
+            visit.resume(true);
+        });
+    };
+    const clickCollection = async (visit, element, resolveControl = null) => {
+        if (!visit.native) return element.click();
+        await Promise.resolve();
+        const delivered = await new Promise(resolve => {
+            const timer = setTimeout(() => visit.resume(false), 2500);
+            visit.control = element;
+            visit.resolveControl = resolveControl;
+            visit.menuSelector = element.matches("button.hud-pmenu-btn")
+                ? 'button.hud-pmenu-btn[data-act="playerMenu"][aria-expanded="' + element.getAttribute("aria-expanded") + '"]'
+                : element.matches('button[data-act="catchManage"]')
+                    ? '#hud-pmenu.open button[data-act="catchManage"]' : null;
+            visit.proof = null;
+            visit.resume = success => {
+                clearTimeout(timer);
+                visit.resume = null;
+                resolve(success);
+            };
+            visit.reply({ locate: true });
+        });
+        if (delivered === "missed") throw new Error("summary_effects_game_busy");
+        if (!delivered || visit.interrupted || visit.proof?.quietUntil !== quietUntil) {
+            visit.interrupted = true;
+            if (!delivered && (visit.historyStage || visit.pcStage)) {
+                reportDrawerLocalError(visit.historyStage || visit.pcStage);
+            }
+            throw new Error("summary_effects_game_busy");
+        }
+    };
+    const collectionBlocker = (panel, away = null) => {
         if (document.querySelector('.hud-auto-panel.open, [data-panel="auto"], [data-panel="settings"]')) {
             return "summary_effects_settings";
         }
@@ -764,7 +903,7 @@
             return "summary_effects_activity";
         }
         const wrapper = panel?.closest(".modal");
-        const belongsToVisit = element => element === panel || element === wrapper
+        const belongsToVisit = element => element === panel || element === wrapper || element === away
             || (wrapper && wrapper.contains(element) && element.matches("#pc-filters"));
         if (screenPanels().some(element => !belongsToVisit(element))) return "summary_effects_panel";
         if (textElements(awayBlockers).some(element => !belongsToVisit(element))) {
@@ -786,10 +925,11 @@
             || !isCurrentDocument() || visit.token !== documentToken || visit.href !== documentHref
             || visit.character !== readCharacter() || !lastIdentity || document.readyState !== "complete"
             || document.visibilityState !== "visible" || reloading || drawer?.isOpen?.()
-            || marketHasPending() || now < quietUntil || !Number.isFinite(deadline) || now >= deadline
+            || marketHasPending() || (now < quietUntil && visit.lastClickQuiet !== quietUntil)
+            || !Number.isFinite(deadline) || now >= deadline
             || document.querySelector(':is(input, textarea, [contenteditable]):focus')
             ) return false;
-        if (collectionBlocker(panel)) return false;
+        if (collectionBlocker(panel, visit.away)) return false;
         const wrapper = panel?.closest(".modal");
         return !panel || (isVisible(panel) && wrapper && (!visit.wrapper || visit.wrapper === wrapper));
     };
@@ -856,7 +996,10 @@
             || !collectionSafe(visit, panel) || panel.closest(".modal") !== wrapper) return false;
         const close = collectionCloseButton(panel);
         if (!close) return false;
-        close.click();
+        await clickCollection(visit, close, () => {
+            const current = panel.matches('[data-win="capman"]') ? collectionHistoryWindow() : collectionPcWindow();
+            return current?.closest(".modal") === wrapper ? collectionCloseButton(current) : null;
+        });
         const overallDeadline = visit.cleanupMode ? visit.cleanupPhaseDeadlineAt ?? visit.cleanupDeadlineAt
             : visit.phaseDeadline ?? visit.deadlineAt;
         const deadline = Math.min(Date.now() + 500, overallDeadline);
@@ -873,7 +1016,7 @@
         visit.pcStage = "summary_collection_pc_button";
         const launchers = textElements('.hud-topbar button[data-act="pc"]', enabled);
         if (launchers.length !== 1) return null;
-        visit.phaseDeadline = Math.min(visit.deadlineAt, Date.now() + COLLECTION_PC_BUDGET);
+        visit.phaseDeadline = Math.min(visit.deadlineAt, Date.now() + (visit.native ? 6000 : COLLECTION_PC_BUDGET));
         let wrapper = null;
         let firstPage = null;
         let complete = false;
@@ -881,9 +1024,12 @@
         const ids = new Set();
         try {
             visit.pcStage = "summary_collection_pc_open";
-            launchers[0].click();
+            await clickCollection(visit, launchers[0]);
             let panel = await waitForCollection(visit, collectionPcWindow, collectionPcWindow, 1800);
-            if (!panel) return null;
+            if (!panel) {
+                if (!visit.interrupted && collectionSafe(visit)) requireNativeCollection = true;
+                return null;
+            }
             wrapper = panel.closest(".modal");
             visit.wrapper = wrapper;
             if (!wrapper || !collectionSafe(visit, panel)) return null;
@@ -919,7 +1065,7 @@
                         ?? [...panel.querySelectorAll('[data-pc-page="1"]')]
                             .find(button => enabled(button) && isVisible(button));
                     if (!next) return null;
-                    next.click();
+                    await clickCollection(visit, next);
                     const nextPage = page + 1;
                     const moved = await waitForCollection(visit, () => {
                         const current = collectionPcWindow();
@@ -935,7 +1081,7 @@
             return counts;
         } finally {
             visit.cleanupMode = true;
-            const phaseDeadline = Math.min(visit.cleanupDeadlineAt, Date.now() + 350);
+            const phaseDeadline = Math.min(visit.cleanupDeadlineAt, Date.now() + (visit.native ? 3000 : 350));
             visit.cleanupPhaseDeadlineAt = phaseDeadline;
             let panel = collectionPcWindow();
             if (firstPage && panel && wrapper && panel.closest(".modal") === wrapper
@@ -953,7 +1099,7 @@
                             .find(button => enabled(button) && isVisible(button));
                     if (!previous) break;
                     const expected = info.page - 1;
-                    previous.click();
+                    await clickCollection(visit, previous);
                     const moved = await waitForCollection(visit, () => {
                         const current = collectionPcWindow();
                         const count = collectionCount(current?.querySelector('[data-pc-zone="box"] .t5-count')?.textContent);
@@ -1017,7 +1163,7 @@
         if (panel.querySelector("[data-cmg-back]")) {
             const back = panel.querySelectorAll("[data-cmg-back]");
             if (back.length !== 1) return false;
-            back[0].click();
+            await clickCollection(visit, back[0]);
             panel = await waitForCollection(visit, () => collectionHistoryWindow()?.querySelector("input[data-cmg-q]")
                 ? collectionHistoryWindow() : null, collectionHistoryWindow);
             if (!panel) return false;
@@ -1025,7 +1171,7 @@
         let tab = panel.querySelector(`button[data-cmg-tab="${snapshot.tab}"]`);
         if (!tab) return false;
         if (tab.getAttribute("aria-selected") !== "true") {
-            tab.click();
+            await clickCollection(visit, tab);
             panel = await waitForCollection(visit, () => {
                 const current = collectionHistoryWindow();
                 return current?.querySelector(`button[data-cmg-tab="${snapshot.tab}"][aria-selected="true"]`)
@@ -1061,7 +1207,7 @@
                 .find(candidate => enabled(candidate) && isVisible(candidate));
             if (!button) return false;
             const expected = Number(currentPage[1]) + direction;
-            button.click();
+            await clickCollection(visit, button);
             panel = await waitForCollection(visit, () => {
                 const current = collectionHistoryWindow();
                 const value = /^\s*(\d+)\s*\/\s*(\d+)\s*$/u.exec(normalize(
@@ -1088,17 +1234,20 @@
         let historyWasOpen = null;
         let result = null;
         try {
-            menuButtons[0].click();
+            await clickCollection(visit, menuButtons[0]);
             menu = await waitForCollection(visit, () => {
                 const menus = [...document.querySelectorAll("#hud-pmenu.open")].filter(isVisible);
                 return menus.length === 1 ? menus[0] : null;
             });
-            if (!menu) return null;
+            if (!menu) {
+                if (!visit.interrupted && collectionSafe(visit)) requireNativeCollection = true;
+                return null;
+            }
             const entries = [...menu.querySelectorAll('button[data-act="catchManage"]')]
                 .filter(button => isVisible(button) && enabled(button));
             if (entries.length !== 1 || !collectionSafe(visit)) return null;
             visit.historyStage = "summary_collection_manager";
-            entries[0].click();
+            await clickCollection(visit, entries[0]);
             panel = collectionHistoryWindow()
                 ?? await waitForCollection(visit, collectionHistoryWindow, collectionHistoryWindow, 1200);
             if (!panel) return null;
@@ -1115,7 +1264,7 @@
             panel = await waitForCollection(visit, () => {
                 const current = collectionHistoryWindow();
                 const view = current?.querySelector(".cmg");
-                return view && view !== initial ? current : null;
+                return view && (view !== initial || visit.listChanged) ? current : null;
             }, collectionHistoryWindow, 2500);
             if (!panel) return null;
             visit.historyStage = "summary_collection_species";
@@ -1135,7 +1284,7 @@
             let shinyTab = current.querySelectorAll('button[data-cmg-tab="s"]');
             if (shinyTab.length !== 1 || !enabled(shinyTab[0])) return null;
             if (shinyTab[0].getAttribute("aria-selected") !== "true") {
-                shinyTab[0].click();
+                await clickCollection(visit, shinyTab[0]);
                 current = await waitForCollection(visit, () => {
                     const view = collectionHistoryWindow();
                     return view?.querySelector('button[data-cmg-tab="s"][aria-selected="true"]') ? view : null;
@@ -1150,7 +1299,16 @@
             const dex = matches[0].dataset.cmgDex;
             if (!/^\d{1,4}$/u.test(dex)) return null;
             visit.historyStage = "summary_collection_history";
-            matches[0].click();
+            // The game can repaint the entire list while the host prepares the pointer.
+            await clickCollection(visit, matches[0], () => {
+                const view = collectionHistoryWindow();
+                if (!view || view.closest(".modal") !== wrapper
+                    || !view.querySelector('button[data-cmg-tab="s"][aria-selected="true"]')) return null;
+                const rows = textElements("button.cmg-tr[data-cmg-dex]", row => row.dataset.cmgDex === dex
+                    && collectionFoldName(row.querySelector(".cmg-mon-x > strong")?.textContent)
+                        === collectionFoldName(targetName), view);
+                return rows.length === 1 && enabled(rows[0]) ? rows[0] : null;
+            });
             current = await waitForCollection(visit, () => {
                 const view = collectionHistoryWindow();
                 return view?.querySelector(".cmg-calc-panel") ? view : null;
@@ -1193,7 +1351,7 @@
             return result;
         } finally {
             visit.cleanupMode = true;
-            visit.cleanupPhaseDeadlineAt = Math.min(visit.cleanupDeadlineAt, Date.now() + 350);
+            visit.cleanupPhaseDeadlineAt = Math.min(visit.cleanupDeadlineAt, Date.now() + (visit.native ? 3000 : 350));
             panel = collectionHistoryWindow();
             const details = panel?.querySelectorAll('details[data-cmg-section="history"]') ?? [];
             if (details.length === 1 && historyWasOpen !== null && details[0].open !== historyWasOpen
@@ -1210,46 +1368,55 @@
             } else if (menu?.isConnected && menu.classList.contains("open")
                 && !visit.interrupted && collectionSafe(visit)) {
                 const toggle = textElements("button.hud-pmenu-btn", enabled);
-                if (toggle.length === 1) toggle[0].click();
+                if (toggle.length === 1) await clickCollection(visit, toggle[0]);
             }
             visit.wrapper = null;
             visit.cleanupMode = false;
         }
     };
-    const runCollectionSample = async (character, request, nativeVisit = null) => {
+    let requireNativeCollection = false;
+    const runCollectionSample = async (character, request) => {
         const now = Date.now();
-        if (collectionVisit || now - lastCollectionAttemptAt < COLLECTION_SAMPLE_INTERVAL
+        const away = textElements(awayPane)[0];
+        if (collectionVisit || now < nextCollectionAt
             || nativeMechanicsVisit
             || sendingSummary?.token === documentToken || !lastIdentity || !character
             || !isCurrentDocument() || readCharacter() !== character || document.visibilityState !== "visible"
             || document.readyState !== "complete" || !handlingRequest || reloading || drawer?.isOpen?.()
             || marketHasPending() || now < quietUntil
             || document.querySelector(':is(input, textarea, [contenteditable]):focus')
-            || collectionBlocker(null)) return false;
+            || collectionBlocker(null, away)) return false;
+        // Direct visits share one eight-second reply. Native visits yield before every click.
+        const native = !!away || requireNativeCollection;
+        const deadlineAt = now + (native ? 12000 : COLLECTION_SAMPLE_BUDGET);
         const visit = {
             character, token: documentToken, href: documentHref,
-            nativeReserved: true, request, nativeVisit, interrupted: false,
-            deadlineAt: now + COLLECTION_SAMPLE_BUDGET,
-            cleanupDeadlineAt: now + COLLECTION_SAMPLE_BUDGET + COLLECTION_CLEANUP_BUDGET,
+            nativeReserved: true, native, away, interrupted: false, deadlineAt,
+            cleanupDeadlineAt: deadlineAt + (native ? 3500 : COLLECTION_CLEANUP_BUDGET),
         };
-        lastCollectionAttemptAt = now;
+        nextCollectionAt = now + COLLECTION_SAMPLE_INTERVAL;
         collectionVisit = visit;
-        const targetName = collectionTargetName();
         let pcCounts = null;
         let speciesHistory = null;
+        let requestedTarget = null;
         try {
+            if (away) {
+                await clickCollection(visit, ordinaryAwayClose());
+                visit.away = null;
+                if (!collectionSafe(visit)) return true;
+            }
             pcCounts = await samplePcCounts(visit);
             if (!visit.interrupted && collectionSafe(visit)) {
-                const currentName = collectionTargetName();
-                speciesHistory = currentName && currentName === targetName
-                    ? await sampleSpeciesHistory(visit, currentName) : null;
+                requestedTarget = collectionTargetName();
+                if (requestedTarget) speciesHistory = await sampleSpeciesHistory(visit, requestedTarget);
             }
         } catch {
             // A failed public UI read is represented as an unavailable sample below.
         } finally {
-            const validScope = !visit.interrupted && isCurrentDocument() && visit.token === documentToken
+            visit.listObserver?.disconnect();
+            const sameScope = () => isCurrentDocument() && visit.token === documentToken
                 && visit.href === documentHref && visit.character === readCharacter();
-            if (validScope) {
+            if (!visit.interrupted && sameScope()) {
                 visit.cleanupMode = true;
                 const lingeringPc = collectionPcWindow();
                 const lingeringHistory = collectionHistoryWindow();
@@ -1264,8 +1431,16 @@
                 if (!speciesHistory && visit.historyStage && !visit.collectionMissingCalculator) {
                     reportDrawerLocalError(visit.historyStage);
                 }
-                const currentTarget = collectionTargetName();
+            }
+            const currentTarget = collectionTargetName();
+            const pending = visit.native && !visit.collectionMissingCalculator && !speciesHistory
+                && Boolean(requestedTarget || currentTarget);
+            const retry = visit.native && (!pcCounts || pending) && !collectionRetry && sameScope();
+            if (retry) nextCollectionAt = Date.now() + 10_000;
+            collectionRetry = retry;
+            if (sameScope() && (!visit.interrupted || (pcCounts && !visit.interruptedCode))) {
                 collectionPublication = {
+                    historyPending: pending || (!currentTarget && !visit.collectionMissingCalculator),
                     character, token: visit.token, href: visit.href, at: Date.now(),
                     species_history: speciesHistory && currentTarget === speciesHistory.name
                         ? speciesHistory : null,
@@ -1276,6 +1451,7 @@
                 if (sendingSummary?.token === documentToken) sendingSummary.again = true;
                 else void publishSummary();
             }
+            if (!visit.native && requireNativeCollection && !pcCounts && !speciesHistory) nextCollectionAt = 0;
             if (collectionVisit === visit) collectionVisit = null;
         }
         return true;
@@ -1348,7 +1524,8 @@
             const latest = {
                 effects: effects.length === 5 ? effects : [], boosts, hunt, hunt_target: target, missing_calculator: missing,
             };
-            const collection = collectionFields(collectionPublication, character, token, documentHref,
+            const sample = collectionPublication;
+            const collection = collectionFields(sample, character, token, documentHref,
                 target?.name ?? null, Date.now());
             if (collection) Object.assign(latest, collection);
             const serialized = JSON.stringify([character, latest]);
@@ -1360,8 +1537,7 @@
                 lastSummary = serialized;
                 reportedMissingCalculator = !!missing;
                 publishedSummaryAt = Date.now();
-                if (collectionPublication && collectionPublication.token === token
-                    && collectionPublication.character === character && collectionPublication.href === documentHref) {
+                if (collection && collectionPublication === sample) {
                     collectionPublication = null;
                 }
                 return true;
@@ -1403,7 +1579,7 @@
                 && validGameHref(request.document_href) && request.document_href === documentHref
                 && typeof request.document_token === "string" && request.document_token.length > 0
                 && request.document_token.length <= 128 && request.document_token === documentToken
-                && ["open", "boosts", "close", "verify"].includes(request.step);
+                && ["open", "boosts", "close", "verify", "point", "continue"].includes(request.step);
         }
         if (request.action === "recover_game") {
             return hasExactKeys(request, ["action", "origin", "document_href", "document_token"])
