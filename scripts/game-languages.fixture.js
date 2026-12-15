@@ -512,6 +512,8 @@ async function verifyCollectionVisit(token) {
     pc.onclick = () => slowPage(1);
     await probe();
     equal(pages, 3, "PC budget elapsed during pagination");
+    expect(messages.some(m => m.type === "pokeafk.hub.dev.activity" && m.code === "summary_collection_pc_page"),
+        "incomplete PC page has a scoped diagnostic");
     expect(modal.hidden, "PC closed after read deadline");
     equal(frame()?.pc_counts, null, "incomplete PC is unavailable");
     equal([boughtCount, soldCount, restoreCount], [0, 0, 0], "collection query left Hunt intact");

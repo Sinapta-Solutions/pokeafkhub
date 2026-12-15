@@ -138,6 +138,15 @@ mod local {
             "summary_effects_mechanics_unavailable" => ("info", "Resumo · Bônus · O painel Mecânicas não abriu."),
             "summary_effects_boosts_unavailable" => ("info", "Resumo · Bônus · Aba Boosts indisponível."),
             "summary_effects_values_unavailable" => ("info", "Resumo · Bônus · Leitura incompleta dos cinco bônus."),
+            "summary_collection_pc_button" => ("info", "Resumo · Coleção · Botão do PC indisponível."),
+            "summary_collection_pc_open" => ("info", "Resumo · Coleção · O PC não abriu."),
+            "summary_collection_pc_box" => ("info", "Resumo · Coleção · Contagem do PC indisponível ou com filtro."),
+            "summary_collection_pc_page" => ("info", "Resumo · Coleção · Página do PC incompleta."),
+            "summary_collection_menu" => ("info", "Resumo · Coleção · Menu de captura indisponível."),
+            "summary_collection_manager" => ("info", "Resumo · Coleção · O painel de capturas não abriu."),
+            "summary_collection_list" => ("info", "Resumo · Coleção · Lista de capturas indisponível."),
+            "summary_collection_species" => ("info", "Resumo · Coleção · Espécie não localizada na lista Shiny."),
+            "summary_collection_history" => ("info", "Resumo · Coleção · Histórico Shiny incompleto."),
             _ => return,
         };
         super::emit(

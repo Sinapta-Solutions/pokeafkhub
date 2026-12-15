@@ -35,6 +35,15 @@ const CONTENT_ACTIVITY_CODES = new Set([
     "summary_effects_mechanics_unavailable",
     "summary_effects_boosts_unavailable",
     "summary_effects_values_unavailable",
+    "summary_collection_pc_button",
+    "summary_collection_pc_open",
+    "summary_collection_pc_box",
+    "summary_collection_pc_page",
+    "summary_collection_menu",
+    "summary_collection_manager",
+    "summary_collection_list",
+    "summary_collection_species",
+    "summary_collection_history",
 ]);
 const DEV_ACTIVITY_CODES = new Set([
     ...CONTENT_ACTIVITY_CODES,

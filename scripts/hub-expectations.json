@@ -399,7 +399,7 @@
   },
   {
     "id": "historico-por-especie",
-    "expect": "O histórico Shiny corresponde à espécie atual. As contagens do PC e da espécie expiram separadamente e são isoladas por conta e documento.",
+    "expect": "O histórico Shiny corresponde à espécie atual. As contagens do PC e da espécie expiram separadamente e são isoladas por conta e documento. Página incompleta do PC gera diagnóstico local sem dados do jogador.",
     "rust": [
       "chrome_dashboard::tests::summary_current_count_samples_keep_independent_scope_and_age",
       "chrome_dashboard::tests::summary_legacy_pc_fallback_requires_matching_character_and_no_current_probe"

@@ -870,6 +870,7 @@
     };
     const samplePcCounts = async visit => {
         if (!collectionSafe(visit)) return null;
+        visit.pcStage = "summary_collection_pc_button";
         const launchers = textElements('.hud-topbar button[data-act="pc"]', enabled);
         if (launchers.length !== 1) return null;
         visit.phaseDeadline = Math.min(visit.deadlineAt, Date.now() + COLLECTION_PC_BUDGET);
@@ -879,12 +880,14 @@
         const counts = [0, 0];
         const ids = new Set();
         try {
+            visit.pcStage = "summary_collection_pc_open";
             launchers[0].click();
             let panel = await waitForCollection(visit, collectionPcWindow, collectionPcWindow, 1800);
             if (!panel) return null;
             wrapper = panel.closest(".modal");
             visit.wrapper = wrapper;
             if (!wrapper || !collectionSafe(visit, panel)) return null;
+            visit.pcStage = "summary_collection_pc_box";
             const box = panel.querySelector('[data-pc-zone="box"]');
             const total = collectionCount(box?.querySelector(".t5-count")?.textContent);
             if (total === null || Math.ceil(total / 40) > COLLECTION_MAX_PAGES) return null;
@@ -894,6 +897,7 @@
                 || filter.classList.contains("on") || filter.querySelector(".t5-pc-fn")))
                 || (selected && selected.getAttribute("aria-pressed") === "true")
                 || panel.querySelector("#pc-filters, .pcx-sale, .pcx-sale-note, .mart-batch-confirm, .mart-confirm")) return null;
+            visit.pcStage = "summary_collection_pc_page";
             const first = collectionPage(panel, 1, total);
             if (!first) return null;
             firstPage = first.info.page;
@@ -1074,6 +1078,7 @@
     const sampleSpeciesHistory = async (visit, targetName) => {
         if (!collectionSafe(visit)) return null;
         visit.phaseDeadline = visit.deadlineAt;
+        visit.historyStage = "summary_collection_menu";
         const menuButtons = textElements("button.hud-pmenu-btn", enabled);
         if (menuButtons.length !== 1 || document.querySelector("#hud-pmenu.open")) return null;
         let menu = null;
@@ -1092,6 +1097,7 @@
             const entries = [...menu.querySelectorAll('button[data-act="catchManage"]')]
                 .filter(button => isVisible(button) && enabled(button));
             if (entries.length !== 1 || !collectionSafe(visit)) return null;
+            visit.historyStage = "summary_collection_manager";
             entries[0].click();
             panel = collectionHistoryWindow()
                 ?? await waitForCollection(visit, collectionHistoryWindow, collectionHistoryWindow, 1200);
@@ -1099,6 +1105,7 @@
             wrapper = panel.closest(".modal");
             visit.wrapper = wrapper;
             if (!wrapper || !collectionSafe(visit, panel)) return null;
+            visit.historyStage = "summary_collection_list";
             snapshot = historyPanelSnapshot(panel);
             if (!snapshot) return null;
 
@@ -1111,6 +1118,7 @@
                 return view && view !== initial ? current : null;
             }, collectionHistoryWindow, 2500);
             if (!panel) return null;
+            visit.historyStage = "summary_collection_species";
             let current = panel;
             if (snapshot.missing) {
                 if (!setCollectionInput(current, "input[data-cmg-missing]", false, "checked")) return null;
@@ -1141,6 +1149,7 @@
             if (matches.length !== 1 || !enabled(matches[0])) return null;
             const dex = matches[0].dataset.cmgDex;
             if (!/^\d{1,4}$/u.test(dex)) return null;
+            visit.historyStage = "summary_collection_history";
             matches[0].click();
             current = await waitForCollection(visit, () => {
                 const view = collectionHistoryWindow();
@@ -1251,6 +1260,10 @@
                 }
                 visit.wrapper = null;
                 visit.cleanupMode = false;
+                if (!pcCounts && visit.pcStage) reportDrawerLocalError(visit.pcStage);
+                if (!speciesHistory && visit.historyStage && !visit.collectionMissingCalculator) {
+                    reportDrawerLocalError(visit.historyStage);
+                }
                 const currentTarget = collectionTargetName();
                 collectionPublication = {
                     character, token: visit.token, href: visit.href, at: Date.now(),
