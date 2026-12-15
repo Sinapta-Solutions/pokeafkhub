@@ -48,7 +48,7 @@ jobs:
       - name: Instalar dependências
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap sway wtype libgtk-4-dev libgtk4-layer-shell-dev libwebkitgtk-6.0-dev
+          sudo apt-get install -y bubblewrap sway wtype grim gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav libgtk-4-dev libgtk4-layer-shell-dev libwebkitgtk-6.0-dev
           pkg-config --modversion gtk4 gtk4-layer-shell-0
           rustup toolchain install stable --profile minimal
           rustc +stable --version
@@ -69,11 +69,12 @@ jobs:
           POKEHUB_TEST_CHROMIUM: ${{ steps.drawer-chrome.outputs.chrome-path }}
           CHANNEL: ${{ steps.version.outputs.channel }}
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          POKEAFK_HUB_RELEASE: ${{ steps.version.outputs.tag }}
           POKEAFK_TELEMETRY_URL: ${{ vars.POKEAFK_TELEMETRY_URL }}
         run: |
           features=()
           if [[ "$CHANNEL" == dev ]]; then features=(--features dev-logs); fi
-          POKEAFK_HUB_RELEASE="$TAG" cargo +stable build --locked --release --bin pokeafk-hub "${features[@]}"
+          cargo +stable build --locked --release --bin pokeafk-hub "${features[@]}"
           scripts/package-release target/release/pokeafk-hub "$TAG" "$CHANNEL" "$RUNNER_TEMP/release"
           scripts/release-notes.py "$TAG" "$BASE" "$RUNNER_TEMP/release"
           cat "$RUNNER_TEMP/release/release-notes.md" >> "$GITHUB_STEP_SUMMARY"

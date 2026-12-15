@@ -671,6 +671,7 @@ impl Account {
 
     pub(super) fn save(&mut self) -> bool {
         let was = self.saved.serial;
+        let was_failed = self.write_failed;
         let result = (|| -> io::Result<()> {
             let file = self
                 .file
@@ -706,6 +707,15 @@ impl Account {
         })();
         if result.is_err() {
             self.saved.serial = was;
+            if !was_failed
+                && let Some(state) = self.file.as_deref().and_then(|file| file.ancestors().nth(3))
+            {
+                // profile_file stores the profile below state/automacao/twitch.
+                crate::chrome_telemetry::report_failure(
+                    state,
+                    crate::chrome_telemetry::Diagnostic::LiveProfilePersistFailed,
+                );
+            }
         } else {
             self.new_file = false;
         }

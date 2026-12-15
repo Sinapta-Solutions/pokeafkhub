@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import socket
 import tempfile
@@ -24,6 +25,16 @@ ACTOR = "fixture-intake"
 
 class Response(io.BytesIO):
     status = 200
+
+
+class ContractTests(unittest.TestCase):
+    def test_every_hub_diagnostic_matches_the_receiver(self):
+        source = (Path(__file__).parents[1] / "src/chrome_telemetry.rs").read_text()
+        fields = re.findall(
+            r'Self::\w+\s*=>\s*\{?\s*\(\s*"(\w+)"\s*,\s*"(\w+)"\s*,\s*"(\w+)"\s*,?\s*\)',
+            source,
+        )
+        self.assertCountEqual(fields, intake["ALLOWED_ERRORS"])
 
 
 class IntakeHTTPTests(unittest.TestCase):
@@ -80,19 +91,41 @@ class IntakeHTTPTests(unittest.TestCase):
                 response = client.recv(128)
         self.assertIn(response, (b"",))
 
-    def test_accepts_only_sanitized_purchase_and_sale_diagnostics(self):
-        purchase = {**EVENT, "code": "purchase_checkout_failed", "component": "purchase", "stage": "checkout"}
-        sale = {**EVENT, "code": "sale_receipt_unconfirmed", "component": "sale", "stage": "receipt"}
-        for event in (purchase, sale):
-            with self.subTest(event=event["code"]):
+    def test_accepts_only_sanitized_diagnostic_allowlist(self):
+        diagnostics = (
+            ("update_check_failed", "updater", "check"),
+            ("purchase_failed", "purchase", "run"),
+            ("purchase_checkout_failed", "purchase", "checkout"),
+            ("purchase_receipt_unconfirmed", "purchase", "receipt"),
+            ("sale_failed", "sale", "run"),
+            ("sale_receipt_unconfirmed", "sale", "receipt"),
+            ("update_download_failed", "updater", "download"),
+            ("update_verify_failed", "updater", "verify"),
+            ("update_publish_failed", "updater", "publish"),
+            ("update_worker_start_failed", "updater", "worker_start"),
+            ("offline_read_failed", "automation", "offline_read"),
+            ("offline_write_failed", "automation", "offline_write"),
+            ("summary_read_failed", "summary", "read"),
+            ("summary_reset_failed", "summary", "reset"),
+            ("live_account_launch_failed", "lives", "account_launch"),
+            ("live_playback_load_failed", "lives", "playback_load"),
+            ("live_profile_persist_failed", "lives", "profile_persist"),
+            ("live_reward_timeout", "lives", "reward_check"),
+        )
+        self.assertTrue(set(diagnostics).issubset(intake["ALLOWED_ERRORS"]))
+        for code, component, stage in diagnostics:
+            event = {**EVENT, "code": code, "component": component, "stage": stage}
+            with self.subTest(event=code):
                 self.assertEqual(self.post(json.dumps(event).encode()), 202)
                 self.assertEqual(self.post(json.dumps({**event, "account": 1}).encode()), 400)
                 self.assertEqual(self.post(json.dumps({**event, "message": "dados privados"}).encode()), 400)
-                self.assertEqual(self.post(json.dumps({**event, "stage": ["checkout"]}).encode()), 400)
+                self.assertEqual(self.post(json.dumps({**event, "stage": [stage]}).encode()), 400)
                 self.assertEqual(self.post(json.dumps({**event, "stage": "success"}).encode()), 400)
+        normal = {**EVENT, "code": "offline_default_used", "component": "automation", "stage": "offline_read"}
+        self.assertEqual(self.post(json.dumps(normal).encode()), 400)
         with contextlib.closing(intake["open_database"](self.database)) as connection:
             stored = {json.loads(payload)["code"] for (payload,) in connection.execute("SELECT payload FROM events")}
-        self.assertEqual(stored, {purchase["code"], sale["code"]})
+        self.assertEqual(stored, {code for code, _, _ in diagnostics})
 
 
 class QueueDrainTests(unittest.TestCase):

@@ -2050,6 +2050,12 @@ impl SummaryState {
                 }
                 Err(error) => {
                     self.shown_control_error.set(None);
+                    if occurrence {
+                        crate::chrome_telemetry::report_failure(
+                            self.dir.parent().unwrap_or(&self.dir),
+                            crate::chrome_telemetry::Diagnostic::SummaryReadFailed,
+                        );
+                    }
                     self.show_error(
                         account,
                         "resumo.leitura",
@@ -2516,6 +2522,10 @@ pub(crate) fn build_with_picker(
             match chrome_dashboard::reset(&state.dir, account) {
                 Ok(()) => state.refresh(unix_now(), true),
                 Err(error) => {
+                    crate::chrome_telemetry::report_failure(
+                        state.dir.parent().unwrap_or(&state.dir),
+                        crate::chrome_telemetry::Diagnostic::SummaryResetFailed,
+                    );
                     state.show_error(account, "resumo.zerar", "Falha ao zerar", &error, true)
                 }
             }

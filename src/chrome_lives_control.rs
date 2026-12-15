@@ -508,6 +508,14 @@ impl LivesPage {
             .await;
             if !matches!(outcome, Ok(Some(()))) {
                 if let Some(dir) = page.auto_dir.as_deref() {
+                    if outcome.is_err()
+                        && let Some(state) = dir.parent()
+                    {
+                        crate::chrome_telemetry::report_failure(
+                            state,
+                            crate::chrome_telemetry::Diagnostic::LiveRewardTimeout,
+                        );
+                    }
                     let reason = if outcome.is_err() {
                         "tempo esgotado"
                     } else {

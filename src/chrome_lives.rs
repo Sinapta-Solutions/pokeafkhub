@@ -2891,6 +2891,12 @@ impl LivesPage {
                     if let (Some(page), Some(window)) = (page.upgrade(), owned.upgrade()) {
                         if page.account.get() == account && page.is_current_login_view(&window, view)
                             && (platform != Platform::Kick || page.login_owner.get() == Some((account, platform))) {
+                            if let Some(dir) = page.media_dir.borrow().as_deref() {
+                                crate::chrome_telemetry::report_failure(
+                                    dir.parent().unwrap_or(dir),
+                                    crate::chrome_telemetry::Diagnostic::LiveAccountLaunchFailed,
+                                );
+                            }
                             if platform == Platform::Kick {
                                 toast.show("Página de login", "não carregou.");
                                 #[cfg(feature = "dev-logs")]
@@ -4281,6 +4287,7 @@ impl LivesPage {
         });
         view.connect_load_failed({
             let toast = self.error.clone();
+            let dir = diagnostic_dir.clone();
             let pending_uri = pending_uri.clone();
             let page = Rc::downgrade(self);
             let clear_balance_on_error = clear_balance_on_error.clone();
@@ -4292,6 +4299,20 @@ impl LivesPage {
                 let current = pending.as_deref().map_or_else(|| view.uri().as_deref() == Some(uri), |pending| pending == uri);
                 if view.parent().is_some() && current && uri != "about:blank" {
                     let was_mapped = view.is_mapped();
+                    let owned = page.upgrade().is_some_and(|page| {
+                        page.account.get() == account && page.shown_account.get() == account
+                            && page.media.borrow().as_ref().is_some_and(|(owner, media)| {
+                                *owner == account && media.player == view.clone()
+                            })
+                    });
+                    if code == "video" && was_mapped && owned
+                        && let Some(dir) = dir.as_deref()
+                    {
+                        crate::chrome_telemetry::report_failure(
+                            dir.parent().unwrap_or(dir),
+                            crate::chrome_telemetry::Diagnostic::LivePlaybackLoadFailed,
+                        );
+                    }
                     view.set_visible(false);
                     if was_mapped {
                         let offered = code == "video" && page.upgrade().is_some_and(|page| {

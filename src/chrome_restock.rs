@@ -5745,6 +5745,12 @@ fn inspect_effects(
     Err(SCREEN_PANEL.into())
 }
 
+fn report_offline_failure(dir: &Path, diagnostic: crate::chrome_telemetry::Diagnostic) {
+    if let Some(state) = dir.parent() {
+        crate::chrome_telemetry::report_failure(state, diagnostic);
+    }
+}
+
 fn serve_bridge(
     dir: &Path,
     account: u8,
@@ -5792,6 +5798,10 @@ fn serve_bridge(
             Err(_) => {
                 if !offline_settings_error_logged {
                     activity(dir, account, "aviso", "Conta offline", "Preferência offline indisponível.");
+                    report_offline_failure(
+                        dir,
+                        crate::chrome_telemetry::Diagnostic::OfflineReadFailed,
+                    );
                     offline_settings_error_logged = true;
                 }
                 None
@@ -5804,6 +5814,10 @@ fn serve_bridge(
             Err(_) => {
                 if !offline_state_error_logged {
                     activity(dir, account, "aviso", "Conta offline", "Estado offline inválido; aguardando recuperação segura.");
+                    report_offline_failure(
+                        dir,
+                        crate::chrome_telemetry::Diagnostic::OfflineReadFailed,
+                    );
                     offline_state_error_logged = true;
                 }
                 (None, true)
@@ -5847,6 +5861,10 @@ fn serve_bridge(
                         *state = previous;
                         if !offline_state_write_error_logged {
                             activity(dir, account, "erro", "Conta offline", "Não foi possível salvar o estado offline.");
+                            report_offline_failure(
+                                dir,
+                                crate::chrome_telemetry::Diagnostic::OfflineWriteFailed,
+                            );
                             offline_state_write_error_logged = true;
                         }
                     }
@@ -5888,6 +5906,10 @@ fn serve_bridge(
                         reconnecting_offline_manual = false;
                         if !offline_state_write_error_logged {
                             activity(dir, account, "erro", "Conta offline", "Não foi possível salvar o estado offline.");
+                            report_offline_failure(
+                                dir,
+                                crate::chrome_telemetry::Diagnostic::OfflineWriteFailed,
+                            );
                             offline_state_write_error_logged = true;
                         }
                     }
@@ -6028,6 +6050,10 @@ fn serve_bridge(
                         state.phase = previous;
                         if !offline_state_write_error_logged {
                             activity(dir, account, "erro", "Conta offline", "Não foi possível salvar a retomada.");
+                            report_offline_failure(
+                                dir,
+                                crate::chrome_telemetry::Diagnostic::OfflineWriteFailed,
+                            );
                             offline_state_write_error_logged = true;
                         }
                     }
@@ -6080,6 +6106,10 @@ fn serve_bridge(
                     Err(_) => {
                         if !offline_state_write_error_logged {
                             activity(dir, account, "erro", "Conta offline", "Não foi possível salvar o estado offline.");
+                            report_offline_failure(
+                                dir,
+                                crate::chrome_telemetry::Diagnostic::OfflineWriteFailed,
+                            );
                             offline_state_write_error_logged = true;
                         }
                     }
@@ -7024,7 +7054,7 @@ fn serve_bridge(
                     && let Some(state) = dir.parent()
                     && let Some(diagnostic) = notice.diagnostic(result_message.contains(CHECKOUT_DIAGNOSTIC))
                 {
-                    chrome_telemetry::report_automation_failure(state, diagnostic);
+                    chrome_telemetry::report_failure(state, diagnostic);
                 }
             } else {
                 status.message = result_message.clone();
@@ -7116,7 +7146,16 @@ fn serve_bridge(
                 if let Some(mut state) = current.clone() {
                     state.phase = chrome_restock_offline::Phase::ManualOnline;
                     chrome_restock_offline::write_account_state(dir, account, &state)
-                        .map_err(|error| error.to_string())?;
+                        .map_err(|error| {
+                            if !offline_state_write_error_logged {
+                                report_offline_failure(
+                                    dir,
+                                    crate::chrome_telemetry::Diagnostic::OfflineWriteFailed,
+                                );
+                                offline_state_write_error_logged = true;
+                            }
+                            error.to_string()
+                        })?;
                 }
             } else if enabled && (running_auto || new_visit || fresh_visit || retry_park) {
                 let expected = current.as_ref().is_none_or(|state| state.character == character);
@@ -7161,7 +7200,16 @@ fn serve_bridge(
                         state.park_attempts = state.park_attempts.saturating_add(1);
                         state.park_sent_at_ms = Some(epoch_milliseconds());
                         chrome_restock_offline::write_account_state(dir, account, &state)
-                            .map_err(|error| error.to_string())?;
+                            .map_err(|error| {
+                                if !offline_state_write_error_logged {
+                                    report_offline_failure(
+                                        dir,
+                                        crate::chrome_telemetry::Diagnostic::OfflineWriteFailed,
+                                    );
+                                    offline_state_write_error_logged = true;
+                                }
+                                error.to_string()
+                            })?;
                         let frame = json!({
                             "type": OFFLINE_TYPE,
                             "action": "park",

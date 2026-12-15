@@ -11,6 +11,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -21,6 +22,7 @@ const MAX_EXTRACTED: u64 = 256 * 1024 * 1024;
 const MAX_FILES: usize = 512;
 const INTERVAL: Duration = Duration::from_secs(15 * 60);
 const INSTALLED_RELEASE: &str = "installed-release";
+static UPDATE_FAILURE: Mutex<Option<crate::chrome_telemetry::Diagnostic>> = Mutex::new(None);
 
 type Version = [u64; 3];
 type Transport<'a> = dyn Fn(&str, bool) -> Command + 'a;
@@ -486,6 +488,13 @@ fn log_failure(
     crate::chrome_activity::emit(automation, None, "erro", event, &message);
 }
 
+fn report_update_failure_once(state: &Path, diagnostic: crate::chrome_telemetry::Diagnostic) {
+    let mut last = UPDATE_FAILURE.lock().unwrap_or_else(|err| err.into_inner());
+    if crate::chrome_activity::error_episode(&mut last, Some(diagnostic)) {
+        crate::chrome_telemetry::report_failure(state, diagnostic);
+    }
+}
+
 fn prepare(
     installation: &Installation,
     automation: &Path,
@@ -530,12 +539,8 @@ fn prepare(
         }
         let asset = format!("pokeafk-hub-{}.tar.gz", platform());
         let selection = candidate(transport, dev, &asset).inspect_err(|_| {
-            if let (Some(state), Some(build)) = (
-                installation.root.parent(),
-                option_env!("POKEAFK_HUB_RELEASE").filter(|tag| version(tag, dev).is_some()),
-            ) && crate::chrome_telemetry::report_update_check(state, build).is_err()
-            {
-                eprintln!("O Hub não conseguiu enviar o diagnóstico opcional.");
+            if let Some(state) = installation.root.parent() {
+                report_update_failure_once(state, crate::chrome_telemetry::Diagnostic::UpdateCheck);
             }
         });
         let Some((order, release)) = selection? else {
@@ -669,6 +674,17 @@ fn prepare(
     })();
     if let Err(error) = &result {
         log_failure(automation, stage, release_tag.as_deref(), error.kind());
+        let diagnostic = match stage {
+            UpdateStage::Search => None,
+            UpdateStage::Download => Some(crate::chrome_telemetry::Diagnostic::UpdateDownloadFailed),
+            UpdateStage::Verify => Some(crate::chrome_telemetry::Diagnostic::UpdateVerifyFailed),
+            UpdateStage::Publish => Some(crate::chrome_telemetry::Diagnostic::UpdatePublishFailed),
+        };
+        if let (Some(state), Some(diagnostic)) = (installation.root.parent(), diagnostic) {
+            report_update_failure_once(state, diagnostic);
+        }
+    } else {
+        *UPDATE_FAILURE.lock().unwrap_or_else(|err| err.into_inner()) = None;
     }
     result
 }
@@ -692,6 +708,7 @@ impl Checker {
             return;
         }
         self.next = Instant::now() + INTERVAL;
+        let report_state = installation.root.parent().map(Path::to_path_buf);
         let installation = installation.clone();
         let automation = automation.to_owned();
         let spawn_automation = automation.clone();
@@ -714,6 +731,12 @@ impl Checker {
                         error.kind()
                     ),
                 );
+                if let Some(state) = report_state.as_deref() {
+                    report_update_failure_once(
+                        state,
+                        crate::chrome_telemetry::Diagnostic::UpdateWorkerStartFailed,
+                    );
+                }
                 eprintln!("Falha ao iniciar consulta de atualização: {error}");
             })
             .ok();

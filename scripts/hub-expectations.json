@@ -130,10 +130,23 @@
     ]
   },
   {
+    "id": "telemetria-ajustes",
+    "expect": "O envio vem ligado com receptor, pode ser desligado para a instalação, permanece desligado ao reabrir e fica indisponível sem receptor.",
+    "tela": [
+      "chrome_toolbar::telemetry_settings_tests::consent_is_optional_install_scoped_and_reversible"
+    ]
+  },
+  {
     "id": "telemetria-consentida",
-    "expect": "Só há envio de telemetria com consentimento e com os campos permitidos.",
+    "expect": "Somente códigos permitidos saem com o envio ligado. Desligar apaga a fila e impede novos envios.",
     "rust": [
-      "chrome_telemetry::tests::consent_controls_sending_the_exact_allowed_fields"
+      "chrome_telemetry::queue::tests::consent_controls_sending_the_exact_allowed_fields",
+      "chrome_telemetry::queue::tests::native_failure_survives_process_exit",
+      "chrome_telemetry::queue::tests::last_retry_cannot_invalidate_newer_events",
+      "chrome_telemetry::queue::tests::queue_is_bounded_and_expired_events_are_removed",
+      "chrome_telemetry::queue::tests::failed_retry_uses_backoff_and_only_http_202_acknowledges",
+      "chrome_telemetry::queue::tests::persisted_event_is_sent_after_worker_recreation",
+      "chrome_telemetry::queue::tests::opting_out_purges_pending_events_and_prevents_delivery"
     ]
   },
   {
@@ -529,8 +542,14 @@
     "id": "servico",
     "expect": "Recepção e encaminhamento da telemetria passam nos testes locais com dados simulados.",
     "python": [
-      "test_accepts_only_sanitized_purchase_and_sale_diagnostics",
+      "test_accepts_only_sanitized_diagnostic_allowlist",
+      "test_every_hub_diagnostic_matches_the_receiver",
       "test_only_the_canonical_report_is_forwarded",
+      "test_only_forwarder_compatible_published_linux_builds_are_allowed",
+      "test_rate_limit_headers_delay_the_next_request",
+      "test_refresh_replaces_only_after_success_and_keeps_last_verified_data_on_outage",
+      "test_dev_release_checks_consent_controls_in_a_disposable_state",
+      "test_every_allowed_error_reaches_the_private_queue_unchanged",
       "test_private_issue_groups_reports_and_reconciles_truncated_response",
       "test_truncated_relay_response_does_not_stop_delivery"
     ]

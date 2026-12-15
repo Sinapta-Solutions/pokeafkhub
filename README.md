@@ -33,7 +33,9 @@ A publicação estável usa uma tag `vMAJOR.MINOR.PATCH` sobre um commit present
 
 ## Envio opcional de erros
 
-Em uma instalação configurada para receber relatos, rode `./run --telemetria ativar` para autorizar o envio de falhas do atualizador, de compras, de vendas e da confirmação de recibos. Use `./run --telemetria status` para consultar e `./run --telemetria desativar` para revogar. O envio começa desativado. O relato contém código, componente, etapa, versão do Hub e plataforma. [Configuração da fila e do receptor](automation/README.md).
+O envio de erros vem ligado nos pacotes Linux com receptor configurado. Desmarque **Ajustes → Enviar erros técnicos do Hub** para desligar em todas as contas desta instalação. A escolha permanece após atualizações. As versões antigas que apenas apagavam a preferência ao desativar não deixaram registro dessa escolha. Sem preferência salva, vale o novo padrão. Pelo terminal, use `./run --telemetria status`, `./run --telemetria ativar` ou `./run --telemetria desativar`.
+
+O Hub envia apenas códigos de falha previstos, etapa, componente, versão, plataforma e versão do formato. Os relatos chegam a uma fila privada e erros iguais da mesma versão ficam agrupados em uma issue. Nomes, contas, mensagens livres, registros completos e dados de jogo ficam fora do relato. Se a entrega falhar, o Hub mantém até 32 relatos neste computador por até sete dias e tenta reenviar enquanto estiver aberto. Ao atingir esse limite, o relato mais antigo dá lugar ao novo. Desativar o envio descarta os pendentes locais e preserva os relatos já recebidos. [Configuração da fila e do receptor](automation/README.md).
 
 ## Testes
 

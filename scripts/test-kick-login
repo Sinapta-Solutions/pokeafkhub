@@ -19,7 +19,18 @@ if [[ ${1:-} != --inside ]]; then
   printf '127.0.0.1 localhost kick.com\n' > "$scratch/hosts"
   printf 'hosts: files\n' > "$scratch/nsswitch.conf"
   printf '<busconfig><type>session</type><listen>unix:tmpdir=%s</listen><policy context="default"><allow send_destination="*"/><allow receive_sender="*"/><allow own="*"/></policy></busconfig>\n' "$scratch" > "$scratch/dbus.conf"
-  # Keep the source and Cargo target accessible while giving WebKit a private profile.
+  # On Ubuntu runners a second user namespace inside bubblewrap fails before
+  # the first page loads. Keep the offline outer sandbox and expose only fixtures.
+  isolated=()
+  if [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
+    isolated=(--clearenv --setenv PATH /usr/bin:/bin --setenv LANG C.UTF-8
+      --tmpfs /home --tmpfs /run --ro-bind "$PWD/scripts/test-kick-login" /tmp/src/scripts/test-kick-login
+      --ro-bind "$PWD/tests/fixtures/lives-video.webm" /tmp/src/tests/fixtures/lives-video.webm
+      --ro-bind "$PWD/src/twitch_channel_fit_fixture.html" /tmp/src/src/twitch_channel_fit_fixture.html
+      --ro-bind "$test_bin" /tmp/test-hub --chdir /tmp/src
+      --setenv WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS 1)
+    test_bin=/tmp/test-hub
+  fi
   set +e
   # The dev gate includes the two 1-minute media scenarios plus the provider checks.
   seconds=180
@@ -31,7 +42,7 @@ if [[ ${1:-} != --inside ]]; then
     --unsetenv DISPLAY --unsetenv SWAYSOCK --unsetenv HYPRLAND_INSTANCE_SIGNATURE \
     --unsetenv HTTP_PROXY --unsetenv HTTPS_PROXY --unsetenv ALL_PROXY \
     --unsetenv http_proxy --unsetenv https_proxy --unsetenv all_proxy \
-    -- dbus-run-session --config-file="$scratch/dbus.conf" -- bash "$PWD/scripts/test-kick-login" --inside "$test_bin" "$sway" "$scratch" "$features" \
+    "${isolated[@]}" -- dbus-run-session --config-file="$scratch/dbus.conf" -- bash scripts/test-kick-login --inside "$test_bin" "$sway" "$scratch" "$features" \
     | tee "$scratch/test.log"
   result=${PIPESTATUS[0]}
   set -e

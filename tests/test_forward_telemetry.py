@@ -41,6 +41,20 @@ class ForwardTelemetryTests(unittest.TestCase):
             },
         }
 
+    def test_every_allowed_error_reaches_the_private_queue_unchanged(self):
+        intake = runpy.run_path(str(Path(__file__).parents[1] / "scripts/telemetry-intake.py"))
+        for code, component, stage in intake["ALLOWED_ERRORS"]:
+            with self.subTest(code=code, component=component, stage=stage):
+                event = dict(EVENT, code=code, component=component, stage=stage)
+                raw = intake["canonical_event"](event)
+                digest = hashlib.sha256(raw).hexdigest()
+                payload = self.payload()
+                payload["issue"].update(body=raw.decode(), title=f"PokéHUB error {digest}")
+                self.assertEqual(envelope(payload, QUEUE, ACTOR, NOW), {
+                    "event": "pokehub.error.v1", "repository": QUEUE, "destination": "pokehub-dev",
+                    "fingerprint": digest, "issue": 7, **event,
+                })
+
     def test_only_the_canonical_report_is_forwarded(self):
         event = envelope(self.payload(), QUEUE, ACTOR, NOW)
         self.assertEqual(event, {"event": "pokehub.error.v1", "repository": QUEUE,

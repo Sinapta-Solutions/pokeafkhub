@@ -1944,6 +1944,9 @@ fn run() -> Result<(), String> {
     {
         let profiles = Path::new(profiles);
         let installation = Installation::running(profiles);
+        if chrome_telemetry::resume(&state).is_err() {
+            eprintln!("O Hub não conseguiu retomar a fila opcional de erros.");
+        }
         let result = serve(&dir, &data, &display, profiles, installation.as_ref());
         {
             let automation = profiles.with_file_name("automacao");

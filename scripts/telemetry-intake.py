@@ -34,6 +34,18 @@ ALLOWED_ERRORS = {
     ("purchase_receipt_unconfirmed", "purchase", "receipt"),
     ("sale_failed", "sale", "run"),
     ("sale_receipt_unconfirmed", "sale", "receipt"),
+    ("summary_read_failed", "summary", "read"),
+    ("summary_reset_failed", "summary", "reset"),
+    ("offline_read_failed", "automation", "offline_read"),
+    ("offline_write_failed", "automation", "offline_write"),
+    ("live_account_launch_failed", "lives", "account_launch"),
+    ("live_playback_load_failed", "lives", "playback_load"),
+    ("live_profile_persist_failed", "lives", "profile_persist"),
+    ("live_reward_timeout", "lives", "reward_check"),
+    ("update_download_failed", "updater", "download"),
+    ("update_verify_failed", "updater", "verify"),
+    ("update_publish_failed", "updater", "publish"),
+    ("update_worker_start_failed", "updater", "worker_start"),
 }
 DEV_BUILD = re.compile(r"dev-(0|[1-9][0-9]*)-([0-9a-f]{12})\Z")
 STABLE_BUILD = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")

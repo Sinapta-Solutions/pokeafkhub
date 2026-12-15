@@ -2799,6 +2799,149 @@ fn offline_settings(toolbar: &Rc<Toolbar>) -> gtk::Box {
     options
 }
 
+fn telemetry_settings(dir: &Path, error: &chrome_pages::ErrorToast) -> gtk::Box {
+    let options = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    options.append(&chrome_pages::note("Relatos de erros"));
+
+    let state = dir.parent().unwrap_or(dir).to_path_buf();
+    let consent = crate::chrome_telemetry::consent_status(&state);
+    let current = Rc::new(Cell::new(consent));
+    let check = gtk::CheckButton::with_label("Enviar erros técnicos do Hub");
+    check.set_active(consent.unwrap_or(false));
+    check.set_sensitive(consent.is_some());
+    check.set_cursor_from_name(Some("pointer"));
+    check.set_tooltip_text(Some("A escolha vale para esta instalação e todas as contas."));
+    options.append(&check);
+
+    let feedback = chrome_pages::note(match consent {
+        None => "Indisponível nesta edição. Nenhum erro será enviado.",
+        Some(true) => "Envio ligado nesta instalação.",
+        Some(false) => "Envio desligado nesta instalação.",
+    });
+    options.append(&feedback);
+    options.append(&chrome_pages::note(
+        "O envio vem ligado por padrão. O relato inclui código do erro, componente, etapa, versão e plataforma. Não inclui texto livre nem dados da conta ou do jogo. O Hub tenta reenviar falhas de entrega. Ao desligar, você apaga os envios pendentes neste computador. Para excluir relatos já recebidos na fila privada, fale com a equipe do PokéHUB.",
+    ));
+
+    let state_for_toggle = state;
+    let current_for_toggle = current.clone();
+    let error = error.clone();
+    let dir = dir.to_path_buf();
+    check.connect_toggled(move |button| {
+        let Some(previous) = current_for_toggle.get() else {
+            return;
+        };
+        let enabled = button.is_active();
+        if enabled == previous {
+            return;
+        }
+        match crate::chrome_telemetry::set_consent(&state_for_toggle, enabled) {
+            Ok(()) => {
+                current_for_toggle.set(Some(enabled));
+                feedback.set_text(if enabled {
+                    "Envio ligado nesta instalação."
+                } else {
+                    "Envio desligado nesta instalação."
+                });
+            }
+            Err(_) => {
+                let actual = crate::chrome_telemetry::consent_status(&state_for_toggle);
+                current_for_toggle.set(actual);
+                button.set_active(actual.unwrap_or(false));
+                feedback.set_text(if actual == Some(false) && !enabled {
+                    "Envio desligado. Não foi possível limpar a fila local."
+                } else {
+                    "Não foi possível salvar a preferência de envio."
+                });
+                let message = crate::chrome_activity::shown_error(
+                    &dir,
+                    None,
+                    "telemetria.consentimento",
+                    "Não foi possível salvar a preferência de envio",
+                );
+                error.show(message, "");
+            }
+        }
+    });
+    options
+}
+
+#[cfg(test)]
+mod telemetry_settings_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires the isolated GTK display"]
+    fn consent_is_optional_install_scoped_and_reversible() {
+        gtk::init().unwrap();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let state = std::env::temp_dir().join(format!(
+            "pokehub-telemetry-ui-{}-{nonce}",
+            std::process::id()
+        ));
+        crate::private_dir(&state).unwrap();
+        let error = chrome_pages::ErrorToast::new();
+        let first = telemetry_settings(&state.join("profile-1"), &error);
+        let first_check = first.first_child().unwrap().next_sibling().unwrap()
+            .downcast::<gtk::CheckButton>().unwrap();
+        let feedback = first_check.next_sibling().unwrap().downcast::<gtk::Label>().unwrap();
+        let window = gtk::Window::builder().default_width(800).default_height(390).build();
+        let css = gtk::CssProvider::new();
+        css.load_from_data(TOOLBAR_CSS);
+        gtk::style_context_add_provider_for_display(
+            &gtk::prelude::WidgetExt::display(&window), &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        let frame = chrome_pages::frame("Ajustes");
+        frame.add_css_class("hub-page");
+        frame.append(&first);
+        window.set_child(Some(&frame));
+        window.present();
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < deadline {
+            gtk::glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(first_check.is_mapped());
+        assert_eq!(first_check.cursor().unwrap().name().as_deref(), Some("pointer"));
+        if let Some(path) = std::env::var_os("FIXTURE_TELEMETRY_PNG") {
+            assert!(std::process::Command::new("grim").arg(path).status().unwrap().success());
+        }
+        let initial = crate::chrome_telemetry::consent_status(&state);
+        assert_eq!(first_check.is_sensitive(), initial.is_some());
+        assert_eq!(first_check.is_active(), initial.unwrap_or(false));
+
+        if initial.is_some() {
+            assert_eq!(initial, Some(true));
+            first_check.set_active(false);
+            assert_eq!(crate::chrome_telemetry::consent_status(&state), Some(false));
+            assert!(feedback.text().contains("Envio desligado"));
+            first_check.set_active(true);
+            assert_eq!(crate::chrome_telemetry::consent_status(&state), Some(true));
+            assert!(feedback.text().contains("Envio ligado"));
+
+            let second = telemetry_settings(&state.join("profile-2"), &error);
+            let second_check = second.first_child().unwrap().next_sibling().unwrap().downcast::<gtk::CheckButton>().unwrap();
+            assert!(second_check.is_active(), "consent is shared by the installation");
+            second_check.set_active(false);
+            assert_eq!(crate::chrome_telemetry::consent_status(&state), Some(false));
+            assert!(second_check.next_sibling().unwrap().downcast::<gtk::Label>().unwrap().text().contains("Envio desligado"));
+            let reopened = telemetry_settings(&state.join("profile-1"), &error);
+            assert!(!reopened.first_child().unwrap().next_sibling().unwrap().downcast::<gtk::CheckButton>().unwrap().is_active());
+        } else {
+            assert!(
+                feedback.text().contains("Indisponível"),
+                "an edition without an endpoint must explain why the toggle is disabled"
+            );
+        }
+
+        window.close();
+        std::fs::remove_dir_all(state).unwrap();
+    }
+}
+
 fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
     let agenda = gtk::Box::new(gtk::Orientation::Horizontal, 17);
     agenda.set_valign(gtk::Align::Center);
@@ -3009,6 +3152,7 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
     pages.add_named(&summary, Some("resumo"));
     let settings = chrome_pages::frame("Ajustes");
     settings.append(&offline_settings(&toolbar));
+    settings.append(&telemetry_settings(&toolbar.dir, &toolbar.error));
     let settings_extensions = gtk::Button::with_label("Extensões da conta selecionada");
     settings_extensions.add_css_class("hub-log-button");
     settings_extensions.set_halign(gtk::Align::Start);
