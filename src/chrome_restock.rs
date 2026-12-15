@@ -26,6 +26,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use std::{env, thread};
 
+#[path = "chrome_restock_offline.rs"]
+mod chrome_restock_offline;
+pub(crate) use chrome_restock_offline::{offline_enabled, offline_page, set_offline_enabled};
+
 pub const EXTENSION_ORIGIN: &str = "chrome-extension://nfhekdjmacjhgnpdjmafikijidkkamhp/";
 const HOST: &str = "io.pokeafk.hub";
 const GAME: &str = "https://pokeafk.io";
@@ -34,6 +38,7 @@ const PARTNERS_TYPE: &str = "pokeafk.hub.twitch.partners";
 const SUMMARY_TYPE: &str = "pokeafk.hub.account.summary";
 const CONTROL_TYPE: &str = "pokeafk.hub.control";
 const ACTIVITY_TYPE: &str = "pokeafk.hub.dev.activity";
+const OFFLINE_TYPE: &str = "pokeafk.hub.offline";
 const MAX_FRAME: usize = 256 * 1024;
 const MAX_POKEMON_ROSTER_ROWS: usize = 64;
 const MAX_SAFE_JS_INTEGER: u64 = 9_007_199_254_740_991;
@@ -3462,14 +3467,65 @@ fn write_frame(output: &mut impl Write, value: &Value) -> io::Result<()> {
     output.flush()
 }
 
+#[derive(Clone)]
+struct OfflineSignal {
+    ticket: String,
+    art: u8,
+    at: Instant,
+}
+
 #[derive(Default)]
 struct LiveIdentity {
     revision: u64,
     profile: Option<AccountIdentity>,
     manual: Option<Job>,
+    offline_ready: Option<OfflineSignal>,
+    offline_manual: Option<OfflineSignal>,
 }
 
 impl LiveIdentity {
+    fn receive_offline(&mut self, event: chrome_restock_offline::Event) {
+        let signal = OfflineSignal {
+            ticket: event.ticket,
+            art: event.art,
+            at: Instant::now(),
+        };
+        match event.kind {
+            chrome_restock_offline::EventKind::Ready => {
+                if self.offline_ready.as_ref().is_some_and(|current| current.ticket != signal.ticket) {
+                    self.offline_manual = None;
+                }
+                self.offline_ready = Some(signal);
+            }
+            chrome_restock_offline::EventKind::Manual => self.offline_manual = Some(signal),
+        }
+    }
+
+    fn offline_page_ready(&self, ticket: &str, art: u8, now: Instant) -> bool {
+        self.offline_ready.as_ref().is_some_and(|signal| {
+            signal.ticket == ticket
+                && signal.art == art
+                && now.checked_duration_since(signal.at)
+                    .is_some_and(|age| age <= Duration::from_secs(5))
+        })
+    }
+
+    fn take_offline_manual(&mut self, ticket: &str, art: u8, now: Instant) -> bool {
+        let matches = self.offline_manual.as_ref().is_some_and(|signal| {
+            signal.ticket == ticket
+                && signal.art == art
+                && now.checked_duration_since(signal.at)
+                    .is_some_and(|age| age <= Duration::from_secs(5))
+        });
+        if matches || self.offline_manual.as_ref().is_some_and(|signal| {
+            now.checked_duration_since(signal.at)
+                .is_none_or(|age| age > Duration::from_secs(5))
+        }) {
+            self.offline_manual = None;
+        }
+        matches
+    }
+
     fn character(&self) -> Option<&str> {
         self.profile.as_ref()?.character.as_deref()
     }
@@ -5226,6 +5282,15 @@ fn epoch_seconds() -> u64 {
     UNIX_EPOCH.elapsed().unwrap_or_default().as_secs()
 }
 
+fn epoch_milliseconds() -> u64 {
+    UNIX_EPOCH
+        .elapsed()
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
+}
+
 fn identity_busy(dir: &Path, character: &str) -> bool {
     (1..=4).any(|slot| {
         let status = load_status(dir, slot);
@@ -5437,6 +5502,56 @@ static LIVE_CLAIM_STARTED: Mutex<BTreeMap<PathBuf, std::sync::mpsc::Sender<()>>>
 #[cfg(test)]
 static LIVE_CLAIM_TEST_EVENTS: Mutex<BTreeMap<PathBuf, std::sync::mpsc::Sender<u8>>> = Mutex::new(BTreeMap::new());
 
+fn offline_safe_to_park(
+    dir: &Path,
+    account: u8,
+    character: &str,
+    status: &Status,
+    control: Control,
+    offline: Option<&chrome_restock_offline::AccountState>,
+    live: &LiveIdentity,
+    now: u64,
+) -> bool {
+    let cycle_complete = offline.is_none_or(|state| {
+        state.phase != chrome_restock_offline::Phase::RunningAutomatic
+            || ((state.purchase_due.is_some() || state.sale_due.is_some())
+                && state.purchase_due.is_none_or(|_| {
+                    control.enabled && control.purchase_due.is_some_and(|due| due > now)
+                })
+                && state.sale_due.is_none_or(|_| {
+                    control.runs_sales() && control.sale_due.is_some_and(|due| due > now)
+                }))
+    });
+    cycle_complete
+        && status.connected
+        && status.character.as_deref() == Some(character)
+        && !status.busy
+        && !status.failed
+        && !control.paused
+        && control.review.is_none()
+        && !control.return_pending
+        && control.queue_waiting.is_none()
+        && control.scheduled(now).is_none()
+        && live.manual.is_none()
+        && !test_file(dir, account).exists()
+        && !vote_file(dir, account).exists()
+        && !identity_busy(dir, character)
+        && !(1..=4).filter(|slot| *slot != account).any(|slot| {
+            let other = load_status(dir, slot);
+            other.connected && other.character.as_deref() == Some(character)
+        })
+}
+
+fn should_repark_manual_online(
+    state: &chrome_restock_offline::AccountState,
+    offline_ready: bool,
+    profile_character: Option<&str>,
+) -> bool {
+    offline_ready
+        && state.phase == chrome_restock_offline::Phase::ManualOnline
+        && profile_character != Some(state.character.as_str())
+}
+
 fn serve_bridge(
     dir: &Path,
     account: u8,
@@ -5461,6 +5576,12 @@ fn serve_bridge(
     let mut attempted_away_closes = HashSet::new();
     let mut claim_failure_logged = false;
     let mut publication_failure_logged = false;
+    let mut offline_settings_error_logged = false;
+    let mut offline_state_error_logged = false;
+    let mut offline_state_write_error_logged = false;
+    let mut offline_wake_sent: Option<String> = None;
+    let mut offline_wake_attempts = 0_u8;
+    let mut offline_wake_last: Option<Instant> = None;
     let mut pending_discovery: Option<(LiveDiscoveryTicket, Option<LiveDiscoveryResult>)> = None;
     loop {
         let before = status.clone();
@@ -5468,6 +5589,117 @@ fn serve_bridge(
             let live = bridge.identity.lock().map_err(|e| e.to_string())?;
             (live.revision, live.session(), live.profile.clone())
         };
+        let profile_character = profile.as_ref().and_then(|profile| profile.character.clone());
+        let profile_token = profile.as_ref().and_then(|profile| profile.token.clone());
+        let profile_href = profile.as_ref().and_then(|profile| profile.href.clone());
+        let now_instant = Instant::now();
+        let offline_settings = match chrome_restock_offline::snapshot(dir) {
+            Ok(settings) => Some(settings),
+            Err(_) => {
+                if !offline_settings_error_logged {
+                    activity(dir, account, "aviso", "Conta offline", "Preferência offline indisponível.");
+                    offline_settings_error_logged = true;
+                }
+                None
+            }
+        };
+        let (mut offline_state, offline_state_invalid) = match
+            chrome_restock_offline::read_account_state(dir, account)
+        {
+            Ok(state) => (state, false),
+            Err(_) => {
+                if !offline_state_error_logged {
+                    activity(dir, account, "aviso", "Conta offline", "Estado offline inválido; aguardando recuperação segura.");
+                    offline_state_error_logged = true;
+                }
+                (None, true)
+            }
+        };
+        let mut offline_ready = false;
+        let mut offline_manual = false;
+        if let Some(state) = &offline_state {
+            let art = chrome_restock_offline::art(account).unwrap_or_default();
+            let mut live = bridge.identity.lock().map_err(|e| e.to_string())?;
+            offline_ready = live.offline_page_ready(&state.ticket, art, now_instant);
+            offline_manual = live.take_offline_manual(&state.ticket, art, now_instant);
+        }
+        if let Some(state) = &mut offline_state {
+            let previous = state.clone();
+            if offline_manual
+                && matches!(previous.phase, chrome_restock_offline::Phase::Parking
+                    | chrome_restock_offline::Phase::Parked
+                    | chrome_restock_offline::Phase::WakingAutomatic
+                    | chrome_restock_offline::Phase::WakingManual
+                    | chrome_restock_offline::Phase::ManualPending
+                    | chrome_restock_offline::Phase::ManualOnline)
+            {
+                state.phase = chrome_restock_offline::Phase::ManualPending;
+                state.visit = offline_settings.map_or(state.visit, |settings| settings.visit.max(state.visit));
+            } else if offline_ready && previous.phase == chrome_restock_offline::Phase::Parking {
+                state.phase = chrome_restock_offline::Phase::Parked;
+            // The offline heartbeat can outlive its document after a manual wake.
+            } else if should_repark_manual_online(state, offline_ready, profile_character.as_deref()) {
+                state.phase = chrome_restock_offline::Phase::Parked;
+            }
+            if !matches!(state.phase, chrome_restock_offline::Phase::ManualOnline | chrome_restock_offline::Phase::Parking)
+                && offline_settings.is_some_and(|settings| settings.visit > state.visit)
+            {
+                state.visit = offline_settings.map_or(state.visit, |settings| settings.visit);
+            }
+            if *state != previous {
+                match chrome_restock_offline::write_account_state(dir, account, state) {
+                    Ok(()) => offline_state_write_error_logged = false,
+                    Err(_) => {
+                        *state = previous;
+                        if !offline_state_write_error_logged {
+                            activity(dir, account, "erro", "Conta offline", "Não foi possível salvar o estado offline.");
+                            offline_state_write_error_logged = true;
+                        }
+                    }
+                }
+            }
+        }
+        let mut reconnecting_offline_automatic = false;
+        let mut reconnecting_offline_manual = false;
+        if let (Some(state), Some(character)) = (&mut offline_state, profile_character.as_deref()) {
+            let previous = state.phase;
+            if character == state.character {
+                if state.phase == chrome_restock_offline::Phase::WakingAutomatic {
+                    state.phase = chrome_restock_offline::Phase::RunningAutomatic;
+                    reconnecting_offline_automatic = true;
+                } else if state.phase == chrome_restock_offline::Phase::WakingManual {
+                    state.phase = chrome_restock_offline::Phase::ManualOnline;
+                    reconnecting_offline_manual = true;
+                } else if state.phase == chrome_restock_offline::Phase::RunningAutomatic {
+                    reconnecting_offline_automatic = true;
+                } else if state.phase == chrome_restock_offline::Phase::ManualOnline {
+                    reconnecting_offline_manual = true;
+                }
+            }
+            if state.phase != previous {
+                match chrome_restock_offline::write_account_state(dir, account, state) {
+                    Ok(()) => {
+                        offline_state_write_error_logged = false;
+                        if matches!(previous, chrome_restock_offline::Phase::WakingAutomatic
+                            | chrome_restock_offline::Phase::WakingManual)
+                        {
+                            offline_wake_sent = None;
+                            offline_wake_attempts = 0;
+                            offline_wake_last = None;
+                        }
+                    }
+                    Err(_) => {
+                        state.phase = previous;
+                        reconnecting_offline_automatic = false;
+                        reconnecting_offline_manual = false;
+                        if !offline_state_write_error_logged {
+                            activity(dir, account, "erro", "Conta offline", "Não foi possível salvar o estado offline.");
+                            offline_state_write_error_logged = true;
+                        }
+                    }
+                }
+            }
+        }
         let character = profile
             .as_ref()
             .and_then(|profile| profile.character.as_deref());
@@ -5484,11 +5716,187 @@ fn serve_bridge(
                 ..Status::default()
             };
         }
+        let mut offline_blocked = offline_state_invalid
+            && offline_settings.is_some_and(|settings| settings.enabled[usize::from(account - 1)])
+            || offline_state.as_ref().is_some_and(|state| match state.phase {
+                chrome_restock_offline::Phase::Parking
+                | chrome_restock_offline::Phase::Parked
+                | chrome_restock_offline::Phase::WakingAutomatic
+                | chrome_restock_offline::Phase::ManualPending
+                | chrome_restock_offline::Phase::WakingManual => true,
+                chrome_restock_offline::Phase::RunningAutomatic
+                | chrome_restock_offline::Phase::ManualOnline => {
+                    profile_character.as_deref() != Some(state.character.as_str())
+                }
+            });
+        if offline_blocked && let Some(character) = profile_character.as_deref() {
+            status.character = Some(character.to_owned());
+            status.message = "Aguardando a identificação correta da conta offline.".into();
+        }
+        if offline_state.as_ref().is_some_and(|state| state.phase == chrome_restock_offline::Phase::Parked) {
+            status.connected = false;
+            status.character = None;
+            status.email = None;
+            status.avatar = None;
+            status.level = None;
+            status.message = "Conta offline".into();
+        }
+        if offline_ready
+            && !offline_state_invalid
+            && let (Some(settings), Some(mut state)) = (offline_settings, offline_state.clone())
+            && (offline_wake_sent.as_deref() != Some(state.ticket.as_str())
+                || (offline_wake_attempts < 3
+                    && offline_wake_last.is_some_and(|last| last.elapsed() >= Duration::from_secs(8))))
+            && profile_character
+                .as_deref()
+                .is_none_or(|character| character == state.character)
+        {
+            let manual = matches!(
+                state.phase,
+                chrome_restock_offline::Phase::ManualPending
+                    | chrome_restock_offline::Phase::WakingManual
+            );
+            let automatic = matches!(
+                state.phase,
+                chrome_restock_offline::Phase::Parked
+                    | chrome_restock_offline::Phase::WakingAutomatic
+            ) && settings.enabled[usize::from(account - 1)];
+            if manual || automatic {
+                let live_manual = bridge
+                    .identity
+                    .lock()
+                    .map_err(|error| error.to_string())?
+                    .manual
+                    .is_some();
+                let now = epoch_seconds();
+                let ticket = state.ticket.clone();
+                let character = state.character.clone();
+                let (control, (permitted, purchase_due, sale_due)) = edit_control(dir, account, &character, |control| {
+                    let permitted = !status.busy
+                        && !control.return_pending
+                        && if automatic {
+                            !status.failed
+                                && !control.paused
+                                && control.review.is_none()
+                                && control.scheduled(now).is_some()
+                                && !live_manual
+                                && !test_file(dir, account).exists()
+                                && !vote_file(dir, account).exists()
+                                && !identity_busy(dir, &character)
+                        } else {
+                            true
+                        };
+                    let purchase_due = control
+                        .purchase_due
+                        .filter(|due| control.enabled && *due <= now);
+                    let sale_due = control
+                        .sale_due
+                        .filter(|due| control.runs_sales() && *due <= now);
+                    if permitted
+                        && !control.paused
+                        && !control.return_pending
+                        && let Some(waiting) = control.queued_for_return(now)
+                    {
+                        let _ = control.note_queue_transition(Some(waiting));
+                    }
+                    Ok((permitted, purchase_due, sale_due))
+                })?;
+                let _ = control;
+                if permitted {
+                    let previous = state.phase;
+                    state.phase = if manual {
+                        chrome_restock_offline::Phase::WakingManual
+                    } else {
+                        chrome_restock_offline::Phase::WakingAutomatic
+                    };
+                    if automatic {
+                        state.purchase_due = purchase_due.or(state.purchase_due);
+                        state.sale_due = sale_due.or(state.sale_due);
+                    }
+                    if chrome_restock_offline::write_account_state(dir, account, &state).is_ok() {
+                        let frame = json!({
+                            "type": OFFLINE_TYPE,
+                            "action": "wake",
+                            "ticket": ticket,
+                            "art": chrome_restock_offline::art(account).unwrap_or_default(),
+                        });
+                        write_frame(&mut bridge.output, &frame)
+                            .map_err(|error| error.to_string())?;
+                        offline_state = Some(state);
+                        if offline_wake_sent.as_deref() != Some(ticket.as_str()) {
+                            offline_wake_attempts = 0;
+                        }
+                        offline_wake_sent = Some(ticket);
+                        offline_wake_attempts = offline_wake_attempts.saturating_add(1);
+                        offline_wake_last = Some(Instant::now());
+                        offline_state_write_error_logged = false;
+                    } else {
+                        state.phase = previous;
+                        if !offline_state_write_error_logged {
+                            activity(dir, account, "erro", "Conta offline", "Não foi possível salvar a retomada.");
+                            offline_state_write_error_logged = true;
+                        }
+                    }
+                }
+            }
+        }
+        if offline_wake_attempts >= 3
+            && offline_state.as_ref().is_some_and(|state| {
+                matches!(state.phase, chrome_restock_offline::Phase::WakingAutomatic
+                    | chrome_restock_offline::Phase::WakingManual)
+            })
+        {
+            status.message = "Entre no jogo para continuar a rotina.".into();
+        }
+        let park_now_ms = epoch_milliseconds();
+        if let (Some(settings), Some(mut state)) = (offline_settings, offline_state.clone())
+            && let Some(character) = profile_character.as_deref()
+        {
+            let same_live_character = character == state.character;
+            let cancelled = !settings.enabled[usize::from(account - 1)]
+                || !settings.away
+                || settings.visit > state.visit;
+            let due = read_controls(dir).ok().is_some_and(|controls| {
+                control_for(dir, account, controls.get(character))
+                    .scheduled(epoch_seconds())
+                    .is_some()
+            });
+            if chrome_restock_offline::should_release_park(
+                &state,
+                park_now_ms,
+                same_live_character,
+                offline_ready,
+                cancelled,
+                due,
+            ) {
+                let next_visit_is_active = settings.enabled[usize::from(account - 1)]
+                    && settings.away
+                    && settings.visit > state.visit;
+                state.phase = chrome_restock_offline::Phase::ManualOnline;
+                if !next_visit_is_active {
+                    state.visit = settings.visit.max(state.visit);
+                }
+                match chrome_restock_offline::write_account_state(dir, account, &state) {
+                    Ok(()) => {
+                        offline_state = Some(state);
+                        reconnecting_offline_manual = true;
+                        offline_blocked = false;
+                        status.message = "A conta permaneceu online. A rotina pode continuar.".into();
+                    }
+                    Err(_) => {
+                        if !offline_state_write_error_logged {
+                            activity(dir, account, "erro", "Conta offline", "Não foi possível salvar o estado offline.");
+                            offline_state_write_error_logged = true;
+                        }
+                    }
+                }
+            }
+        }
         let mut admission = None;
         let mut seat_job_guard = None;
         let mut intervals = None;
         let mut live_discovery = None;
-        let work = if let Some(profile) = profile
+        let work = if !offline_blocked && let Some(profile) = profile
             && let Some(character) = profile.character
         {
             if changed || status.document_token != profile.token || status.document_href != profile.href {
@@ -5510,7 +5918,15 @@ fn serve_bridge(
                         let other = load_status(dir, slot);
                         other.connected && other.character.as_deref() == Some(&character)
                     }) {
-                        control.reconnect(epoch_seconds());
+                        let now = epoch_seconds();
+                        if (reconnecting_offline_automatic || reconnecting_offline_manual)
+                            && !control.paused
+                            && !control.return_pending
+                            && let Some(waiting) = control.queued_for_return(now)
+                        {
+                            let _ = control.note_queue_transition(Some(waiting));
+                        }
+                        control.reconnect(now);
                     }
                     Ok(())
                 })?;
@@ -6466,6 +6882,98 @@ fn serve_bridge(
             }
             atomic_write(&path, &status).map_err(|e| e.to_string())?;
         }
+        let latest_settings = chrome_restock_offline::snapshot(dir).ok();
+        if !offline_state_invalid
+            && let Some(settings) = latest_settings
+            && let Some(character) = profile_character.as_deref()
+            && let (Some(token), Some(href)) = (profile_token.as_deref(), profile_href.as_deref())
+        {
+            let enabled = settings.enabled[usize::from(account - 1)];
+            let current = offline_state.clone();
+            let running_auto = current.as_ref().is_some_and(|state| {
+                state.phase == chrome_restock_offline::Phase::RunningAutomatic
+            });
+            let new_visit = current.as_ref().is_some_and(|state| {
+                state.phase == chrome_restock_offline::Phase::ManualOnline
+                    && settings.away
+                    && settings.visit > state.visit
+            });
+            let fresh_visit = current.is_none() && settings.away && enabled;
+            let retry_park = current.as_ref().is_some_and(|state| {
+                chrome_restock_offline::should_retry_park(state, epoch_milliseconds())
+            });
+            if running_auto && !enabled {
+                if let Some(mut state) = current.clone() {
+                    state.phase = chrome_restock_offline::Phase::ManualOnline;
+                    chrome_restock_offline::write_account_state(dir, account, &state)
+                        .map_err(|error| error.to_string())?;
+                }
+            } else if enabled && (running_auto || new_visit || fresh_visit || retry_park) {
+                let expected = current.as_ref().is_none_or(|state| state.character == character);
+                let controls = read_controls(dir).ok();
+                let control = controls
+                    .as_ref()
+                    .map(|controls| control_for(dir, account, controls.get(character)));
+                let live = bridge.identity.lock().map_err(|error| error.to_string())?;
+                let safe = expected
+                    && control.is_some_and(|control| {
+                        offline_safe_to_park(
+                            dir,
+                            account,
+                            character,
+                            &status,
+                            control,
+                            current.as_ref(),
+                            &live,
+                            epoch_seconds(),
+                        )
+                    });
+                drop(live);
+                if safe && (running_auto || new_visit || fresh_visit || retry_park) {
+                    let state = if retry_park {
+                        current.clone()
+                    } else {
+                        chrome_restock_offline::new_ticket().ok().map(|ticket| {
+                            chrome_restock_offline::AccountState {
+                                visit: current.as_ref().map_or(settings.visit, |old| old.visit.max(settings.visit)),
+                                character: character.to_owned(),
+                                ticket,
+                                phase: chrome_restock_offline::Phase::Parking,
+                                purchase_due: None,
+                                sale_due: None,
+                                park_attempts: 0,
+                                park_sent_at_ms: None,
+                            }
+                        })
+                    };
+                    if let Some(mut state) = state {
+                        state.phase = chrome_restock_offline::Phase::Parking;
+                        state.park_attempts = state.park_attempts.saturating_add(1);
+                        state.park_sent_at_ms = Some(epoch_milliseconds());
+                        chrome_restock_offline::write_account_state(dir, account, &state)
+                            .map_err(|error| error.to_string())?;
+                        let frame = json!({
+                            "type": OFFLINE_TYPE,
+                            "action": "park",
+                            "ticket": state.ticket.clone(),
+                            "art": chrome_restock_offline::art(account).unwrap_or_default(),
+                            "character": state.character.clone(),
+                            "token": token,
+                            "href": href,
+                        });
+                        write_frame(&mut bridge.output, &frame)
+                            .map_err(|error| error.to_string())?;
+                        offline_wake_sent = None;
+                        offline_wake_attempts = 0;
+                        offline_wake_last = None;
+                        offline_state_write_error_logged = false;
+                    } else if !offline_state_write_error_logged {
+                        activity(dir, account, "erro", "Conta offline", "Não foi possível criar um identificador offline.");
+                        offline_state_write_error_logged = true;
+                    }
+                }
+            }
+        }
         if status != before {
             atomic_write(&path, &status).map_err(|e| e.to_string())?;
         }
@@ -6631,6 +7139,14 @@ pub fn native_main(origin: &str) -> Result<(), String> {
                 };
                 if write_frame(&mut io::stdout(), &response).is_err() {
                     break;
+                }
+                continue;
+            }
+            if frame["type"] == OFFLINE_TYPE {
+                if let Some(event) = chrome_restock_offline::parse_event(&frame, account)
+                    && let Ok(mut current) = reader_identity.lock()
+                {
+                    current.receive_offline(event);
                 }
                 continue;
             }
@@ -8029,6 +8545,7 @@ mod tests {
             revision: 1,
             profile: Some(serde_json::from_value(json!({"character": "fixture"})).unwrap()),
             manual: None,
+            ..Default::default()
         });
         let (sender, replies) = mpsc::channel();
         drop(sender);
@@ -8537,7 +9054,7 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let identity = Mutex::new(LiveIdentity { revision:1, profile:Some(AccountIdentity {
             character:Some("fixture".into()), email:None, avatar:None, level:None, lives:LiveHudSignal::default(),
-            href:Some("https://pokeafk.io/".into()), token:Some("doc-1".into()) }), manual:None });
+            href:Some("https://pokeafk.io/".into()), token:Some("doc-1".into()) }), manual:None, ..Default::default() });
         let ticket = LiveDiscoveryTicket { id:"scan-a".into(), account:1, session:format!("{}:1",std::process::id()),
             document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), expires:epoch_seconds()+30 };
         atomic_write(&live_discovery_request_file(&dir, 1), &ticket).unwrap();
@@ -8582,7 +9099,7 @@ mod tests {
     #[cfg(feature = "toolbar")]
     fn exercise_bridge_publication_contention(seat_busy: bool) {
         let dir = env::temp_dir().join(format!("catalog-publication-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap().as_nanos())); fs::create_dir(&dir).unwrap();
-        let identity = Mutex::new(LiveIdentity { revision:1, profile:Some(AccountIdentity { character:Some("fixture".into()), email:None, avatar:None, level:None, lives:LiveHudSignal::default(), href:Some("https://pokeafk.io/".into()), token:Some("doc-1".into()) }), manual:None });
+        let identity = Mutex::new(LiveIdentity { revision:1, profile:Some(AccountIdentity { character:Some("fixture".into()), email:None, avatar:None, level:None, lives:LiveHudSignal::default(), href:Some("https://pokeafk.io/".into()), token:Some("doc-1".into()) }), manual:None, ..Default::default() });
         let ticket = LiveDiscoveryTicket { id:"scan-a".into(), account:1, session:format!("{}:1",std::process::id()), document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), expires:epoch_seconds()+30 };
         atomic_write(&live_discovery_request_file(&dir,1), &ticket).unwrap();
         let update=fs::File::options().read(true).write(true).create(true).truncate(false).open(dir.join(if seat_busy { "seat-job.lock" } else { "update-work.lock" })).unwrap(); update.lock().unwrap();
@@ -8617,7 +9134,7 @@ mod tests {
     #[cfg(feature = "toolbar")]
     fn exercise_bridge_publication_retry(io_error: bool) {
         let dir=env::temp_dir().join(format!("catalog-publish-retry-{}-{}",std::process::id(),UNIX_EPOCH.elapsed().unwrap().as_nanos())); fs::create_dir(&dir).unwrap();
-        let identity=Mutex::new(LiveIdentity {revision:1,profile:Some(AccountIdentity {character:Some("fixture".into()),email:None,avatar:None,level:None,lives:LiveHudSignal::default(),href:Some("https://pokeafk.io/".into()),token:Some("doc-1".into())}),manual:None});
+        let identity=Mutex::new(LiveIdentity {revision:1,profile:Some(AccountIdentity {character:Some("fixture".into()),email:None,avatar:None,level:None,lives:LiveHudSignal::default(),href:Some("https://pokeafk.io/".into()),token:Some("doc-1".into())}),manual:None,..Default::default()});
         let ticket=LiveDiscoveryTicket {id:"scan-a".into(),account:1,session:format!("{}:1",std::process::id()),document_href:Some("https://pokeafk.io/".into()),document_token:Some("doc-1".into()),expires:epoch_seconds()+30};
         atomic_write(&live_discovery_request_file(&dir,1),&ticket).unwrap();
         let update=fs::File::options().read(true).write(true).create(true).truncate(false).open(dir.join("update-work.lock")).unwrap(); update.lock().unwrap();
@@ -8656,7 +9173,7 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let identity = Mutex::new(LiveIdentity { revision:1, profile:Some(AccountIdentity {
             character:Some("fixture".into()), email:None, avatar:None, level:None, lives:LiveHudSignal::default(),
-            href:Some("https://pokeafk.io/".into()), token:Some("doc-1".into()) }), manual:None });
+            href:Some("https://pokeafk.io/".into()), token:Some("doc-1".into()) }), manual:None, ..Default::default() });
         let ticket = LiveDiscoveryTicket { id:"scan-a".into(), account:1, session:format!("{}:1",std::process::id()),
             document_href:Some("https://pokeafk.io/".into()), document_token:Some("doc-1".into()), expires:epoch_seconds()+30 };
         atomic_write(&live_discovery_request_file(&dir, 1), &ticket).unwrap();
@@ -9737,6 +10254,57 @@ mod tests {
     }
 
     #[test]
+    fn offline_wake_preserves_both_due_routines_for_serial_admission() {
+        let now = 200;
+        let mut control = Control {
+            enabled: true,
+            purchase_due: Some(now - 1),
+            sales: Sales {
+                pokemon: true,
+                ..Sales::default()
+            },
+            sales_enabled: Some(true),
+            sale_due: Some(now - 2),
+            ..Control::default()
+        };
+        let started = control;
+        let waiting = control.queued_for_return(now).unwrap();
+        assert_eq!(waiting, Routine::Sale);
+        let _ = control.note_queue_transition(Some(waiting));
+        control.reconnect(now);
+        assert_eq!(control.sale_due, Some(now - 2));
+        assert_eq!(control.purchase_due, Some(now - 1));
+
+        let first = control.scheduled(now).unwrap();
+        assert_eq!(first, Job::Sale);
+        assert_eq!(control.admit(first, now), Some(Routine::Purchase));
+        control.finished(started, now, first, None, false, false);
+        assert_eq!(control.scheduled(now), Some(Job::Refill));
+        assert_eq!(control.purchase_due, Some(now - 1));
+    }
+
+    #[test]
+    fn manual_wake_ignores_an_offline_heartbeat_while_the_same_character_is_live() {
+        use super::*;
+
+        let state = chrome_restock_offline::AccountState {
+            visit: 1,
+            character: "Fixture".into(),
+            ticket: "0123456789abcdef0123456789abcdef".into(),
+            phase: chrome_restock_offline::Phase::ManualOnline,
+            purchase_due: None,
+            sale_due: None,
+            park_attempts: 0,
+            park_sent_at_ms: None,
+        };
+
+        assert!(!should_repark_manual_online(&state, true, Some("Fixture")));
+        assert!(should_repark_manual_online(&state, true, None));
+        assert!(should_repark_manual_online(&state, true, Some("Other")));
+        assert!(!should_repark_manual_online(&state, false, None));
+    }
+
+    #[test]
     fn a_safe_auto_failure_releases_the_other_auto_but_review_stays_blocked() {
         let now = 100;
         let both = Control {
@@ -9958,6 +10526,7 @@ mod tests {
                     "href":"https://pokeafk.io/", "token":token
                 })),
                 manual,
+                ..Default::default()
             });
             let (sender, replies) = mpsc::channel();
             let (mut input, output) = std::os::unix::net::UnixStream::pair().unwrap();

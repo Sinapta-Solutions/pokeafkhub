@@ -347,6 +347,8 @@ pub(super) struct Watch {
     retried: bool,
     #[cfg(feature = "dev-logs")]
     opened: Instant,
+    #[cfg(feature = "dev-logs")]
+    next_follow_probe: Option<Instant>,
     photo: Rc<Thumbnail>,
 }
 
@@ -486,6 +488,8 @@ impl LivesPage {
                 retried: false,
                 #[cfg(feature = "dev-logs")]
                 opened: Instant::now(),
+                #[cfg(feature = "dev-logs")]
+                next_follow_probe: None,
                 photo: Rc::default(),
             });
         }
@@ -522,7 +526,7 @@ impl LivesPage {
                         .is_some_and(|s| view.network_session().as_ref() == Some(s))))
     }
 
-    pub(super) fn sample_video(&self, view: &WebView, state: &'static str) {
+    pub(super) fn sample_video(self: &Rc<Self>, view: &WebView, state: &'static str) {
         let mut watches = self.watches.borrow_mut();
         let Some(watch) = watches
             .iter_mut()
@@ -539,6 +543,10 @@ impl LivesPage {
             watch.progress.sample(state, Instant::now());
             if state == "advancing" {
                 watch.retried = false;
+                #[cfg(feature = "dev-logs")]
+                if let Some(owner) = owner.as_ref() {
+                    self.follow_playing_channel(watch, view, owner);
+                }
             }
             #[cfg(feature = "dev-logs")]
             if watch.progress.watched > before
@@ -1057,4 +1065,94 @@ fn unresponsive_auto_requires_three_missed_checks_outside_warmup() {
     assert!(!p.needs_recycle(age));
     assert!(p.needs_recycle(Duration::from_secs(3 * 3600)));
     assert_eq!(p.played, Duration::ZERO);
+}
+impl LivesPage {
+    // Atauan live-follow-service.js:4–34. Only use the button on the registered player.
+    #[cfg(feature = "dev-logs")]
+    fn follow_playing_channel(
+        self: &Rc<Self>,
+        watch: &mut Watch,
+        view: &WebView,
+        owner: &crate::chrome_lives_auto::TwitchOwner,
+    ) {
+        let now = Instant::now();
+        if watch.next_follow_probe.is_some_and(|at| at > now) || view.is_loading() {
+            return;
+        }
+        let Some(slug) = watch.url.strip_prefix("https://www.twitch.tv/") else {
+            return;
+        };
+        let index = usize::from(owner.account - 1);
+        if !self.program.borrow()[index].wants_follow(owner, slug)
+            || !self.twitch_auto_enabled(owner.account)
+            || self.media_sessions.borrow()[index].as_ref() != view.network_session().as_ref()
+        {
+            return;
+        }
+        watch.next_follow_probe = Some(now + Duration::from_secs(15));
+        let (page, player) = (Rc::downgrade(self), view.downgrade());
+        let (owner, slug) = (owner.clone(), slug.to_owned());
+        let script = |click: bool| {
+            format!(
+                "({})({},{click})",
+                include_str!("lives_twitch_follow.js"),
+                serde_json::to_string(&slug).unwrap()
+            )
+        };
+        let probe = script(false);
+        let click = script(true);
+        let world = Some("pokehub-follow");
+        view.evaluate_javascript(
+            &probe,
+            world,
+            None,
+            gtk::gio::Cancellable::NONE,
+            move |result| {
+                let Some(status) = result.ok().filter(|v| v.is_string()).map(|v| v.to_str()) else {
+                    return;
+                };
+                if !matches!(status.as_str(), "#ready" | "#following") {
+                    return;
+                }
+                let (Some(page), Some(view)) = (page.upgrade(), player.upgrade()) else {
+                    return;
+                };
+                if page.twitch_owner(owner.account).as_ref() != Some(&owner)
+                    || !page.twitch_auto_enabled(owner.account)
+                    || view.is_loading()
+                    || page.media_sessions.borrow()[index].as_ref()
+                        != view.network_session().as_ref()
+                    || !page.watches.borrow().iter().any(|w| {
+                        w.account == owner.account
+                            && w.player.upgrade().as_ref() == Some(&view)
+                            && w.url.strip_prefix("https://www.twitch.tv/") == Some(slug.as_str())
+                            && w.progress.state == "advancing"
+                            && w.progress
+                                .last
+                                .is_some_and(|at| at.elapsed() <= Duration::from_secs(3))
+                            && page.current_player(w, &view)
+                    })
+                {
+                    return;
+                }
+                if !page.program.borrow_mut()[index].claim_follow(&owner, &slug)
+                    || status.as_str() != "#ready"
+                {
+                    return;
+                }
+                view.evaluate_javascript(
+                    &click,
+                    world,
+                    None,
+                    gtk::gio::Cancellable::NONE,
+                    |result| {
+                        if !result.is_ok_and(|v| v.is_string() && v.to_str().as_str() == "#clicked")
+                        {
+                            eprintln!("LIVES_FOLLOW action=click status=not_dispatched");
+                        }
+                    },
+                );
+            },
+        );
+    }
 }

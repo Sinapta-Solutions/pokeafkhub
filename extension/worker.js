@@ -11,6 +11,8 @@ const PING_TYPE = "pokeafk.hub.content.ping";
 const PONG_TYPE = "pokeafk.hub.content.pong";
 const REQUEST_TYPE = "pokeafk.hub.shop.request";
 const IDENTITY_TYPE = "pokeafk.hub.account.identity";
+const OFFLINE_TYPE = "pokeafk.hub.offline";
+const OFFLINE_CONFIRM_TYPE = "pokeafk.hub.offline.confirm";
 const SUMMARY_TYPE = "pokeafk.hub.account.summary";
 const PARTNERS_TYPE = "pokeafk.hub.twitch.partners";
 const CONTROL_TYPE = "pokeafk.hub.control";
@@ -66,6 +68,9 @@ let identity = null;
 const seenRequestIds = new Set();
 const documentSessions = new Map();
 const documentRevisions = new Map();
+const offlineSessions = new Map();
+const parkingDocuments = new Set();
+const wakingDocuments = new Set();
 function revisionFor(tabId) {
     if (!documentRevisions.has(tabId)) documentRevisions.set(tabId, {});
     return documentRevisions.get(tabId);
@@ -73,6 +78,9 @@ function revisionFor(tabId) {
 function invalidateDocument(tabId) {
     if (documentRevisions.has(tabId)) documentRevisions.set(tabId, {});
     documentSessions.delete(tabId);
+    offlineSessions.delete(tabId);
+    for (const key of parkingDocuments) if (key.startsWith(`${tabId}:`)) parkingDocuments.delete(key);
+    for (const key of wakingDocuments) if (key.startsWith(`${tabId}:`)) wakingDocuments.delete(key);
     clearIdentity(tabId);
 }
 const validDocumentId = value => typeof value === "string" && value.length > 0 && value.length <= 128;
@@ -124,6 +132,24 @@ const loadedGameTab = tab => tab
     && isGameUrl(tab.url)
     && tab.status === "complete"
     && !tab.pendingUrl;
+const validOfflineTicket = value => typeof value === "string" && /^[0-9a-f]{32}$/u.test(value);
+const validOfflineArt = value => [7, 4, 9, 10].includes(value);
+const offlinePageUrl = (ticket, art) => `${chrome.runtime.getURL("offline.html")}#${ticket}/${art}`;
+
+function validOfflinePark(message) {
+    return hasExactKeys(message, ["type", "action", "ticket", "art", "character", "token", "href"])
+        && message.type === OFFLINE_TYPE && message.action === "park"
+        && validOfflineTicket(message.ticket) && validOfflineArt(message.art)
+        && typeof message.character === "string" && validHudText(message.character)
+        && typeof message.token === "string" && message.token.length > 0 && message.token.length <= 128
+        && isGameUrl(message.href);
+}
+
+function validOfflineWake(message) {
+    return hasExactKeys(message, ["type", "action", "ticket", "art"])
+        && message.type === OFFLINE_TYPE && message.action === "wake"
+        && validOfflineTicket(message.ticket) && validOfflineArt(message.art);
+}
 
 class GameTabError extends Error {
     constructor(code, message) {
@@ -477,6 +503,148 @@ function connectNative() {
     }
 }
 
+function gameParkingAllowed(port) {
+    return nativePort === port && activeRequestId === null && !gameLoad && !pendingDrawerAction();
+}
+
+async function gameBindingMatches(port, tab, session, profile, message) {
+    if (!gameParkingAllowed(port) || identity !== profile || profile?.tabId !== tab.id
+        || profile.token !== message.token || profile.href !== message.href
+        || profile.character !== message.character || documentSessions.get(tab.id) !== session
+        || session?.token !== message.token || session.href !== message.href
+        || session.documentId !== (await currentDocumentId(tab))) return false;
+    const current = await uniqueGameTab();
+    return nativePort === port && gameParkingAllowed(port) && identity === profile
+        && documentSessions.get(tab.id) === session && current.id === tab.id
+        && current.url === message.href && current.active === true
+        && await currentDocumentId(current) === session.documentId;
+}
+
+async function parkGame(port, message) {
+    if (!validOfflinePark(message) || !gameParkingAllowed(port)) return;
+    let tab;
+    let session;
+    const profile = identity;
+    try {
+        tab = await uniqueGameTab();
+        session = documentSessions.get(tab.id);
+        if (tab.active !== true || !session || !profile || profile.tabId !== tab.id
+            || profile.token !== message.token || profile.href !== message.href
+            || profile.character !== message.character || session.token !== message.token
+            || session.href !== message.href || !validDocumentId(session.documentId)) return;
+        const key = `${tab.id}:${session.documentId}`;
+        if (parkingDocuments.has(key)) return;
+        parkingDocuments.add(key);
+        try {
+            if (!await gameBindingMatches(port, tab, session, profile, message)) return;
+            const confirmation = await chrome.tabs.sendMessage(tab.id, {
+                type: OFFLINE_CONFIRM_TYPE,
+                character: message.character,
+                token: message.token,
+                href: message.href,
+            }, { documentId: session.documentId });
+            if (!hasExactKeys(confirmation, ["ok", "character", "token", "href"])
+                || confirmation.ok !== true || confirmation.character !== message.character
+                || confirmation.token !== message.token || confirmation.href !== message.href
+                || !await gameBindingMatches(port, tab, session, profile, message)) return;
+            await chrome.tabs.update(tab.id, { url: offlinePageUrl(message.ticket, message.art) });
+        } finally {
+            parkingDocuments.delete(key);
+        }
+    } catch {
+        // Native retries after any uncertain confirmation or navigation result.
+    }
+}
+
+function ensureNativeForOfflinePage() {
+    if (nativePort) return nativePort;
+    if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    }
+    connectNative();
+    return nativePort;
+}
+
+function isOfflinePageSender(sender, message) {
+    const href = offlinePageUrl(message.ticket, message.art);
+    return sender.id === chrome.runtime.id && sender.frameId === 0
+        && sender.tab && validId(sender.tab.id) && sender.tab.active === true
+        && sender.url === href && sender.tab.url === href
+        && (!sender.origin || sender.origin === new URL(href).origin)
+        && validDocumentId(sender.documentId)
+        && (sender.documentLifecycle === undefined || sender.documentLifecycle === "active");
+}
+
+async function relayOfflinePageMessage(message, sender) {
+    if (!hasExactKeys(message, ["type", "action", "ticket", "art"])
+        || message.type !== OFFLINE_TYPE || !["ready", "manual"].includes(message.action)
+        || !validOfflineTicket(message.ticket) || !validOfflineArt(message.art)
+        || !isOfflinePageSender(sender, message)) return { ok: false };
+    const port = ensureNativeForOfflinePage();
+    if (!port) return { ok: false };
+    try {
+        const tab = await chrome.tabs.get(sender.tab.id);
+        if (nativePort !== port || tab.id !== sender.tab.id || tab.url !== sender.url
+            || tab.active !== true || tab.status !== "complete" || tab.pendingUrl) return { ok: false };
+        const previous = offlineSessions.get(tab.id);
+        if (previous && previous.documentId !== sender.documentId) return { ok: false };
+        const binding = previous ?? { ticket: message.ticket, art: message.art,
+            documentId: sender.documentId, url: sender.url };
+        if (previous && (previous.ticket !== binding.ticket || previous.art !== binding.art
+            || previous.url !== binding.url)) return { ok: false };
+        offlineSessions.set(tab.id, binding);
+        try {
+            if (nativePort !== port) return { ok: false };
+            port.postMessage(message);
+            return { ok: true };
+        } catch {
+            if (offlineSessions.get(tab.id) === binding) offlineSessions.delete(tab.id);
+            return { ok: false };
+        }
+    } catch {
+        return { ok: false };
+    }
+}
+
+async function noGamePageOpen() {
+    try {
+        const tabs = await chrome.tabs.query({ url: GAME_MATCH });
+        return !tabs.some(tab => isGameUrl(tab.url) || isGameUrl(tab.pendingUrl));
+    } catch {
+        return false;
+    }
+}
+
+async function wakeGame(port, message) {
+    if (!validOfflineWake(message) || nativePort !== port) return;
+    const matches = [...offlineSessions.entries()].filter(([, binding]) =>
+        binding.ticket === message.ticket && binding.art === message.art);
+    if (matches.length !== 1 || identity !== null || !gameParkingAllowed(port)) return;
+    const [tabId, binding] = matches[0];
+    const key = `${tabId}:${binding.documentId}`;
+    if (wakingDocuments.has(key)) return;
+    wakingDocuments.add(key);
+    let navigationAccepted = false;
+    try {
+        const verify = async () => {
+            if (nativePort !== port || identity !== null || !gameParkingAllowed(port)
+                || offlineSessions.get(tabId) !== binding || !await noGamePageOpen()) return null;
+            const tab = await chrome.tabs.get(tabId);
+            if (tab.url !== offlinePageUrl(message.ticket, message.art) || tab.active !== true
+                || tab.status !== "complete" || tab.pendingUrl) return null;
+            return tab;
+        };
+        if (!await verify() || !await verify()) return;
+        await chrome.tabs.update(tabId, { url: GAME_ORIGIN + "/#play" });
+        navigationAccepted = true;
+    } catch {
+        // Native owns retries; only a navigation accepted by Chrome keeps the document lock.
+    } finally {
+        if (!navigationAccepted || offlineSessions.get(tabId) !== binding) wakingDocuments.delete(key);
+    }
+}
+
 function validRequestEnvelope(message) {
     const request = message?.request;
     if (!hasExactKeys(message, ["id", "character", "request"])
@@ -590,6 +758,11 @@ async function sendToGame(id, character, request) {
 function handleNativeMessage(port, message) {
     if (nativePort !== port) return;
     reconnectDelay = RECONNECT_BASE_MS;
+    if (message?.type === OFFLINE_TYPE) {
+        if (message.action === "park") void parkGame(port, message);
+        else if (message.action === "wake") void wakeGame(port, message);
+        return;
+    }
     if (message?.type === DEV_ACTIVITY_TYPE) {
         if (!hasExactKeys(message, ["type", "enabled"]) || typeof message.enabled !== "boolean") return;
         devActivityEnabled = message.enabled;
@@ -858,6 +1031,11 @@ async function forwardObservation(message, sender) {
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!isRecord(message)) return false;
+    if (message.type === OFFLINE_TYPE) {
+        void relayOfflinePageMessage(message, sender).then(sendResponse)
+            .catch(() => sendResponse({ ok: false }));
+        return true;
+    }
     if (message.type === STARTUP_TIMEOUT_TYPE) {
         void allowStartupRetry(message, sender).then(retry => sendResponse({ retry }))
             .catch(() => sendResponse({ retry: false }));

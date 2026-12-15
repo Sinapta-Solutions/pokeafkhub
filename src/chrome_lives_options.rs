@@ -439,7 +439,14 @@ impl LivesPage {
             page.twitch_menu.popdown();
         })
         .set_tooltip_text(Some("Preserva o saldo e o histórico de ganhos."));
-        section(&settings, "BAÚ E AVISOS");
+        section(&settings, "AUTOMAÇÕES E AVISOS");
+        self.toggle(
+            &settings,
+            &profile,
+            "Seguir automaticamente os canais em reprodução",
+            prefs.auto_follow,
+            |p, b| p.auto_follow = b,
+        );
         self.toggle(
             &settings,
             &profile,
@@ -707,6 +714,7 @@ impl LivesPage {
         change: impl Fn(&mut Preferences, bool) + 'static,
     ) {
         let toggle = gtk::Switch::new();
+        toggle.set_cursor_from_name(Some("pointer"));
         toggle.set_active(active);
         toggle.set_valign(gtk::Align::Center);
         toggle.update_property(&[gtk::accessible::Property::Label(name)]);

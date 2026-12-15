@@ -231,6 +231,7 @@ fn switch_mark() -> gtk::Box {
 fn arrow(kind: Kind, right: bool) -> gtk::Button {
     let b = gtk::Button::new();
     b.add_css_class("tw-arrow");
+    b.set_cursor_from_name(Some("pointer"));
     let direction = if right { "direita" } else { "esquerda" };
     let tip = format!("Mover {} para a {direction}", kind.label());
     b.set_tooltip_text(Some(&tip));
@@ -279,6 +280,7 @@ fn timer(cards: &gtk::Box, kind: Kind) -> BonusCard {
     let toggle = gtk::ToggleButton::new();
     toggle.set_child(Some(&switch_mark()));
     toggle.add_css_class("tw-select");
+    toggle.set_cursor_from_name(Some("pointer"));
     let name = format!("Incluir {} na renovação", kind.label());
     toggle.update_property(&[gtk::accessible::Property::Label(&name)]);
     toggle.set_tooltip_text(Some(&name));
@@ -311,6 +313,7 @@ fn timer(cards: &gtk::Box, kind: Kind) -> BonusCard {
     let hours = program::HOURS.map(|h| {
         let b = gtk::ToggleButton::with_label(&format!("{h} h"));
         b.add_css_class("tw-hour");
+        b.set_cursor_from_name(Some("pointer"));
         b.update_property(&[gtk::accessible::Property::Label(&format!(
             "{} por {h} h",
             kind.label()
@@ -344,7 +347,8 @@ fn timer(cards: &gtk::Box, kind: Kind) -> BonusCard {
 }
 
 impl Dashboard {
-    fn renewals(&self, prefs: &program::Preferences, offers: &[rewards::Purchase]) {
+    fn renewals(&self, account: &Account, at: Instant, offers: &[rewards::Purchase]) {
+        let prefs = &account.saved.prefs;
         let on = prefs.automatic;
         let status = if on { "Ligada" } else { "Desligada" };
         self.status.set_text(status);
@@ -370,24 +374,52 @@ impl Dashboard {
                 "<span foreground='#e5e8eb'>Prioridade</span> <b>{}</b>",
                 position + 1
             ));
-            card.arrows[0].set_sensitive(position > 0);
-            card.arrows[1].set_sensitive(position < 2);
+            let can_move_left = position > 0;
+            let can_move_right = position < 2;
+            card.arrows[0].set_sensitive(can_move_left);
+            card.arrows[0].set_cursor_from_name(can_move_left.then_some("pointer"));
+            card.arrows[1].set_sensitive(can_move_right);
+            card.arrows[1].set_cursor_from_name(can_move_right.then_some("pointer"));
             card.toggle.set_active(prefs.enabled[i]);
             for (h, b) in program::HOURS.into_iter().zip(&card.hours) {
                 b.set_active(h == prefs.hours[i]);
             }
-            let price = offers
-                .iter()
-                .filter(|p| {
-                    p.offer.package.kind == kind
-                        && p.offer.package.hours == prefs.hours[i]
-                        && !prefs.excluded.contains(&p.slug)
-                })
-                .map(|p| p.offer.cost)
-                .min();
-            card.price.set_text(
-                &price.map_or_else(|| "—".into(), |n| format!("{} pts", grouped_digits(n))),
-            );
+            let mut minimum = None;
+            let mut payers = std::collections::BTreeSet::new();
+            for p in offers.iter().filter(|p| {
+                p.offer.package.kind == kind
+                    && p.offer.package.hours == prefs.hours[i]
+                    && !prefs.excluded.contains(&p.slug)
+            }) {
+                minimum = Some(minimum.map_or(p.offer.cost, |cost: u64| cost.min(p.offer.cost)));
+                if account.can_pay(p, at) {
+                    payers.insert(p.slug.as_str());
+                }
+            }
+            let payer_count = payers.len();
+            let payer_text = match payer_count {
+                0 => "Nenhum canal com saldo suficiente.".into(),
+                1 => "1 canal com saldo suficiente.".into(),
+                n => format!("{n} canais com saldo suficiente."),
+            };
+            let (text, tooltip) = match minimum {
+                Some(cost) => (
+                    format!("{} pts", grouped_digits(cost)),
+                    format!(
+                        "Menor preço de {} por {} h · {} pts\n{payer_text}\nO Auto prioriza o maior saldo e pode pagar mais.",
+                        kind.label(), prefs.hours[i], grouped_digits(cost),
+                    ),
+                ),
+                None => (
+                    "Sem cotação".into(),
+                    format!(
+                        "Sem cotação confirmada para {} por {} h.",
+                        kind.label(), prefs.hours[i],
+                    ),
+                ),
+            };
+            card.price.set_text(&text);
+            card.price.set_tooltip_text(Some(&tooltip));
         }
     }
 }
@@ -579,6 +611,7 @@ impl Dashboard {
         actions.set_visible(false);
         let master = gtk::Button::new();
         master.add_css_class("tw-master");
+        master.set_cursor_from_name(Some("pointer"));
         master.set_tooltip_text(Some(HELP));
         let controls = gtk::Box::new(Horizontal, 9);
         let icon = Platform::Twitch.icon();
@@ -596,9 +629,13 @@ impl Dashboard {
         actions.append(&gtk::Separator::new(Vertical));
         let all = gtk::ToggleButton::new();
         all.add_css_class("tw-all");
+        all.set_cursor_from_name(Some("pointer"));
         all.set_tooltip_text(Some("Selecionar ou desmarcar todos os bônus"));
         let check = gtk::Box::new(Horizontal, 8);
-        check.append(&gtk::Image::from_icon_name("object-select-symbolic"));
+        let checkbox = gtk::Image::from_icon_name("object-select-symbolic");
+        checkbox.set_size_request(18, 18);
+        checkbox.set_valign(gtk::Align::Center);
+        check.append(&checkbox);
         check.append(&label("Todos", "tw-all-label"));
         all.set_child(Some(&check));
         actions.append(&all);
@@ -989,7 +1026,7 @@ impl LivesPage {
         }
         let at = Instant::now();
         let offers = a.all_offers(at);
-        d.renewals(&a.saved.prefs, &offers);
+        d.renewals(a, at, &offers);
         for (p, balance) in a.next_bonuses(&offers, at) {
             let next = if balance >= p.offer.cost {
                 Next::Ready(Reverse(balance))

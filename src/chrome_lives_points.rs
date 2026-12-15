@@ -24,12 +24,6 @@ impl Refresh {
         // A manual refresh during a sweep queues exactly one new pass.
         self.next.set(None);
     }
-    pub(super) fn due_soon(&self) -> bool {
-        self.next.get().is_some_and(|next| {
-            let now = Instant::now();
-            next > now && next - now < Duration::from_secs(13)
-        })
-    }
     pub(super) fn cancel(&self) {
         if let Some(task) = self.task.take() {
             task.abort();
@@ -166,7 +160,6 @@ impl LivesPage {
             || urls.is_empty()
             || self.points.next.get().is_some_and(|at| now < at)
             || self.points.running()
-            || self.shop_running()
             || self.rewards.busy.get()
             || !self.rewards.waiting.borrow().is_empty()
         {

@@ -73,6 +73,7 @@ pub(super) struct Preferences {
     pub removed: BTreeSet<String>,
     pub excluded: BTreeSet<String>,
     pub gains: Gains,
+    pub auto_follow: bool,
     pub auto_chest: bool,
     pub notify_chest: bool,
     pub notify_bonus: bool,
@@ -99,6 +100,7 @@ impl Default for Preferences {
             removed: Default::default(),
             excluded: Default::default(),
             gains: Gains::Watching,
+            auto_follow: false,
             auto_chest: true,
             notify_chest: true,
             notify_bonus: true,
@@ -243,6 +245,7 @@ pub(super) enum LegacyOrigin {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Saved {
+    pub follow_handled: BTreeSet<String>,
     pub legacy_origin: LegacyOrigin,
     pub game_key: Option<String>,
     pub prefs: Preferences,
@@ -634,6 +637,7 @@ impl Account {
         });
         if !matching_hold
             || !saved.prefs.valid()
+            || !saved.follow_handled.iter().all(|name| valid_slug(name))
             || !saved.ledger.valid()
             || saved
                 .daily
@@ -1334,6 +1338,22 @@ impl Live {
 }
 
 impl Account {
+    pub(super) fn wants_follow(&self, owner: &TwitchOwner, slug: &str) -> bool {
+        let prefs = &self.saved.prefs;
+        prefs.auto_follow && !self.write_failed && self.matches_owner(owner)
+            && self.partners.contains(slug) && !prefs.removed.contains(slug)
+            && !prefs.excluded.contains(slug) && !self.saved.follow_handled.contains(slug)
+    }
+
+    // Persist before dispatch so a restart or a later manual unfollow cannot trigger another click.
+    pub(super) fn claim_follow(&mut self, owner: &TwitchOwner, slug: &str) -> bool {
+        if !self.wants_follow(owner, slug) { return false; }
+        self.saved.follow_handled.insert(slug.to_owned());
+        if self.save() { return true; }
+        self.saved.follow_handled.remove(slug);
+        false
+    }
+
     pub(super) fn matches_owner(&self, owner: &TwitchOwner) -> bool {
         self.file.is_some() && self.viewer == owner.viewer && self.generation == owner.generation
     }
@@ -2957,6 +2977,35 @@ mod tests {
         assert!(restored.saved.prefs.favorites.contains("live"));
         assert_eq!(restored.saved.ledger.pending, old.saved.ledger.pending);
         assert_eq!(std::fs::read(original).unwrap(), bytes);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn auto_follow_is_opt_in_and_once_per_viewer_even_after_restart() {
+        let dir = std::env::temp_dir().join(format!("twitch-follow-{}", glib::uuid_string_random()));
+        let mut a = Account::load_owner(&dir, 1, "viewer", None).unwrap();
+        let mut owner = TwitchOwner { account: 1, viewer: "viewer".into(), generation: 1 };
+        a.generation = 1;
+        a.partners.insert("alpha".into());
+        assert!(!a.claim_follow(&owner, "alpha"));
+        a.saved.prefs.auto_follow = true;
+        assert!(!a.claim_follow(&owner, "other"));
+        owner.generation = 2;
+        assert!(!a.claim_follow(&owner, "alpha"));
+        owner.generation = 1;
+        a.saved.prefs.excluded.insert("alpha".into());
+        assert!(!a.claim_follow(&owner, "alpha"));
+        a.saved.prefs.excluded.clear();
+        assert!(a.claim_follow(&owner, "alpha"));
+        let mut reopened = Account::load_owner(&dir, 1, "viewer", None).unwrap();
+        reopened.generation = 1;
+        reopened.partners.insert("alpha".into());
+        assert!(reopened.saved.prefs.auto_follow);
+        assert!(!reopened.claim_follow(&owner, "alpha"));
+        for (slot, viewer) in [(1,"another"), (2,"viewer")] {
+            let other = Account::load_owner(&dir, slot, viewer, None).unwrap();
+            assert!(!other.saved.prefs.auto_follow && other.saved.follow_handled.is_empty());
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

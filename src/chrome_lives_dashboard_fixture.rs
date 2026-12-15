@@ -622,19 +622,32 @@ fn idleterino_direct_dashboard_five_rows() {
     {
         let mut account = load();
         account.partners.insert("alpha".into());
+        account.partners.insert("beta".into());
         let t = rewards::now();
+        let at = std::time::Instant::now();
         for (kind, duration, age) in [(Drop, 3, 70), (Xp, 1, 56), (Capture, 1, 12)] {
             account.saved.ledger.entries.push(rewards::Entry {
                 time: t-age*60, package: program::Package { kind, hours: duration }, source: None,
             });
         }
         let live = account.channels.entry("alpha".into()).or_default();
+        live.balance = Some(1000);
+        live.balance_at = Some(at);
         live.replace_offers([(Xp, 3, 900), (Drop, 1, 700), (Capture, 1, 450)]
             .map(|(kind, hours, cost)| program::Offer {
                 package: program::Package { kind, hours },
                 title: format!("pokeAFK +10% {} · {hours}h", kind.label()),
                 cost, available: true,
-            }).to_vec(), std::time::Instant::now());
+            }).to_vec(), at);
+        let live = account.channels.entry("beta".into()).or_default();
+        live.balance = Some(600);
+        live.balance_at = Some(at);
+        live.replace_offers(vec![program::Offer {
+            package: program::Package { kind: Xp, hours: 3 },
+            title: "pokeAFK +10% XP · 3h".into(),
+            cost: 750,
+            available: true,
+        }], at);
         page.program.borrow_mut()[0] = account;
     }
     page.refresh_dashboard();
@@ -646,6 +659,18 @@ fn idleterino_direct_dashboard_five_rows() {
     let xp = widgets(dashboard).find(|w| w.has_css_class("tw-card") && shows(w, "XP +10%")).unwrap();
     let drop_card = widgets(dashboard).find(|w| w.has_css_class("tw-card") && shows(w, "Drop +10%")).unwrap();
     let prefs = || page.program.borrow()[0].saved.prefs.clone();
+    let has_pointer = |w: &gtk::Widget| w.cursor().is_some_and(|c| c.name().as_deref() == Some("pointer"));
+    let checkbox = widgets(&all).find(|w| w.is::<gtk::Image>()).unwrap();
+    assert!(checkbox.allocated_width() >= 18 && checkbox.allocated_width() == checkbox.allocated_height(),
+        "Todos checkbox is not a square of at least 18 px: {}x{}",
+        checkbox.allocated_width(), checkbox.allocated_height());
+    assert_eq!(checkbox.valign(), gtk::Align::Center);
+    for control in widgets(dashboard).filter(|w| w.is::<gtk::Button>() && w.is_sensitive()) {
+        assert!(has_pointer(&control), "sensitive dashboard control has no pointer cursor: {control:?}");
+    }
+    let price = find(&xp, "tw-price").downcast::<gtk::Label>().unwrap();
+    assert_eq!(price.text(), "Sem cotação");
+    assert!(price.tooltip_text().unwrap().contains("Sem cotação confirmada"));
     click(all.clone());
     assert_eq!(prefs().enabled, [true; 3]);
     click(find(&xp, "tw-select"));
@@ -653,6 +678,32 @@ fn idleterino_direct_dashboard_five_rows() {
     click(all.clone());
     click(widgets(&xp).find(|w| w.has_css_class("tw-hour") && shows(w, "3 h")).unwrap());
     assert_eq!(prefs().hours[Xp as usize], 3);
+    assert_eq!(price.text(), "750 pts");
+    let tooltip = price.tooltip_text().unwrap();
+    for text in ["Menor preço de XP por 3 h", "750 pts", "1 canal", "maior saldo", "pode pagar mais"] {
+        assert!(tooltip.contains(text), "price tooltip missing {text:?}: {tooltip}");
+    }
+    assert!(prefs().authorized.is_empty(), "price availability must not authorize purchases");
+    {
+        let mut accounts = page.program.borrow_mut();
+        for (slug, balance) in [("alpha", 800), ("beta", 600)] {
+            let live = accounts[0].channels.get_mut(slug).unwrap();
+            live.balance = Some(balance);
+            live.balance_at = Some(std::time::Instant::now());
+        }
+    }
+    page.refresh_dashboard();
+    fixture_quiet(100);
+    assert_eq!(price.text(), "750 pts", "a quote remains visible when no channel can pay");
+    assert!(price.tooltip_text().unwrap().contains("Nenhum canal com saldo suficiente"));
+    {
+        let mut accounts = page.program.borrow_mut();
+        let live = accounts[0].channels.get_mut("alpha").unwrap();
+        live.balance = Some(1000);
+        live.balance_at = Some(std::time::Instant::now());
+    }
+    page.refresh_dashboard();
+    fixture_quiet(100);
     let priority = find(&drop_card, "tw-priority");
     assert!(!priority.last_child().unwrap().is_sensitive());
     click(priority.first_child().unwrap());
@@ -661,7 +712,7 @@ fn idleterino_direct_dashboard_five_rows() {
     assert!(shows(&xp, "Prioridade 1") && shows(&drop_card, "Prioridade 2") && shows(dashboard,"Prioridade 3"));
     assert!(!find(&xp, "tw-priority").first_child().unwrap().is_sensitive());
     assert!(bounds(&xp).x() < bounds(&drop_card).x());
-    assert!(shows(&xp, "900 pts") && shows(&drop_card, "700 pts"));
+    assert!(shows(&xp, "750 pts") && shows(&drop_card, "700 pts"));
     let week = bounds(&find(dashboard, "tw-week"));
     let edge = bounds(&all);
     let inset = week.x()+week.width()-edge.x()-edge.width();
@@ -673,6 +724,9 @@ fn idleterino_direct_dashboard_five_rows() {
         fixture_quiet(160);
         assert!(!prefs().automatic && prefs().authorized.is_empty());
         let panel = widgets(&master).find(|w| w.is::<gtk::Popover>() && w.is_mapped()).unwrap();
+        for control in widgets(&panel).filter(|w| w.is::<gtk::Button>() && w.is_sensitive()) {
+            assert!(has_pointer(&control), "sensitive renewal confirmation lacks a pointer cursor: {control:?}");
+        }
         if title == "Cancelar" { capture("renewal-approval"); }
         click(widgets(&panel).find(|w| w.downcast_ref::<gtk::Button>()
             .is_some_and(|b| b.label().as_deref() == Some(title))).unwrap());
@@ -690,7 +744,7 @@ fn idleterino_direct_dashboard_five_rows() {
     assert!(!prefs().automatic && prefs().authorized.is_empty());
     page.program.borrow_mut()[0].channels.get_mut("alpha").unwrap().offers[0].cost -= 1;
     choose("Ativar com estes preços");
-    assert!(load().saved.prefs.automatic && prefs().authorized.len() == 3);
+    assert!(load().saved.prefs.automatic && prefs().authorized.len() == 4);
     click(priority.last_child().unwrap());
     assert!(!prefs().automatic && prefs().authorized.is_empty());
     assert_eq!(prefs().order, [Xp, Capture, Drop]);

@@ -14,6 +14,7 @@
     const PONG_TYPE = "pokeafk.hub.content.pong";
     const REQUEST_TYPE = "pokeafk.hub.shop.request";
     const IDENTITY_TYPE = "pokeafk.hub.account.identity";
+    const OFFLINE_CONFIRM_TYPE = "pokeafk.hub.offline.confirm";
     const SUMMARY_TYPE = "pokeafk.hub.account.summary";
     const PARTNERS_TYPE = "pokeafk.hub.twitch.partners";
     const CONTROL_TYPE = "pokeafk.hub.control";
@@ -313,6 +314,63 @@
             // A disconnected bridge must not replay an old observation.
         }
     };
+    const summaryText = element => normalize(element?.innerText || element?.textContent).slice(0, 300);
+    const readEffects = root => {
+        const text = summaryText;
+        const effects = [...root.querySelectorAll(".mc-mults > .mc-mult")].filter(root === document ? isVisible : shown).map(item => ({
+            label: text(item.querySelector("small")),
+            value: text(item.querySelector("b")),
+            source: text(item.querySelector(".mc-mult-sum")),
+        }));
+        const boosts = effects.length ? [...root.querySelectorAll(".mc-boost.is-on")].slice(0, 32).map(item => ({
+            label: text(item.querySelector("h4")),
+            description: text(item.querySelector(".mc-boost-x p")),
+            time: text(item.querySelector(".mc-boost-t b")),
+        })) : [];
+        return { effects, boosts };
+    };
+    let lastVisit = null;
+    let quietUntil = 0;
+    for (const event of ["pointerdown", "keydown", "wheel"]) {
+        document.addEventListener(event, input => {
+            if (input.isTrusted) quietUntil = Date.now() + 5000;
+        }, { capture: true, passive: true });
+    }
+    const summaryEffects = (character, tick) => {
+        const visible = readEffects(document);
+        if (!tick || visible.effects.length || document.readyState !== "complete"
+            || document.visibilityState !== "visible" || !lastIdentity || handlingRequest || reloading
+            || drawer?.isOpen?.() || Date.now() < quietUntil
+            || (lastVisit?.character === character && lastVisit.token === documentToken
+                && Date.now() - lastVisit.at < 45000)) return visible;
+        const launchers = textElements("button.ha-launch.mc-launch", enabled);
+        if (launchers.length !== 1 || screenPanels().length || marketHasPending()
+            || textElements(awayBlockers + ", .zone-fade.on, .zone-loading, .reconnect:not(.ok):not(.out)").length
+            // Opening Mechanics dismisses the game's Auto and Settings panels.
+            || document.querySelector('.hud-auto-panel.open, [data-panel="auto"], [data-panel="settings"]')
+            || document.querySelector('.modal.open, [data-win="mechanics"], .hud-quick button.back, :is(input, textarea, [contenteditable]):focus')
+            || readCharacter() !== character) return visible;
+
+        // The game renders Boosts synchronously. Read and dismiss our own sheet before the next paint.
+        lastVisit = { character, token: documentToken, at: Date.now() };
+        launchers[0].click();
+        const windows = document.querySelectorAll('.modal.open > .sheet[data-win="mechanics"]');
+        if (windows.length !== 1) return visible;
+        const panel = windows[0];
+        const close = panel.querySelector(':scope > .band > button.close[aria-label="Fechar"]');
+        if (!close || !enabled(close)) return visible;
+        try {
+            if (readCharacter() !== character || lastVisit.token !== documentToken) return visible;
+            if (!panel.querySelector(".mc-mults")) {
+                const tabs = panel.querySelectorAll('button.mc-rail-i[data-mc-go="boosts"]');
+                if (tabs.length !== 1 || !enabled(tabs[0])) return visible;
+                tabs[0].click();
+            }
+            return panel.isConnected ? readEffects(panel) : visible;
+        } finally {
+            if (panel.isConnected && panel.contains(close) && enabled(close)) close.click();
+        }
+    };
     let sendingSummary = null;
     const publishSummary = async (tick = false) => {
         if (!isCurrentDocument()) return;
@@ -327,17 +385,10 @@
             const panels = [...document.querySelectorAll(selector)].filter(isVisible);
             return panels.length === 1 ? panels[0] : null;
         };
-        const text = element => normalize(element?.innerText || element?.textContent).slice(0, 300);
-        const effects = [...document.querySelectorAll(".mc-mults > .mc-mult")].filter(isVisible).map(item => ({
-            label: text(item.querySelector("small")),
-            value: text(item.querySelector("b")),
-            source: text(item.querySelector(".mc-mult-sum")),
-        }));
-        const boosts = effects.length ? [...document.querySelectorAll(".mc-boost.is-on")].slice(0, 32).map(item => ({
-            label: text(item.querySelector("h4")),
-            description: text(item.querySelector(".mc-boost-x p")),
-            time: text(item.querySelector(".mc-boost-t b")),
-        })) : [];
+        const token = documentToken;
+        const { effects, boosts } = summaryEffects(character, tick);
+        if (token !== documentToken || readCharacter() !== character) return;
+        const text = summaryText;
         const analyzer = visiblePanel(".ha-widget:not(.aw-widget) .ha-body");
         const shiny = analyzer?.querySelector(".ha-tiles .ha-shiny");
         const details = shiny ? [...analyzer.querySelectorAll(
@@ -370,7 +421,6 @@
         };
         const serialized = JSON.stringify([character, latest]);
         if (serialized === lastSummary && Date.now() - publishedSummaryAt < 60_000) return;
-        const token = documentToken;
         const pending = { token, again: false };
         sendingSummary = pending;
         try {
@@ -482,6 +532,35 @@
                 identity: announcedIdentity(),
             });
             return false;
+        }
+
+        if (message.type === OFFLINE_CONFIRM_TYPE) {
+            const binding = hasExactKeys(message, ["type", "character", "token", "href"])
+                && typeof message.character === "string" && message.character.length > 0
+                && typeof message.token === "string" && message.token.length > 0
+                && typeof message.href === "string";
+            const ready = () => {
+                if (!binding || !isCurrentDocument() || document.readyState !== "complete"
+                    || document.visibilityState !== "visible" || documentHref !== message.href
+                    || documentToken !== message.token || readCharacter() !== message.character
+                    || handlingRequest || reloading || drawer?.isOpen?.() || marketHasPending()
+                    || heading() || screenPanels().length || textElements(awayBlockers).length
+                    || textElements(".reconnect, .zone-fade.on, .zone-loading, input[type='password'], "
+                        + ".cf-turnstile, #challenge-running").length
+                    || activeActivity() !== "hunt"
+                    || textElements(huntControl + ".on").length !== 1
+                    || textElements(marketControl, enabled).length !== 1 || returnToGame()) {
+                    throw new Error("A caça não está em um estado seguro para pausar.");
+                }
+                return true;
+            };
+            void observeStableScreen(ready, "A caça mudou durante a verificação.", 360).then(() => {
+                ready();
+                sendResponse({ ok: true, character: message.character, token: message.token, href: message.href });
+            }).catch(() => {
+                sendResponse({ ok: false, character: message.character, token: message.token, href: message.href });
+            });
+            return true;
         }
 
         if (message.type !== REQUEST_TYPE) return false;

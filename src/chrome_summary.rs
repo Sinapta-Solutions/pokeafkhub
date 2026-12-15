@@ -20,6 +20,8 @@ const SUMMARY_CSS: &str = include_str!("chrome_summary.css");
 const SPECIES: &str = include_str!("../runtime/dashboard-icons/species.tsv");
 const HOURS: [u64; 4] = [1, 8, 12, 24];
 const ROW_HEIGHT: i32 = 24;
+// Leave room for the one-minute publisher cadence while expiring panel-only reads promptly.
+const EFFECTS_FRESH_SECONDS: u64 = 90;
 
 const GAME_BADGES: [(&str, &str); 5] = [
     ("XP treinador", "xp"),
@@ -28,6 +30,15 @@ const GAME_BADGES: [(&str, &str); 5] = [
     ("Captura", "capture"),
     ("Shiny", "shiny"),
 ];
+
+fn current_effects(data: &DashboardData, now: u64) -> Option<&[chrome_dashboard::Effect]> {
+    let at = data.effects_at?;
+    (data.effects.len() == GAME_BADGES.len()
+        && now
+            .checked_sub(at)
+            .is_some_and(|age| age < EFFECTS_FRESH_SECONDS))
+    .then(|| data.effects.as_slice())
+}
 
 const ICONS: [(&str, &[u8]); 6] = [
     ("xp", include_bytes!("../runtime/dashboard-icons/xp.png")),
@@ -1875,16 +1886,17 @@ impl BonusStrip {
         )
     }
 
-    fn render(&self, data: &DashboardData) {
-        self.origins.set_visible(!data.effects.is_empty());
-        // A fresh opponent does not refresh the cached multipliers.
-        self.reading.set_text(&data.effects_at.map_or_else(
-            || "Aguardando leitura do jogo.".into(),
-            |at| format!("Última leitura em {}", date(at, "%d/%m às %H:%M")),
-        ));
+    fn render(&self, data: &DashboardData, now: u64) {
+        let effects = current_effects(data, now);
+        self.origins.set_visible(effects.is_some());
+        self.reading.set_text(&match (data.effects_at, effects.is_some()) {
+            (Some(at), true) => format!("Última leitura em {}", date(at, "%d/%m às %H:%M")),
+            (Some(_), false) => "Aguardando nova leitura do jogo.".into(),
+            (None, _) => "Aguardando leitura do jogo.".into(),
+        });
         for (index, ((_, key), value)) in GAME_BADGES.iter().zip(&self.values).enumerate() {
             // The game renders these five effects in GAME_BADGES order.
-            let effect = data.effects.get(index);
+            let effect = effects.and_then(|items| items.get(index));
             let observed = effect
                 .map(|effect| {
                     effect
@@ -1937,7 +1949,7 @@ impl BonusStrip {
             topic.set_markup(&lines.join("\n"));
         }
         self.vote.set_visible(
-            data.effects_at.is_some()
+            effects.is_some()
                 && !data
                     .boosts
                     .iter()
@@ -2041,7 +2053,7 @@ impl SummaryState {
                     (DashboardData::default(), false)
                 }
             };
-            self.bonuses.render(&data);
+            self.bonuses.render(&data, now);
             let orders = std::mem::take(&mut data.orders);
             self.metrics
                 .render(&orders, period.min(data.elapsed), available);
@@ -2686,6 +2698,28 @@ pub(crate) fn build_with_picker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summary_effects_expire_without_clearing_the_saved_telemetry() {
+        let data = DashboardData {
+            effects: GAME_BADGES
+                .iter()
+                .map(|(label, _)| chrome_dashboard::Effect {
+                    label: (*label).into(),
+                    value: "×1,2".into(),
+                    source: "Bônus ativo".into(),
+                })
+                .collect(),
+            effects_at: Some(1_000),
+            ..Default::default()
+        };
+
+        assert_eq!(current_effects(&data, 1_089).unwrap().len(), 5);
+        assert!(current_effects(&data, 1_090).is_none());
+        assert!(current_effects(&data, 999).is_none());
+        assert_eq!(data.effects.len(), 5);
+        assert_eq!(data.effects_at, Some(1_000));
+    }
 
     #[test]
     fn sale_classes_keep_legacy_t1_and_exclude_shiny() {

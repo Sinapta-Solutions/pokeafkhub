@@ -330,12 +330,31 @@ impl LivesPage {
             .is_some_and(|t| !t.source().is_destroyed())
     }
 
+    // A quote uses its own chat reader. Only Target::checked can authorize a purchase.
+    fn quote_current(
+        &self,
+        owner: &crate::chrome_lives_auto::TwitchOwner,
+        session: &NetworkSession,
+        epoch: &Rc<()>,
+        slug: &str,
+    ) -> bool {
+        let slot = owner.account;
+        let i = usize::from(slot - 1);
+        let states = self.program.borrow();
+        let a = &states[i];
+        self.twitch_owner(slot).as_ref() == Some(owner)
+            && a.matches_owner(owner)
+            && Rc::ptr_eq(&a.owner, epoch)
+            && self.media_sessions.borrow()[i].as_ref() == Some(session)
+            && self.login_owner.get() != Some((slot, Platform::Twitch))
+            && a.partners.contains(slug)
+            && !a.saved.prefs.removed.contains(slug)
+    }
+
     pub(crate) fn refresh_twitch_shop(self: &Rc<Self>) {
         if self.shop_running()
-            || self.points.running()
             || self.rewards.busy.get()
             || !self.rewards.waiting.borrow().is_empty()
-            || self.points.due_soon()
         {
             return;
         }
@@ -353,21 +372,23 @@ impl LivesPage {
             }
         }
         work.sort_unstable();
-        let Some(target) = work
-            .into_iter()
-            .find_map(|(_, account, slug)| self.store_target(account, &slug))
-        else {
+        let Some((slot, owner, session, epoch, channel)) = work.into_iter().find_map(|(_, account, slug)| {
+            let slot = usize::from(account - 1);
+            let owner = self.twitch_owner(account)?;
+            let session = self.media_sessions.borrow()[slot].clone()?;
+            let epoch = self.program.borrow()[slot].owner.clone();
+            let channel = Channel::named(Platform::Twitch, &slug)?;
+            self.quote_current(&owner, &session, &epoch, &slug)
+                .then_some((slot, owner, session, epoch, channel))
+        }) else {
             return;
         };
-        let slot = usize::from(target.scope.account - 1);
-        let uri = target.channel.direct_routes().chat;
-        let reader = points::Reader::new(&target.session);
-        if target.checked(self, || reader.load(&uri)).is_none() {
-            return;
-        }
+        let uri = channel.direct_routes().chat;
+        let reader = points::Reader::new(&session);
+        reader.load(&uri);
         self.program.borrow_mut()[slot]
             .channels
-            .entry(target.channel.name.clone())
+            .entry(channel.name.clone())
             .or_default()
             .shop_checked = Some(now);
         let weak = Rc::downgrade(self);
@@ -377,31 +398,28 @@ impl LivesPage {
                     return;
                 };
                 let Some(page) = weak.upgrade() else { return };
-                if reader.view.network_session().as_ref() != Some(&target.session)
+                let slug = &channel.name;
+                if reader.view.network_session().as_ref() != Some(&session)
                     || reader.view.is_loading()
                     || reader.view.uri().as_deref() != Some(&uri)
+                    || !page.quote_current(&owner, &session, &epoch, slug)
                 {
                     return;
                 }
-                let slug = &target.channel.name;
-                let Some(change) = target.checked(&page, || {
-                    page.program.borrow_mut()[slot]
-                        .channels
-                        .entry(slug.clone())
-                        .or_default()
-                        .replace_offers(offers, Instant::now())
-                }) else {
-                    return;
-                };
+                let change = page.program.borrow_mut()[slot]
+                    .channels
+                    .entry(slug.clone())
+                    .or_default()
+                    .replace_offers(offers, Instant::now());
                 if let Some(text) = change {
                     page.twitch_alert(
-                        target.scope.account,
+                        owner.account,
                         slug,
                         &format!("Novo preço · {text}"),
                         Some(options::Jump::Store),
                     );
                 }
-                if page.shown_account.get() == target.scope.account {
+                if page.shown_account.get() == owner.account {
                     page.update_twitch_detail(slug);
                 }
             })));

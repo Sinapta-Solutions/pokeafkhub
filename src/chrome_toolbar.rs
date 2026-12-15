@@ -42,6 +42,14 @@ const TOOLBAR_CSS: &str = "
     @define-color visor_stroke #090a0c;
     @define-color visor_accent #c9ff47;
 
+    tooltip, tooltip.background {
+        background: #202228;
+        color: #f6f7fa;
+        opacity: 1;
+        border: 1px solid #68707b;
+    }
+    tooltip label { color: #f6f7fa; opacity: 1; text-shadow: none; }
+
     .hub-update-banner > contents {
         padding: 0;
         border: 0;
@@ -1282,6 +1290,28 @@ pub fn run(dir: &Path, mapped: Option<PathBuf>) -> Result<(), String> {
         gtk::gio::ApplicationFlags::NON_UNIQUE,
     );
     let dir = dir.to_path_buf();
+    app.connect_window_added(|_, window| {
+        // GTK has no CSS cursor property. Include controls added after the window opens.
+        let motion = gtk::EventControllerMotion::new();
+        motion.set_propagation_phase(gtk::PropagationPhase::Capture);
+        motion.connect_motion(|motion, x, y| {
+            let Some(root) = motion.widget() else { return };
+            let mut hit = root.pick(x, y, gtk::PickFlags::DEFAULT);
+            while let Some(widget) = hit {
+                if widget.is::<gtk::Button>() || widget.is::<gtk::MenuButton>()
+                    || widget.is::<gtk::CheckButton>() || widget.is::<gtk::Switch>()
+                    || widget.is::<gtk::DropDown>()
+                {
+                    if widget.is_sensitive() && widget.cursor().is_none() {
+                        widget.set_cursor_from_name(Some("pointer"));
+                    }
+                    break;
+                }
+                hit = widget.parent();
+            }
+        });
+        window.add_controller(motion);
+    });
     app.connect_activate(move |app| build(app, &dir, mapped.as_deref()));
     let exit_code = app.run_with_args::<&str>(&[]);
     if exit_code == gtk::glib::ExitCode::SUCCESS {
@@ -2733,6 +2763,42 @@ fn update_notice(anchor: &gtk::ScrolledWindow, dir: &Path, error: &chrome_pages:
     });
 }
 
+fn offline_error(toolbar: &Toolbar) {
+    let message = crate::chrome_activity::shown_error(
+        &toolbar.dir,
+        None,
+        "barra.offline",
+        "Não foi possível atualizar a opção de caça offline",
+    );
+    toolbar.error.show(message, "");
+}
+
+fn offline_settings(toolbar: &Rc<Toolbar>) -> gtk::Box {
+    let options = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    options.append(&chrome_pages::note("Deixar offline ao sair da aba Jogo"));
+    let accounts = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+    for account in 1..=4 {
+        let check = gtk::CheckButton::with_label(&format!("Conta {account}"));
+        check.set_active(crate::chrome_restock::offline_enabled(&toolbar.dir, account));
+        let toolbar = toolbar.clone();
+        check.connect_toggled(move |button| {
+            let enabled = button.is_active();
+            if enabled != crate::chrome_restock::offline_enabled(&toolbar.dir, account)
+                && crate::chrome_restock::set_offline_enabled(&toolbar.dir, account, enabled).is_err()
+            {
+                button.set_active(!enabled);
+                offline_error(&toolbar);
+            }
+        });
+        accounts.append(&check);
+    }
+    options.append(&accounts);
+    options.append(&chrome_pages::note(
+        "O Hub reconecta a conta para compras e vendas agendadas. Para jogar, clique em Voltar ao jogo.",
+    ));
+    options
+}
+
 fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
     let agenda = gtk::Box::new(gtk::Orientation::Horizontal, 17);
     agenda.set_valign(gtk::Align::Center);
@@ -2802,12 +2868,20 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
     #[cfg(feature = "lives-media")]
     let playback_owner: Rc<RefCell<std::rc::Weak<chrome_lives::LivesPage>>> = Rc::new(RefCell::new(std::rc::Weak::new()));
     let show_page: Rc<dyn Fn(&'static str)> = {
+        let toolbar = toolbar.clone();
+        let in_game = Cell::new(false);
         let page_window = page_window.clone();
         let pages = pages.clone();
         let nav = nav.clone();
         #[cfg(feature = "lives-media")]
         let playback_owner = playback_owner.clone();
         Rc::new(move |route| {
+            let game = route == "jogo";
+            if in_game.replace(game) != game
+                && crate::chrome_restock::offline_page(&toolbar.dir, !game).is_err()
+            {
+                offline_error(&toolbar);
+            }
             #[cfg(feature = "lives-media")]
             if route != "lives"
                 && pages.visible_child_name().as_deref() == Some("lives") && page_window.is_visible() {
@@ -2934,6 +3008,7 @@ fn build(app: &gtk::Application, dir: &Path, mapped: Option<&Path>) {
     );
     pages.add_named(&summary, Some("resumo"));
     let settings = chrome_pages::frame("Ajustes");
+    settings.append(&offline_settings(&toolbar));
     let settings_extensions = gtk::Button::with_label("Extensões da conta selecionada");
     settings_extensions.add_css_class("hub-log-button");
     settings_extensions.set_halign(gtk::Align::Start);

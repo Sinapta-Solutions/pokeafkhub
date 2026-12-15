@@ -341,6 +341,9 @@ fn twitch_free_bonus_follows_the_per_channel_cooldown() {
         cold.points.running(),
         "a verified Auto slot must not wait for a visible login"
     );
+    cold.refresh_twitch_shop();
+    assert!(cold.shop_running(), "the balance sweep must not starve price discovery");
+    cold.store_task.take().unwrap().abort();
     fixture_wait("closed channel with a game document", &|| {
         !cold.points.running()
     });
@@ -384,4 +387,48 @@ fn twitch_free_bonus_follows_the_per_channel_cooldown() {
     cold.refresh_slot_points(1, &channels, start + 2 * points::INTERVAL);
     assert!(!cold.points.running() && cold.twitch_owner(1).is_none());
     eprintln!("CHEST_COLD mapped=false game=1 slot=1 stale_label_ignored=true logout_blocked=true");
+}
+
+#[test]
+#[ignore = "isolated GTK/WebKit, synthetic player only"]
+fn twitch_auto_follow_clicks_only_once_on_an_advancing_partner() {
+    use webkit6::prelude::*;
+    gtk::init().unwrap();
+    let _drain = DrainWebKit;
+    let dir = std::env::temp_dir().join(format!("pokehub-follow-{}", std::process::id()));
+    crate::private_dir(&dir).unwrap();
+    let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), Some(&dir));
+    page.enable_media(&dir);
+    page.fixture_account_session(1, webkit6::NetworkSession::new_ephemeral());
+    fixture_verified_twitch(&page, 1, "fixture_viewer");
+    let window = gtk::Window::builder().default_width(1024).default_height(760).child(&page.root).build();
+    window.present();
+    fixture_wait("Lives mapped", &|| page.root.is_mapped());
+    let channel = Channel::link("https://www.twitch.tv/alpha").unwrap();
+    fixture_twitch_feed(&page, 1, &[channel.url()]);
+    page.set_catalog(&[channel.url()], &[], true);
+    page.twitch_partners(1, None);
+    let (player, _) = fixture_attach_media(&page, &channel);
+    let url = channel.direct_routes().player;
+    player.load_html(r#"<title>ready</title><button data-a-target="follow-button" aria-label="Seguir"
+        onclick="document.title=document.title==='ready'?'once':'duplicate'">Seguir</button>"#,Some(&url));
+    fixture_wait("player ready", &|| player.is_mapped() && !player.is_loading() && player.title().as_deref()==Some("ready"));
+    page.track_video(&player, 1, &channel.url());
+    assert!(page.set_twitch_auto_enabled(1, true));
+    page.sample_video(&player, "advancing");
+    fixture_quiet(150);
+    assert_eq!(player.title().as_deref(),Some("ready"));
+    page.program.borrow_mut()[0].saved.prefs.auto_follow = true;
+    page.sample_video(&player, "paused");
+    fixture_quiet(150);
+    assert_eq!(player.title().as_deref(),Some("ready"));
+    page.sample_video(&player, "advancing");
+    fixture_wait("follow clicked", &|| player.title().as_deref()==Some("once"));
+    page.track_video(&player, 1, &channel.url());
+    page.sample_video(&player, "advancing");
+    fixture_quiet(400);
+    assert_eq!(player.title().as_deref(),Some("once"));
+    assert!(page.program.borrow()[0].saved.follow_handled.contains("alpha"));
+    window.close();
+    std::fs::remove_dir_all(dir).unwrap();
 }

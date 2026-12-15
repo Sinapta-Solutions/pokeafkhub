@@ -88,6 +88,12 @@ const html = '<!doctype html><meta charset="utf-8"><title>PokéHUB drawer fixtur
         if (event.target.matches('[data-fixture-close]')) event.target.closest('.modal').remove();
     });
     </script>`;
+const offlineGameMarkup = '<div class="hud world-hud hf-pane hf-aw" style="position:fixed;inset:0;z-index:5">' +
+    '<div class="scene" style="position:fixed;inset:0"><div class="hud-quick" style="position:fixed;left:16px;top:80px;display:flex;gap:12px;visibility:visible">' +
+    '<button class="hunt on" data-act="hunt" title="Rota de Teste" style="width:140px;height:42px">Hunt ativa</button>' +
+    '<button class="mart" data-act="shop" style="width:140px;height:42px">Poké Mart</button>' +
+    '</div></div></div>';
+const offlineGameHtml = html + offlineGameMarkup;
 const readJson = async file => JSON.parse(await fs.readFile(file, "utf8"));
 const quote = value => "'" + value.replaceAll("'", "'\"'\"'") + "'";
 
@@ -104,6 +110,7 @@ test("drawer saves Buying and Selling in an existing profile after an update", {
     const devtools = path.join(profile, "DevToolsActivePort");
     let browser;
     let server;
+    let serveOfflineGameFixture = false;
     const sockets = [];
 
     // The test fixture must use the same mailbox lock and terminal-before-remove order as the host.
@@ -268,7 +275,8 @@ test("drawer saves Buying and Selling in an existing profile after an update", {
                 }));
                 return;
             }
-            response.writeHead(200, {"Content-Type":"text/html; charset=utf-8"}).end(html);
+            response.writeHead(200, {"Content-Type":"text/html; charset=utf-8"})
+                .end(serveOfflineGameFixture ? offlineGameHtml : html);
         });
         server.listen(0, "127.0.0.1");
         await once(server, "listening");
@@ -327,6 +335,12 @@ test("drawer saves Buying and Selling in an existing profile after an update", {
             "extension worker did not start");
         const worker = await cdp(workerTarget.webSocketDebuggerUrl);
         sockets.push(worker);
+        // Observe the initial document before deliberately invalidating the worker's identity.
+        const journal = async () => (await fs.readFile(run.file, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+        if (run) {
+            await until(async () => (await journal()).some(row => row.events?.some(event => event.event === "document_start")),
+                "The installed MV3 observer did not reach the native recorder", 22000);
+        }
         const previousSession = (await readJson(statusFile)).session;
         const restoredDocument = await worker.send("Runtime.evaluate", {
             expression: `(async () => {
@@ -392,10 +406,7 @@ test("drawer saves Buying and Selling in an existing profile after an update", {
             await fs.writeFile(process.env.POKEHUB_DRAWER_SCREENSHOT, Buffer.from(data, "base64"));
         }
         if (run) {
-            const journal = async () => (await fs.readFile(run.file, "utf8")).trim().split("\n").map(line => JSON.parse(line));
             const overlays = async () => (await journal()).flatMap(row => row.events || []).filter(row => row.event === "overlay");
-            await until(async () => (await journal()).some(row => row.events?.some(event => event.event === "document_start")),
-                "The installed MV3 observer did not reach the native recorder", 22000);
             assert.equal(run.deadline_ms - run.start_ms, 86400000);
             await evaluate(`(() => {
                 document.body.insertAdjacentHTML("beforeend",
@@ -462,6 +473,160 @@ test("drawer saves Buying and Selling in an existing profile after an update", {
             assert.equal((await journal()).at(-1).reason, "stopped");
             assert.equal((await fs.stat(run.file)).mode & 0o777, 0o600);
             console.log("Window capture passed with the real extension, native bridge, reload and private JSONL.");
+        }
+        if (process.env.POKEHUB_TEST_OFFLINE === "1") {
+            const offlineAuto = path.join(state, "offline-auto.json");
+            const savedControls = await fs.readFile(controls);
+            let savedOfflineAuto = null;
+            try { savedOfflineAuto = await fs.readFile(offlineAuto); }
+            catch (error) { if (error.code !== "ENOENT") throw error; }
+            const writeFixtureJson = async (file, value) => {
+                const temporary = file + "." + process.pid + ".fixture";
+                await fs.writeFile(temporary, JSON.stringify(value), {mode:0o600});
+                await fs.rename(temporary, file);
+            };
+            const evaluatePage = async expression => {
+                const result = await ui.page.send("Runtime.evaluate", {
+                    expression, returnByValue:true, awaitPromise:true,
+                });
+                if (result.exceptionDetails) throw new Error(result.exceptionDetails.text);
+                return result.result.value;
+            };
+            const pageTarget = async () => (await fetch(ui.local + "/json/list").then(response => response.json()))
+                .find(target => target.type === "page");
+            const offlineUrl = new RegExp("^chrome-extension://" + extensionId + "/offline\\.html#[0-9a-f]{32}/7$");
+            const setAway = (away, visit) => writeFixtureJson(offlineAuto, {
+                enabled:[true,false,false,false], away, visit,
+            });
+
+            try {
+                await ui.page.send("Page.navigate", {url:"about:blank"});
+                await until(async () => await evaluatePage("location.href === 'about:blank'"),
+                    "The disposable game tab did not reset");
+                await ui.page.send("Page.navigate", {url:origin + "/#play"});
+                await until(async () => await evaluatePage("location.href === " + JSON.stringify(origin + "/#play")
+                    + " && document.readyState === 'complete'"), "The fresh game fixture did not load");
+                await evaluatePage("document.body.insertAdjacentHTML('beforeend', " + JSON.stringify(offlineGameMarkup) + ")");
+                assert.equal(await evaluatePage(`document.querySelectorAll(".hud-quick button.hunt.on[data-act='hunt']").length === 1
+                    && document.querySelector(".hud-quick button.hunt.on[data-act='hunt']").getClientRects().length > 0
+                    && document.querySelectorAll(".modal.open,[aria-modal='true'],dialog[open]").length === 0`), true,
+                    "The fixture must expose one visible active Hunt without blocking UI");
+                const trainer = "Treinador de Teste";
+                const firstStatus = await until(async () => {
+                    const current = await readJson(statusFile);
+                    return current.connected && current.character === trainer && current.document_token ? current : null;
+                }, "The native host did not identify the fresh Hunt fixture");
+                const gameTarget = await pageTarget();
+                assert.equal(gameTarget?.url, origin + "/#play");
+
+                // A closed panel needs a real visit. A user's dialog must never be reused or closed.
+                await evaluatePage(`(() => {
+                    const launcher = document.createElement("button");
+                    launcher.className = "ha-launch mc-launch";
+                    launcher.innerText = "MECÂNICAS";
+                    document.body.append(launcher);
+                    window.visits = [];
+                    launcher.onclick = () => {
+                        visits.push("open");
+                        const modal = document.createElement("div");
+                        modal.className = "modal open";
+                        modal.innerHTML = '<div class="sheet win" data-win="mechanics" role="dialog">' +
+                            '<div class="band"><button class="close" aria-label="Fechar">X</button></div>' +
+                            '<div class="body"><button class="mc-rail-i" data-mc-go="boosts">Boosts</button></div></div>';
+                        modal.querySelector(".close").onclick = () => { visits.push("close"); modal.remove(); };
+                        modal.querySelector("[data-mc-go]").onclick = () => {
+                            visits.push("boosts");
+                            modal.querySelector(".body").innerHTML = '<div class="mc-mults">' +
+                                ["XP de treinador","XP de Pokémon","Drop nas hunts","Captura","Shiny"].map((label,i) =>
+                                    '<div class="mc-mult"><small>' + label + '</small><b>×1.' + (i+1) +
+                                    '</b><span class="mc-mult-sum">Teste</span></div>').join("") + '</div>';
+                        };
+                        document.body.append(modal);
+                    };
+                    document.body.insertAdjacentHTML("beforeend", '<dialog open>Janela do jogador</dialog>');
+                })()`);
+                await wait(5200);
+                assert.deepEqual(await evaluatePage("[visits.length, !!document.querySelector('dialog[open]')]"), [0, true]);
+                await evaluatePage(`document.querySelector('dialog').outerHTML = '<section class="hud-auto-panel open">Auto</section>'`);
+                await wait(5200);
+                assert.deepEqual(await evaluatePage("[visits.length, !!document.querySelector('.hud-auto-panel.open')]"), [0, true],
+                    "Mechanics must not close the player's Auto panel");
+                await evaluatePage("document.querySelector('.hud-auto-panel').remove()");
+                const refreshed = await until(async () => {
+                    const sample = await readJson(path.join(state, "resumo-1-jogo.json"));
+                    return sample.effects?.length === 5 && sample;
+                }, "Closed Mechanics did not supply all five effects to the native summary", 12000);
+                assert.deepEqual(refreshed.effects.map(effect => effect.value), ["×1.1","×1.2","×1.3","×1.4","×1.5"]);
+                assert.deepEqual(await evaluatePage("visits"), ["open","boosts","close"]);
+                assert.equal(await evaluatePage("document.querySelector('.modal.open') === null"), true);
+                console.log("Closed Mechanics supplied five current values without disturbing an existing dialog.");
+                await setAway(true, 1);
+                const firstOffline = await until(async () => {
+                    const target = await pageTarget();
+                    const current = await readJson(statusFile);
+                    return target?.url?.match(offlineUrl) && current.connected === false
+                        ? {target, status:current} : null;
+                }, "Leaving the game did not disconnect into the offline card", 18000);
+                assert.equal(firstOffline.target.id, gameTarget.id, "Offline must replace the game in the same tab");
+                assert.match(await evaluatePage("document.body.innerText"), /Voltar ao jogo/);
+
+                serveOfflineGameFixture = true;
+                const button = await evaluatePage(`(() => {
+                    const element = [...document.querySelectorAll("button")]
+                        .find(candidate => candidate.textContent.trim() === "Voltar ao jogo");
+                    if (!element) return null;
+                    const rect = element.getBoundingClientRect();
+                    return rect.width > 0 && rect.height > 0 ? [rect.x + rect.width / 2, rect.y + rect.height / 2] : null;
+                })()`);
+                assert.ok(button, "The offline card must expose a visible Voltar ao jogo button");
+                await ui.page.send("Input.dispatchMouseEvent", {type:"mousePressed", x:button[0], y:button[1], button:"left", clickCount:1});
+                await ui.page.send("Input.dispatchMouseEvent", {type:"mouseReleased", x:button[0], y:button[1], button:"left", clickCount:1});
+                const manualWake = await until(async () => {
+                    const target = await pageTarget();
+                    const current = await readJson(statusFile);
+                    return target?.id === gameTarget.id && target.url === origin + "/#play"
+                        && current.connected && current.character === trainer
+                        && current.document_token && current.document_token !== firstStatus.document_token
+                        ? {target, status:current} : null;
+                }, "Voltar ao jogo did not reconnect the same character with fresh status", 18000);
+                await wait(900);
+                const stayedOnline = await readJson(statusFile);
+                assert.equal(stayedOnline.connected, true, "A manual wake must stay online while away remains true");
+                assert.equal(stayedOnline.character, trainer);
+                assert.equal(stayedOnline.document_token, manualWake.status.document_token);
+
+                await setAway(false, 2);
+                await wait(600);
+                await setAway(true, 2);
+                const secondOffline = await until(async () => {
+                    const target = await pageTarget();
+                    const current = await readJson(statusFile);
+                    return target?.url?.match(offlineUrl) && current.connected === false
+                        ? {target, status:current} : null;
+                }, "The next away visit did not return to the offline card", 18000);
+                assert.equal(secondOffline.target.id, gameTarget.id, "The second offline transition must reuse the same tab");
+                assert.match(await evaluatePage("document.body.innerText"), /Voltar ao jogo/);
+
+                const control = JSON.parse(savedControls.toString("utf8"));
+                control[trainer] = {...(control[trainer] || {}), enabled:true,
+                    purchase_due:Math.floor(Date.now() / 1000) - 5};
+                await writeFixtureJson(controls, control);
+                const autoWake = await until(async () => {
+                    const target = await pageTarget();
+                    const current = await readJson(statusFile);
+                    return target?.id === gameTarget.id && target.url === origin + "/#play"
+                        && current.connected && current.character === trainer
+                        && current.document_token && current.document_token !== manualWake.status.document_token
+                        ? {target, status:current} : null;
+                }, "An expired enabled purchase did not wake the same game character", 22000);
+                assert.ok(autoWake.status.session, "The automatic wake must publish a fresh native session");
+                console.log("Offline account disconnected, manual wake stayed online, and an expired purchase woke the synthetic game.");
+            } finally {
+                serveOfflineGameFixture = false;
+                await fs.writeFile(controls, savedControls, {mode:0o600});
+                if (savedOfflineAuto) await fs.writeFile(offlineAuto, savedOfflineAuto, {mode:0o600});
+                else await fs.rm(offlineAuto, {force:true});
+            }
         }
         await closeBrowser();
         // Exercise the mixed version separately, even when Chromium discarded its old cache.

@@ -225,6 +225,7 @@ impl LivesPage {
                 .build(),
         );
         let ok = gtk::Button::with_label("Ativar com estes preços");
+        ok.set_cursor_from_name(Some("pointer"));
         ok.add_css_class("tw-emphasis");
         let weak = Rc::downgrade(self);
         let panel = pop.downgrade();
@@ -273,6 +274,7 @@ impl LivesPage {
         });
         body.append(&ok);
         let cancel = gtk::Button::with_label("Cancelar");
+        cancel.set_cursor_from_name(Some("pointer"));
         let panel = pop.downgrade();
         cancel.connect_clicked(move |_| {
             if let Some(pop) = panel.upgrade() {
@@ -321,6 +323,7 @@ impl LivesPage {
                 grouped_digits(b),
                 b / p.offer.cost
             ));
+            check.set_cursor_from_name(Some("pointer"));
             body.append(&check);
             picks.push((p.clone(), check));
         }
@@ -465,6 +468,7 @@ impl LivesPage {
         action: impl Fn(&Rc<Self>, &Profile) + 'static,
     ) -> gtk::Button {
         let b = gtk::Button::with_label(title);
+        b.set_cursor_from_name(Some("pointer"));
         let weak = Rc::downgrade(self);
         let key = profile.clone();
         b.connect_clicked(move |b| {
