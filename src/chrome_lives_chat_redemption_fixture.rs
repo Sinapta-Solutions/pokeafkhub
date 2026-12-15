@@ -309,3 +309,55 @@ fn chat_receipt_scenario(three_hours: bool) {
     );
     window.close();
 }
+
+#[test]
+#[ignore = "isolated GTK/WebKit, loopback shop receipts only"]
+fn idleterino_direct_shop_receipt_matches_one_armed_order() {
+    use webkit6::prelude::*;
+    gtk::init().unwrap();
+    let _drain = DrainWebKit;
+    let reader = points::Reader::new(&webkit6::NetworkSession::new_ephemeral());
+    let order = rewards::Purchase {
+        slug: "alpha".into(),
+        offer: program::Offer {
+            package: program::Package {
+                kind: program::Kind::Capture,
+                hours: 3,
+            },
+            cost: 1250,
+            title: "pokeAFK +10% Captura · 3h".into(),
+            available: true,
+        },
+    };
+    let (armed, accepted) = chat_redemption::shop_receipt(&reader.view, &order);
+    let uri = "http://127.0.0.1:18766/popout/alpha/chat.html?darkpopout";
+    reader.load(uri);
+    fixture_wait("loopback shop", &|| {
+        reader.view.uri().as_deref() == Some(uri) && !reader.view.is_loading()
+    });
+    for (i, cost) in [1250, 1251, 1250, 1250].into_iter().enumerate() {
+        armed.set(i != 0);
+        let body = serde_json::json!({
+            "operationName":"RedeemCustomReward", "fixtureCase":if i==2 {"error"} else {"alias"},
+            "variables":{"input":{"title":order.offer.title, "cost":cost, "channelLogin":"alpha"}}
+        });
+        let script = format!(
+            r#"if(location.href==='{}') void fetch('/gql',{{method:'POST', body:JSON.stringify({body})}}).then(r=>r.json()).then(()=>document.title='done-{i}')"#,
+            uri
+        );
+        reader
+            .view
+            .evaluate_javascript(&script, None, None, gtk::gio::Cancellable::NONE, |r| {
+                r.unwrap();
+            });
+        fixture_wait("shop response", &|| {
+            reader.view.title().as_deref() == Some(&format!("done-{i}"))
+        });
+        fixture_quiet(160);
+        assert_eq!(accepted.get(), i == 3);
+    }
+    reader.view.reload();
+    fixture_wait("receipt revoked on reload", &|| {
+        !accepted.get() && !armed.get()
+    });
+}

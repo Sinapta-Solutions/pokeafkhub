@@ -165,14 +165,14 @@ test("summary follows the visible HUD and keeps calculator warnings scoped to th
     assert.equal(partners.length, 2, "a navigation cannot replay the previous observation");
 });
 
-test("native Mechanics closes its own panel and requires all five effects and a confirmed publication", async () => {
+test("native Mechanics returns its close pointer before publication and verifies five delivered effects", async () => {
     const source = fs.readFileSync(path.join(__dirname, "../extension/content.js"), "utf8");
     const steps = source.slice(source.indexOf("let quietUntil ="), source.indexOf("const summaryEffects ="));
-    for (const [count, accepted] of [[4, true], [5, false], [5, true]]) {
+    const createVisit = ({ count = 5, accepted = true, hold = false, blocked = false } = {}) => {
         const launcher = {}, boosts = {}, close = {}, diagnostics = [];
         const panel = { isConnected: true, querySelector: s => s.includes("close") ? close : null,
             querySelectorAll: () => [boosts] };
-        let shown = null, down;
+        let shown = null, down, release, pointerCalls = 0, publications = 0;
         const context = vm.createContext({
             document: { visibilityState:"visible", querySelector: () => null,
                 querySelectorAll: () => shown ? [shown] : [],
@@ -180,24 +180,75 @@ test("native Mechanics closes its own panel and requires all five effects and a 
             failedDirectMechanics: { character:"A", token:"session", href:"game" },
             nativeMechanicsVisit:null, lastNativeMechanicsVisit:null, documentToken:"session", documentHref:"game",
             isCurrentDocument:()=>true, readCharacter:()=>"A", lastIdentity:true, handlingRequest:true,
-            reloading:false, drawer:null, marketHasPending:()=>false, mechanicsBlocker:()=>null, sendingSummary:null,
-            textElements:()=>[launcher], enabled:()=>true, ORIGIN:"game", pointFor:()=>({x:5, y:7}),
-            readEffects:()=>({effects:Array(count)}), publishSummary:async()=>accepted,
+            reloading:false, drawer:null, marketHasPending:()=>false,
+            mechanicsBlocker:()=>blocked ? "summary_effects_panel" : null, sendingSummary:null,
+            textElements:()=>[launcher], enabled:()=>true, ORIGIN:"game",
+            pointFor:()=>{ pointerCalls++; return {x:5, y:7}; },
+            readEffects:()=>({effects:Array(count), boosts:[]}),
+            publishSummary:async()=>{ publications++; if (hold) await new Promise(resolve => { release = resolve; }); return accepted; },
             summaryDiagnostic:code=>diagnostics.push(code)
         });
         const step = vm.runInContext(steps + '\nstep => nativeMechanicsStep({step, document_token:"session", document_href:"game"}, "A")', context);
-        for (const [name, element] of [["open",launcher], ["boosts",boosts], ["close",close]]) {
-            assert.ok((await step(name)).pointer, name);
-            down({isTrusted:true, pointerType:"mouse", button:0, clientX:5, clientY:7, composedPath:()=>[element]});
-            shown = element === close ? null : panel;
-        }
+        const pointerDown = element => down({isTrusted:true, pointerType:"mouse", button:0, clientX:5, clientY:7,
+            composedPath:()=>[element]});
+        return { step, launcher, boosts, close, panel, diagnostics, pointerDown,
+            setShown: value => { shown = value; }, setBlocked: value => { blocked = value; },
+            get pointerCalls() { return pointerCalls; }, get publications() { return publications; },
+            release: () => release?.() };
+    };
+
+    for (const [count, accepted] of [[4, true], [5, false], [5, true]]) {
+        const visit = createVisit({ count, accepted, hold: count === 5 && accepted });
+        assert.ok((await visit.step("open")).pointer);
+        visit.pointerDown(visit.launcher);
+        visit.setShown(visit.panel);
+        assert.ok((await visit.step("boosts")).pointer);
+        visit.pointerDown(visit.boosts);
+        const closeStarted = Date.now();
+        assert.ok((await visit.step("close")).pointer);
+        assert.ok(Date.now() - closeStarted < 100, "close pointer is not held by publication");
+        assert.equal(visit.publications, 0, "publication waits until close is verified");
+        visit.pointerDown(visit.close);
+        visit.setShown(null);
+        const verifying = visit.step("verify");
         if (count === 5 && accepted) {
-            assert.equal((await step("verify")).done, true);
-            assert.equal(diagnostics.at(-1), null);
-            assert.equal((await step("open")).done, true);
+            await new Promise(setImmediate);
+            assert.equal(visit.publications, 1);
+            visit.release();
+            assert.equal((await verifying).done, true);
+            assert.equal(visit.diagnostics.at(-1), null);
+            assert.equal((await visit.step("open")).done, true, "successful visits use the cooldown");
         } else {
-            await assert.rejects(step("verify"), /summary_effects/);
-            assert.ok(diagnostics.at(-1));
+            await assert.rejects(verifying, /summary_effects/);
+            assert.ok(visit.diagnostics.at(-1));
         }
     }
+});
+
+test("native Mechanics aborts after a user window appears without returning its controls", async () => {
+    const source = fs.readFileSync(path.join(__dirname, "../extension/content.js"), "utf8");
+    const steps = source.slice(source.indexOf("let quietUntil ="), source.indexOf("const summaryEffects ="));
+    const visit = (() => {
+        const launcher = {}, userWindow = {}, diagnostics = [];
+        let down;
+        const context = vm.createContext({
+            document: { visibilityState:"visible", querySelector: () => null, querySelectorAll: () => [],
+                addEventListener: (key, fn) => { if (key === "pointerdown") down = fn; } },
+            failedDirectMechanics: { character:"A", token:"session", href:"game" },
+            nativeMechanicsVisit:null, lastNativeMechanicsVisit:null, documentToken:"session", documentHref:"game",
+            isCurrentDocument:()=>true, readCharacter:()=>"A", lastIdentity:true, handlingRequest:true,
+            reloading:false, drawer:null, marketHasPending:()=>false, mechanicsBlocker:()=>null, sendingSummary:null,
+            textElements:()=>[launcher], enabled:()=>true, ORIGIN:"game", pointFor:()=>({x:5, y:7}),
+            summaryDiagnostic:code=>diagnostics.push(code)
+        });
+        const step = vm.runInContext(steps + '\nstep => nativeMechanicsStep({step, document_token:"session", document_href:"game"}, "A")', context);
+        return { launcher, userWindow, diagnostics, step,
+            pointerDown: element => down({isTrusted:true, pointerType:"mouse", button:0, clientX:5, clientY:7,
+                composedPath:()=>[element]}) };
+    })();
+    assert.ok((await visit.step("open")).pointer);
+    visit.pointerDown(visit.launcher);
+    visit.pointerDown(visit.userWindow);
+    await assert.rejects(visit.step("boosts"), /summary_effects_game_busy/);
+    assert.equal(visit.diagnostics.at(-1), "summary_effects_game_busy");
 });

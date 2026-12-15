@@ -5,7 +5,8 @@
     const visible = n => !!n && n.getClientRects().length && getComputedStyle(n).visibility === 'visible';
     const text = n => (n?.textContent ?? '').replace(/\s+/gu, ' ').trim();
     const only = nodes => nodes.length === 1 ? nodes[0] : null;
-    const price = n => [String(cost), cost.toLocaleString('pt-BR'), cost.toLocaleString('en-US')].includes(text(n));
+    const prices = new Set([String(cost), cost.toLocaleString('pt-BR'), cost.toLocaleString('en-US')]);
+    const confirmation = b => prices.has(text(b).replace(/^(?:resgatar|redeem)\s*/iu, ''));
     const safe = b => visible(b) && b.tagName === 'BUTTON' && !b.disabled &&
         !b.closest('[inert],[hidden],[aria-disabled="true"],[aria-hidden="true"],form,a[href]') &&
         !b.querySelector('input,textarea,a[href],[class*="bits-"],[data-a-target*="bits"]') &&
@@ -34,7 +35,7 @@
             !n.closest('button') && visible(n) && text(n) === title)));
         const button = match && only([...match.querySelectorAll('button')]);
         const amount = button && only([...button.querySelectorAll('.reward-icon__cost')].filter(visible));
-        if (!safe(button) || !amount || !price(amount)) return '#blocked';
+        if (!safe(button) || !amount || !prices.has(text(amount))) return '#blocked';
         globalThis.__hubReward = {nonce, dialog, buttons: new Set(document.querySelectorAll('button')), title, cost};
         button.click();
         return '#detail';
@@ -47,7 +48,7 @@
         visible(n) && !n.childElementCount && !n.closest('.rewards-list,button') && text(n) === title));
     if (!heading) return '#waiting';
     const candidates = [...panel.querySelectorAll('button')].filter(b =>
-        !state.buttons.has(b) && !b.closest('.rewards-list') && safe(b) && price(b));
+        !state.buttons.has(b) && !b.closest('.rewards-list') && safe(b) && confirmation(b));
     const button = only(candidates);
     if (!button) return '#waiting';
     if (phase === 'check') {

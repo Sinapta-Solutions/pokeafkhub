@@ -215,12 +215,13 @@ impl Request {
             .flatten()
     }
 
-    async fn execute(&self, page: &Rc<LivesPage>) -> Option<()> {
+    async fn execute(&self, page: &Rc<LivesPage>, stage: &Cell<&'static str>) -> Option<()> {
         if !self.allowed(page) {
             return None;
         }
         let reader = Reader::new(&self.target.session);
         let uri = self.target.channel.direct_routes().chat;
+        let (armed, accepted) = chat_redemption::shop_receipt(&reader.view, &self.order);
         // Keep the isolated world tied to this document across WebKit evaluations.
         reader
             .view
@@ -242,6 +243,7 @@ impl Request {
             reader.load(&uri);
         })?;
         let view = &reader.view;
+        stage.set("catálogo");
         let list = store::list(view, &uri).await?;
         let now_at = Instant::now();
         #[cfg(test)]
@@ -251,18 +253,22 @@ impl Request {
             offers_at: Some(now_at),
             ..Default::default()
         };
+        stage.set("oferta ou autorização");
         if current.safe_offer(self.order.offer.package, now_at) != Some(&self.order.offer)
             || !self.allowed(page)
         {
             return None;
         }
+        stage.set("abertura do pacote");
         let nonce = gtk::glib::uuid_string_random();
         if self.step(view, &nonce, "detail").await?.as_str() != "#detail" {
             return None;
         }
+        stage.set("perfil");
         self.profile_valid(page).await?;
         #[cfg(test)]
         eprintln!("REWARD_STEP profile accepted");
+        stage.set("botão de resgate");
         for _ in 0..16 {
             gtk::glib::timeout_future(Duration::from_millis(250)).await;
             match self.step(view, &nonce, "check").await?.as_str() {
@@ -274,6 +280,7 @@ impl Request {
         if self.step(view, &nonce, "check").await?.as_str() != "#ready" {
             return None;
         }
+        stage.set("saldo antes do resgate");
         let Reading::Amount(before, _) = points::read(view, &uri).await? else {
             return None;
         };
@@ -289,6 +296,7 @@ impl Request {
         }
         #[cfg(test)]
         eprintln!("REWARD_STEP balance accepted");
+        stage.set("autorização final");
         let attempt = Attempt {
             order: self.order.clone(),
             time: now(),
@@ -317,6 +325,7 @@ impl Request {
             drop(states);
             #[cfg(test)]
             page.rewards.sends.set(page.rewards.sends.get() + 1);
+            armed.set(true);
             view.evaluate_javascript(
                 &script,
                 store::WORLD,
@@ -334,6 +343,7 @@ impl Request {
             Some(())
         })??;
         let wait = async {
+            stage.set("envio do pedido");
             let mut sent = false;
             loop {
                 gtk::glib::timeout_future(Duration::from_millis(200)).await;
@@ -361,9 +371,13 @@ impl Request {
                         _ => return None,
                     }
                 }
-                if self.step(view, &nonce, "receipt").await?.as_str() != "#receipt" {
+                stage.set("recibo");
+                if !accepted.get()
+                    && self.step(view, &nonce, "receipt").await?.as_str() != "#receipt"
+                {
                     continue;
                 }
+                stage.set("débito");
                 let Reading::Amount(after, _) = points::read(view, &uri).await? else {
                     return None;
                 };
@@ -486,9 +500,27 @@ impl LivesPage {
         let page = self.clone();
         gtk::glib::spawn_future_local(async move {
             let slot = item.target.scope.account;
-            let outcome =
-                gtk::glib::future_with_timeout(Duration::from_secs(52), item.execute(&page)).await;
+            let stage = Cell::new("autorização inicial");
+            let outcome = gtk::glib::future_with_timeout(
+                Duration::from_secs(52),
+                item.execute(&page, &stage),
+            )
+            .await;
             if !matches!(outcome, Ok(Some(()))) {
+                if let Some(dir) = page.auto_dir.as_deref() {
+                    let reason = if outcome.is_err() {
+                        "tempo esgotado"
+                    } else {
+                        "verificação incompleta"
+                    };
+                    crate::chrome_activity::emit(
+                        dir,
+                        Some(slot),
+                        "warn",
+                        "lives.reward.check",
+                        &format!("Resgate · {} · {reason}", stage.get()),
+                    );
+                }
                 page.rewards.waiting.borrow_mut().clear();
                 if item.target.current(&page) {
                     let mut states = page.program.borrow_mut();

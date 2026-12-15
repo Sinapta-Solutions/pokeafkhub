@@ -143,7 +143,8 @@ fn twitch_store_checks_receipts_and_never_retries_an_uncertain_charge() {
     </div>
     <template><div id="details">
       <h3>pokeAFK +10% XP · 1h</h3>
-      <button id="pay" onclick="this.disabled=true;document.querySelector('span').textContent='600';document.querySelector('[role=status]').textContent='Resgatou pokeAFK +10% XP · 1h com sucesso'">300</button>
+      <button onclick="document.title='wrong-button'">Resgatar 3000</button>
+      <button id="pay" onclick="this.disabled=true;document.querySelector('span').textContent='600';document.querySelector('[role=status]').textContent='Resgatou pokeAFK +10% XP · 1h com sucesso'">Resgatar <span>300</span></button>
     </div></template></div></div>"#;
     let identity = |viewer: &str| {
         format!(

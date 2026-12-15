@@ -1713,6 +1713,31 @@ pub(crate) fn load_control(dir: &Path, account: u8, status: &Status) -> io::Resu
 }
 
 #[cfg(feature = "toolbar")]
+pub(crate) fn load_parked_schedule(
+    dir: &Path,
+    account: u8,
+    status: &Status,
+) -> Option<(Control, Status)> {
+    if status.connected {
+        return None;
+    }
+    let index = usize::from(account.checked_sub(1)?);
+    let settings = chrome_restock_offline::snapshot(dir).ok()?;
+    if !settings.away || !settings.enabled.get(index).copied()? {
+        return None;
+    }
+    let state = chrome_restock_offline::read_account_state(dir, account).ok()??;
+    if state.phase != chrome_restock_offline::Phase::Parked || state.visit != settings.visit {
+        return None;
+    }
+    let controls = read_controls(dir).ok()?;
+    let control = control_for(dir, account, Some(controls.get(&state.character)?));
+    let mut schedule = status.clone();
+    control.publish(&mut schedule);
+    Some((control, schedule))
+}
+
+#[cfg(feature = "toolbar")]
 pub(crate) fn live_catalog_discovery_ready(dir: &Path, account: u8, status: &Status) -> bool {
     let Some(character) = status.character.as_deref().filter(|_| status.connected) else {
         return false;
@@ -10399,6 +10424,101 @@ mod tests {
         control.finished(started, now, first, None, false, false);
         assert_eq!(control.scheduled(now), Some(Job::Refill));
         assert_eq!(control.purchase_due, Some(now - 1));
+    }
+
+    #[test]
+    #[cfg(feature = "toolbar")]
+    fn parked_schedule_uses_only_the_enabled_current_visit() {
+        let dir = std::env::temp_dir().join(format!(
+            "pokehub-parked-schedule-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let settings_path = dir.join("offline-auto.json");
+        let write_settings = |first_enabled| {
+            std::fs::write(
+                &settings_path,
+                serde_json::to_vec(&json!({
+                    "enabled": [first_enabled, false, false, false],
+                    "away": true,
+                    "visit": 7
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        write_settings(true);
+        chrome_restock_offline::write_account_state(
+            &dir,
+            1,
+            &chrome_restock_offline::AccountState {
+                visit: 7,
+                character: "Fixture".into(),
+                ticket: "0123456789abcdef0123456789abcdef".into(),
+                phase: chrome_restock_offline::Phase::Parked,
+                purchase_due: None,
+                sale_due: None,
+                park_attempts: 1,
+                park_sent_at_ms: None,
+            },
+        )
+        .unwrap();
+        let controls = BTreeMap::from([(
+            "Fixture".to_owned(),
+            Control {
+                enabled: true,
+                sales: Sales {
+                    pokemon: true,
+                    ..Sales::default()
+                },
+                sales_enabled: Some(true),
+                purchase_due: Some(108),
+                sale_due: Some(252),
+                ..Control::default()
+            },
+        )]);
+        let controls_path = dir.join("identidades.json");
+        std::fs::write(&controls_path, serde_json::to_vec(&controls).unwrap()).unwrap();
+        let original_controls = std::fs::read(&controls_path).unwrap();
+        let status = Status {
+            purchase_next: Some(100),
+            sale_next: Some(200),
+            ..Status::default()
+        };
+
+        let (control, schedule) = load_parked_schedule(&dir, 1, &status).unwrap();
+        assert!(control.enabled && control.runs_sales());
+        assert!(!schedule.connected);
+        assert_eq!(schedule.purchase_next, Some(108));
+        assert_eq!(schedule.sale_next, Some(252));
+        assert_eq!(load_control(&dir, 1, &status).unwrap(), Control::default());
+        assert_eq!(std::fs::read(&controls_path).unwrap(), original_controls);
+        assert!(load_parked_schedule(&dir, 2, &status).is_none());
+        assert!(load_parked_schedule(&dir, 0, &status).is_none());
+        assert!(load_parked_schedule(
+            &dir,
+            1,
+            &Status {
+                connected: true,
+                ..status.clone()
+            }
+        )
+        .is_none());
+
+        write_settings(false);
+        assert!(load_parked_schedule(&dir, 1, &status).is_none());
+        write_settings(true);
+        std::fs::write(
+            dir.join("conta-1-offline.json"),
+            br#"{"visit":7,"character":"Fixture","ticket":"invalid","phase":"parked"}"#,
+        )
+        .unwrap();
+        assert!(load_parked_schedule(&dir, 1, &status).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

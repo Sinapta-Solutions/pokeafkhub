@@ -34,6 +34,78 @@ struct Pending {
     login_generation: u64,
 }
 
+fn observe(view: &WebView, on_event: impl Fn(Event) + 'static) {
+    const HANDLER: &str = "pokehubChatReceipt";
+    let Some(manager) = view.user_content_manager() else {
+        return;
+    };
+    if !manager.register_script_message_handler(HANDLER, None) {
+        return;
+    }
+    let key = gtk::glib::uuid_string_random();
+    let script = include_str!("lives_twitch_chat_redemption.js")
+        .replace("__PK_RECEIPT_KEY__", &key)
+        .replace("__PK_LOCAL__", if cfg!(test) { "true" } else { "false" });
+    manager.add_script(&webkit6::UserScript::new(
+        &script,
+        webkit6::UserContentInjectedFrames::TopFrame,
+        webkit6::UserScriptInjectionTime::Start,
+        &[
+            "https://www.twitch.tv/popout/*/chat*",
+            #[cfg(test)]
+            "http://127.0.0.1/popout/*/chat*",
+        ],
+        &[],
+    ));
+    manager.connect_script_message_received(Some(HANDLER), move |_, value| {
+        if !value.is_string() {
+            return;
+        }
+        let raw = value.to_str();
+        let Some(event) = raw
+            .strip_prefix(key.as_str())
+            .filter(|s| s.len() <= 512)
+            .and_then(|s| serde_json::from_str::<Event>(s).ok())
+        else {
+            return;
+        };
+        on_event(event);
+    });
+}
+
+// A shop reader belongs to one order. It never writes the separate chat ledger.
+pub(super) fn shop_receipt(
+    view: &WebView,
+    order: &rewards::Purchase,
+) -> (Rc<Cell<bool>>, Rc<Cell<bool>>) {
+    let confirmed = Rc::new(Cell::new(false));
+    let result = confirmed.clone();
+    let order = order.clone();
+    let request = RefCell::new(None);
+    let active = Rc::new(Cell::new(false));
+    let current = active.clone();
+    let valid = confirmed.clone();
+    view.connect_load_changed(move |_, event| {
+        if event == webkit6::LoadEvent::Started {
+            current.set(false);
+            valid.set(false);
+        }
+    });
+    let armed = active.clone();
+    observe(view, move |event| match event {
+        Event::Start {
+            id, order: actual, ..
+        } if active.get() && actual == order && !id.is_empty() && id.len() <= 64 => {
+            request.replace(Some(id));
+        }
+        Event::End { id, ok: true } if active.get() && request.borrow().as_ref() == Some(&id) => {
+            result.set(true);
+        }
+        _ => {}
+    });
+    (armed, confirmed)
+}
+
 impl LivesPage {
     fn current_receipt_chat(&self, target: &store::Target, view: &WebView) -> bool {
         let account = target.scope.account;
@@ -47,28 +119,6 @@ impl LivesPage {
     }
 
     pub(super) fn observe_chat_redemptions(self: &Rc<Self>, view: &WebView, account: u8) {
-        const HANDLER: &str = "pokehubChatReceipt";
-        let Some(manager) = view.user_content_manager() else {
-            return;
-        };
-        if !manager.register_script_message_handler(HANDLER, None) {
-            return;
-        }
-        let key = gtk::glib::uuid_string_random();
-        let script = include_str!("lives_twitch_chat_redemption.js")
-            .replace("__PK_RECEIPT_KEY__", &key)
-            .replace("__PK_LOCAL__", if cfg!(test) { "true" } else { "false" });
-        manager.add_script(&webkit6::UserScript::new(
-            &script,
-            webkit6::UserContentInjectedFrames::TopFrame,
-            webkit6::UserScriptInjectionTime::Start,
-            &[
-                "https://www.twitch.tv/popout/*/chat*",
-                #[cfg(test)]
-                "http://127.0.0.1/popout/*/chat*",
-            ],
-            &[],
-        ));
         let pending = Rc::new(RefCell::new(BTreeMap::<String, Pending>::new()));
         view.connect_uri_notify({
             let pending = pending.clone();
@@ -105,19 +155,8 @@ impl LivesPage {
         });
         let weak = Rc::downgrade(self);
         let chat = view.downgrade();
-        manager.connect_script_message_received(Some(HANDLER), move |_, value| {
+        observe(view, move |event| {
             let (Some(page), Some(view)) = (weak.upgrade(), chat.upgrade()) else {
-                return;
-            };
-            if !value.is_string() {
-                return;
-            }
-            let raw = value.to_str();
-            let Some(event) = raw
-                .strip_prefix(key.as_str())
-                .filter(|s| s.len() <= 512)
-                .and_then(|s| serde_json::from_str::<Event>(s).ok())
-            else {
                 return;
             };
             let begin = |slug: &str| {

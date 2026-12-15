@@ -763,6 +763,7 @@ impl AccountCard {
         slot: u8,
         control: Control,
         status: &Status,
+        timer_status: &Status,
         target: Option<HuntTarget>,
         selected: bool,
     ) {
@@ -795,9 +796,9 @@ impl AccountCard {
         self.timers.set((
             control.enabled,
             control.runs_sales(),
-            status.paused,
-            status.purchase_next,
-            status.sale_next,
+            timer_status.paused,
+            timer_status.purchase_next,
+            timer_status.sale_next,
         ));
         if selected != self.button.has_css_class("selected") {
             if selected {
@@ -1997,6 +1998,12 @@ impl SummaryState {
                         continue;
                     }
                 };
+                let (control, timer_status) = chrome_restock::load_parked_schedule(
+                    &self.dir,
+                    slot,
+                    &status,
+                )
+                .unwrap_or((control, status.clone()));
                 let hunt = if status.connected {
                     chrome_dashboard::read_telemetry(&self.dir, slot)
                         .ok()
@@ -2009,7 +2016,7 @@ impl SummaryState {
                 } else {
                     None
                 };
-                card.update(slot, control, &status, hunt, account == slot);
+                card.update(slot, control, &status, &timer_status, hunt, account == slot);
                 #[cfg(feature = "lives-media")]
                 if slot == account {
                     selected_status = Some(status);

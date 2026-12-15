@@ -417,7 +417,13 @@
                 visit.expiresAt = now + 12000;
                 return;
             }
-            clearNativeMechanics();
+            if (now > visit.expiresAt) clearNativeMechanics();
+            else {
+                visit.interrupted = true;
+                visit.interruptedCode = "summary_effects_game_busy";
+                visit.expected = null;
+                visit.proof = null;
+            }
         }, { capture: true, passive: true });
     }
     const sameMechanicsIdentity = (left, character, request) => left?.character === character
@@ -426,36 +432,49 @@
         const now = Date.now();
         if (nativeMechanicsVisit && (now > nativeMechanicsVisit.expiresAt
             || !sameMechanicsIdentity(nativeMechanicsVisit, character, request))) clearNativeMechanics();
+        const fail = code => {
+            if (visit && nativeMechanicsVisit === visit) {
+                visit.interrupted = true;
+                visit.interruptedCode = code;
+            }
+            summaryDiagnostic(code);
+            return false;
+        };
         if (!sameMechanicsIdentity(failedDirectMechanics, character, request)
             || !isCurrentDocument() || documentHref !== request.document_href
             || documentToken !== request.document_token || readCharacter() !== character || !lastIdentity) {
-            summaryDiagnostic("summary_effects_identity_changed");
-            return false;
+            return fail("summary_effects_identity_changed");
         }
         const currentVisit = nativeMechanicsVisit;
         if (visit && currentVisit !== visit) return false;
+        if (visit?.interrupted) {
+            return fail(visit.interruptedCode || "summary_effects_game_busy");
+        }
         const proof = proofStep && currentVisit?.proof?.step === proofStep ? currentVisit.proof : null;
         if (proofStep && (!proof || now - proof.at >= 8000)) {
             clearNativeMechanics();
-            return false;
+            return fail("summary_effects_game_busy");
         }
         const ownQuiet = proof && proof.quietUntil === quietUntil && now - proof.at < 5000;
         if (document.visibilityState !== "visible" || !handlingRequest || reloading
             || drawer?.isOpen?.() || marketHasPending() || (now < quietUntil && !ownQuiet)
             || document.querySelector(':is(input, textarea, [contenteditable]):focus')) {
-            summaryDiagnostic("summary_effects_game_busy");
-            return false;
+            return fail("summary_effects_game_busy");
         }
         const blocker = mechanicsBlocker(panel);
         if (blocker) {
-            summaryDiagnostic(blocker);
-            return false;
+            return fail(blocker);
         }
         if (panel && (mechanicsPanel() !== panel || !panel.isConnected)) {
-            summaryDiagnostic("summary_effects_panel");
-            return false;
+            return fail("summary_effects_panel");
         }
         return true;
+    };
+    const stopNativeMechanics = (visit, fallback = "summary_effects_game_busy") => {
+        const code = visit?.interruptedCode || fallback;
+        summaryDiagnostic(code);
+        clearNativeMechanics();
+        throw new Error(code);
     };
     const nativeMechanicsStep = async (request, character) => {
         if (!failedDirectMechanics || !sameMechanicsIdentity(failedDirectMechanics, character, request)) {
@@ -464,6 +483,8 @@
         if (nativeMechanicsVisit && (Date.now() > nativeMechanicsVisit.expiresAt
             || !sameMechanicsIdentity(nativeMechanicsVisit, character, request))) clearNativeMechanics();
         let visit = nativeMechanicsVisit;
+        if (request.step !== "open" && !visit) throw new Error("summary_effects_game_busy");
+        if (visit?.interrupted) return stopNativeMechanics(visit);
         if (request.step === "open") {
             if (visit) return { done: true };
             if (sameMechanicsIdentity(lastNativeMechanicsVisit, character, request)
@@ -484,12 +505,12 @@
         }
         if (!visit || !sameMechanicsIdentity(visit, character, request)) return { done: true };
         if (request.step === "boosts") {
-            if (visit.proof?.step !== "open") return { done: true };
+            if (visit.proof?.step !== "open") return stopNativeMechanics(visit);
             let panel = mechanicsPanel();
-            if (!nativeMechanicsSafe(character, request, visit, panel, "open")) return { done: true };
+            if (!nativeMechanicsSafe(character, request, visit, panel, "open")) return stopNativeMechanics(visit);
             if (!panel) {
                 panel = await waitForMechanics(mechanicsPanel);
-                if (!nativeMechanicsSafe(character, request, visit, panel, "open")) return { done: true };
+                if (!nativeMechanicsSafe(character, request, visit, panel, "open")) return stopNativeMechanics(visit);
             }
             if (!panel) {
                 summaryDiagnostic("summary_effects_mechanics_unavailable");
@@ -520,8 +541,8 @@
         }
         if (request.step === "close") {
             const panel = visit.panel;
-            if (visit.proof?.step !== "boosts" || !panel
-                || !nativeMechanicsSafe(character, request, visit, panel, "boosts")) return { done: true };
+            if (visit.proof?.step !== "boosts" || !panel) return stopNativeMechanics(visit);
+            if (!nativeMechanicsSafe(character, request, visit, panel, "boosts")) return stopNativeMechanics(visit);
             const close = panel.querySelector(':scope > .band > button.close[aria-label="Fechar"]');
             if (!close || !enabled(close)) {
                 summaryDiagnostic("summary_effects_panel");
@@ -530,11 +551,7 @@
             }
             const sample = readEffects(panel);
             visit.sampleComplete = sample.effects.length === 5;
-            visit.sampleDelivered = await publishSummary(false, sample);
-            if (!visit.sampleComplete || !visit.sampleDelivered) {
-                summaryDiagnostic("summary_effects_values_unavailable");
-            }
-            if (!nativeMechanicsSafe(character, request, visit, panel, "boosts")) return { done: true };
+            visit.sample = sample;
             const pointer = pointFor(close, ORIGIN, false);
             visit.expected = { step: "close", element: close, x: pointer.x, y: pointer.y, until: Date.now() + 2000 };
             visit.proof = null;
@@ -543,17 +560,17 @@
         if (request.step === "verify") {
             const openPanel = mechanicsPanel();
             const guardPanel = openPanel === visit.panel ? visit.panel : null;
-            if (visit.proof?.step !== "close"
-                || !nativeMechanicsSafe(character, request, visit, guardPanel, "close")) return { done: true };
+            if (visit.proof?.step !== "close") return stopNativeMechanics(visit);
+            if (!nativeMechanicsSafe(character, request, visit, guardPanel, "close")) return stopNativeMechanics(visit);
             if (openPanel || document.querySelector(".modal.open")) {
                 summaryDiagnostic("summary_effects_panel");
                 clearNativeMechanics();
                 throw new Error("summary_effects_panel");
             }
+            visit.sampleDelivered = await publishSummary(false, visit.sample);
+            if (!nativeMechanicsSafe(character, request, visit, null, "close")) return stopNativeMechanics(visit);
             if (visit.sampleComplete !== true || visit.sampleDelivered !== true) {
-                summaryDiagnostic("summary_effects_values_unavailable");
-                clearNativeMechanics();
-                throw new Error("summary_effects_values_unavailable");
+                return stopNativeMechanics(visit, "summary_effects_values_unavailable");
             }
             summaryDiagnostic(null);
             lastNativeMechanicsVisit = {
