@@ -1829,7 +1829,7 @@ impl LivesPage {
                             let uri_matches = uri_matches || std::env::var_os("FIXTURE_KICK_URI_RED").is_some();
                             let valid = nav.get()==revision && uri_matches && page.channel_pilot_current(ticket,&captured,rects);
                             if !valid { return }
-                            if !cfg!(test) {
+                            if !cfg!(test) || !accepted || separate_chat {
                                 let stage = match outcome.as_deref() {
                                     Some(reason @ ("applied" | "applied-separate-chat" | "no-video" | "video-not-advancing" | "chat-not-ready"
                                         | "provider-notice" | "wrong-document" | "video-blocked-after-fit"
@@ -6446,7 +6446,12 @@ mod tests {
 
     #[cfg(feature = "lives-media")]
     fn fixture_wait(name: &str, ready: &dyn Fn() -> bool) {
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        fixture_wait_with_timeout(name, 8, ready);
+    }
+
+    #[cfg(feature = "lives-media")]
+    fn fixture_wait_with_timeout(name: &str, seconds: u64, ready: &dyn Fn() -> bool) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
         while !ready() && std::time::Instant::now() < end {
             while gtk::glib::MainContext::default().pending() { gtk::glib::MainContext::default().iteration(false); }
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -6557,7 +6562,12 @@ mod tests {
         fixture_wait("selected channel started loading", &|| page.fixture_channel_pilot_load_starts.get() > 0);
         fixture_wait("selected channel finished loading", &|| page.channel_pilot.borrow().as_ref()
             .is_some_and(|pilot| !pilot.view.is_loading()));
-        fixture_wait("native video and chat published together", &|| page.published_channel());
+        // The official channel allows 25 s for playback, then 12 s for layout.
+        // Preserve the host's upper bound and fail early if it discards the document.
+        fixture_wait_with_timeout("native video and chat published together", 45, &|| {
+            assert!(page.channel_pilot.borrow().is_some(), "selected channel discarded before publication");
+            page.published_channel()
+        });
         fixture_wait("confirmed channel owns the visible balance", &|| page.published_channel() && page.fixture_balance() == Some(650));
         let native = page.fixture_published_channel_view().unwrap();
         let (player, popout) = page.fixture_default_views().unwrap();
@@ -6572,9 +6582,15 @@ mod tests {
         assert!(evaluate(r#"(() => {
             const v = document.querySelector('video');
             v.pause();
-            const before = v.currentTime, frames = v.getVideoPlaybackQuality().totalVideoFrames;
+            const before = v.currentTime;
+            // WebKit can reset the decoded frame counter on resume. Compare two
+            // playing samples from this same element after the pause.
+            let first;
             v.addEventListener('timeupdate', function advanced() {
-                if (!v.paused && v.currentTime > before && v.getVideoPlaybackQuality().totalVideoFrames > frames) {
+                if (v.paused || v.currentTime <= before) return;
+                const frames = v.getVideoPlaybackQuality().totalVideoFrames;
+                if (!first) first = { time: v.currentTime, frames };
+                if (v.currentTime > first.time && frames > first.frames) {
                     v.removeEventListener('timeupdate', advanced);
                     document.querySelector('[data-test-selector="copo-balance-string"]').textContent = '660';
                 }
