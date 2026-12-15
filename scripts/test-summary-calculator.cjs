@@ -170,8 +170,9 @@ test("native Mechanics returns its close pointer before publication and verifies
     const steps = source.slice(source.indexOf("let quietUntil ="), source.indexOf("const summaryEffects ="));
     const createVisit = ({ count = 5, accepted = true, hold = false, blocked = false } = {}) => {
         const launcher = {}, boosts = {}, close = {}, diagnostics = [];
+        const wrapper = { isConnected:true };
         const panel = { isConnected: true, querySelector: s => s.includes("close") ? close : null,
-            querySelectorAll: () => [boosts] };
+            querySelectorAll: () => [boosts], closest:()=>wrapper };
         let shown = null, down, release, pointerCalls = 0, publications = 0;
         const context = vm.createContext({
             document: { visibilityState:"visible", querySelector: () => null,
@@ -225,6 +226,48 @@ test("native Mechanics returns its close pointer before publication and verifies
     }
 });
 
+test("native Mechanics follows its owned modal when the game replaces the sheet during tab change", async () => {
+    const source = fs.readFileSync(path.join(__dirname, "../extension/content.js"), "utf8");
+    const steps = source.slice(source.indexOf("let quietUntil ="), source.indexOf("const summaryEffects ="));
+    const launcher = {}, boosts = {}, closeFirst = {}, closeAfterPatch = {}, diagnostics = [];
+    const wrapper = { isConnected:true };
+    const makePanel = close => ({ isConnected:true, closest:()=>wrapper,
+        querySelector: s => s.includes("close") ? close : null, querySelectorAll:()=>[boosts] });
+    const firstPanel = makePanel(closeFirst), patchedPanel = makePanel(closeAfterPatch);
+    let shown = null, down, sampledPanel = null, pointerCalls = 0;
+    const context = vm.createContext({
+        document: { visibilityState:"visible", querySelector: () => null,
+            querySelectorAll: () => shown ? [shown] : [],
+            addEventListener: (key, fn) => { if (key === "pointerdown") down = fn; } },
+        failedDirectMechanics: { character:"A", token:"session", href:"game" },
+        nativeMechanicsVisit:null, lastNativeMechanicsVisit:null, documentToken:"session", documentHref:"game",
+        isCurrentDocument:()=>true, readCharacter:()=>"A", lastIdentity:true, handlingRequest:true,
+        reloading:false, drawer:null, marketHasPending:()=>false, mechanicsBlocker:()=>null, sendingSummary:null,
+        textElements:()=>[launcher], enabled:()=>true, ORIGIN:"game",
+        pointFor:element=>{ pointerCalls++; return {x:5, y:7, element}; },
+        readEffects:element=>{ sampledPanel=element; return {effects:Array(5), boosts:[]}; },
+        publishSummary:async()=>true, summaryDiagnostic:code=>diagnostics.push(code)
+    });
+    const step = vm.runInContext(steps + '\nstep => nativeMechanicsStep({step, document_token:"session", document_href:"game"}, "A")', context);
+    const pointerDown = element => down({isTrusted:true, pointerType:"mouse", button:0, clientX:5, clientY:7,
+        composedPath:()=>[element]});
+    assert.ok((await step("open")).pointer);
+    pointerDown(launcher);
+    shown = firstPanel;
+    assert.ok((await step("boosts")).pointer);
+    pointerDown(boosts);
+    shown = patchedPanel;
+    const closeResult = await step("close");
+    assert.equal(closeResult.pointer.x, 5);
+    assert.equal(closeResult.pointer.element, closeAfterPatch, "close targets the refreshed control, not its detached predecessor");
+    assert.equal(sampledPanel, patchedPanel, "effects are read from the current mechanics sheet");
+    assert.equal(pointerCalls, 3, "only the owned launcher, boosts tab and current close received pointers");
+    pointerDown(closeAfterPatch);
+    shown = null;
+    assert.equal((await step("verify")).done, true);
+    assert.equal(diagnostics.at(-1), null);
+});
+
 test("native Mechanics aborts after a user window appears without returning its controls", async () => {
     const source = fs.readFileSync(path.join(__dirname, "../extension/content.js"), "utf8");
     const steps = source.slice(source.indexOf("let quietUntil ="), source.indexOf("const summaryEffects ="));
@@ -251,4 +294,34 @@ test("native Mechanics aborts after a user window appears without returning its 
     visit.pointerDown(visit.userWindow);
     await assert.rejects(visit.step("boosts"), /summary_effects_game_busy/);
     assert.equal(visit.diagnostics.at(-1), "summary_effects_game_busy");
+});
+
+test("native Mechanics never offers a click when a competing user panel appears", async () => {
+    const source = fs.readFileSync(path.join(__dirname, "../extension/content.js"), "utf8");
+    const steps = source.slice(source.indexOf("let quietUntil ="), source.indexOf("const summaryEffects ="));
+    const launcher = {}, boosts = {}, close = {}, diagnostics = [], wrapper = { isConnected:true };
+    const panel = { isConnected: true, querySelector: s => s.includes("close") ? close : null,
+        querySelectorAll: () => [boosts], closest:()=>wrapper };
+    let shown = null, blocked = false, down, pointerCalls = 0;
+    const context = vm.createContext({
+        document: { visibilityState:"visible", querySelector: () => null,
+            querySelectorAll: () => shown ? [shown] : [],
+            addEventListener: (key, fn) => { if (key === "pointerdown") down = fn; } },
+        failedDirectMechanics: { character:"A", token:"session", href:"game" },
+        nativeMechanicsVisit:null, lastNativeMechanicsVisit:null, documentToken:"session", documentHref:"game",
+        isCurrentDocument:()=>true, readCharacter:()=>"A", lastIdentity:true, handlingRequest:true,
+        reloading:false, drawer:null, marketHasPending:()=>false,
+        mechanicsBlocker:()=>blocked ? "summary_effects_panel" : null, sendingSummary:null,
+        textElements:()=>[launcher], enabled:()=>true, ORIGIN:"game",
+        pointFor:()=>{ pointerCalls++; return {x:5, y:7}; },
+        summaryDiagnostic:code=>diagnostics.push(code)
+    });
+    const step = vm.runInContext(steps + '\nstep => nativeMechanicsStep({step, document_token:"session", document_href:"game"}, "A")', context);
+    assert.ok((await step("open")).pointer);
+    down({isTrusted:true, pointerType:"mouse", button:0, clientX:5, clientY:7, composedPath:()=>[launcher]});
+    shown = panel;
+    blocked = true;
+    await assert.rejects(step("boosts"), /summary_effects_panel/);
+    assert.equal(pointerCalls, 1, "only the initial owned launcher received a pointer");
+    assert.equal(diagnostics.at(-1), "summary_effects_panel");
 });

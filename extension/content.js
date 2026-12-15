@@ -465,7 +465,8 @@
         if (blocker) {
             return fail(blocker);
         }
-        if (panel && (mechanicsPanel() !== panel || !panel.isConnected)) {
+        if (panel && (mechanicsPanel() !== panel || !panel.isConnected
+            || (visit?.wrapper && panel.closest(".modal") !== visit.wrapper))) {
             return fail("summary_effects_panel");
         }
         return true;
@@ -517,6 +518,12 @@
                 clearNativeMechanics();
                 throw new Error("summary_effects_mechanics_unavailable");
             }
+            visit.wrapper = panel.closest(".modal");
+            if (!visit.wrapper) {
+                summaryDiagnostic("summary_effects_panel");
+                clearNativeMechanics();
+                throw new Error("summary_effects_panel");
+            }
             visit.panel = panel;
             const close = panel.querySelector(':scope > .band > button.close[aria-label="Fechar"]');
             if (!close || !enabled(close)) {
@@ -540,9 +547,12 @@
             return { pointer };
         }
         if (request.step === "close") {
-            const panel = visit.panel;
-            if (visit.proof?.step !== "boosts" || !panel) return stopNativeMechanics(visit);
+            const panel = mechanicsPanel();
+            if (visit.proof?.step !== "boosts" || !panel || panel.closest(".modal") !== visit.wrapper) {
+                return stopNativeMechanics(visit, "summary_effects_panel");
+            }
             if (!nativeMechanicsSafe(character, request, visit, panel, "boosts")) return stopNativeMechanics(visit);
+            visit.panel = panel;
             const close = panel.querySelector(':scope > .band > button.close[aria-label="Fechar"]');
             if (!close || !enabled(close)) {
                 summaryDiagnostic("summary_effects_panel");

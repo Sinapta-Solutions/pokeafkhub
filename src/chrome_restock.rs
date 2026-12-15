@@ -6227,7 +6227,7 @@ fn serve_bridge(
         };
         if probe_effects && inspect_effects(dir, account, &status, bridge).is_err() {
             activity(dir, account, "aviso", "Resumo", "Leitura de Mecânicas interrompida.");
-            next_effects = Instant::now() + Duration::from_secs(45);
+            next_effects = Instant::now() + Duration::from_secs(10);
         }
         if let Some(ticket) = live_discovery.take() {
             let character = bridge.character.clone();
