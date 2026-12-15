@@ -32,7 +32,65 @@ async function cdp(url) {
   await wait(1500);
   const read=async expr=>evaluate(`(()=>{const r=fixtureShadow; ${expr}})()`);
   const click=async sel=>{const rect=await read(`const e=r.querySelector(${JSON.stringify(sel)}); const b=e.getBoundingClientRect(); return [b.x+b.width/2,b.y+b.height/2]`); for(const type of ['mousePressed','mouseReleased']) await page.send('Input.dispatchMouseEvent',{type,x:rect[0],y:rect[1],button:'left',clickCount:1});};
+  const purchaseGate=()=>read(`const targets=[...r.querySelectorAll('#page-buy .field input[data-field]')]; return {
+   targets:targets.map(input=>input.disabled),presets:[...r.querySelectorAll('#page-buy .quantity-presets button')].every(button=>button.disabled),
+   hours:r.querySelector('[data-field="hours"]').disabled,auto:r.querySelector('.auto').disabled,check:r.querySelector('.check').disabled,
+   switches:[...r.querySelectorAll('#page-buy .drawer-side')].every(button=>!button.disabled),note:r.querySelector('#purchase-note').textContent
+  }`);
   await click('.handle'); await until(()=>read('return r.querySelector(".drawer").classList.contains("open") && !r.querySelector(".drawer").classList.contains("building")'),'abrir gaveta'); await wait(400);
+  assert.equal(await read('return r.querySelector("#tab-sell").getAttribute("aria-selected")'),'true');
+  await click('#tab-buy');
+  assert.deepEqual(await purchaseGate(),{
+   targets:[true,true,true],presets:true,hours:true,auto:true,check:false,switches:true,
+   note:'Confirme uma venda nesta conta para liberar as metas e o Auto de compras.'
+  });
+  for (const kind of ['ball_kind','potion_kind']) {
+   const selector = '[data-field="'+kind+'"]';
+   await click(selector+' summary');
+   assert.equal(await read('return r.querySelector('+JSON.stringify(selector)+').open'),false);
+  }
+  await click('#page-buy .field input[data-field]'); await click('#page-buy .quantity-presets button'); await click('[data-field="hours"]');
+  await click('#tab-sell');
+  assert.equal(await read('return r.querySelector(".auto").disabled'),false);
+  await click('.auto'); assert.equal(await read('return r.querySelector("dialog h2").textContent'),'Vendas automáticas'); await click('.confirm-cancel');
+  await click('#tab-buy'); await click('.check'); await wait(1500);
+  assert.deepEqual(await evaluate('fixtureCalls'),['inspect']);
+  await until(()=>read('return r.querySelector(".drawer").classList.contains("open")'),'reabrir após inspeção bloqueada');
+  await click('#tab-buy'); await wait(1200);
+  assert.deepEqual(await evaluate('fixtureRequests'),[{action:'inspect'}]);
+  assert.equal((await purchaseGate()).targets.every(Boolean),true);
+  await evaluate(`fixtureStatus.sale_completed=false;`); await wait(1300);
+  assert.equal((await purchaseGate()).auto,true);
+  await evaluate(`fixtureStatus.sale_completed=true;`); await wait(1300);
+  assert.deepEqual((await purchaseGate()).targets,[false,false,false]);
+  await click('[data-field="ball_kind"] summary');
+  assert.equal(await read('return r.querySelector(".picker.ball").open'),true);
+  await click('[data-field="ball_kind"] summary');
+  assert.equal((await purchaseGate()).auto,false);
+  await click('.auto'); assert.equal(await read('return r.querySelectorAll("dialog[open]").length'),1);
+  await evaluate(`fixtureStatus.character='Outra personagem';fixtureStatus.sale_completed=false;`); await wait(1300);
+  assert.equal(await read('return r.querySelectorAll("dialog[open]").length'),0);
+  assert.equal((await purchaseGate()).targets.every(Boolean),true);
+  await click('#page-buy .quantity-presets button'); await wait(200);
+  assert.deepEqual(await evaluate('fixtureRequests'),[{action:'inspect'}]);
+  await evaluate(`fixtureStatus.character='Teste';fixtureStatus.sale_completed=true;`); await wait(1300);
+  assert.equal((await purchaseGate()).auto,false);
+  console.log('PASS gate de compras ausente/false, abertura por venda, identidade, Vendas e inspeção');
+  await evaluate(`fixtureCalls.length=0;fixtureRequests.length=0;fixtureStatus.sale_completed=false;fixtureStatus.enabled=true;`); await wait(1300);
+  assert.equal((await purchaseGate()).auto,false);
+  await click('.auto'); await wait(1500);
+  assert.deepEqual(await evaluate('fixtureRequests'),[{action:'auto',routine:'purchase',enabled:false}]);
+  await evaluate(`fixtureCalls.length=0;fixtureRequests.length=0;fixtureStatus.paused=true;fixtureStatus.failed=true;fixtureStatus.failure_notice='purchase_review';fixtureStatus.review='purchase';`); await wait(1300);
+  assert.equal((await purchaseGate()).auto,false);
+  await click('.auto');
+  assert.equal(await read('return r.querySelector("dialog h2").textContent'),'Conferir operação');
+  assert.equal(await read('return r.querySelector(".confirm-start").disabled'),false);
+  await click('.confirm-start'); await wait(1500);
+  await until(()=>read('return r.querySelector(".drawer").classList.contains("open")'),'reabrir após revisão com gate fechado');
+  assert.deepEqual(await evaluate('fixtureRequests'),[{action:'review',routine:'purchase'}]);
+  await evaluate(`fixtureStatus.paused=false;fixtureStatus.failed=false;fixtureStatus.failure_notice=null;fixtureStatus.sale_completed=true;fixtureCalls.length=0;fixtureRequests.length=0;`); await wait(1300);
+  if (await read('return !r.querySelector(".toast-slot").hidden')) { await click('.toast-close'); await wait(300); }
+  console.log('PASS desligar Auto existente e revisar compra pausada com gate fechado');
   for(const [tab,title] of [['#tab-buy','Compras automáticas'],['#tab-sell','Vendas automáticas']]) {
    await click(tab); await until(()=>read('return !r.querySelector(".auto").disabled'),'auto saudável indisponível'); await click('.auto');
    const result=await read('return {count:r.querySelectorAll("dialog[open]").length,title:r.querySelector("dialog h2").textContent}');

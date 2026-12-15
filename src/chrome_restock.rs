@@ -520,6 +520,8 @@ impl From<ReturnTitle> for String {
 pub struct Control {
     pub prefs: Preferences,
     pub enabled: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    sale_completed: bool,
     drawer_left: bool,
     sales: Sales,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -789,14 +791,12 @@ impl Control {
     }
 
     fn queued_for_return(self, now: u64) -> Option<Routine> {
-        let sale = self.sale_due.filter(|due| self.runs_sales() && *due <= now);
-        let purchase = self.purchase_due.filter(|due| self.enabled && *due <= now);
-        match (sale, purchase) {
-            (Some(sale), Some(purchase)) if sale <= purchase => Some(Routine::Sale),
-            (Some(_), Some(_)) => Some(Routine::Purchase),
-            (Some(_), None) => Some(Routine::Sale),
-            (None, Some(_)) => Some(Routine::Purchase),
-            (None, None) => None,
+        if self.runs_sales() && self.sale_due.is_some_and(|due| due <= now) {
+            Some(Routine::Sale)
+        } else if self.enabled && self.purchase_due.is_some_and(|due| due <= now) {
+            Some(Routine::Purchase)
+        } else {
+            None
         }
     }
 
@@ -902,15 +902,10 @@ impl Control {
         if self.paused || self.return_pending {
             return None;
         }
-        let sale = self.sale_due.filter(|due| self.runs_sales() && *due <= now);
-        let purchase = self.purchase_due.filter(|due| self.enabled && *due <= now);
-        match (sale, purchase) {
-            (Some(sale), Some(purchase)) if sale <= purchase => Some(Job::Sale),
-            (Some(_), Some(_)) => Some(Job::Refill),
-            (Some(_), None) => Some(Job::Sale),
-            (None, Some(_)) => Some(Job::Refill),
-            (None, None) => None,
-        }
+        self.queued_for_return(now).map(|routine| match routine {
+            Routine::Sale => Job::Sale,
+            Routine::Purchase => Job::Refill,
+        })
     }
 
     fn next(self) -> Option<u64> {
@@ -1086,6 +1081,7 @@ struct ToastDraft {
 
 #[derive(Debug)]
 struct OperationResult {
+    completed_sale: bool,
     message: String,
     toast: Option<ToastDraft>,
     return_error: Option<String>,
@@ -1097,6 +1093,7 @@ impl OperationResult {
         recorded: bool,
         return_receipt: &mut Option<ToastDraft>,
     ) -> Result<Self, String> {
+        self.completed_sale &= recorded;
         if let Some(error) = self.return_error.take() {
             if !recorded || self.toast.is_none() {
                 return Err(format!("{} · Falha ao voltar ao jogo: {error}", self.message));
@@ -2556,6 +2553,15 @@ fn drawer_request(
         let _admission = chrome_update::admit(dir).map_err(|e| e.to_string())?;
         let (control, message) = edit_control(dir, account, character, |control| {
             let previous = *control;
+            if !control.sale_completed && matches!(
+                request,
+                DrawerRequest::Auto { routine: Routine::Purchase, enabled: true }
+                | DrawerRequest::Set { field: DrawerField::Hours | DrawerField::BallKind
+                    | DrawerField::BallTarget | DrawerField::PotionKind
+                    | DrawerField::PotionTarget | DrawerField::ReviveTarget, .. }
+            ) {
+                return Err("Conclua uma venda em Vendas para liberar as compras.".into());
+            }
             let protection = matches!(request, DrawerRequest::Sales { .. });
             let now = epoch_seconds();
             match request {
@@ -2643,6 +2649,7 @@ fn drawer_request(
         "account": account, "character": character.filter(|_| connected),
         "session": connected.then_some(live_session),
         "prefs": control.prefs, "enabled": control.enabled, "sales": control.sales,
+        "sale_completed": connected && control.sale_completed,
         "sales_enabled": control.sales_enabled(), "sales_hours": control.sales_hours(),
         "drawer_left": control.drawer_left, "connected": connected, "busy": connected && status.busy,
         "paused": connected && control.paused, "failed": connected && status.failed,
@@ -5085,6 +5092,7 @@ fn run_cycle(
         });
         Ok(OperationResult {
             return_error: None,
+            completed_sale: false,
             message: results.join(" · "),
             toast,
         })
@@ -5236,6 +5244,7 @@ fn run_sales(
         Ok(OperationResult {
             return_error: None,
             message: messages.join(" · "),
+            completed_sale: sold && complete && !preview,
             toast: (sold && complete).then(|| ToastDraft {
                 variant: ToastVariant::Success,
                 title: "Venda concluída".into(),
@@ -6368,6 +6377,7 @@ fn serve_bridge(
             let mut spent = None;
             let mut pending_toasts = Vec::new();
             let mut confirmed_before_return = None;
+            let mut completed_sale = false;
             let mut return_verified = false;
             #[cfg(feature = "dev-logs")]
             let mut bought_items = false;
@@ -6733,6 +6743,7 @@ fn serve_bridge(
                     confirmed_transaction.set(false);
                     let result = perform(stage).and_then(|outcome| {
                         let outcome = outcome.finish_trade(recorded(), &mut confirmed_before_return)?;
+                        completed_sale = outcome.completed_sale;
                         if !history_error.get() {
                             pending_toasts.extend(outcome.toast);
                         }
@@ -6823,6 +6834,7 @@ fn serve_bridge(
                 if verifying_return && current.return_title != control.return_title {
                     return_verified = false;
                 }
+                current.sale_completed |= completed_sale;
                 let waiting = current.finish_return(
                     job,
                     &visit,
@@ -8159,6 +8171,7 @@ mod tests {
             control.paused = true;
             control.review = Some(routine.into());
             let trade = || OperationResult {
+                completed_sale: false,
                 message: "fixture".into(),
                 toast: Some(ToastDraft {
                     title: "fixture".into(), variant: ToastVariant::Success, detail: None,
@@ -8549,7 +8562,7 @@ mod tests {
             session: Some("session".into()), ..Status::default() };
         for routine in [Routine::Purchase, Routine::Sale] {
             let review = Review::from(routine);
-            let control = Control { paused:true, review:Some(review),
+            let control = Control { sale_completed: true, paused:true, review:Some(review),
                 sales:Sales { loot:true, ..Sales::default() }, sales_enabled:Some(false),
                 prefs:Preferences { ball_target:7, ..Preferences::default() }, ..Control::default() };
             atomic_write(&status_file(&dir, 1), &status).unwrap();
@@ -10401,7 +10414,7 @@ mod tests {
         let now = 200;
         let mut control = Control {
             enabled: true,
-            purchase_due: Some(now - 1),
+            purchase_due: Some(now - 3),
             sales: Sales {
                 pokemon: true,
                 ..Sales::default()
@@ -10416,14 +10429,14 @@ mod tests {
         let _ = control.note_queue_transition(Some(waiting));
         control.reconnect(now);
         assert_eq!(control.sale_due, Some(now - 2));
-        assert_eq!(control.purchase_due, Some(now - 1));
+        assert_eq!(control.purchase_due, Some(now - 3));
 
         let first = control.scheduled(now).unwrap();
         assert_eq!(first, Job::Sale);
         assert_eq!(control.admit(first, now), Some(Routine::Purchase));
         control.finished(started, now, first, None, false, false);
         assert_eq!(control.scheduled(now), Some(Job::Refill));
-        assert_eq!(control.purchase_due, Some(now - 1));
+        assert_eq!(control.purchase_due, Some(now - 3));
     }
 
     #[test]
@@ -10627,7 +10640,7 @@ mod tests {
     }
 
     #[test]
-    fn scheduled_auto_admits_the_oldest_due_routine_and_sale_wins_ties() {
+    fn scheduled_auto_prioritizes_sale_when_both_are_due() {
         let make_control = |purchase_due, sale_due| Control {
             enabled: true,
             sales: Sales {
@@ -10640,9 +10653,14 @@ mod tests {
             ..Control::default()
         };
 
-        assert_eq!(make_control(100, 130).scheduled(140), Some(Job::Refill));
-        assert_eq!(make_control(130, 100).scheduled(140), Some(Job::Sale));
-        assert_eq!(make_control(100, 100).scheduled(140), Some(Job::Sale));
+        for (purchase, sale) in [(100, 100), (100, 101), (101, 100), (100, 130)] {
+            let control = make_control(purchase, sale);
+            assert_eq!(control.scheduled(140), Some(Job::Sale));
+            assert_eq!(control.queued_for_return(140), Some(Routine::Sale));
+        }
+        assert_eq!(make_control(100, 130).scheduled(100), Some(Job::Refill));
+        assert_eq!(make_control(130, 100).scheduled(100), Some(Job::Sale));
+        assert_eq!(make_control(130, 130).scheduled(100), None);
     }
 
     #[test]
@@ -11498,6 +11516,7 @@ mod tests {
                 }
             })
             .unwrap();
+            assert!(!result.completed_sale);
             assert_eq!(requests.len(), 8);
             assert_eq!(requests[0]["action"], "open");
             assert_eq!(requests[1]["phase"], "close_mart");
@@ -11516,6 +11535,29 @@ mod tests {
                 "Abra T1 94% protegido · 12 Pokémon elegíveis"
             );
             assert!(result.toast.is_none());
+        }
+    }
+
+    #[test]
+    fn only_a_complete_recorded_sale_unlocks_purchase_setup() {
+        for (count, quantity, partial, saved, unlock) in [
+            (0, 0, false, true, false),
+            (4, 2, true, true, false),
+            (4, 0, false, true, false),
+            (4, 4, false, false, false),
+            (4, 4, false, true, true),
+        ] {
+            let sale = run_sales(
+                Sales { loot: true, ..Sales::default() }, false, &Cell::new(false),
+                |request| match request["phase"].as_str() {
+                    None if request["action"] == "open" => Ok(json!({"opened":false})),
+                    Some("sell_tab" | "loot_tab" | "loot_confirm") => Ok(json!({})),
+                    Some("loot_prepare") => Ok(json!({"count":count})),
+                    Some("loot_result") => Ok(json!({"message":"fixture","quantity":quantity,"partial":partial})),
+                    _ => panic!("unexpected request: {request}"),
+                },
+            ).unwrap().finish_trade(saved, &mut None).unwrap();
+            assert_eq!(sale.completed_sale, unlock);
         }
     }
 
@@ -11544,6 +11586,7 @@ mod tests {
                 },
             );
         let result = result.unwrap();
+        assert!(result.completed_sale);
         assert_eq!(result.message, "4 itens de loot vendidos");
         assert_eq!(result.toast.unwrap().variant, ToastVariant::Success);
     }

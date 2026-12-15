@@ -46,9 +46,9 @@
   },
   {
     "id": "rotina-vencida",
-    "expect": "A rotina mais antiga vence a agenda e a venda desempata quando os horários coincidem.",
+    "expect": "Quando as duas rotinas já venceram, a venda vem primeiro. Se só a compra venceu, ela pode começar sem esperar a venda.",
     "rust": [
-      "chrome_restock::tests::scheduled_auto_admits_the_oldest_due_routine_and_sale_wins_ties",
+      "chrome_restock::tests::scheduled_auto_prioritizes_sale_when_both_are_due",
       "chrome_restock::tests::parked_schedule_uses_only_the_enabled_current_visit"
     ]
   },
@@ -81,6 +81,7 @@
     "id": "protecao-de-venda",
     "expect": "A prévia protege os Pokémon e não confirma venda, e o ciclo programado protege antes de vender.",
     "rust": [
+      "chrome_restock::tests::only_a_complete_recorded_sale_unlocks_purchase_setup",
       "chrome_restock::tests::sale_preview_protects_without_confirming_either_kind_of_sale",
       "chrome_restock::tests::scheduled_cycle_protects_and_sells_before_it_buys"
     ]
@@ -225,7 +226,7 @@
   },
   {
     "id": "filtros-resumo",
-    "expect": "Compras, vendas e saldos de 1, 8, 12 e 24 h sobrevivem à reabertura. Zerar afeta só a conta selecionada.",
+    "expect": "A primeira venda confirmada libera Compras por personagem. Compras, vendas e saldos de 1, 8, 12 e 24 h sobrevivem à reabertura. Zerar afeta só a conta selecionada.",
     "rust": [
       "chrome_restock::summary_automation::immediate_cycles_survive_reopen_and_reset_only_the_selected_account"
     ]
@@ -469,7 +470,7 @@
   },
   {
     "id": "gaveta",
-    "expect": "Após atualizar a extensão, Compras e Vendas preservam preferências e revisão na gaveta.",
+    "expect": "Após atualizar a extensão, a gaveta mantém as metas e a revisão. Sem venda concluída, bloqueia edição e ativação de Compras.",
     "gaveta": [
       "drawer saves Buying and Selling in an existing profile after an update",
       "native review remains blocked until a successful read-only verification",

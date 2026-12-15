@@ -157,7 +157,7 @@ test("native review remains blocked until a successful read-only verification", 
     try {
         for (const routine of ["purchase", "sale"]) {
             const initial = {fixture:{
-                paused:true,review:routine,enabled:false,sales_enabled:false,
+                paused:true,review:routine,enabled:false,sales_enabled:false,sale_completed:true,
                 sales:{pokemon:false,loot:true,shiny:true,minimum_iv:[null,null,null,null,null]},
                 prefs:{hours:2,ball_kind:0,ball_target:7,potion_kind:0,potion_target:0,revive_target:0}
             }};

@@ -98,8 +98,15 @@ impl Fixture {
         )
         .unwrap();
 
-        self.drawer(json!({"action":"set","field":"ball_target","value":10}));
-        self.drawer(json!({"action":"set","field":"hours","value":1}));
+        assert_eq!(self.drawer(json!({"action":"state"}))["sale_completed"], false);
+        for request in [
+            json!({"action":"set","field":"ball_target","value":10}),
+            json!({"action":"set","field":"hours","value":1}),
+            json!({"action":"auto","routine":"purchase","enabled":true}),
+        ] {
+            assert!(drawer_request(&self.dir, 1, serde_json::from_value(request).unwrap(),
+                Some("fixture"), Some("first"), "first", &mut None).unwrap_err().contains("venda"));
+        }
         self.drawer(json!({"action":"set","field":"sales_hours","value":3}));
         self.drawer(json!({"action":"sales","settings":{
             "pokemon":true,"loot":true,"shiny":true,"minimum_iv":[95,90,null,null,null]
@@ -114,7 +121,13 @@ impl Fixture {
                 .is_empty()
         );
 
-        for (routine, job) in [("purchase", Job::Refill), ("sale", Job::Sale)] {
+        for (routine, job) in [("sale", Job::Sale), ("purchase", Job::Refill)] {
+            if job == Job::Refill {
+                self.connect("after-sale");
+                assert_eq!(self.drawer(json!({"action":"state"}))["sale_completed"], true);
+                self.drawer(json!({"action":"set","field":"ball_target","value":10}));
+                self.drawer(json!({"action":"set","field":"hours","value":1}));
+            }
             self.drawer(json!({"action":"auto","routine":routine,"enabled":true}));
             let control = read_controls(&self.dir).unwrap()["fixture"];
             let now = epoch_seconds();
@@ -176,6 +189,7 @@ impl Fixture {
             assert!(returned);
             assert_eq!(result.toast.unwrap().variant, ToastVariant::Success);
             let (updated, ()) = edit_control(&self.dir, 1, "fixture", |current| {
+                current.sale_completed |= result.completed_sale;
                 current.finished(control, now, job, None, false, false);
                 Ok(())
             })
@@ -183,6 +197,9 @@ impl Fixture {
             assert_eq!(updated.scheduled(now), None);
         }
         self.connect("reopened");
+        assert_eq!(self.drawer(json!({"action":"state"}))["sale_completed"], true);
+        let (other, ()) = edit_control(&self.dir, 1, "other", |_| Ok(())).unwrap();
+        assert!(!other.sale_completed);
     }
 }
 
@@ -203,10 +220,10 @@ fn immediate_cycles_survive_reopen_and_reset_only_the_selected_account() {
     );
 
     for (hours, amounts) in [
-        (1, vec![200, 1000, 150]),
-        (8, vec![200, 1000, 150, 50]),
-        (12, vec![200, 1000, 150, 50, 500]),
-        (24, vec![200, 1000, 150, 50, 500, 300]),
+        (1, vec![150, 200, 1000]),
+        (8, vec![150, 200, 1000, 50]),
+        (12, vec![150, 200, 1000, 50, 500]),
+        (24, vec![150, 200, 1000, 50, 500, 300]),
     ] {
         let data = dashboard::read_period(dir, 1, fixture.now - hours * 3600).unwrap();
         assert_eq!(data.in_pc, Some([4, 2]));
@@ -219,11 +236,11 @@ fn immediate_cycles_survive_reopen_and_reset_only_the_selected_account() {
         let older_sale = hours >= 12;
         assert_eq!(rows.len(), amounts.len() + 2 + usize::from(older_sale));
         assert_eq!(rows.iter().any(|row| row.kind == "venda_tier"), older_sale);
-        assert_eq!(rows[0].receipt.as_ref().unwrap().lines[0].quantity, 4);
-        assert_eq!(rows[1].sold_tier(), Some(2));
-        assert_eq!(rows[2].sold_tier(), Some(1));
-        assert_eq!((rows[3].quantity, rows[4].quantity), (2, 3));
-        assert_eq!(rows[4].receipt.as_ref().unwrap().stock_after, Some(10));
+        assert_eq!(rows[0].receipt.as_ref().unwrap().stock_after, Some(10));
+        assert_eq!(rows[1].receipt.as_ref().unwrap().lines[0].quantity, 4);
+        assert_eq!(rows[2].sold_tier(), Some(2));
+        assert_eq!(rows[3].sold_tier(), Some(1));
+        assert_eq!((rows[4].quantity, rows[0].quantity), (2, 3));
     }
     let other = dashboard::read(dir, 2).unwrap();
     assert_eq!(other.orders.len(), 1);

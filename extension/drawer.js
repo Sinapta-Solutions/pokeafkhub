@@ -122,6 +122,7 @@ button:disabled{opacity:.55;cursor:default}
   border:1px solid var(--edge);border-radius:5px 0 0 0;background:var(--raised);color:var(--ink)
 }
 .picker{position:relative;min-width:0;font-weight:600;font-size:var(--field-font,11px);z-index:0;transition:z-index 0s var(--picker-motion)}
+.picker[inert],.drawer input[data-field]:disabled{opacity:.55}
 .picker[open]{z-index:4;transition-delay:0s}
 .picker::details-content{content-visibility:visible}
 .picker>summary{
@@ -640,7 +641,7 @@ button:disabled{opacity:.55;cursor:default}
           <section class="drawer-page" id="page-buy" role="tabpanel" aria-labelledby="tab-buy" hidden>
           <header>
             <div class="section-heading"><h3 class="section-title">Reabastecer</h3>${sideSwitch}</div>
-            <p class="section-note">Defina as metas de estoque.</p>
+            <p class="section-note" id="purchase-note">Confirme uma venda nesta conta para liberar as metas e o Auto de compras.</p>
           </header>
           <div class="fields">
             <div class="field"><span class="field-label">Bolas</span><span class="field-label quantity-label">qnt.</span>
@@ -768,6 +769,9 @@ button:disabled{opacity:.55;cursor:default}
         const checkTip = root.getElementById("check-tip");
         const tabs = [...drawer.querySelectorAll(".section-tab")];
         const sideSwitches = [...drawer.querySelectorAll(".drawer-side")];
+        const purchasePage = drawer.querySelector("#page-buy");
+        const purchaseTargets = [...purchasePage.querySelectorAll(".field input[data-field]")];
+        const purchaseNote = root.getElementById("purchase-note");
         const sales = drawer.querySelector("#page-sell");
         const clockTip = root.getElementById("clock-tip");
         const salesHours = drawer.querySelector('[data-field="sales_hours"]');
@@ -796,6 +800,7 @@ button:disabled{opacity:.55;cursor:default}
         let resultScope;
         let lastResultId = 0;
         const fieldValue = field => field === "sales_hours" ? state.sales_hours : state.prefs[field];
+        const purchaseUnlocked = () => state?.sale_completed === true;
 
         function feedback() {
             // A native reconnect can briefly outlast the first state poll after an update.
@@ -856,6 +861,16 @@ button:disabled{opacity:.55;cursor:default}
         function syncActions() {
             const preview = !sales.hidden;
             const connected = state?.connected && hasGameCharacter() && connectionFailedAt === null;
+            const canPurchase = purchaseUnlocked();
+            purchaseNote.textContent = canPurchase
+                ? "Defina as metas de estoque."
+                : "Confirme uma venda nesta conta para liberar as metas e o Auto de compras.";
+            purchaseTargets.forEach(input => { input.disabled = !canPurchase; });
+            purchaseHours.disabled = !canPurchase;
+            for (const { picker } of Object.values(pickers)) {
+                if (!canPurchase) picker.open = false;
+                picker.inert = !canPurchase;
+            }
             const protectionReady = connected && Boolean(state.sales);
             const note = state?.connected === false
                 ? "Entre no jogo para ajustar a proteção."
@@ -879,7 +894,8 @@ button:disabled{opacity:.55;cursor:default}
             if (checkTip.textContent !== text) checkTip.textContent = text;
             const enabled = preview ? state?.sales_enabled : state?.enabled;
             auto.disabled = !connected || autoPending
-                || (!enabled && state.busy);
+                || (!enabled && state.busy)
+                || (!preview && !enabled && !state?.paused && !canPurchase);
             auto.setAttribute("aria-pressed", String(enabled === true));
             auto.toggleAttribute("data-paused", state?.paused === true);
             pauseNote.hidden = !connected || !state?.paused;
@@ -910,13 +926,16 @@ button:disabled{opacity:.55;cursor:default}
             const group = input.parentElement.querySelector(".quantity-presets");
             if (!group) return;
             for (const button of group.children) {
-                button.disabled = !state;
+                button.disabled = !state || (purchasePage.contains(input) && !purchaseUnlocked());
                 button.setAttribute("aria-pressed", String(button.value === input.value));
             }
         }
 
         function display(next) {
-            if (confirmation.open && (!next.connected || next.session !== activation.expected.session)) confirmation.close();
+            if (confirmation.open && (!next.connected || !activation || next.session !== activation.expected.session
+                || (activation.routine === "purchase" && !activation.reviewing
+                    && (next.account !== activation.expected.account || next.character !== activation.expected.character
+                        || next.sale_completed !== true)))) confirmation.close();
             state = next;
             const left = state.drawer_left === true;
             surface.classList.toggle("left", left);
@@ -937,7 +956,8 @@ button:disabled{opacity:.55;cursor:default}
                 });
             }
             for (const input of drawer.querySelectorAll("input[data-field]")) {
-                if (root.activeElement !== input) input.value = fieldValue(input.dataset.field);
+                const purchaseLocked = (input === purchaseHours || purchasePage.contains(input)) && !purchaseUnlocked();
+                if (root.activeElement !== input || purchaseLocked) input.value = fieldValue(input.dataset.field);
                 syncQuantityPresets(input);
             }
             for (const [field, { summary, selected, list, label }] of Object.entries(pickers)) {
@@ -1239,6 +1259,13 @@ button:disabled{opacity:.55;cursor:default}
             if (button?.matches(".confirm-close, .confirm-cancel") && !autoPending) confirmation.close();
             else if (button?.matches(".confirm-start") && confirmation.open && !autoPending) {
                 const { routine, expected, reviewing } = activation;
+                if (routine === "purchase" && !reviewing
+                    && (!purchaseUnlocked() || state.account !== expected.account || state.character !== expected.character
+                        || state.session !== expected.session)) {
+                    confirmation.close();
+                    syncActions();
+                    return;
+                }
                 confirmationButtons.forEach(button => { button.disabled = true; });
                 if (reviewing) {
                     autoPending = true;
@@ -1274,6 +1301,7 @@ button:disabled{opacity:.55;cursor:default}
                 updateSales(settings => { settings.minimum_iv[tier] = settings.minimum_iv[tier] === null ? iv : null; });
             } else if (button === auto && !auto.disabled) {
                 const routine = sales.hidden ? "purchase" : "sale";
+                if (routine === "purchase" && !state.enabled && !state.paused && !purchaseUnlocked()) return;
                 if (sales.hidden ? state.enabled : state.sales_enabled) {
                     void setAuto(routine, false, state);
                 } else if (!confirmation.open) {
@@ -1313,8 +1341,9 @@ button:disabled{opacity:.55;cursor:default}
                 });
             } else if (button?.matches(".quantity-presets button") && state) {
                 const input = button.closest(".field").querySelector("input[data-field]");
+                if (purchasePage.contains(input) && !purchaseUnlocked()) return;
                 submit({action:"set", field:input.dataset.field, value:Number(button.value)});
-            } else if (button?.matches(".choice") && state) {
+            } else if (button?.matches(".choice") && purchaseUnlocked()) {
                 const parent = button.closest("details");
                 parent.open = false;
                 parent.querySelector("summary").focus();
@@ -1322,7 +1351,11 @@ button:disabled{opacity:.55;cursor:default}
             }
         });
         root.addEventListener("input", event => {
-            if (event.target.matches(".field input[data-field]")) syncQuantityPresets(event.target);
+            if (!event.target.matches(".field input[data-field]")) return;
+            if (purchasePage.contains(event.target) && !purchaseUnlocked()) {
+                event.target.value = fieldValue(event.target.dataset.field);
+            }
+            syncQuantityPresets(event.target);
         });
         root.addEventListener("change", event => {
             event.stopPropagation();
@@ -1344,6 +1377,11 @@ button:disabled{opacity:.55;cursor:default}
                 return;
             }
             if (!input.matches("input[data-field]")) return;
+            if ((input === purchaseHours || purchasePage.contains(input)) && !purchaseUnlocked()) {
+                input.value = fieldValue(input.dataset.field);
+                syncQuantityPresets(input);
+                return;
+            }
             const value = Math.max(Number(input.min),
                 Math.min(Number(input.max), Math.round(input.valueAsNumber)));
             if (!Number.isSafeInteger(value)) {

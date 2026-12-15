@@ -106,6 +106,7 @@ test("drawer saves Buying and Selling in an existing profile after an update", {
     const installed = path.join(temp, "hub-update/extension");
     const statusFile = path.join(state, "conta-1-status.json");
     const controls = path.join(state, "identidades.json");
+    const trainer = "Treinador de Teste";
     const prefs = path.join(profile, "Default/Preferences");
     const devtools = path.join(profile, "DevToolsActivePort");
     let browser;
@@ -298,6 +299,8 @@ test("drawer saves Buying and Selling in an existing profile after an update", {
             });
             execFileSync("tar", ["-xf", "-", "-C", path.dirname(installed)], {input:archive});
         }
+        // The previous extension still uses the current host, so give this disposable identity a provisional proof.
+        await fs.writeFile(controls, JSON.stringify({[trainer]:{sale_completed:true}}), {mode:0o600});
         const oldUi = await startBrowser(port, spki);
         await verifyDrawer(oldUi, 10, true);
         if (previousVersion === "0.2.39") {
@@ -318,6 +321,15 @@ test("drawer saves Buying and Selling in an existing profile after an update", {
             console.log("Old extension catalog fails closed without observation timestamps.");
         }
         await closeBrowser();
+        const previousControls = await readJson(controls);
+        assert.equal(previousControls[trainer]?.sale_completed, true,
+            "The current host did not preserve the disposable previous-sale proof");
+        assert.equal(previousControls[trainer]?.prefs?.ball_target, 10,
+            "The previous extension's purchase preference was not persisted");
+        delete previousControls[trainer].sale_completed;
+        await fs.writeFile(controls, JSON.stringify(previousControls), {mode:0o600});
+        assert.equal((await readJson(controls))[trainer]?.sale_completed, undefined,
+            "The provisional proof must be removed before testing the upgraded extension");
         console.log("Previous extension saved both preferences.");
 
         const pref = await readJson(prefs);
@@ -333,7 +345,41 @@ test("drawer saves Buying and Selling in an existing profile after an update", {
             env: {...process.env, POKEAFK_HUB_STATE: temp}, encoding:"utf8", timeout:5000,
         }));
         const run = verifyCapture ? capture("start") : null;
-        const ui = await startBrowser(port, spki);
+        let ui = await startBrowser(port, spki);
+        await until(async () => (await readJson(statusFile)).connected,
+            "The upgraded native host did not receive the trainer identity");
+        await until(() => ui.read("button.handle", `
+            const r = this.getBoundingClientRect();
+            return !this.disabled && r.width > 0 && r.height > 0 &&
+                this.contains(this.getRootNode().elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+        `), "Upgraded drawer handle did not become clickable");
+        await ui.click("button.handle");
+        await until(() => ui.read("button.handle", "return this.getAttribute('aria-expanded') === 'true'"),
+            "Upgraded drawer failed to open");
+        await until(() => ui.read("section.drawer", "return this.classList.contains('open') && !this.classList.contains('building')"),
+            "Upgraded drawer transition did not finish");
+        await wait(230);
+        await ui.click("#tab-buy");
+        await until(() => ui.read("#page-buy", "return !this.hidden"), "Buying did not open before the sale");
+        const purchaseField = "[data-field=ball_target]";
+        await until(() => ui.read(purchaseField, "return this.disabled"),
+            "Purchase editing was enabled before the first confirmed sale");
+        assert.equal(await ui.read(purchaseField, "return this.value"), "10",
+            "The previous extension's purchase preference should remain visible while locked");
+        const controlsBeforeSale = await readJson(controls);
+        assert.ok(controlsBeforeSale[trainer], "The previous extension did not persist the synthetic trainer");
+        assert.equal(controlsBeforeSale[trainer].prefs?.ball_target, 10,
+            "The synthetic trainer's previous purchase preference was not persisted");
+        assert.notEqual(controlsBeforeSale[trainer]?.sale_completed, true,
+            "The synthetic trainer must not already have a confirmed sale");
+        await closeBrowser();
+        // Seed proof only in the disposable identity file used by this synthetic test.
+        controlsBeforeSale[trainer] = {...controlsBeforeSale[trainer], sale_completed:true};
+        await fs.writeFile(controls, JSON.stringify(controlsBeforeSale), {mode:0o600});
+        assert.equal((await readJson(controls))[trainer]?.sale_completed, true,
+            "Synthetic sale proof must belong to the exact fixture identity");
+        await fs.rm(statusFile, {force:true});
+        ui = await startBrowser(port, spki);
         await verifyDrawer(ui, 100, false, 10);
         assert.equal(await ui.read("input[data-sale=loot]", "return this.checked"), false);
         const workerTarget = await until(async () => (await fetch(ui.local + "/json/list").then(r => r.json()))
@@ -517,7 +563,6 @@ test("drawer saves Buying and Selling in an existing profile after an update", {
                     && document.querySelector(".hud-quick button.hunt.on[data-act='hunt']").getClientRects().length > 0
                     && document.querySelectorAll(".modal.open,[aria-modal='true'],dialog[open]").length === 0`), true,
                     "The fixture must expose one visible active Hunt without blocking UI");
-                const trainer = "Treinador de Teste";
                 let firstStatus = await until(async () => {
                     const current = await readJson(statusFile);
                     return current.connected && current.character === trainer && current.document_token ? current : null;
