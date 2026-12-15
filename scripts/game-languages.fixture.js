@@ -765,6 +765,46 @@ async function verifyAwayRecovery() {
         if (locale === "pt-BR") {
             current = locales[1];
             renderHud();
+            const afterClose = { ...leave, desktop: "after_close" };
+            const beforeBlockedReturn = [boughtCount, soldCount, restoreCount];
+            const blockedReturn = async (prepare, code, detail) => {
+                await ok("leave", { ...leave, desktop: "locate" });
+                const cleanup = prepare();
+                try {
+                    equal((await ask("leave", afterClose)).error, code, detail);
+                } finally {
+                    cleanup();
+                }
+            };
+            await blockedReturn(() => {
+                const martButton = $("[data-act=shop]");
+                martButton.disabled = true;
+                return () => { martButton.disabled = false; };
+            }, "shop_return_market_unavailable", "disabled Mart blocks the normal return");
+            await blockedReturn(() => {
+                activity = "hunt";
+                renderHud();
+                return () => { activity = "return"; renderHud(); };
+            }, "Uma atividade já estava ativa antes do retorno.", "an already active activity blocks a second return");
+            await blockedReturn(() => {
+                openModal("<div>Confirme no jogo</div>");
+                return close;
+            }, "shop_return_panel_open", "an open game panel blocks the normal return");
+            await blockedReturn(() => {
+                const pending = document.createElement("div");
+                pending.innerHTML = '<div class="mart-mw"><div class="mart-special">Confirmação</div></div>';
+                root.append(pending);
+                return () => pending.remove();
+            }, "shop_return_confirmation_pending", "a pending market action blocks the normal return");
+            await blockedReturn(() => {
+                const report = document.createElement("div");
+                report.className = "ha-pane";
+                root.append(report);
+                return () => report.remove();
+            }, "shop_return_report_open", "an open report blocks the normal return");
+            equal([boughtCount, soldCount, restoreCount], beforeBlockedReturn,
+                "return diagnostics did not buy, sell, or click the Hunt control");
+            await ok("leave", { ...leave, desktop: "locate" });
         }
         const initialShinies = locale === "pt-BR" ? await stackHuntShinies() : null;
         const locateReturn = () => ok("leave", { ...leave, desktop: "after_close" });
@@ -860,11 +900,13 @@ async function verifyAwayRecovery() {
             expect((await ask("leave", resumeHunt)).error, "a brief intervening cooldown reused an old offer");
             equal((await ask("leave", recoveryProbe)).error, "hunt_return_available", "return before movement");
             $(".hunt.back").style.transform = "translateX(5px)";
-            expect((await ask("leave", resumeHunt)).error, "a moved control reused an old offer");
+            equal((await ask("leave", resumeHunt)).error, "shop_return_control_moved",
+                "a moved control invalidated the old return offer");
             $(".hunt.back").style.transform = "";
             equal((await ask("leave", recoveryProbe)).error, "hunt_return_available", "return before expiry");
             await new Promise(resolve => setTimeout(resolve, 1100));
-            expect((await ask("leave", resumeHunt)).error, "expired offer yielded a pointer");
+            equal((await ask("leave", resumeHunt)).error, "shop_return_offer_stale",
+                "expired offer yielded a pointer");
             equal((await ask("leave", recoveryProbe)).error, "hunt_return_available", "return after cooldown");
             $(".hunt.back").classList.remove("back");
             expect((await ask("leave", resumeHunt)).error, "ordinary Hunt toggle accepted as a return");

@@ -21,11 +21,27 @@ const WINDOWS_TYPE = "pokeafk.hub.dev.windows";
 const CONTENT_STATE_KEY = "__pokeafkHubContentState";
 const RECONNECT_BASE_MS = 250;
 const RECONNECT_MAX_MS = 15000;
+const CONTENT_ACTIVITY_CODES = new Set([
+    "drawer_local_error", "drawer_identity_changed",
+    "summary_effects_not_ready",
+    "summary_effects_hidden",
+    "summary_effects_launcher_unavailable",
+    "summary_effects_panel",
+    "summary_effects_overlay",
+    "summary_effects_activity",
+    "summary_effects_settings",
+    "summary_effects_game_busy",
+    "summary_effects_identity_changed",
+    "summary_effects_mechanics_unavailable",
+    "summary_effects_boosts_unavailable",
+    "summary_effects_values_unavailable",
+]);
 const DEV_ACTIVITY_CODES = new Set([
+    ...CONTENT_ACTIVITY_CODES,
     "drawer_unauthorized", "drawer_document_changed", "drawer_tabs_multiple",
     "drawer_tab_missing", "drawer_tab_loading", "drawer_bridge_unavailable", "drawer_timeout",
     "drawer_invalid_reply", "drawer_send_failed", "drawer_request_failed", "drawer_sent",
-    "drawer_completed", "drawer_local_error", "drawer_identity_changed",
+    "drawer_completed",
 ]);
 const LIVE_DISCOVERY_ERROR_CODES = new Set([
     "live_discovery.request.invalid_envelope", "live_discovery.request.duplicate",
@@ -266,7 +282,7 @@ function reportDrawerRequestActivity(code, request) {
 async function acceptDrawerLocalError(message, sender) {
     if (!isContentSender(sender, message.href)
         || !hasExactKeys(message, ["type", "token", "href", "code"])
-        || !["drawer_local_error", "drawer_identity_changed"].includes(message.code)
+        || !CONTENT_ACTIVITY_CODES.has(message.code)
         || typeof message.token !== "string") return;
     const session = documentSessions.get(sender.tab.id);
     if (!session || session.token !== message.token || session.href !== message.href

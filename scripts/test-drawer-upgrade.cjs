@@ -551,6 +551,11 @@ test("drawer saves Buying and Selling in an existing profile after an update", {
                 await wait(5200);
                 assert.deepEqual(await evaluatePage("[visits.length, !!document.querySelector('.hud-auto-panel.open')]"), [0, true],
                     "Mechanics must not close the player's Auto panel");
+                if (process.env.POKEHUB_TEST_DEV_DIAGNOSTICS === "1") {
+                    const log = await fs.readFile(path.join(state, "atividade", "eventos.jsonl"), "utf8");
+                    assert.match(log, /"event":"summary_effects_panel"/);
+                    assert.match(log, /"event":"summary_effects_settings"/);
+                }
                 await evaluatePage("document.querySelector('.hud-auto-panel').remove()");
                 const refreshed = await until(async () => {
                     const sample = await readJson(path.join(state, "resumo-1-jogo.json"));

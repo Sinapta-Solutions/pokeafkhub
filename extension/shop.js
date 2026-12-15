@@ -198,6 +198,18 @@ function requireMarketIdle(atMarket = true) {
 const screenPending = "O jogo está com uma confirmação pendente.";
 const screenChanged = "Uma interação mudou a tela durante a preparação.";
 const screenPanel = "A tela do jogo tem um painel que precisa ser conferido.";
+const returnErrors = {
+    interrupted: "shop_return_interrupted",
+    marketUnavailable: "shop_return_market_unavailable",
+    activityActive: "shop_return_activity_active",
+    panelOpen: "shop_return_panel_open",
+    confirmationPending: "shop_return_confirmation_pending",
+    reportOpen: "shop_return_report_open",
+    controlMoved: "shop_return_control_moved",
+    transitionActive: "shop_return_transition_active",
+    cooldownActive: "shop_return_cooldown_active",
+    offerStale: "shop_return_offer_stale",
+};
 function requireNoPendingMarket() {
     if (marketHasPending()) throw new Error(screenPending);
 }
@@ -209,7 +221,7 @@ let huntReturnOffer = null;
 let awayOffer = null;
 const dismissedAway = new WeakSet();
 
-async function observeScreen(check, failure, milliseconds = 1800, watchMotion = false) {
+async function observeScreen(check, failure, milliseconds = 1800, watchMotion = false, interruptedError = screenChanged) {
     const listener = new AbortController();
     let interrupted = false;
     const interrupt = event => { interrupted ||= event.isTrusted; };
@@ -220,7 +232,7 @@ async function observeScreen(check, failure, milliseconds = 1800, watchMotion = 
     try {
         return await until(() => {
             checkHubCharacter?.();
-            if (interrupted) throw new Error(screenChanged);
+            if (interrupted) throw new Error(interruptedError);
             return check();
         }, failure, milliseconds);
     } finally {
@@ -742,6 +754,20 @@ async function leaveMart(request) {
         && returnToGame()?.name === "hunt" && resumeButton(true) === button;
     const readyHunt = button => enabled(button) && !button.classList.contains("wait")
         && !button.querySelector(".hud-act-n") && !switching();
+    const huntContextError = button => {
+        if (textElements(marketControl, enabled).length !== 1) return returnErrors.marketUnavailable;
+        if (activeActivity()) return returnErrors.activityActive;
+        if (screenPanels().length) return returnErrors.panelOpen;
+        if (marketHasPending()) return returnErrors.confirmationPending;
+        if (textElements(awayBlockers).length) return returnErrors.reportOpen;
+        const offered = returnToGame();
+        if (!offered || offered.name !== "hunt"
+            || (request.return_to && offered.title !== request.return_to.title)) return returnErrors.offerStale;
+        return resumeButton(true) === button ? null : returnErrors.controlMoved;
+    };
+    const huntReadinessError = button => switching() ? returnErrors.transitionActive
+        : (!enabled(button) || button.classList.contains("wait") || button.querySelector(".hud-act-n"))
+            ? returnErrors.cooldownActive : null;
     const position = button => {
         const { left, top, width, height } = button.getBoundingClientRect();
         return [left, top, width, height].join(",");
@@ -762,7 +788,8 @@ async function leaveMart(request) {
             }
             button ??= resumeButton(true);
             if (!button) return false;
-            if (!sameHunt(button)) throw new Error(screenChanged);
+            if (!sameHunt(button)) throw new Error(!verifying
+                ? huntContextError(button) ?? returnErrors.controlMoved : screenChanged);
             const now = performance.now();
             const current = position(button);
             if (bounds !== current || now - last > 500) since = undefined;
@@ -787,9 +814,13 @@ async function leaveMart(request) {
             previous = pointer;
             since ??= now;
             if (now - since < margin) return false;
-            if (!sameHunt(button) || !readyHunt(button) || position(button) !== bounds) throw new Error(screenChanged);
+            if (!sameHunt(button)) throw new Error(!verifying
+                ? huntContextError(button) ?? returnErrors.controlMoved : screenChanged);
+            if (!readyHunt(button)) throw new Error(!verifying
+                ? huntReadinessError(button) ?? returnErrors.transitionActive : screenChanged);
+            if (position(button) !== bounds) throw new Error(!verifying ? returnErrors.controlMoved : screenChanged);
             return verifying ? { button, bounds, pointer } : { pointer };
-        }, timeout, verifying ? 18000 : 24000, true).catch(error => {
+        }, timeout, verifying ? 18000 : 24000, true, verifying ? screenChanged : returnErrors.interrupted).catch(error => {
             if (error.message !== timeout) throw error;
             throw obstruction ?? new Error(screenChanged);
         });
@@ -852,18 +883,20 @@ async function leaveMart(request) {
         return { restored: true, activity: resume, market_open: false, return_visible: false };
     }
     if (request.desktop === "after_close" && hunt && (!offer || offer.title !== request.return_to?.title)) {
-        throw new Error(screenChanged);
+        throw new Error(returnErrors.offerStale);
     }
     if (request.desktop === "after_close" && hunt && !offer.closing) {
         const checkOffer = () => {
             offer.check?.();
-            if (offer.interrupted || performance.now() - offer.at > 1000 || !sameHunt(offer.button)
-                || !readyHunt(offer.button) || position(offer.button) !== offer.bounds) throw new Error(screenChanged);
+            if (offer.interrupted || performance.now() - offer.at > 1000) throw new Error(returnErrors.offerStale);
+            if (!sameHunt(offer.button)) throw new Error(huntContextError(offer.button) ?? returnErrors.controlMoved);
+            if (!readyHunt(offer.button)) throw new Error(huntReadinessError(offer.button) ?? returnErrors.transitionActive);
+            if (position(offer.button) !== offer.bounds) throw new Error(returnErrors.controlMoved);
         };
         // A new obstruction consumes the offer. Only a fresh probe may clear it.
         checkOffer();
         const pointer = pointFor(offer.button, request.origin, false);
-        if (!samePoint(offer.pointer, pointer)) throw new Error(screenChanged);
+        if (!samePoint(offer.pointer, pointer)) throw new Error(returnErrors.controlMoved);
         checkOffer();
         returnTransition = { ...request.return_to, check: checkHubCharacter, leavingMart: true };
         return { pointer };

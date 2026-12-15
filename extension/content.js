@@ -90,6 +90,19 @@
     };
     const isWorker = sender => sender.id === chrome.runtime.id
         && (sender.url === WORKER_URL || sender.url === PREVIOUS_WORKER_URL);
+    const reportDrawerLocalError = (code = "drawer_local_error") => {
+        if (!isCurrentDocument()) return;
+        try {
+            void chrome.runtime.sendMessage({
+                type: DEV_ACTIVITY_TYPE,
+                token: documentToken,
+                href: documentHref,
+                code,
+            }).catch(() => {});
+        } catch {
+            // Diagnostics never change the drawer's existing error flow.
+        }
+    };
     const isVisible = element => {
         if (!(element instanceof HTMLElement) || !element.isConnected || element.getClientRects().length === 0) return false;
         const style = getComputedStyle(element);
@@ -330,6 +343,12 @@
         return { effects, boosts };
     };
     let lastVisit = null;
+    let lastSummaryDiagnostic = null;
+    const summaryDiagnostic = code => {
+        if (lastSummaryDiagnostic === code) return;
+        lastSummaryDiagnostic = code;
+        if (code) reportDrawerLocalError(code);
+    };
     let quietUntil = 0;
     for (const event of ["pointerdown", "keydown", "wheel"]) {
         document.addEventListener(event, input => {
@@ -338,35 +357,88 @@
     }
     const summaryEffects = (character, tick) => {
         const visible = readEffects(document);
-        if (!tick || visible.effects.length || document.readyState !== "complete"
-            || document.visibilityState !== "visible" || !lastIdentity || handlingRequest || reloading
-            || drawer?.isOpen?.() || Date.now() < quietUntil
-            || (lastVisit?.character === character && lastVisit.token === documentToken
-                && Date.now() - lastVisit.at < 45000)) return visible;
+        if (visible.effects.length === 5) {
+            summaryDiagnostic(null);
+            return visible;
+        }
+        if (!tick) return visible;
+        if (document.visibilityState !== "visible") {
+            summaryDiagnostic("summary_effects_hidden");
+            return visible;
+        }
+        if (document.readyState !== "complete" || !lastIdentity) {
+            summaryDiagnostic("summary_effects_not_ready");
+            return visible;
+        }
+        if (visible.effects.length) {
+            summaryDiagnostic("summary_effects_values_unavailable");
+            return visible;
+        }
+        if (handlingRequest || reloading || drawer?.isOpen?.() || marketHasPending()
+            || Date.now() < quietUntil || document.querySelector(':is(input, textarea, [contenteditable]):focus')) {
+            summaryDiagnostic("summary_effects_game_busy");
+            return visible;
+        }
+        if (lastVisit?.character === character && lastVisit.token === documentToken
+            && Date.now() - lastVisit.at < 45000) return visible;
+        if (document.querySelector('.hud-auto-panel.open, [data-panel="auto"], [data-panel="settings"]')) {
+            summaryDiagnostic("summary_effects_settings");
+            return visible;
+        }
+        if (textElements(".zone-fade.on, .zone-loading, .reconnect:not(.ok):not(.out)").length
+            || document.querySelector(".hud-quick button.back")) {
+            summaryDiagnostic("summary_effects_activity");
+            return visible;
+        }
+        if (screenPanels().length || document.querySelector('.modal.open, [data-win="mechanics"]')) {
+            summaryDiagnostic("summary_effects_panel");
+            return visible;
+        }
+        if (textElements(awayBlockers).length) {
+            summaryDiagnostic("summary_effects_overlay");
+            return visible;
+        }
+        if (readCharacter() !== character) {
+            summaryDiagnostic("summary_effects_identity_changed");
+            return visible;
+        }
         const launchers = textElements("button.ha-launch.mc-launch", enabled);
-        if (launchers.length !== 1 || screenPanels().length || marketHasPending()
-            || textElements(awayBlockers + ", .zone-fade.on, .zone-loading, .reconnect:not(.ok):not(.out)").length
-            // Opening Mechanics dismisses the game's Auto and Settings panels.
-            || document.querySelector('.hud-auto-panel.open, [data-panel="auto"], [data-panel="settings"]')
-            || document.querySelector('.modal.open, [data-win="mechanics"], .hud-quick button.back, :is(input, textarea, [contenteditable]):focus')
-            || readCharacter() !== character) return visible;
+        if (launchers.length !== 1) {
+            summaryDiagnostic("summary_effects_launcher_unavailable");
+            return visible;
+        }
 
         // The game renders Boosts synchronously. Read and dismiss our own sheet before the next paint.
         lastVisit = { character, token: documentToken, at: Date.now() };
         launchers[0].click();
         const windows = document.querySelectorAll('.modal.open > .sheet[data-win="mechanics"]');
-        if (windows.length !== 1) return visible;
+        if (windows.length !== 1) {
+            summaryDiagnostic("summary_effects_mechanics_unavailable");
+            return visible;
+        }
         const panel = windows[0];
         const close = panel.querySelector(':scope > .band > button.close[aria-label="Fechar"]');
-        if (!close || !enabled(close)) return visible;
+        if (!close || !enabled(close)) {
+            summaryDiagnostic("summary_effects_mechanics_unavailable");
+            return visible;
+        }
         try {
-            if (readCharacter() !== character || lastVisit.token !== documentToken) return visible;
+            if (readCharacter() !== character || lastVisit.token !== documentToken) {
+                summaryDiagnostic("summary_effects_identity_changed");
+                return visible;
+            }
             if (!panel.querySelector(".mc-mults")) {
                 const tabs = panel.querySelectorAll('button.mc-rail-i[data-mc-go="boosts"]');
-                if (tabs.length !== 1 || !enabled(tabs[0])) return visible;
+                if (tabs.length !== 1 || !enabled(tabs[0])) {
+                    summaryDiagnostic("summary_effects_boosts_unavailable");
+                    return visible;
+                }
                 tabs[0].click();
             }
-            return panel.isConnected ? readEffects(panel) : visible;
+            const effects = panel.isConnected ? readEffects(panel) : visible;
+            if (effects.effects.length === 5) summaryDiagnostic(null);
+            else summaryDiagnostic("summary_effects_values_unavailable");
+            return effects;
         } finally {
             if (panel.isConnected && panel.contains(close) && enabled(close)) close.click();
         }
@@ -376,7 +448,12 @@
         if (!isCurrentDocument()) return;
         const character = readCharacter();
         if (tick) void publishPartners(character);
-        if (!character) return;
+        if (!character) {
+            if (tick) summaryDiagnostic(document.visibilityState !== "visible"
+                ? "summary_effects_hidden"
+                : "summary_effects_not_ready");
+            return;
+        }
         if (sendingSummary?.token === documentToken) {
             sendingSummary.again = true;
             return;
@@ -751,19 +828,6 @@
     }
     announcePage();
     if (typeof globalThis.mountHubDrawer === "function") {
-        const reportDrawerLocalError = (code = "drawer_local_error") => {
-            if (!isCurrentDocument()) return;
-            try {
-                void chrome.runtime.sendMessage({
-                    type: DEV_ACTIVITY_TYPE,
-                    token: documentToken,
-                    href: documentHref,
-                    code,
-                }).catch(() => {});
-            } catch {
-                // Diagnostics never change the drawer's existing error flow.
-            }
-        };
         drawer = globalThis.mountHubDrawer(async (request, expected) => {
             if (!isCurrentDocument()) throw new Error("A página do PokéAFK mudou.");
             const character = readCharacter();

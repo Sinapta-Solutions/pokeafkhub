@@ -126,6 +126,18 @@ mod local {
             "drawer_sent" => ("info", "Pedido da gaveta enviado."),
             "drawer_completed" => ("sucesso", "Pedido da gaveta concluído."),
             "drawer_local_error" => ("erro", "Falha ao comunicar com a gaveta."),
+            "summary_effects_not_ready" => ("info", "Resumo · Bônus · Aguardando a página do jogo."),
+            "summary_effects_hidden" => ("info", "Resumo · Bônus · A página do jogo está oculta."),
+            "summary_effects_launcher_unavailable" => ("info", "Resumo · Bônus · Botão Mecânicas indisponível."),
+            "summary_effects_panel" => ("info", "Resumo · Bônus · Janela do jogo aberta."),
+            "summary_effects_overlay" => ("info", "Resumo · Bônus · Aviso ou painel sobre o jogo."),
+            "summary_effects_activity" => ("info", "Resumo · Bônus · Troca de área ou retorno em andamento."),
+            "summary_effects_settings" => ("info", "Resumo · Bônus · Auto ou Ajustes do jogo aberto."),
+            "summary_effects_game_busy" => ("info", "Resumo · Bônus · Outro controle do jogo em uso."),
+            "summary_effects_identity_changed" => ("info", "Resumo · Bônus · A conta mudou durante a leitura."),
+            "summary_effects_mechanics_unavailable" => ("info", "Resumo · Bônus · O painel Mecânicas não abriu."),
+            "summary_effects_boosts_unavailable" => ("info", "Resumo · Bônus · Aba Boosts indisponível."),
+            "summary_effects_values_unavailable" => ("info", "Resumo · Bônus · Leitura incompleta dos cinco bônus."),
             _ => return,
         };
         super::emit(

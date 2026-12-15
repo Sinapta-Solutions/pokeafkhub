@@ -548,6 +548,12 @@ async function main() {
     });
     await harness.flush();
     assert.equal(activityCodes(port).filter(code => code === "drawer_local_error").length, 1);
+    for (const code of ["summary_effects_panel", "summary_effects_arbitrary", "drawer_sent"]) {
+        await harness.sendRuntime({ type: DEV_ACTIVITY_TYPE, token: "document-token", href: GAME_URL, code });
+    }
+    await harness.flush();
+    assert.deepEqual(activityCodes(port).slice(beforeLocalError + 1), ["summary_effects_panel"]);
+
 
     port.receive({ type: DEV_ACTIVITY_TYPE, enabled: false });
     const beforePublicClick = activityCodes(port).length;

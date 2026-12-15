@@ -5345,6 +5345,16 @@ fn screen_failure(error: &str) -> Option<&'static str> {
         SCREEN_PANEL => "Painel aberto",
         "O painel do jogo não fechou com Escape."
         | SCREEN_NOT_CLOSED => "Painel não fechou",
+        "shop_return_interrupted" => "Interação durante a volta à caça",
+        "shop_return_market_unavailable" => "Loja indisponível na volta à caça",
+        "shop_return_activity_active" => "Atividade já iniciada na volta à caça",
+        "shop_return_panel_open" => "Painel aberto na volta à caça",
+        "shop_return_confirmation_pending" => "Confirmação pendente na volta à caça",
+        "shop_return_report_open" => "Relatório ou aviso sobre o retorno",
+        "shop_return_control_moved" => "Controle de retorno mudou de posição",
+        "shop_return_transition_active" => "Troca de área em andamento",
+        "shop_return_cooldown_active" => "Contagem para voltar à caça em andamento",
+        "shop_return_offer_stale" => "Opção de retorno desatualizada",
         "Uma interação mudou a tela durante a preparação." => "Tela mudou durante a preparação",
         "Deixe a aba do PokéAFK ativa para continuar." => "Aba do jogo inativa",
         "A página do jogo mudou durante o pedido."
@@ -10872,6 +10882,9 @@ mod tests {
     fn hunt_offer_has_a_fixed_return_diagnostic() {
         assert_eq!(screen_failure(HUNT_RETURN_AVAILABLE), Some("O jogo ainda oferece o retorno à Hunt"));
         assert_eq!(screen_failure("hunt_return_available: Route A"), None);
+        assert_eq!(screen_failure("shop_return_report_open"), Some("Relatório ou aviso sobre o retorno"));
+        assert_eq!(screen_failure("shop_return_control_moved"), Some("Controle de retorno mudou de posição"));
+        assert_eq!(screen_failure("shop_return_interrupted: Route A"), None);
     }
 
     #[test]

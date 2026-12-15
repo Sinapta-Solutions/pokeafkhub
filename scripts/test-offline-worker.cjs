@@ -60,7 +60,7 @@ function fixture({ initialPage = "game", autoNavigate = true, confirmation = tru
         runtime: {
             id: extensionId,
             getURL: file => `chrome-extension://${extensionId}/${file}`,
-            getManifest: () => ({ background: { service_worker: "worker-v21.js" }, version: "0.2.50" }),
+            getManifest: () => ({ background: { service_worker: "worker-v22.js" }, version: "0.2.51" }),
             onMessage: { addListener(listener) { runtimeMessage = listener; } },
             onInstalled: { addListener() {} },
             onStartup: { addListener(listener) { startupListener = listener; } },
@@ -161,11 +161,11 @@ const wake = { type: offlineType, action: "wake", ticket, art };
 
 test("manifest selects the new isolated worker without extra permissions or web resources", () => {
     const manifest = JSON.parse(fs.readFileSync(path.join(root, "extension/manifest.json"), "utf8"));
-    assert.equal(manifest.version, "0.2.50");
-    assert.equal(manifest.background.service_worker, "worker-v21.js");
+    assert.equal(manifest.version, "0.2.51");
+    assert.equal(manifest.background.service_worker, "worker-v22.js");
     assert.deepEqual(manifest.permissions, ["nativeMessaging", "scripting"]);
     assert.equal(manifest.web_accessible_resources, undefined);
-    assert.equal(fs.readFileSync(path.join(root, "extension/worker-v21.js"), "utf8").trim(), 'importScripts("worker.js");');
+    assert.equal(fs.readFileSync(path.join(root, "extension/worker-v22.js"), "utf8").trim(), 'importScripts("worker.js");');
 });
 
 test("park requires the current native identity and a stable content confirmation", async () => {
