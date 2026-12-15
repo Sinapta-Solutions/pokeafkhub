@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Never inherit a display, profile, native socket, proxy or user credential.
+set -euo pipefail
+cd -- "$(dirname -- "$0")/.."
+ulimit -c 0
+mode=$1
+shift
+args=(--unshare-net --unshare-pid --die-with-parent --new-session --clearenv
+    --ro-bind / / --tmpfs /home --tmpfs /run --tmpfs /tmp --dev /dev --proc /proc
+    --ro-bind "$PWD" /tmp/src --chdir /tmp/src --setenv HOME /tmp --setenv PATH /usr/bin:/bin
+    --setenv LANG C.UTF-8 --setenv POKEAFK_HUB_STATE /tmp/state --setenv LP_NUM_THREADS 2)
+case "$mode" in
+    local) exec bwrap "${args[@]}" -- "$@" ;;
+    rust|drawer|ui) ;;
+    *) exit 2 ;;
+esac
+pkg=${POKEHUB_TEST_RUNTIME:-${XDG_DATA_HOME:-$HOME/.local/share}/pokeafk-hub/hub-update/active}
+pkg=$(realpath -e "$pkg")
+args+=(--ro-bind "$1" /tmp/pokeafk-hub --ro-bind "$pkg/sway-runtime" /tmp/sway
+    --overlay-src /usr/lib --tmp-overlay /usr/lib --ro-bind "$pkg/webkit-runtime" /usr/lib/pokehub-webkit
+    --setenv PATH /tmp/sway:/usr/bin:/bin
+    --setenv LD_LIBRARY_PATH /usr/lib/pokehub-webkit/lib:/tmp/sway/lib-hub-dpi
+    --setenv WEBKIT_EXEC_PATH /usr/lib/pokehub-webkit/libexec/webkitgtk-6.0
+    --setenv GST_PLUGIN_PATH /usr/lib/pokehub-webkit/lib/gstreamer-1.0)
+shift
+case "$mode" in
+    rust) exec bwrap "${args[@]}" -- /tmp/pokeafk-hub --test-threads=1 ;;
+    drawer)
+        exec bwrap "${args[@]}" --ro-bind "$1" /tmp/previous --setenv POKEHUB_DRAWER_PREVIOUS_EXTENSION /tmp/previous \
+          --setenv POKEHUB_TEST_OFFLINE 1 --setenv POKEHUB_TEST_DEV_DIAGNOSTICS 1 \
+          -- scripts/test-drawer /tmp/pokeafk-hub ;;
+    ui)
+        scratch=$(mktemp -d)
+        trap 'rm -rf -- "$scratch"' EXIT
+        printf '127.0.0.1 localhost kick.com\n' > "$scratch/hosts"
+        printf 'hosts: files\n' > "$scratch/nsswitch.conf"
+        openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=kick.com \
+          -addext subjectAltName=DNS:kick.com -keyout "$scratch/key.pem" -out "$scratch/cert.pem" 2>/dev/null
+        bwrap "${args[@]}" --bind "$scratch" /tmp/fixture --ro-bind "$scratch/hosts" /etc/hosts \
+          --ro-bind "$scratch/nsswitch.conf" /etc/nsswitch.conf -- dbus-run-session -- \
+          bash scripts/test-kick-login --inside /tmp/pokeafk-hub /tmp/sway/sway /tmp/fixture lives-media,dev-logs "$@" ;;
+esac

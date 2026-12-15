@@ -61,6 +61,7 @@ export WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=pixman GSK_REND
 export WEBKIT_DISABLE_DMABUF_RENDERER=1 LP_NUM_THREADS=2
 install -d -m 700 "$HOME" "$XDG_RUNTIME_DIR"
 printf 'xwayland disable\nswaybg_command -\noutput * resolution 1024x900\nfor_window [app_id=".*"] floating enable, border none\n' > sway.conf
+if (( $# > 5 )); then sed -i s/1024x900/2400x1350/ sway.conf; fi
 "$sway" -c sway.conf > sway.log 2>&1 &
 compositor=$!
 server=
@@ -202,6 +203,15 @@ for ((i=0; i<100; i++)); do
   sleep .05
 done
 [[ -e tls-ready ]]
+# Optional exact cases use the same local server and compositor as the release checks.
+if (( $# > 5 )); then
+  shift 5
+  wtype -s 180000 > "$scratch/keyboard.log" 2>&1 & keyboard=$!
+  for case_name in "$@"; do
+    FIXTURE_IDLETERINO=1 "$test_bin" "$case_name" --exact --ignored --test-threads=1
+  done
+  exit
+fi
 "$test_bin" chrome_lives::tests::kick_blank_navigation_is_limited_to_current_drawer \
   --exact --ignored --nocapture --test-threads=1
 if [[ ",$features," == *,dev-logs,* ]]; then

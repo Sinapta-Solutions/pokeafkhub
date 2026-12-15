@@ -50,3 +50,13 @@ Ao acrescentar um erro no GTK, use `chrome_activity::shown_error` no ponto que p
 Em telas e consultas periódicas, registre a entrada no estado de falha e rearme após a recuperação. `error_episode` faz isso para o mesmo campo ou conta. Registre cada ação explícita que falhar, inclusive uma nova tentativa com o mesmo texto. Na extensão, vincule códigos permitidos ao ponto de falha via `reportDrawerActivity`, usando o frame de diagnóstico separado. As falhas de leitura ou gravação do próprio Log usam apenas o stderr local, uma vez por episódio.
 
 Mantenha textos de subprocessos, payloads, tokens, senhas, emails, IDs de usuário e URLs fora dos eventos. A extensão só envia códigos fixos e sua versão ao bridge de desenvolvimento. O nome do personagem e o ID da execução ficam no Log dev local, em campos opcionais do JSONL. Para um novo ponto de erro, cubra em teste a exibição pública e o registro no dev. Se houver atualização periódica, cubra repetição e recuperação.
+
+## Regressão local
+
+Execute `./scripts/test-hub` para testar a fonte atual. Use `./scripts/test-hub --list` para consultar as expectativas. O processo compila a edição dev com duas tarefas Cargo, em prioridade baixa. Os testes usam perfis temporários, rede isolada e dois grupos simultâneos. A compilação offline exige dependências locais. Não instala o Hub nem opera a conta real.
+
+Além dos requisitos de desenvolvimento, use Python 3, Node com o executor de testes, Bubblewrap com suporte a overlay, OpenSSL, D-Bus, wtype e os runtimes Sway e WebKit do pacote Linux. Para outra instalação, indique a raiz do pacote em `POKEHUB_TEST_RUNTIME` e a pasta da extensão anterior em `POKEHUB_DRAWER_PREVIOUS_EXTENSION`. Sem essa indicação, usa o pacote ativo e a maior versão inferior da extensão encontrada nos pacotes locais.
+
+O comando imprime o caminho da execução em `~/.cache/pokeafk-hub-test/`. Consulte `resultado.md` ou `report.json`. Código zero aprova somente a bateria local. Se um grupo falhar, suas expectativas ficam sem aceite. Abra o log indicado, corrija a causa e repita. O JSON lista testes opcionais que ficaram de fora. Itens manuais exigem confirmação separada.
+
+Para cada mudança funcional, atualize o teste correspondente e seu resultado esperado em `scripts/hub-expectations.json`. Use o nome completo do teste Rust, o título Node, o método Python ou a mensagem exata da prova de integração. Confira com `./scripts/test-hub --check-changes BASE`, substituindo BASE pelo commit anterior. A verificação de alterações compara o catálogo com a base. A revisão confere se o teste realmente cobre a mudança.

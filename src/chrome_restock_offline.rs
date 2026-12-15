@@ -272,6 +272,15 @@ mod tests {
     }
 
     #[test]
+    fn offline_art_is_unique_and_stable_per_slot() {
+        for _ in 0..2 {
+            assert_eq!([1, 2, 3, 4].map(art), [Some(7), Some(4), Some(9), Some(10)]);
+        }
+        assert_eq!(art(0), None);
+        assert_eq!(art(5), None);
+    }
+
+    #[test]
     fn offline_preference_defaults_off_and_is_scoped_to_each_slot() {
         let dir = TestDir::new();
         assert!(!offline_enabled(&dir.0, 1));

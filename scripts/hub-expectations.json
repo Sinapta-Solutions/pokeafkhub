@@ -1,0 +1,542 @@
+[
+  {
+    "id": "slots-isolados",
+    "expect": "Os slots são independentes por conta e respeitam o limite sem duplicar canais.",
+    "rust": [
+      "chrome_lives_auto::tests::accounts_are_independent_and_capped_without_duplicates",
+      "chrome_lives_auto::tests::a_third_twitch_pick_replaces_the_focused_slot_and_keeps_the_auto_companion"
+    ]
+  },
+  {
+    "id": "titularidade-do-slot",
+    "expect": "A automação usa apenas o titular verificado do slot e canais Twitch online na lista atual.",
+    "rust": [
+      "chrome_lives_auto::tests::twitch_uses_only_verified_slot_owner_and_current_online_channels",
+      "chrome_lives_auto::tests::unknown_invalid_and_mismatched_catalogs_fail_closed"
+    ]
+  },
+  {
+    "id": "auto-por-conta",
+    "expect": "O Auto respeita a preferência salva por conta e usa o catálogo da conta selecionada.",
+    "rust": [
+      "chrome_toolbar::tests::auto_driver_uses_real_catalog_and_persisted_account_preference"
+    ]
+  },
+  {
+    "id": "preferencia-offline-por-slot",
+    "expect": "Auto offline vem desligado por padrão e permanece separado em cada slot.",
+    "rust": [
+      "chrome_restock::chrome_restock_offline::tests::offline_preference_defaults_off_and_is_scoped_to_each_slot"
+    ]
+  },
+  {
+    "id": "artes-offline",
+    "expect": "Cada conta mantém uma arte distinta e fixa, na ordem 07, 04, 09 e 10.",
+    "rust": [
+      "chrome_restock::chrome_restock_offline::tests::offline_art_is_unique_and_stable_per_slot"
+    ]
+  },
+  {
+    "id": "retomada-offline",
+    "expect": "A reconexão preserva as duas rotinas vencidas e executa uma de cada vez. Um aviso offline atrasado não derruba o personagem ativo.",
+    "rust": [
+      "chrome_restock::tests::offline_wake_preserves_both_due_routines_for_serial_admission",
+      "chrome_restock::tests::manual_wake_ignores_an_offline_heartbeat_while_the_same_character_is_live"
+    ]
+  },
+  {
+    "id": "rotina-vencida",
+    "expect": "A rotina mais antiga vence a agenda e a venda desempata quando os horários coincidem.",
+    "rust": [
+      "chrome_restock::tests::scheduled_auto_admits_the_oldest_due_routine_and_sale_wins_ties",
+      "chrome_restock::tests::parked_schedule_uses_only_the_enabled_current_visit"
+    ]
+  },
+  {
+    "id": "interrupcoes-da-live",
+    "expect": "O player aguarda três minutos seguidos sem quadros antes de agir e distingue a suspensão do computador.",
+    "rust": [
+      "chrome_lives::watch::replying_without_frames_requires_three_uninterrupted_minutes",
+      "chrome_lives::watch::wake_requires_time_missing_from_the_monotonic_clock"
+    ]
+  },
+  {
+    "id": "orcamento-compras",
+    "expect": "O rateio ignora itens atendidos, preserva valores não gastos e registra somente a quantidade confirmada.",
+    "rust": [
+      "chrome_restock::tests::equal_budgets_ignore_satisfied_items_and_keep_unspent_shares",
+      "chrome_restock::tests::lower_checkout_balance_records_only_the_confirmed_quantity",
+      "chrome_restock::tests::insufficient_balance_shares_the_budget_and_leaves_the_shop"
+    ]
+  },
+  {
+    "id": "reposicao-segura",
+    "expect": "A reposição compra somente o déficit e não executa compra durante uma verificação.",
+    "rust": [
+      "chrome_restock::tests::replenishes_only_the_deficit_and_never_buys_when_checking",
+      "chrome_restock::tests::scheduled_refill_accepts_reviver_as_the_only_target"
+    ]
+  },
+  {
+    "id": "protecao-de-venda",
+    "expect": "A prévia protege os Pokémon e não confirma venda, e o ciclo programado protege antes de vender.",
+    "rust": [
+      "chrome_restock::tests::sale_preview_protects_without_confirming_either_kind_of_sale",
+      "chrome_restock::tests::scheduled_cycle_protects_and_sells_before_it_buys"
+    ]
+  },
+  {
+    "id": "retorno-a-hunt",
+    "expect": "O Auto mantém o agendamento e aguarda o fechamento da loja e a confirmação da Hunt de origem.",
+    "rust": [
+      "chrome_restock::tests::recorded_trade_keeps_auto_and_only_blocks_until_verified_return",
+      "chrome_restock::tests::idle_return_checks_require_an_origin_and_respect_backoff_and_other_jobs",
+      "chrome_restock::tests::return_probe_requires_exact_activity_and_a_closed_market"
+    ]
+  },
+  {
+    "id": "recibo-incerto",
+    "expect": "Só recibos validados sobrevivem a uma falha no retorno e venda parcial permanece sob revisão.",
+    "rust": [
+      "chrome_restock::tests::only_validated_receipts_survive_a_failed_return",
+      "chrome_restock::tests::saves_a_partial_receipt_and_keeps_the_sale_under_review"
+    ]
+  },
+  {
+    "id": "rollback-sqlite",
+    "expect": "Uma falha no lote reverte recibos e linhas por tier e importação inválida não deixa estado parcial.",
+    "rust": [
+      "chrome_dashboard::history::tests::batch_failure_rolls_back_receipt_details_and_tier_rows",
+      "chrome_dashboard::history::tests::invalid_import_and_marker_leave_no_partial_state_then_retry_once"
+    ]
+  },
+  {
+    "id": "resumo-sqlite",
+    "expect": "O histórico isola contas, usa o índice de tempo e preserva os registros ao zerar o período.",
+    "rust": [
+      "chrome_dashboard::history::tests::concurrent_batches_are_account_isolated_and_reset_uses_sequence_at_same_second",
+      "chrome_dashboard::history::tests::period_query_uses_the_time_index_for_a_large_history",
+      "chrome_dashboard::tests::reset_starts_a_new_account_window_and_keeps_the_audit_history"
+    ]
+  },
+  {
+    "id": "dados-antigos",
+    "expect": "Resultados antigos não substituem a descoberta atual nem escondem resultados novos na mesma conta e sessão.",
+    "rust": [
+      "chrome_restock::tests::old_document_result_must_not_block_new_discovery",
+      "chrome_toolbar::tests::fixture_stale_platform_is_separate_from_current_catalog",
+      "chrome_toolbar::tests::catalog_rejects_changed_scope_before_request_without_backoff"
+    ]
+  },
+  {
+    "id": "telemetria-consentida",
+    "expect": "Só há envio de telemetria com consentimento e com os campos permitidos.",
+    "rust": [
+      "chrome_telemetry::tests::consent_controls_sending_the_exact_allowed_fields"
+    ]
+  },
+  {
+    "id": "chat-comprovado",
+    "expect": "Débitos de chat casam cada resgate uma vez e revertem sem alterar saldo anterior quando o salvamento falha.",
+    "rust": [
+      "chrome_lives::program::tests::chat_matches_each_drop_once_in_any_order",
+      "chrome_lives::program::tests::chat_receipt_preserves_earlier_and_unrelated_debits_and_rolls_back_on_error"
+    ]
+  },
+  {
+    "id": "twitch-auto",
+    "expect": "A automação Twitch usa a preferência persistida e termina itens pendentes em sessão focada ou em segundo plano.",
+    "rust": [
+      "chrome_toolbar::tests::auto_driver_uses_real_catalog_and_persisted_account_preference",
+      "chrome_toolbar::tests::catalog_admits_focused_or_background_auto_and_finishes_pending"
+    ]
+  },
+  {
+    "id": "bau-de-twitch",
+    "expect": "Alteração de saldo não prova abertura de baú e a leitura vincula o resultado à conta, canal e documento atual.",
+    "rust": [
+      "chrome_lives_chest::tests::balance_change_is_never_a_chest_receipt",
+      "chrome_lives_chest::tests::observer_binds_results_to_account_channel_and_current_document",
+      "chrome_lives_chest::tests::observer_deduplicates_ticks_and_allows_retry_after_absence"
+    ]
+  },
+  {
+    "id": "vendas-por-tier",
+    "expect": "As contagens vendidas persistem por conta e tier, e shiny fica fora da classe legada T1.",
+    "rust": [
+      "chrome_restock::tests::persists_additional_sold_counts_by_tier_and_account",
+      "chrome_summary::tests::sale_classes_keep_legacy_t1_and_exclude_shiny"
+    ]
+  },
+  {
+    "id": "agenda-e-cadencia",
+    "expect": "Compras e vendas usam cadências distintas e a reposição programada ocorre uma vez no vencimento.",
+    "rust": [
+      "chrome_restock::tests::purchases_can_run_hourly_and_sales_every_three_hours",
+      "chrome_restock::tests::scheduled_refill_replenishes_both_items_once_at_the_due_time"
+    ]
+  },
+  {
+    "id": "follow-por-perfil",
+    "expect": "Seguir vem desligado e o histórico de canais tratados sobrevive ao reinício por perfil.",
+    "rust": [
+      "chrome_lives::program::tests::auto_follow_is_opt_in_and_once_per_viewer_even_after_restart",
+      "chrome_toolbar::tests::catalog_follows_its_own_account_and_document_independently_of_auto"
+    ]
+  },
+  {
+    "id": "provedores-isolados",
+    "expect": "Perfis verificados não se fundem entre jogos e cada canal usa seu provedor e identidade validados.",
+    "rust": [
+      "chrome_lives::program::tests::verified_profiles_survive_game_changes_and_never_merge",
+      "chrome_lives_auto::tests::destinations_use_provider_and_validated_channel",
+      "chrome_lives_auto::tests::a_partial_catalog_keeps_only_the_current_provider_on_its_account"
+    ]
+  },
+  {
+    "id": "acao-manual-limitada",
+    "expect": "Uma prévia ou checagem manual executa somente a etapa solicitada e libera apenas os slots necessários.",
+    "rust": [
+      "chrome_restock::tests::manual_checks_and_previews_run_only_the_requested_stage",
+      "chrome_lives_auto::tests::manual_admission_releases_only_needed_provider_slots_and_reconciles_stably"
+    ]
+  },
+  {
+    "id": "observacao-em-segundo-plano",
+    "expect": "Observações em segundo plano só são gravadas para personagem e documento ativos.",
+    "rust": [
+      "chrome_restock::tests::background_observations_match_the_active_character_and_document_before_writing",
+      "chrome_toolbar::tests::background_auto_resumes_discovery_on_first_free_tick_after_backoff"
+    ]
+  },
+  {
+    "id": "estado-da-gaveta",
+    "expect": "A revisão continua vinculada à conta conectada depois que o aviso é dispensado.",
+    "rust": [
+      "chrome_restock::tests::drawer_review_tracks_connected_account_even_after_notice_is_cleared"
+    ]
+  },
+  {
+    "id": "painel-persistente",
+    "expect": "O painel persistente adia compras e vendas sem clicar nem repetir a operação.",
+    "rust": [
+      "chrome_restock::tests::persistent_panel_defers_purchase_and_sale_without_clicking_or_repeating"
+    ]
+  },
+  {
+    "id": "filtros-resumo",
+    "expect": "Compras, vendas e saldos de 1, 8, 12 e 24 h sobrevivem à reabertura. Zerar afeta só a conta selecionada.",
+    "rust": [
+      "chrome_restock::summary_automation::immediate_cycles_survive_reopen_and_reset_only_the_selected_account"
+    ]
+  },
+  {
+    "id": "atualidade",
+    "expect": "O Resumo oculta efeitos vencidos após 90 s. A renovação preserva o último relógio válido quando a leitura fica incompleta.",
+    "rust": [
+      "chrome_summary::tests::summary_effects_expire_without_clearing_the_saved_telemetry",
+      "chrome_lives::control::incomplete_game_clock_keeps_the_last_valid_renewal_guard"
+    ]
+  },
+  {
+    "id": "preco-e-prioridade",
+    "expect": "A renovação aguarda com 5 min e 1 s restantes e pode agir aos 5 min. Considera preço por parceiro, duração e reserva para prioridades maiores.",
+    "rust": [
+      "chrome_lives::rewards::tests::nearest_unambiguous_package_and_reserve_for_higher_priority",
+      "chrome_lives::rewards::tests::next_bonuses_use_the_selected_offer_once_per_current_partner",
+      "chrome_lives::program::tests::package_goal_uses_current_channel_price_then_its_hourly_rate"
+    ]
+  },
+  {
+    "id": "autorizacao",
+    "expect": "Trocar de personagem não transfere autorização de gasto. Uma cobrança incerta bloqueia novo envio mesmo após reiniciar.",
+    "rust": [
+      "chrome_lives::program::tests::paid_consent_does_not_cross_characters_even_after_reopen",
+      "chrome_lives::rewards::tests::pending_spend_is_exclusive_after_reload_and_kept_on_uncertain_result"
+    ]
+  },
+  {
+    "id": "pontos-diarios",
+    "expect": "A troca de dia zera só o contador diário. Uma estimativa de gasto nunca concede horas.",
+    "rust": [
+      "chrome_lives::program::tests::changing_the_day_only_resets_the_counter_and_never_estimates_credit",
+      "chrome_lives::program::tests::repeated_chat_debits_are_distinct_and_estimates_never_grant_hours"
+    ]
+  },
+  {
+    "id": "migracao",
+    "expect": "A migração preserva os gastos fora da loja e evita duplicar o histórico legado.",
+    "rust": [
+      "chrome_lives::program::tests::detached_profile_must_preserve_unitemized_spend_outside_the_shop",
+      "chrome_lives::program::tests::previously_linked_legacy_profile_is_not_counted_twice"
+    ]
+  },
+  {
+    "id": "recuperacao",
+    "expect": "Ao travar antes da transação, a recuperação tenta uma recarga e só verifica a volta à Hunt. A revisão permanece independente.",
+    "rust": [
+      "chrome_restock::tests::stalled_inspection_requests_one_reload_and_rebind_only_checks_the_return",
+      "chrome_restock::tests::return_proof_cannot_clear_another_activity_or_transaction_review"
+    ]
+  },
+  {
+    "id": "atualizacao",
+    "expect": "O atualizador aguarda operações, recusa incompatibilidade da gaveta e restaura pacote e extensão após interrupção.",
+    "rust": [
+      "chrome_update::tests::drains_existing_work_and_rejects_duplicate_requests",
+      "chrome_update::tests::rejects_a_split_drawer_protocol_before_packaging",
+      "chrome_update::tests::restores_the_package_and_extension_at_each_activation_cut"
+    ]
+  },
+  {
+    "id": "privacidade",
+    "expect": "Logs ficam por conta e em ordem. As capturas de diagnóstico são privadas, mascaradas e não se repetem.",
+    "rust": [
+      "chrome_log::tests::groups_by_slot_and_orders_most_recent_first_without_dropping_legacy_entries",
+      "chrome_window_capture::tests::photos_are_private_masked_linked_and_never_repeat_on_replay"
+    ]
+  },
+  {
+    "id": "kick",
+    "expect": "A navegação em branco do Kick fica limitada à gaveta atual.",
+    "lives": [
+      "chrome_lives::tests::kick_blank_navigation_is_limited_to_current_drawer"
+    ]
+  },
+  {
+    "id": "player-manual",
+    "expect": "Só o canal selecionado retoma vídeo e chat. Um canal removido não pode iniciar atrasado.",
+    "lives": [
+      "chrome_lives::tests::manual_twitch_retired_channel_cannot_start_late",
+      "chrome_lives::tests::manual_twitch_confirmed_channel_resumes_in_place",
+      "chrome_lives::tests::manual_twitch_explicit_fallback_uses_player_and_chat_on_selection",
+      "chrome_lives::tests::manual_twitch_waits_for_allocated_panels_before_loading"
+    ]
+  },
+  {
+    "id": "bau-gratis",
+    "expect": "O baú atua no chat correto e respeita o intervalo de cada canal.",
+    "lives": [
+      "chrome_lives::tests::twitch_chest_stays_inside_the_current_official_chat",
+      "chrome_lives::tests::twitch_free_bonus_follows_the_per_channel_cooldown"
+    ]
+  },
+  {
+    "id": "loja",
+    "expect": "O resgate exige recibo e não se repete quando a cobrança é incerta.",
+    "lives": [
+      "chrome_lives::tests::twitch_store_checks_receipts_and_never_retries_an_uncertain_charge"
+    ]
+  },
+  {
+    "id": "vinculo-twitch",
+    "expect": "O saldo segue o perfil Twitch mesmo se o documento do jogo mudar. Sair afeta apenas o perfil selecionado.",
+    "lives": [
+      "chrome_lives::tests::auto_balance_follows_verified_twitch_profile_across_game_documents",
+      "chrome_lives::tests::idleterino_direct_disconnects_only_the_current_twitch_profile"
+    ]
+  },
+  {
+    "id": "duas-plataformas",
+    "expect": "Os vídeos de Twitch e Kick avançam em segundo plano na mesma conta.",
+    "lives": [
+      "chrome_toolbar::fixture_background_lives::runtime_auto_two_platforms_same_account"
+    ]
+  },
+  {
+    "id": "painel-01d",
+    "expect": "XP, Drop e Captura mostram preços por canal, duração, prioridade 1–3, Todos quadrado, relógios até 48 h, ganhos e cinco linhas de histórico.",
+    "lives": [
+      "chrome_lives::tests::idleterino_direct_dashboard_five_rows"
+    ]
+  },
+  {
+    "id": "chat",
+    "expect": "O chat inicia sem seleção manual, associa os recibos e reconhece o bônus de 3 h.",
+    "lives": [
+      "chrome_lives::tests::idleterino_direct_first_chat_without_manual",
+      "chrome_lives::tests::idleterino_direct_chat_receipts",
+      "chrome_lives::tests::idleterino_direct_chat_three_hour_bonus"
+    ]
+  },
+  {
+    "id": "rodizio",
+    "expect": "Trocar de canal e liberar a repetição preserva a seleção e o rodízio.",
+    "lives": [
+      "chrome_lives::tests::idleterino_direct_repeat_releases_rotation",
+      "chrome_lives::tests::idleterino_direct_switches_channels"
+    ]
+  },
+  {
+    "id": "seguir",
+    "expect": "O botão Seguir só recebe um clique em parceiro com vídeo avançando e opção ativa.",
+    "tela": [
+      "chrome_lives::tests::twitch_auto_follow_clicks_only_once_on_an_advancing_partner"
+    ]
+  },
+  {
+    "id": "recibo-loja",
+    "expect": "Um pedido da loja deve corresponder a um único recibo válido.",
+    "tela": [
+      "chrome_lives::tests::idleterino_direct_shop_receipt_matches_one_armed_order"
+    ]
+  },
+  {
+    "id": "resumo-reaberto",
+    "expect": "Ao voltar ao Resumo, a tela reflete os recibos, filtros, PC e alvo da caça.",
+    "tela": [
+      "chrome_restock::summary_automation::summary_shows_immediate_receipts_and_filters_after_reopen"
+    ]
+  },
+  {
+    "id": "shiny",
+    "expect": "O Resumo não usa contagens de sessão como Shiny histórico verificado.",
+    "tela": [
+      "chrome_dashboard::tests::summary_shiny_widgets_do_not_show_unverified_session_counts"
+    ]
+  },
+  {
+    "id": "rodape-09",
+    "expect": "Saldo, ganho e acesso a Lives cabem no rodapé em larguras diferentes.",
+    "tela": [
+      "chrome_pages::skeleton::fixture::summary_twitch_footer_follows_both_panels_and_opens_lives"
+    ]
+  },
+  {
+    "id": "carregamento",
+    "expect": "O carregamento conserva a geometria, a busca, Restaurar e a rolagem sem barra lateral.",
+    "tela": [
+      "chrome_pages::skeleton::fixture::skeleton_first_paint_to_ready_geometry"
+    ]
+  },
+  {
+    "id": "offline",
+    "expect": "A tela offline valida conta e arte. Voltar ao jogo retoma uma vez e a falha permite nova tentativa manual.",
+    "node": [
+      "accepted wake times out neutrally and leaves one manual retry available",
+      "repeated wake cannot navigate the same document twice",
+      "rejects malformed tickets and art values"
+    ]
+  },
+  {
+    "id": "mecanicas",
+    "expect": "A leitura automática acompanha a troca de janela, entrega cinco efeitos e respeita a janela do usuário.",
+    "node": [
+      "native Mechanics returns its close pointer before publication and verifies five delivered effects",
+      "native Mechanics follows its owned modal when the game replaces the sheet during tab change",
+      "native Mechanics never offers a click when a competing user panel appears"
+    ]
+  },
+  {
+    "id": "seguir-controle",
+    "expect": "Apenas Seguir visível em português ou inglês recebe clique. Canal já seguido fica intacto.",
+    "node": [
+      "only the exact visible Twitch Follow button is ready and gets one direct click (PT/EN)",
+      "recognizes explicit followed state in English and Portuguese without clicking"
+    ]
+  },
+  {
+    "id": "qualidade",
+    "expect": "A qualidade mínima escolhe o menor vídeo disponível e preserva anúncios e ajustes manuais.",
+    "node": [
+      "Twitch asks for 160p and picks the smallest enabled video offered only once",
+      "no quality switch over an ad, manual settings or a replaced channel"
+    ]
+  },
+  {
+    "id": "recibo-chat",
+    "expect": "A confirmação precisa corresponder ao pedido certo dentro do lote de resgates.",
+    "node": [
+      "Twitch chat pairs the exact batch position and never forwards unrelated input",
+      "Twitch chat requires positive evidence on the matching redemption"
+    ]
+  },
+  {
+    "id": "catalogo",
+    "expect": "Parceiros, filtros e painéis distinguem ausência de dados de lista vazia. Uma janela manual permanece aberta.",
+    "catalogo": [
+      "Live catalog fixtures passed."
+    ]
+  },
+  {
+    "id": "jogo",
+    "expect": "O Chromium exercita sete idiomas, navegação, retorno com avisos sobrepostos e adiamento seguro do mercado após recarga.",
+    "jogo": [
+      "seven game languages in a disposable Chromium document",
+      "a new game document preserves safe market deferral",
+      "reload, identity, persistent panels, notice and Hunt PASS"
+    ]
+  },
+  {
+    "id": "gaveta",
+    "expect": "Após atualizar a extensão, Compras e Vendas preservam preferências e revisão na gaveta.",
+    "gaveta": [
+      "drawer saves Buying and Selling in an existing profile after an update",
+      "native review remains blocked until a successful read-only verification",
+      "PASS Checar em Vendas envia sale_preview ao mock"
+    ]
+  },
+  {
+    "id": "erro-524",
+    "expect": "Uma falha 524 confirmada na abertura gera uma única tentativa. Depois do primeiro personagem, nenhuma.",
+    "gaveta": [
+      "a confirmed 524 gets one fresh GET with #play after 20s, even across repeated error documents",
+      "a 524 after a recognized character and manual reload is not a startup failure"
+    ]
+  },
+  {
+    "id": "integracao-resumo",
+    "expect": "Com Mecânicas fechada, a extensão obtém os cinco valores e preserva o diálogo do jogador.",
+    "gaveta": [
+      "Closed Mechanics supplied five current values without disturbing an existing dialog."
+    ]
+  },
+  {
+    "id": "integracao-offline",
+    "expect": "Sair desconecta, Voltar mantém a conta online e uma compra vencida reabre o jogo simulado.",
+    "gaveta": [
+      "Offline account disconnected, manual wake stayed online, and an expired purchase woke the synthetic game."
+    ]
+  },
+  {
+    "id": "servico",
+    "expect": "Recepção e encaminhamento da telemetria passam nos testes locais com dados simulados.",
+    "python": [
+      "test_accepts_only_sanitized_purchase_and_sale_diagnostics",
+      "test_only_the_canonical_report_is_forwarded"
+    ]
+  },
+  {
+    "id": "verificador",
+    "expect": "Teste ausente, pulado ou com saída incompleta impede aprovação.",
+    "python": [
+      "test_missing_or_skipped_results_fail",
+      "test_required_results_pass"
+    ]
+  },
+  {
+    "id": "efeito-real",
+    "expect": "Validar um bônus inicialmente em 1× sem abrir Jogo, Mecânicas ou Boosts. Conferir no Resumo o novo multiplicador, o débito e um único registro.",
+    "manual": []
+  },
+  {
+    "id": "servicos-reais",
+    "expect": "Confirmar login por conta, catálogo real, vídeo e chat, aumento de saldo com Lives fechada, baú e Seguir. Não atribuir 300 pontos sem saldo anterior.",
+    "manual": []
+  },
+  {
+    "id": "ciclo-real",
+    "expect": "Confirmar que a conta offline volta no horário, aguarda o personagem, vende e compra uma vez, retorna à Hunt original e fica offline. Conferir recibos e SQLite.",
+    "manual": []
+  },
+  {
+    "id": "computador",
+    "expect": "Conferir pacote instalado, foco, ponteiro, aceleração de vídeo, área oculta e consumo real. O teste do decodificador requer as bibliotecas do pacote.",
+    "manual": []
+  },
+  {
+    "id": "fontes",
+    "expect": "Comparar coleção, Shiny por espécie e períodos com as fontes reais. PC depende da última leitura e Shiny exige a calculadora.",
+    "manual": []
+  }
+]

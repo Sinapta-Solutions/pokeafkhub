@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""Run the local PokéHUB acceptance catalog. Never stage or launch an installed offer."""
+import argparse
+import concurrent.futures
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+SANDBOX = 'scripts/hub-sandbox'
+GROUPS = ('rust', 'node', 'catalogo', 'python', 'jogo', 'gaveta', 'lives', 'tela')
+DRAWER = {'drawer-auto', 'drawer-connection', 'drawer-diagnostics', 'drawer-upgrade',
+          'native-review', 'worker-document'}
+
+
+def catalog():
+    rows = json.loads((ROOT/'scripts/hub-expectations.json').read_text())
+    ids = set()
+    for row in rows:
+        groups = set(row) - {'id', 'expect'}
+        if len(groups) != 1 or not groups <= {*GROUPS, 'manual'}:
+            raise ValueError(f'Grupo inválido em {row}')
+        group = groups.pop()
+        checks = row[group]
+        if (not row['expect'].strip() or not row['id'] or row['id'] in ids
+                or not isinstance(checks, list) or (not checks and group != 'manual')
+                or not all(isinstance(s, str) and s.strip() for s in checks)):
+            raise ValueError(f'Expectativa inválida ou duplicada em {row}')
+        ids.add(row['id'])
+        row['group'] = group
+    if not set(GROUPS) <= {row['group'] for row in rows}:
+        raise ValueError('Grupo sem expectativa')
+    return rows
+
+
+def verify(group, log, expected):
+    """Require successful execution, not just a test name somewhere in a log."""
+    if group in ('rust', 'lives', 'tela'):
+        outcomes = re.findall(r'^test result: ok\. (\d+) passed; 0 failed;', log, re.M)
+        if group == 'rust':
+            passed = set(re.findall(r'^test (\S+) \.\.\. ok$', log, re.M))
+            if not outcomes or int(outcomes[-1]) != len(passed):
+                raise ValueError('Total Rust ausente ou inconsistente')
+        else:
+            passed = set(re.findall(r'^test (\S+) \.\.\.', log, re.M))
+            if outcomes != ['1'] * len(expected) or len(passed) != len(expected):
+                raise ValueError('Cada teste de interface deve retornar uma aprovação')
+        count = len(passed)
+    elif group in ('node', 'jogo', 'gaveta'):
+        passed = set(re.findall(r'^\s*(?:✔ |ok \d+ - )(.+?)(?: \([\d.]+ms\))?$', log, re.M))
+        passed.update(line for line in log.splitlines() if line.startswith(('PASS ', 'Closed Mechanics ', 'Offline account ')) or line.endswith(' PASS'))
+        totals = re.findall(r'^(?:ℹ|#) pass (\d+)$', log, re.M)
+        if (not totals or '0' in totals or len(totals) != (4 if group == 'gaveta' else 1)
+                or re.search(r'^(?:ℹ|#) (?:fail|cancelled|skipped|todo) [1-9]', log, re.M)):
+            raise ValueError('Verifique totais, falhas e testes pulados no Node')
+        count = sum(map(int, totals))
+    elif group == 'python':
+        total = re.search(r'^Ran (\d+) tests? in ',log,re.M)
+        passed = set(re.findall(r'^(test_\w+) \(.+\) \.\.\. ok$',log,re.M))
+        if not total or int(total[1]) != len(passed) or 'OK' not in log.splitlines():
+            raise ValueError('Total Python ausente ou inconsistente')
+        count = len(passed)
+    else:
+        passed = set(log.splitlines())
+        count = 1
+    missing = set(expected) - passed
+    if not count or missing:
+        raise ValueError('Sem aprovação para ' + ', '.join(sorted(missing)))
+    return count
+
+
+def compile_bin(out, test):
+    mode = 'test' if test else 'build'
+    # ./build build would publish a local offer. Invoke Cargo directly for both artifacts.
+    env = os.environ.copy()
+    rt = Path(env.get('XDG_DATA_HOME', Path.home()/'.local/share'))/'pokeafk-hub-build'
+    if (rt/'cargo/bin/cargo').exists():
+        env.update(CARGO_HOME=str(rt/'cargo'), RUSTUP_HOME=str(rt/'rustup'),
+                   PATH=f"{rt}/cargo/bin:{env['PATH']}")
+    if subprocess.call(['pkg-config','--exists','webkitgtk-6.0']):
+        lib = rt/'webkit/usr/lib'
+        env.update(PKG_CONFIG_PATH=str(lib/'pkgconfig'), POKEAFK_WEBKIT_LIB=str(lib),
+                   RUSTFLAGS=(env.get('RUSTFLAGS', '') + f' -L native={lib}').strip())
+    cmd = ['nice','-n','12','cargo',mode,'--offline','--locked','-j2','--features','dev-logs',
+           '--bin','pokeafk-hub','--message-format=json-render-diagnostics']
+    if test:
+        cmd.append('--no-run')
+    with (out/f'{mode}.log').open('w') as f:
+        result = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=f, text=True, timeout=1200, check=True)
+    paths = [a['executable'] for a in map(json.loads,result.stdout.splitlines())
+             if a.get('executable') and a['target']['name']=='pokeafk-hub' and a['profile']['test']==test]
+    if len(paths) != 1:
+        raise ValueError('Artefato Cargo ausente ou ambíguo')
+    return paths[0]
+
+
+def predecessor():
+    specified = os.getenv('POKEHUB_DRAWER_PREVIOUS_EXTENSION')
+    current = json.loads(Path('extension/manifest.json').read_text())['version']
+    def key(s):
+        return tuple(int(n) for n in s.split('.'))
+    data = Path(os.getenv('XDG_DATA_HOME', Path.home()/'.local/share'))
+    folders = [Path(specified)] if specified else (data/'pokeafk-hub/hub-update/packages').glob('*/extension')
+    options = []
+    for folder in folders:
+        manifest = folder/'manifest.json'
+        if manifest.is_file():
+            version = key(json.loads(manifest.read_text())['version'])
+            if version < key(current):
+                options.append((version,folder.resolve()))
+    if not options:
+        raise ValueError('Informe POKEHUB_DRAWER_PREVIOUS_EXTENSION com a extensão anterior')
+    return str(max(options)[1])
+
+
+def run_group(out, group, rows, binaries):
+    log = out/f'{group}.log'
+    expected = [s for r in rows if r['group']==group for s in r[group]]
+    start = time.monotonic()
+    try:
+        if group in ('rust','tela','lives','gaveta'):
+            exe = binaries.get(group!='gaveta')
+            if not exe:
+                raise ValueError('Sem binário. Veja a etapa de compilação')
+            if group == 'gaveta':
+                cmd = ['drawer',exe,predecessor()]
+            elif group == 'rust':
+                cmd = ['rust',exe]
+            else:
+                cmd = ['ui',exe] + (expected if group=='tela' else [])
+        elif group == 'python':
+            cmd = ['local','python3','-B','-m','unittest','discover','-v','-s','tests']
+        elif group == 'catalogo':
+            cmd = ['local','node','scripts/test-live-discovery.cjs']
+        elif group == 'jogo':
+            cmd = ['local','node','--test','scripts/test-game-languages.cjs']
+        else:
+            excluded = {f'test-{s}.cjs' for s in DRAWER | {'game-languages','live-discovery'}}
+            cases = sorted(str(f) for f in Path('scripts').glob('test-*.cjs') if f.name not in excluded)
+            if not cases:
+                raise ValueError('Nenhum arquivo de testes Node')
+            cmd = ['local','node','--test',*cases]
+        with log.open('w') as f:
+            result = subprocess.run(['timeout','-k','5','420',SANDBOX,*cmd],stdout=f,stderr=subprocess.STDOUT)
+        if result.returncode:
+            raise ValueError('Tempo esgotado' if result.returncode==124 else f'Saída {result.returncode}')
+        count = verify(group,log.read_text(errors='replace'),expected)
+        status = dict(ok=True,count=count)
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
+        with log.open('a') as f:
+            print(f'\n{exc}',file=f)
+        status = dict(ok=False,error=str(exc))
+    status['seconds'] = round(time.monotonic()-start,1)
+    status['log'] = log.name
+    print(f"{group}  " + (f"OK  {count}" if status['ok'] else f"FALHOU  {log}"),flush=True)
+    return status
+
+
+def check_changes(base, rows):
+    def git(*args):
+        return subprocess.check_output(['git',*args],text=True)
+    rev = git('rev-parse','--verify','--end-of-options',base+'^{commit}').strip()
+    changes = git('diff','--name-only',rev,'--','src','extension','runtime','Cargo.toml','Cargo.lock','build','run')
+    path = 'scripts/hub-expectations.json'
+    if not changes or not git('ls-tree',rev,'--',path):
+        return 0
+    old = json.loads(git('show',rev+':'+path))
+    for row in rows:
+        group = row['group']
+        if group != 'manual' and {k:v for k,v in row.items() if k!='group'} not in old:
+            return 0
+    print('Mudança funcional sem expectativa automática nova ou atualizada em '+path,file=sys.stderr)
+    return 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--list',action='store_true',help='listar resultados esperados sem executar')
+    parser.add_argument('--check-changes',metavar='BASE',help='verificar atualização das expectativas desde a revisão BASE')
+    opts = parser.parse_args()
+    os.chdir(ROOT)
+    rows = catalog()
+    if opts.check_changes:
+        return check_changes(opts.check_changes,rows)
+    if opts.list:
+        for row in rows:
+            print(f"[{row['group']}] {row['expect']}")
+        return 0
+    os.umask(0o077)
+    start = time.monotonic()
+    cache = Path(os.getenv('XDG_CACHE_HOME',Path.home()/'.cache'))/'pokeafk-hub-test'
+    cache.mkdir(parents=True,exist_ok=True)
+    out = Path(tempfile.mkdtemp(prefix='regressao-',dir=cache))
+    os.environ.setdefault('CARGO_TARGET_DIR',str(cache/'target'))
+    print(out,flush=True)
+    binaries, failures = {}, {}
+    for test in (True,False):
+        try:
+            binaries[test]=compile_bin(out,test)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            mode = 'test' if test else 'build'
+            failures[mode]=str(exc)
+            print(f"FALHOU  {out}/{mode}.log",flush=True)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        runs = {g:pool.submit(run_group,out,g,rows,binaries) for g in
+                ('lives','rust','node','catalogo','python','gaveta','jogo','tela')}
+        results = {g:f.result() for g,f in runs.items()}
+    ignored = set()
+    if results['rust']['ok']:
+        ignored = set(re.findall(r'^test (\S+) \.\.\. ignored', (out/'rust.log').read_text(), re.M))
+        for g in ['lives','tela']:
+            if results[g]['ok']:
+                ignored.difference_update(s for r in rows if r['group']==g for s in r[g])
+    ok = not failures and all(r['ok'] for r in results.values())
+    for row in rows:
+        group = row['group']
+        row['status'] = 'MANUAL' if group=='manual' else ('OK' if results[group]['ok'] else 'SEM ACEITE')
+    elapsed = round(time.monotonic()-start)
+    report = dict(ok=ok,seconds=elapsed,source=str(ROOT),extension=json.loads(Path('extension/manifest.json').read_text())['version'],
+                  compile_errors=failures,groups=results,expectations=rows,ignored=sorted(ignored))
+    (out/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n')
+    with (out/'resultado.md').open('w') as f:
+        print('# Regressão local do PokéHUB\n',file=f)
+        print(f"Extensão {report['extension']} · {elapsed} s · {'APROVADA' if ok else 'FALHOU'}\n",file=f)
+        for row in rows:
+            print(f"- **{row['status']}** · {row['group']} · {row['expect']}",file=f)
+        print(f"\n{len(ignored)} testes Rust opcionais fora desta execução. Nomes em report.json.\n",file=f)
+    print(f"{'OK LOCAL' if ok else 'FALHOU'} · {elapsed} s · {len(ignored)} Rust opcionais fora da bateria · {out}/resultado.md")
+    return 0 if ok else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -26,3 +26,7 @@ Antes de aceitar uma mudança na gaveta de Compras e Vendas ou em um caminho com
 ## Encerramento de sessões
 
 - Assim que a entrega cumprir o escopo, confira o resultado, registre o aceite e os limites no dossiê, vincule o responsável por qualquer pendência repassada e atualize o índice e o fechamento no Cérebro. Aplique Settle à sessão concluída e confira o estado no SinaBot. Mantenha abertas as sessões com trabalho próprio restante e as que Yantor reservou explicitamente.
+
+## Regressão do Hub
+
+Para cada recurso ou correção, registrar o resultado observável em `scripts/hub-expectations.json` e associar um teste que o comprove. Demonstrar a falha anterior quando aplicável. Atualizar o executor se o teste exigir outra preparação. Executar `scripts/test-hub` antes do aceite. Em falha, ler o log do grupo, corrigir e repetir. Tratar comprovações externas em separado. Nenhum resultado manual, ignorado ou sem evidência conta como aprovação automática.

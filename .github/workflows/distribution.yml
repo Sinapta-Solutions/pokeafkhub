@@ -22,6 +22,14 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Conferir as expectativas de regressão
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          ./scripts/test-hub --list > /dev/null
+          if [[ "$GITHUB_REF_TYPE" == branch && -n "$BASE" && ! "$BASE" =~ ^0+$ ]]; then
+            ./scripts/test-hub --check-changes "$BASE"
+          fi
       - name: Identificar a versão
         id: version
         shell: bash
