@@ -1056,13 +1056,12 @@ struct AutoBalanceHistory {
 struct AutoTwitchWork { scope: TwitchCheck, generation: u64, session: webkit6::NetworkSession, view: webkit6::WebView }
 
 #[cfg(feature = "lives-media")]
-fn auto_twitch_scope(dir: &Path, account: u8, status: &crate::chrome_restock::Status) -> Option<AutoTwitchScope> {
+fn auto_twitch_scope(account: u8, status: &crate::chrome_restock::Status) -> Option<AutoTwitchScope> {
     if !(1..=4).contains(&account) || !status.connected { return None }
     let character = status.character.clone().filter(|s| !s.is_empty() && s.chars().count() <= 80 && !s.chars().any(char::is_control))?;
     let session = status.session.clone().filter(|s| !s.is_empty() && s.len() <= 128)?;
     let href = status.document_href.clone().filter(|s| s.len() <= 2048 && s.starts_with("https://pokeafk.io/") && !s.contains(['@', '\n']))?;
     let token = status.document_token.clone().filter(|s| !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))?;
-    if !crate::chrome_restock::live_playback_preference(dir, account, &character) { return None }
     Some(AutoTwitchScope { account, character, session, href, token })
 }
 
@@ -3337,7 +3336,7 @@ impl LivesPage {
             }
             // A profile probe can confirm a game-bound operation only for its original document.
             self.auto_twitch_proofs.borrow_mut()[index] = scope.game.as_ref()
-                .filter(|game| auto_twitch_scope(dir, scope.account, &status).as_ref() == Some(*game))
+                .filter(|game| auto_twitch_scope(scope.account, &status).as_ref() == Some(*game))
                 .map(|game| AutoTwitchProof { scope: game.clone(), session: session.clone(), until: now + std::time::Duration::from_secs(30) });
             self.auto_twitch_next.borrow_mut()[index] = Some(now + std::time::Duration::from_secs(20));
             if self.root.is_mapped() && self.account.get() == scope.account && self.shown_account.get() == scope.account
@@ -3357,7 +3356,7 @@ impl LivesPage {
     pub(crate) fn tick_auto_twitch(self: &Rc<Self>, dir: &Path, statuses: &[crate::chrome_restock::Status; 4], surface_available: bool) {
         let logged_out = self.twitch_logged_out.get();
         let scopes: [Option<AutoTwitchScope>; 4] = std::array::from_fn(|index| {
-            if logged_out[index] { None } else { auto_twitch_scope(dir, index as u8 + 1, &statuses[index]) }
+            if logged_out[index] { None } else { auto_twitch_scope(index as u8 + 1, &statuses[index]) }
         });
         let now = std::time::Instant::now();
         let enabled: [bool; 4] = std::array::from_fn(|i| !logged_out[i] && self.twitch_auto_enabled(i as u8 + 1));
@@ -8316,8 +8315,8 @@ mod tests {
         status.document_href = Some("https://pokeafk.io/".into());
         status.document_token = Some("document-1".into());
         std::fs::write(dir.join("conta-1-status.json"), serde_json::to_vec(&status).unwrap()).unwrap();
-        crate::chrome_restock::save_live_playback_preference(&dir, 1, "fixture", status.session.as_deref().unwrap(), true).unwrap();
-        assert!(auto_twitch_scope(&dir, 1, &status).is_some(), "fixture has a connected, enabled scope");
+        assert!(!crate::chrome_restock::live_playback_preference(&dir, 1, "fixture"));
+        assert!(auto_twitch_scope(1, &status).is_some(), "fixture has a current scope without a saved playback preference");
         assert!(crate::chrome_restock::load_lives_status(&dir, 1).connected, "fixture host lock and process are valid");
         let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), None);
         page.enable_media(&dir);
@@ -8544,6 +8543,7 @@ mod tests {
     #[ignore = "requires isolated GTK and WebKit"]
     fn profile_recheck_is_scoped_to_current_account_and_session() {
         gtk::init().unwrap();
+        let _drain = DrainWebKit;
         let dir = std::env::temp_dir().join(format!("pokehub-profile-return-{}", std::process::id()));
         let auto_dir = dir.join("automacao");
         crate::private_dir(&auto_dir).unwrap();
@@ -8557,9 +8557,9 @@ mod tests {
         auto_status.document_href = Some("https://pokeafk.io/".into());
         auto_status.document_token = Some("document-a".into());
         std::fs::write(auto_dir.join("conta-1-status.json"), serde_json::to_vec(&auto_status).unwrap()).unwrap();
-        crate::chrome_restock::save_live_playback_preference(&auto_dir, 1, "Account A", &auto_session, false).unwrap();
+        assert!(!crate::chrome_restock::live_playback_preference(&auto_dir, 1, "Account A"));
         assert!(crate::chrome_restock::load_lives_status(&auto_dir, 1).connected, "fixture host lock and process are valid");
-        assert!(auto_twitch_scope(&auto_dir, 1, &auto_status).is_none(), "manual request starts with Auto off");
+        assert!(auto_twitch_scope(1, &auto_status).is_some(), "current game scope does not depend on the obsolete playback preference");
         let page = build(Rc::new(Cell::new(1)), Rc::new(|_, _, _| {}), Some(&auto_dir));
         page.enable_media(&auto_dir);
         assert!(page.set_twitch_auto_enabled(1, false));
@@ -8674,9 +8674,9 @@ mod tests {
         page.select_account(1);
         wait("manual reply held while Auto is off", &|| page.profile_recheck_delivery.borrow().is_some());
         assert!(!page.twitch_auto_enabled(1));
-        crate::chrome_restock::save_live_playback_preference(&auto_dir, 1, "Account A", &auto_session, true).unwrap();
         assert!(page.set_twitch_auto_enabled(1, true) && page.twitch_auto_enabled(1));
-        assert!(auto_twitch_scope(&auto_dir, 1, &auto_status).is_some(), "current scope is Auto-enabled at delivery");
+        assert!(!crate::chrome_restock::live_playback_preference(&auto_dir, 1, "Account A"), "the account Auto toggle does not synthesize playback state");
+        assert!(auto_twitch_scope(1, &auto_status).is_some(), "current scope is independent of the account Auto preference");
         page.profile_recheck_delivery.borrow_mut().take().unwrap()();
         wait("manual identity after Auto is enabled", &|| page.login_controls[0].tooltip_text().as_deref() == Some("Twitch conectada como manual_valid_a"));
         assert!(page.login_controls[0].has_css_class("connected"), "valid manual identity remains visible");

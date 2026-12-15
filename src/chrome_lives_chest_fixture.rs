@@ -89,7 +89,7 @@ fn twitch_free_bonus_follows_the_per_channel_cooldown() {
     page.auto.set_active(true);
     assert!(page.auto.is_active() && page.twitch_auto_enabled(1));
     assert!(!crate::chrome_restock::live_playback_preference(&dir, 1, "Treinador A"));
-    assert!(auto_twitch_scope(&dir, 1, &status).is_none());
+    assert!(auto_twitch_scope(1, &status).is_some());
     fixture_quiet(710);
     assert_eq!(chat.title().as_deref(), Some("ready"));
     fixture_wait("chat observer and free offer ready", &||page.program.borrow()[0].channels.get("alpha").is_some_and(|c|c.chest));
@@ -349,7 +349,12 @@ fn twitch_free_bonus_follows_the_per_channel_cooldown() {
         Some(460)
     );
     assert_eq!(*cold.bonus.clicks.borrow(), [(1, "epsilon".to_owned())]);
-    assert!(cold.points.viewer.borrow().is_none() && cold.store_target(1, "epsilon").is_none());
+    assert!(cold.points.viewer.borrow().is_none());
+    // The verified slot may now read the store. A free chest never authorizes spending.
+    assert!(cold.store_target(1, "epsilon").is_some());
+    assert!(!cold.program.borrow()[0].saved.prefs.automatic);
+    assert!(cold.program.borrow()[0].saved.prefs.authorized.is_empty());
+    assert_eq!(cold.rewards.sends.get(), 0);
 
     cold.set_auto_scope(1, None);
     cold.twitch_partners(1, None);

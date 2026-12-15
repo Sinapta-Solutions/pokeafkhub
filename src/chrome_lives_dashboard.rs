@@ -20,7 +20,12 @@ pub(super) struct Dashboard {
     cards: gtk::Box,
     week: gtk::Box,
     tables: gtk::Box,
-    timers: [(gtk::Label, Meter); 3],
+    timers: [BonusCard; 3],
+    header: gtk::Box,
+    actions: gtk::Box,
+    master: gtk::Button,
+    status: gtk::Label,
+    all: gtk::ToggleButton,
     bars: [(gtk::Label, Meter); 3],
     totals: [gtk::Label; 4],
     today: gtk::Label,
@@ -199,44 +204,263 @@ impl Meter {
     }
 }
 
-fn timer(cards: &gtk::Box, kind: Kind) -> (gtk::Label, Meter) {
-    let card = gtk::Box::new(Vertical, 0);
-    card.add_css_class("tw-card");
+const HELP: &str = "Com o Auto de vídeo ligado, o Hub renova o bônus quando ele acaba ou restam até 5 minutos. Reserva pontos para os bônus de maior prioridade. Alterar a seleção, duração ou ordem pausa a renovação.";
+
+struct BonusCard {
+    root: gtk::Box,
+    toggle: gtk::ToggleButton,
+    time: gtk::Label,
+    remaining: gtk::Label,
+    meter: Meter,
+    price: gtk::Label,
+    hours: [gtk::ToggleButton; 4],
+    arrows: [gtk::Button; 2],
+    rank: gtk::Label,
+}
+
+fn switch_mark() -> gtk::Box {
+    let track = gtk::Box::new(Horizontal, 0);
+    track.add_css_class("tw-track");
+    track.set_valign(gtk::Align::Center);
+    let thumb = gtk::Box::new(Horizontal, 0);
+    thumb.add_css_class("tw-thumb");
+    track.append(&thumb);
+    track
+}
+
+fn arrow(kind: Kind, right: bool) -> gtk::Button {
+    let b = gtk::Button::new();
+    b.add_css_class("tw-arrow");
+    let direction = if right { "direita" } else { "esquerda" };
+    let tip = format!("Mover {} para a {direction}", kind.label());
+    b.set_tooltip_text(Some(&tip));
+    b.update_property(&[gtk::accessible::Property::Label(&tip)]);
+    let icon = decoration(48, 42);
+    icon.set_draw_func(move |w, cr, width, height| {
+        let c = w.color();
+        let h = height as f64;
+        let width = width as f64;
+        if right {
+            cr.translate(width, 0.);
+            cr.scale(-1., 1.);
+        }
+        cr.set_source_rgb(c.red().into(), c.green().into(), c.blue().into());
+        cr.move_to(0., 0.);
+        cr.line_to(width, 0.);
+        cr.line_to(width - 10., h);
+        cr.line_to(0., h);
+        let _ = cr.fill();
+        cr.translate(width / 2. - 3., h / 2.);
+        let ink = if w.is_sensitive() { 0.12 } else { 0.42 };
+        cr.set_source_rgb(ink, ink + 0.02, ink + 0.04);
+        cr.set_line_width(2.4);
+        cr.move_to(-0.5, -8.);
+        cr.line_to(-8.5, 0.);
+        cr.line_to(-0.5, 8.);
+        cr.move_to(-8.5, 0.);
+        cr.line_to(9., 0.);
+        let _ = cr.stroke();
+    });
+    b.set_child(Some(&icon));
+    b
+}
+
+fn timer(cards: &gtk::Box, kind: Kind) -> BonusCard {
+    let root = gtk::Box::new(Vertical, 0);
+    root.add_css_class("tw-card");
+    root.add_css_class(tone(kind));
+    let body = gtk::Box::new(Vertical, 7);
+    body.add_css_class("tw-card-body");
     let title = gtk::Box::new(Horizontal, 8);
-    title.add_css_class("tw-card-title");
-    title.add_css_class(tone(kind));
-    title.append(&symbol(kind, 18));
-    title.append(&label(&format!("{} +10%", kind.label()), "tw-kind"));
-    card.append(&title);
+    title.append(&symbol(kind, 20));
+    let name = cell("", "tw-kind");
+    name.set_markup(&format!("{} <span size='small'>+10%</span>", kind.label()));
+    title.append(&name);
+    let toggle = gtk::ToggleButton::new();
+    toggle.set_child(Some(&switch_mark()));
+    toggle.add_css_class("tw-select");
+    let name = format!("Incluir {} na renovação", kind.label());
+    toggle.update_property(&[gtk::accessible::Property::Label(&name)]);
+    toggle.set_tooltip_text(Some(&name));
+    title.append(&toggle);
+    body.append(&title);
 
-    let core = gtk::Overlay::new();
-    let watermark = symbol(kind, 90);
-    watermark.set_halign(gtk::Align::End);
-    watermark.set_margin_end(10);
-    watermark.set_opacity(0.07);
-    core.set_child(Some(&watermark));
-    let body = gtk::Box::new(Vertical, 6);
-    body.set_valign(gtk::Align::Center);
-    body.set_margin_start(14);
-    body.append(&label("Tempo restante", "tw-time-caption"));
+    let clock = gtk::Box::new(Horizontal, 4);
+    clock.set_vexpand(true);
     let time = label("—", "tw-time");
-    body.append(&time);
-    core.add_overlay(&body);
-    core.set_measure_overlay(&body, true);
-    core.set_vexpand(true);
-    card.append(&core);
-
-    let capacity = gtk::Box::new(Vertical, 6);
-    capacity.add_css_class("tw-capacity");
+    time.set_hexpand(true);
+    clock.append(&time);
+    let remaining = label("restantes", "tw-time-caption");
+    remaining.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    clock.append(&remaining);
+    body.append(&clock);
     let meter = Meter::new(kind, false);
-    capacity.append(&meter.area);
-    let limit = gtk::Box::new(Horizontal, 6);
-    limit.append(&cell("Limite da reserva", "tw-unit"));
-    limit.append(&label("48 h", "tw-unit"));
-    capacity.append(&limit);
-    card.append(&capacity);
-    cards.append(&card);
-    (time, meter)
+    meter.area.set_content_height(3);
+    clock.set_tooltip_text(Some("Limite da reserva de bônus · 48 h"));
+    body.append(&meter.area);
+    let duration = gtk::Box::new(Horizontal, 4);
+    duration.append(&cell("DURAÇÃO", "tw-duration"));
+    let price = label("—", "tw-price");
+    price.set_tooltip_text(Some(
+        "Menor preço disponível para esta duração nos canais incluídos",
+    ));
+    duration.append(&price);
+    body.append(&duration);
+    let choices = gtk::Box::new(Horizontal, 4);
+    choices.set_homogeneous(true);
+    let hours = program::HOURS.map(|h| {
+        let b = gtk::ToggleButton::with_label(&format!("{h} h"));
+        b.add_css_class("tw-hour");
+        b.update_property(&[gtk::accessible::Property::Label(&format!(
+            "{} por {h} h",
+            kind.label()
+        ))]);
+        choices.append(&b);
+        b
+    });
+    body.append(&choices);
+    root.append(&body);
+    let priority = gtk::Box::new(Horizontal, 0);
+    priority.add_css_class("tw-priority");
+    let arrows = [false, true].map(|right| arrow(kind, right));
+    priority.append(&arrows[0]);
+    let rank = gtk::Label::new(None);
+    rank.set_hexpand(true);
+    priority.append(&rank);
+    priority.append(&arrows[1]);
+    root.append(&priority);
+    cards.append(&root);
+    BonusCard {
+        root,
+        toggle,
+        time,
+        remaining,
+        meter,
+        price,
+        hours,
+        arrows,
+        rank,
+    }
+}
+
+impl Dashboard {
+    fn renewals(&self, prefs: &program::Preferences, offers: &[rewards::Purchase]) {
+        let on = prefs.automatic;
+        let status = if on { "Ligada" } else { "Desligada" };
+        self.status.set_text(status);
+        if on {
+            self.master.add_css_class("on");
+        } else {
+            self.master.remove_css_class("on");
+        }
+        self.master
+            .update_property(&[gtk::accessible::Property::Label(&format!(
+                "Renovação automática · {status}"
+            ))]);
+        self.all.set_active(prefs.enabled == [true; 3]);
+        let mut previous = None;
+        for (position, kind) in prefs.order.iter().copied().enumerate() {
+            let i = kind as usize;
+            let card = &self.timers[i];
+            if card.root.prev_sibling().as_ref() != previous.map(|w: &gtk::Box| w.upcast_ref()) {
+                self.cards.reorder_child_after(&card.root, previous);
+            }
+            previous = Some(&card.root);
+            card.rank.set_markup(&format!(
+                "<span foreground='#e5e8eb'>Prioridade</span> <b>{}</b>",
+                position + 1
+            ));
+            card.arrows[0].set_sensitive(position > 0);
+            card.arrows[1].set_sensitive(position < 2);
+            card.toggle.set_active(prefs.enabled[i]);
+            for (h, b) in program::HOURS.into_iter().zip(&card.hours) {
+                b.set_active(h == prefs.hours[i]);
+            }
+            let price = offers
+                .iter()
+                .filter(|p| {
+                    p.offer.package.kind == kind
+                        && p.offer.package.hours == prefs.hours[i]
+                        && !prefs.excluded.contains(&p.slug)
+                })
+                .map(|p| p.offer.cost)
+                .min();
+            card.price.set_text(
+                &price.map_or_else(|| "—".into(), |n| format!("{} pts", grouped_digits(n))),
+            );
+        }
+    }
+}
+
+impl LivesPage {
+    fn renewal_profile(&self) -> Option<Profile> {
+        let profile = self.shown_twitch_profile()?;
+        let binding = self.dashboard.profile.borrow();
+        let (key, owner) = binding.as_ref()?;
+        (key == &profile && Rc::ptr_eq(owner, &self.program.borrow()[self.account_index()].owner))
+            .then_some(profile)
+    }
+
+    pub(super) fn setup_renewal_controls(self: &Rc<Self>) {
+        let d = &self.dashboard;
+        let weak = Rc::downgrade(self);
+        d.master.connect_clicked(move |b| {
+            let Some(page) = weak.upgrade().filter(|_| b.is_mapped()) else {
+                return;
+            };
+            let Some(key) = page.renewal_profile() else {
+                return;
+            };
+            if page.program.borrow()[page.account_index()]
+                .saved
+                .prefs
+                .automatic
+            {
+                page.set_twitch_option(&key, |p| {
+                    p.automatic = false;
+                    p.authorized.clear();
+                });
+                page.refresh_dashboard();
+            } else {
+                page.review_renewal(b, &key);
+            }
+        });
+        self.renewal_click(&d.all, |p| p.enabled = [p.enabled != [true; 3]; 3]);
+        for kind in program::KINDS {
+            let i = kind as usize;
+            let card = &d.timers[i];
+            self.renewal_click(&card.toggle, move |p| p.enabled[i] = !p.enabled[i]);
+            for (hours, b) in program::HOURS.into_iter().zip(&card.hours) {
+                self.renewal_click(b, move |p| p.hours[i] = hours);
+            }
+            for (step, b) in [-1, 1].into_iter().zip(&card.arrows) {
+                self.renewal_click(b, move |p| {
+                    if let Some(pos) = p.order.iter().position(|&k| k == kind)
+                        && let Some(other) =
+                            pos.checked_add_signed(step).filter(|&n| n < p.order.len())
+                    {
+                        p.order.swap(pos, other);
+                    }
+                });
+            }
+        }
+    }
+
+    fn renewal_click(
+        self: &Rc<Self>,
+        button: &(impl IsA<gtk::Button> + IsA<gtk::Widget>),
+        change: impl Fn(&mut program::Preferences) + 'static,
+    ) {
+        let weak = Rc::downgrade(self);
+        button.connect_clicked(move |b| {
+            if let Some(page) = weak.upgrade().filter(|_| b.is_mapped() && b.is_sensitive()) {
+                if let Some(key) = page.renewal_profile() {
+                    page.set_twitch_option(&key, &change);
+                }
+                page.refresh_dashboard();
+            }
+        });
+    }
 }
 
 fn table(parent: &gtk::Box, header: &gtk::Box, list: &impl IsA<gtk::Widget>, empty: &gtk::Label, name: &str) -> gtk::ScrolledWindow {
@@ -345,8 +569,40 @@ impl Dashboard {
     pub(super) fn new() -> Self {
         let root = gtk::Box::new(Vertical, 0);
         root.add_css_class("tw-dashboard");
-        let header = cell("Bônus de live", "lives-section-title");
+        let header = gtk::Box::new(Horizontal, 8);
         header.set_height_request(55);
+        header.append(&cell("Bônus de live", "lives-section-title"));
+        let actions = gtk::Box::new(Horizontal, 16);
+        actions.set_halign(gtk::Align::End);
+        actions.set_valign(gtk::Align::Center);
+        actions.set_margin_end(12);
+        actions.set_visible(false);
+        let master = gtk::Button::new();
+        master.add_css_class("tw-master");
+        master.set_tooltip_text(Some(HELP));
+        let controls = gtk::Box::new(Horizontal, 9);
+        let icon = Platform::Twitch.icon();
+        icon.set_pixel_size(18);
+        controls.append(&icon);
+        controls.append(&label("Renovação automática", "tw-renew-title"));
+        controls.append(&label("ⓘ", "tw-info"));
+        let track = switch_mark();
+        track.set_margin_start(12);
+        controls.append(&track);
+        let status = label("Desligada", "tw-status");
+        controls.append(&status);
+        master.set_child(Some(&controls));
+        actions.append(&master);
+        actions.append(&gtk::Separator::new(Vertical));
+        let all = gtk::ToggleButton::new();
+        all.add_css_class("tw-all");
+        all.set_tooltip_text(Some("Selecionar ou desmarcar todos os bônus"));
+        let check = gtk::Box::new(Horizontal, 8);
+        check.append(&gtk::Image::from_icon_name("object-select-symbolic"));
+        check.append(&label("Todos", "tw-all-label"));
+        all.set_child(Some(&check));
+        actions.append(&all);
+        header.append(&actions);
         root.append(&header);
         let disconnected = label("Conecte a Twitch à conta atual para ver os bônus.", "tw-time-caption");
         disconnected.set_wrap(true);
@@ -356,7 +612,7 @@ impl Dashboard {
         let cards = gtk::Box::new(Horizontal, 9);
         cards.set_homogeneous(true);
         cards.set_hexpand(true);
-        let timers = ORDER.map(|kind| timer(&cards, kind));
+        let timers = program::KINDS.map(|kind| timer(&cards, kind));
         deck.append(&cards);
         let (week, strip, _) = panel("// ÚLTIMOS 7 DIAS", false, true);
         week.add_css_class("tw-week");
@@ -447,7 +703,7 @@ impl Dashboard {
         deck.set_visible(false);
         tables.set_visible(false);
         Self {
-            root, disconnected, deck, cards, week, tables, timers, bars, totals, today,
+            root, header, actions, master, status, all, disconnected, deck, cards, week, tables, timers, bars, totals, today,
             channels, rows: RefCell::default(), records, empty_records, empty_channels,
             scrolls: [left, right], profile: RefCell::default(), updated: Cell::new(None), width: Cell::new(0),
         }
@@ -458,6 +714,12 @@ impl Dashboard {
             return;
         }
         let wide = width >= 1110;
+        self.header.set_orientation(if width < 670 { Vertical } else { Horizontal });
+        if (wide && width < 1280) || (600..745).contains(&width) {
+            self.cards.add_css_class("tw-slim");
+        } else {
+            self.cards.remove_css_class("tw-slim");
+        }
         self.week.set_width_request(if wide { 526 } else { -1 });
         self.deck.set_orientation(if wide { Horizontal } else { Vertical });
         self.cards.set_orientation(if width >= 600 { Horizontal } else { Vertical });
@@ -646,6 +908,9 @@ impl LivesPage {
             _ => (true, true),
         };
         if changed || new_offers {
+            if let Some(pop) = d.master.last_child().and_downcast::<gtk::Popover>() {
+                pop.popdown();
+            }
             // Store buttons capture the current offers. Only a profile change resets history.
             for row in d.rows.take().into_values() {
                 d.channels.remove(&row.line);
@@ -660,6 +925,7 @@ impl LivesPage {
             }
             d.disconnected.set_visible(active.is_none());
             d.deck.set_visible(active.is_some());
+            d.actions.set_visible(active.is_some());
             d.tables.set_visible(active.is_some());
             if active.is_some() { skeleton::first_layout(&d.root); }
         }
@@ -670,7 +936,8 @@ impl LivesPage {
         if d.updated.replace(Some(stamp)) != Some(stamp) {
             d.refresh_week(a, t);
         }
-        for (kind, (label, bar)) in ORDER.into_iter().zip(&d.timers) {
+        for (kind, card) in program::KINDS.into_iter().zip(&d.timers) {
+            let label = &card.time;
             let seconds = a.display_end(kind, t).unwrap_or(t).saturating_sub(t);
             let minutes = seconds.div_ceil(60);
             let text = if minutes == 0 {
@@ -681,6 +948,8 @@ impl LivesPage {
                 } else {
                     "Sem registro".into()
                 }
+            } else if minutes < 60 {
+                format!("{minutes} min")
             } else {
                 format!("{} h {:02} min", minutes / 60, minutes % 60)
             };
@@ -692,7 +961,9 @@ impl LivesPage {
                     label.remove_css_class("tw-inactive");
                 }
             }
-            bar.set(seconds, 48 * 3600);
+            card.remaining.set_visible(minutes > 0);
+            card.remaining.set_text(if minutes == 1 { "restante" } else { "restantes" });
+            card.meter.set(seconds, 48 * 3600);
         }
         self.refresh_bonus_channels(a, &profile, t);
     }
@@ -718,6 +989,7 @@ impl LivesPage {
         }
         let at = Instant::now();
         let offers = a.all_offers(at);
+        d.renewals(&a.saved.prefs, &offers);
         for (p, balance) in a.next_bonuses(&offers, at) {
             let next = if balance >= p.offer.cost {
                 Next::Ready(Reverse(balance))
@@ -758,7 +1030,8 @@ impl LivesPage {
 #[cfg(test)]
 impl Dashboard {
     pub(super) fn fixture_timer_fractions(&self) -> [f64; 3] {
-        self.timers.each_ref().map(|(_, meter)| {
+        ORDER.map(|kind| {
+            let meter = &self.timers[kind as usize].meter;
             assert!(meter.area.is_mapped());
             meter.fraction.get()
         })

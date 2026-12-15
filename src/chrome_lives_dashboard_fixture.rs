@@ -457,8 +457,9 @@ fn idleterino_direct_dashboard_five_rows() {
         assert_eq!(tooltip.contains("estimado"), slug == "gamma");
     }
     assert!(shows(page.dashboard.root.upcast_ref(), "−3.350 pts"));
-    assert!(shows(page.dashboard.root.upcast_ref(), "3 h"));
-    assert!(!shows(page.dashboard.root.upcast_ref(), "1 h"));
+    let weekly = widgets(dashboard).find(|w| w.has_css_class("tw-week")).unwrap();
+    assert!(shows(&weekly, "3 h"));
+    assert!(!shows(&weekly, "1 h"));
     let mut columns = None;
     for row in widgets(b.upcast_ref()).filter(|w| w.is_mapped() && w.has_css_class("tw-data-row")) {
         let fields = ["tw-stamp", "tw-origin", "tw-record", "tw-debit"].map(|class| {
@@ -571,7 +572,7 @@ fn idleterino_direct_dashboard_five_rows() {
             let (text, minutes, weekly) = expected[i];
             let card = widgets(dashboard).find(|w| w.has_css_class("tw-card")
                 && shows(w, &format!("{name} +10%"))).unwrap();
-            assert!(shows(&card, text) && shows(&card, "48 h"), "{name}: {text}");
+            assert!(shows(&card, text) && widgets(&card).any(|w| w.tooltip_text().is_some_and(|t| t.contains("48 h"))), "{name}: {text}");
             let seconds = minutes * 60;
             let range = seconds.saturating_sub(elapsed) as f64 / RESERVE_SECONDS
                 ..=seconds as f64 / RESERVE_SECONDS;
@@ -587,7 +588,7 @@ fn idleterino_direct_dashboard_five_rows() {
     timers(&active(0),
         [("1 h 00 min", 60, "1 h"), ("5 h 00 min", 300, "5 h"), ("3 h 00 min", 180, "3 h")]);
     timers(&active(1),
-        [("0 h 59 min", 59, "1 h"), ("4 h 59 min", 299, "5 h"), ("2 h 59 min", 179, "3 h")]);
+        [("59 min", 59, "1 h"), ("4 h 59 min", 299, "5 h"), ("2 h 59 min", 179, "3 h")]);
     vertical.set_value(vertical.value() + f64::from(bounds(dashboard).y()));
     fixture_quiet(180);
     for card in widgets(dashboard).filter(|w| w.has_css_class("tw-card")) {
@@ -605,7 +606,7 @@ fn idleterino_direct_dashboard_five_rows() {
     page.refresh_dashboard();
     let capture_card = widgets(dashboard).find(|w| w.has_css_class("tw-card")
         && shows(w, "Captura +10%")).unwrap();
-    assert!(shows(&capture_card, "0 h 31 min"));
+    assert!(shows(&capture_card, "31 min"));
     assert!(page.program.borrow()[0].ends(Capture, now).unwrap() > now + 170 * 60);
     page.program.borrow_mut()[0].game_sample[Capture as usize] = Some(now - 600);
     page.refresh_dashboard();
@@ -616,6 +617,98 @@ fn idleterino_direct_dashboard_five_rows() {
     stacked.extend([(Drop, 1, 0), (Xp, 3, 0), (Capture, 10, 0)]);
     timers(&stacked,
         [("1 h 59 min", 119, "2 h"), ("7 h 59 min", 479, "8 h"), ("48 h 00 min", 2880, "53 h")]);
+
+    // Renewals share the actual saved options and never spend on selection.
+    {
+        let mut account = load();
+        account.partners.insert("alpha".into());
+        let t = rewards::now();
+        for (kind, duration, age) in [(Drop, 3, 70), (Xp, 1, 56), (Capture, 1, 12)] {
+            account.saved.ledger.entries.push(rewards::Entry {
+                time: t-age*60, package: program::Package { kind, hours: duration }, source: None,
+            });
+        }
+        let live = account.channels.entry("alpha".into()).or_default();
+        live.replace_offers([(Xp, 3, 900), (Drop, 1, 700), (Capture, 1, 450)]
+            .map(|(kind, hours, cost)| program::Offer {
+                package: program::Package { kind, hours },
+                title: format!("pokeAFK +10% {} · {hours}h", kind.label()),
+                cost, available: true,
+            }).to_vec(), std::time::Instant::now());
+        page.program.borrow_mut()[0] = account;
+    }
+    page.refresh_dashboard();
+    fixture_quiet(100);
+    let find = |root: &gtk::Widget, class: &str| widgets(root).find(|w| w.has_css_class(class)).unwrap();
+    let click = |widget: gtk::Widget| widget.downcast::<gtk::Button>().unwrap().emit_clicked();
+    let all = find(dashboard, "tw-all");
+    let master = find(dashboard, "tw-master");
+    let xp = widgets(dashboard).find(|w| w.has_css_class("tw-card") && shows(w, "XP +10%")).unwrap();
+    let drop_card = widgets(dashboard).find(|w| w.has_css_class("tw-card") && shows(w, "Drop +10%")).unwrap();
+    let prefs = || page.program.borrow()[0].saved.prefs.clone();
+    click(all.clone());
+    assert_eq!(prefs().enabled, [true; 3]);
+    click(find(&xp, "tw-select"));
+    assert_eq!(prefs().enabled, [false, true, true]);
+    click(all.clone());
+    click(widgets(&xp).find(|w| w.has_css_class("tw-hour") && shows(w, "3 h")).unwrap());
+    assert_eq!(prefs().hours[Xp as usize], 3);
+    let priority = find(&drop_card, "tw-priority");
+    assert!(!priority.last_child().unwrap().is_sensitive());
+    click(priority.first_child().unwrap());
+    fixture_quiet(160);
+    assert_eq!(load().saved.prefs.order, [Xp, Drop, Capture]);
+    assert!(shows(&xp, "Prioridade 1") && shows(&drop_card, "Prioridade 2") && shows(dashboard,"Prioridade 3"));
+    assert!(!find(&xp, "tw-priority").first_child().unwrap().is_sensitive());
+    assert!(bounds(&xp).x() < bounds(&drop_card).x());
+    assert!(shows(&xp, "900 pts") && shows(&drop_card, "700 pts"));
+    let week = bounds(&find(dashboard, "tw-week"));
+    let edge = bounds(&all);
+    let inset = week.x()+week.width()-edge.x()-edge.width();
+    assert!((inset-12.).abs() < 1., "Todos inset {inset}");
+    assert!(master.tooltip_text().unwrap().contains("5 minutos"));
+    capture("renewal-01d");
+    let choose = |title: &str| {
+        click(master.clone());
+        fixture_quiet(160);
+        assert!(!prefs().automatic && prefs().authorized.is_empty());
+        let panel = widgets(&master).find(|w| w.is::<gtk::Popover>() && w.is_mapped()).unwrap();
+        if title == "Cancelar" { capture("renewal-approval"); }
+        click(widgets(&panel).find(|w| w.downcast_ref::<gtk::Button>()
+            .is_some_and(|b| b.label().as_deref() == Some(title))).unwrap());
+        fixture_quiet(160);
+    };
+    choose("Cancelar");
+    assert!(!prefs().automatic);
+    click(master.clone());
+    fixture_quiet(130);
+    let ok = widgets(&master).find(|w| w.downcast_ref::<gtk::Button>()
+        .is_some_and(|b| b.label().as_deref() == Some("Ativar com estes preços"))).unwrap();
+    page.program.borrow_mut()[0].channels.get_mut("alpha").unwrap().offers[0].cost += 1;
+    click(ok);
+    fixture_quiet(150);
+    assert!(!prefs().automatic && prefs().authorized.is_empty());
+    page.program.borrow_mut()[0].channels.get_mut("alpha").unwrap().offers[0].cost -= 1;
+    choose("Ativar com estes preços");
+    assert!(load().saved.prefs.automatic && prefs().authorized.len() == 3);
+    click(priority.last_child().unwrap());
+    assert!(!prefs().automatic && prefs().authorized.is_empty());
+    assert_eq!(prefs().order, [Xp, Capture, Drop]);
+    click(all.clone());
+    assert_eq!(prefs().enabled, [false; 3]);
+    let capture = widgets(dashboard).find(|w| w.has_css_class("tw-card") && shows(w, "Captura +10%")).unwrap();
+    for mask in 0..8 {
+        let expected = std::array::from_fn(|i| mask & (1 << i) != 0);
+        for (i, card) in [&xp, &capture, &drop_card].into_iter().enumerate() {
+            if prefs().enabled[i] != expected[i] {
+                click(find(card, "tw-select"));
+            }
+        }
+        assert_eq!(load().saved.prefs.enabled, expected);
+        assert_eq!(all.downcast_ref::<gtk::ToggleButton>().unwrap().is_active(), mask == 7);
+        assert!(!prefs().automatic && prefs().authorized.is_empty());
+    }
+    eprintln!("RENEWAL combinations=8, all, individual, duration, arrows, cancel, authorize, revoke, inset={inset}, sends=0");
 
     page.select_account(2);
     page.refresh_dashboard();

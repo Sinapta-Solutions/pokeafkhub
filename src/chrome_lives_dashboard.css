@@ -24,23 +24,46 @@
 .tw-dashboard .tw-drop { color: #ebcf8d; }
 .tw-dashboard .tw-xp { color: #b6d3ff; }
 .tw-dashboard .tw-capture { color: #ffae9f; }
-.tw-dashboard .tw-card { background: #282b30; border: 1px solid #5d646a; }
-.tw-dashboard .tw-card-title {
-    background: #20252a;
-    border-bottom: 2px solid currentColor;
-    padding: 0 13px;
-    min-height: 39px;
-    font: 700 19px 'Barlow Semi Condensed';
-}
+.tw-dashboard .tw-card { background: #282c31; border-top: 3px solid currentColor; }
+.tw-dashboard .tw-card-body { padding: 12px 14px 15px; min-height: 160px; }
+.tw-dashboard .tw-kind { font: 700 21px 'Barlow Semi Condensed'; }
 .tw-dashboard .tw-time-caption { color: #c1c7ce; font-size: 13px; }
-.tw-dashboard .tw-time { font: 600 25px 'IBM Plex Mono'; letter-spacing: -0.8px; }
-.tw-dashboard .tw-time.tw-inactive {
-    font: 700 25px 'Barlow Semi Condensed';
-    color: #bbc1c6;
-    letter-spacing: 0;
+.tw-dashboard .tw-time { font: 600 23px 'IBM Plex Mono'; color: #eff0f2; letter-spacing: -0.8px; }
+.tw-dashboard .tw-time.tw-inactive { font: 700 23px 'Barlow Semi Condensed'; color: #bbc1c6; letter-spacing: 0; }
+.tw-dashboard .tw-duration { color: #c1c7ce; font: 700 14px 'Barlow Semi Condensed'; }
+.tw-dashboard .tw-price { color: #eff0f2; font: 600 15px 'IBM Plex Mono'; }
+.tw-dashboard .tw-priority { background: #20252a; font: 700 17px 'Barlow Semi Condensed'; }
+.tw-dashboard .tw-priority label { margin: 0 4px; }
+.tw-dashboard button.tw-hour, .tw-dashboard button.tw-arrow, .tw-dashboard button.tw-select,
+.tw-dashboard button.tw-master, .tw-dashboard button.tw-all {
+    margin: 0; padding: 0; min-width: 0; min-height: 0; border: none; border-radius: 0;
+    background: transparent; box-shadow: none; color: inherit; outline-offset: -1px;
 }
-.tw-dashboard .tw-capacity { padding: 0 14px 15px; }
-.tw-dashboard .tw-unit { color: #c1c7ce; font: 12px 'IBM Plex Sans'; }
+.tw-dashboard button.tw-hour {
+    min-height: 32px; font: 600 15px 'IBM Plex Sans'; color: #d6dbde;
+    background: #23282d; border: 1px solid #59636c;
+}
+.tw-dashboard button.tw-hour:checked { color: inherit; border-color: currentColor; background: alpha(currentColor, 0.14); }
+.tw-dashboard button.tw-hour:hover { border-color: #eff0f2; }
+.tw-dashboard button.tw-arrow:disabled { color: #353b41; opacity: 1; }
+.tw-dashboard button.tw-arrow:hover { color: #fff; }
+.tw-dashboard .tw-slim .tw-card-body { padding-left: 8px; padding-right: 8px; }
+.tw-dashboard .tw-slim .tw-kind { font-size: 17px; }
+.tw-dashboard .tw-slim .tw-time { font-size: 18px; }
+.tw-dashboard .tw-slim .tw-time-caption { font-size: 11px; }
+.tw-dashboard .tw-slim .tw-priority { font-size: 14px; }
+.tw-dashboard .tw-slim .tw-hour { font-size: 13px; }
+.tw-dashboard .tw-track { min-width: 30px; min-height: 16px; border: 1px solid #798189; background: #20252a; }
+.tw-dashboard .tw-thumb { background: #adb6bd; min-width: 10px; min-height: 10px; margin: 3px 17px 3px 3px; }
+.tw-dashboard .tw-select:checked .tw-track, .tw-dashboard .tw-master.on .tw-track { border-color: #a7c55c; background: #293421; }
+.tw-dashboard .tw-select:checked .tw-thumb, .tw-dashboard .tw-master.on .tw-thumb { background: #c9ff47; margin: 3px 3px 3px 17px; }
+.tw-dashboard .tw-select:hover .tw-track, .tw-dashboard .tw-master:hover .tw-track { border-color: #fff; }
+.tw-dashboard .tw-master, .tw-dashboard .tw-all { font: 600 15px 'IBM Plex Sans'; }
+.tw-dashboard .tw-status { color: #c1c7ce; }
+.tw-dashboard .tw-master.on .tw-status { color: #c9ff47; }
+.tw-dashboard .tw-all image { border: 1px solid #798189; color: transparent; }
+.tw-dashboard .tw-all:checked image { border-color: #c9ff47; background: #c9ff47; color: #161a1e; }
+.tw-dashboard .tw-all:hover image { border-color: #fff; }
 .lives-panel-rule { color: #334042; }
 .tw-dashboard .tw-history-rule { color: #c6cece; }
 .tw-dashboard .tw-week .lives-panel-title {

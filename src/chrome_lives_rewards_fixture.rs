@@ -75,16 +75,8 @@ fn twitch_store_checks_receipts_and_never_retries_an_uncertain_charge() {
     second.document_token = Some("second-document".into());
     crate::chrome_restock::fixture_write_live_document(&dir, 2, &second).unwrap();
     page.fixture_account_session(2, webkit6::NetworkSession::new_ephemeral());
-    assert!(auto_twitch_scope(&dir, 2, &second).is_none());
-    crate::chrome_restock::save_live_playback_preference(
-        &dir,
-        2,
-        "Treinador B",
-        second.session.as_deref().unwrap(),
-        true,
-    )
-    .unwrap();
-    let proof2 = auto_twitch_scope(&dir, 2, &second).unwrap();
+    assert!(!crate::chrome_restock::live_playback_preference(&dir, 2, "Treinador B"));
+    let proof2 = auto_twitch_scope(2, &second).unwrap();
     let scope2 = Scope {
         account: 2,
         character: proof2.character.clone(),
@@ -264,21 +256,16 @@ fn twitch_store_checks_receipts_and_never_retries_an_uncertain_charge() {
         a.saved.prefs.automatic = true;
         assert!(a.save());
     }
-    crate::chrome_restock::save_live_playback_preference(
-        &dir,
-        1,
-        &scope.character,
-        &scope.session,
-        true,
-    )
-    .unwrap();
+    assert!(page.set_twitch_auto_enabled(1, true));
+    assert!(page.twitch_auto_enabled(1));
+    assert!(!crate::chrome_restock::live_playback_preference(&dir, 1, &scope.character));
     let auto = || {
         page.rewards.checked.set(None);
         page.update_twitch_rewards();
     };
     auto();
     assert!(done());
-    let proof = auto_twitch_scope(&dir, 1, &status).unwrap();
+    let proof = auto_twitch_scope(1, &status).unwrap();
     page.auto_twitch_scopes.borrow_mut()[0] = Some(proof.clone());
     page.auto_twitch_proofs.borrow_mut()[0] = Some(AutoTwitchProof {
         scope: proof,

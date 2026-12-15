@@ -315,6 +315,7 @@ impl LivesPage {
 
     pub(super) fn setup_twitch_menu(self: &Rc<Self>) {
         self.setup_channel_tools();
+        self.setup_renewal_controls();
         let menu = &self.twitch_menu;
         menu.set_icon_name("emblem-system-symbolic");
         menu.set_halign(gtk::Align::End);

@@ -2,7 +2,7 @@
 // A subscription to renewals is always scoped to the displayed channels and prices.
 use super::{
     options::{Profile, caption, row, section},
-    program::{Account, HOURS, KINDS, Package, Preferences},
+    program::{Account, Package},
     rewards::{Purchase, Resolution},
     *,
 };
@@ -170,41 +170,119 @@ impl LivesPage {
                 "Desligada. Com Auto ativo, renova quando faltam até 5 minutos. Prioridades maiores têm reserva de pontos.",
             );
         }
-        self.renewal_options(body, profile, prefs);
+        caption(body, "Escolha os bônus, a duração e a prioridade no painel Bônus de live.");
         self.copy_package_options(body, profile, &states[..]);
-        if hold || prefs.automatic {
+    }
+
+    pub(super) fn review_renewal(self: &Rc<Self>, button: &gtk::Button, profile: &Profile) {
+        let states = self.program.borrow();
+        let a = &states[self.account_index()];
+        if self.rewards_on_hold()
+            || a.write_failed
+            || a.saved.ledger.pending.is_some()
+            || self.rewards.busy.get()
+            || !self.rewards.waiting.borrow().is_empty()
+        {
+            self.error.show(
+                "Renovação indisponível.",
+                "Confira os resgates em Opções da Twitch.",
+            );
             return;
         }
-        let weak = body.downgrade();
-        self.reward_button(body,profile,"Revisar canais e preços",move|p,key|{
-            let Some(root)=weak.upgrade() else {return};
-            let states=p.program.borrow();
-            let a=&states[p.account_index()];
-            let prices=renewal_prices(a);
-            if prices.is_empty() {p.error.show("Nenhum preço disponível.","Selecione um bônus com oferta disponível.");return}
-            let revision=a.revision;
-            let owner=a.owner.clone();
-            while let Some(c)=root.first_child(){root.remove(&c);}
-            section(&root,"AUTORIZAR RENOVAÇÃO");
-            caption(&root,"A Twitch poderá descontar estes valores a cada renovação. Quando faltar o pacote escolhido será usada a duração mais próxima da lista.");
-            for item in &prices {caption(&root, &item.label());}
-            let ok=p.reward_button(&root,key,"Ativar com estes preços",move|p,key|{
-                let valid={
-                    let states=p.program.borrow();
-                    let a=&states[p.account_index()];
-                    Rc::ptr_eq(&a.owner,&owner) && a.revision==revision && a.saved.ledger.pending.is_none()
-                        && !a.saved.prefs.automatic && !a.write_failed && prices==renewal_prices(a)
-                };
-                if !valid || p.rewards_on_hold(){p.error.show("As ofertas mudaram.","Revise os preços novamente.");p.twitch_menu.popdown();return}
-                if p.set_twitch_option(key, |s|{s.authorized=prices.clone();s.automatic=true;}) {
-                    p.twitch_menu.popdown();
-                    p.twitch_notice(key.account,"Bônus","Renovação automática permitida com Auto de vídeo");
-                }
-            });
-            p.reward_button(&root,key,"Cancelar",|p,_|p.twitch_menu.popdown());
-            ok.set_tooltip_text(Some("Autorizar os gastos recorrentes nos canais e valores exibidos"));
-            if let Some(scroll)=root.ancestor(gtk::ScrolledWindow::static_type()).and_downcast::<gtk::ScrolledWindow>() {scroll.vadjustment().set_value(0.0);}
+        let prices = renewal_prices(a);
+        if prices.is_empty() {
+            self.error.show(
+                "Nenhum preço disponível.",
+                "Selecione um bônus com oferta disponível.",
+            );
+            return;
+        }
+        let revision = a.revision;
+        let owner = a.owner.clone();
+        let key = profile.clone();
+        drop(states);
+        let pop = gtk::Popover::new();
+        pop.add_css_class("tw-panel");
+        pop.set_parent(button);
+        pop.connect_closed(|p| p.unparent());
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        section(&body, "AUTORIZAR RENOVAÇÃO");
+        caption(
+            &body,
+            "Com o Auto de vídeo ligado, a Twitch poderá descontar estes valores em cada renovação. Se faltar o pacote escolhido, o Hub usa a duração autorizada mais próxima.",
+        );
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        for item in &prices {
+            caption(&list, &item.label());
+        }
+        body.append(
+            &gtk::ScrolledWindow::builder()
+                .hscrollbar_policy(gtk::PolicyType::Never)
+                .vscrollbar_policy(gtk::PolicyType::External)
+                .propagate_natural_height(true)
+                .max_content_height(190)
+                .child(&list)
+                .build(),
+        );
+        let ok = gtk::Button::with_label("Ativar com estes preços");
+        ok.add_css_class("tw-emphasis");
+        let weak = Rc::downgrade(self);
+        let panel = pop.downgrade();
+        ok.connect_clicked(move |b| {
+            let (Some(p), Some(pop)) = (weak.upgrade(), panel.upgrade()) else {
+                return;
+            };
+            if !b.is_mapped() || !pop.is_visible() || !b.is_sensitive() {
+                return;
+            }
+            pop.popdown();
+            if p.shown_twitch_profile().as_ref() != Some(&key) {
+                return;
+            }
+            let valid = {
+                let states = p.program.borrow();
+                let a = &states[p.account_index()];
+                Rc::ptr_eq(&a.owner, &owner)
+                    && a.revision == revision
+                    && a.saved.ledger.pending.is_none()
+                    && !a.saved.prefs.automatic
+                    && !a.write_failed
+                    && prices == renewal_prices(a)
+            };
+            if !valid
+                || p.rewards_on_hold()
+                || p.rewards.busy.get()
+                || !p.rewards.waiting.borrow().is_empty()
+            {
+                p.error
+                    .show("As ofertas mudaram.", "Confira os preços novamente.");
+                return;
+            }
+            if p.set_twitch_option(&key, |s| {
+                s.authorized = prices.clone();
+                s.automatic = true;
+            }) {
+                p.refresh_dashboard();
+                p.twitch_notice(
+                    key.account,
+                    "Bônus",
+                    "Renovação automática permitida com Auto de vídeo",
+                );
+                p.rewards.checked.set(None);
+            }
         });
+        body.append(&ok);
+        let cancel = gtk::Button::with_label("Cancelar");
+        let panel = pop.downgrade();
+        cancel.connect_clicked(move |_| {
+            if let Some(pop) = panel.upgrade() {
+                pop.popdown()
+            }
+        });
+        body.append(&cancel);
+        pop.set_child(Some(&body));
+        pop.popup();
+        cancel.grab_focus();
     }
 
     // Idleterino 0.3.10 twitch.js:886–915,1286–1293. Advance through the
@@ -610,53 +688,5 @@ impl LivesPage {
             a.revision = a.revision.wrapping_add(1);
             true
         }) == Some(true)
-    }
-
-    fn renewal_options(self: &Rc<Self>, body: &gtk::Box, key: &Profile, prefs: &Preferences) {
-        let mut orders = vec![];
-        for first in KINDS {
-            for second in KINDS {
-                if first != second {
-                    let third = KINDS
-                        .into_iter()
-                        .find(|&k| k != first && k != second)
-                        .unwrap();
-                    orders.push([first, second, third]);
-                }
-            }
-        }
-        let titles: Vec<_> = orders
-            .iter()
-            .map(|p| p.map(|k| k.label()).join(" · "))
-            .collect();
-        self.choice(
-            body,
-            key,
-            "Prioridade",
-            &titles.iter().map(String::as_str).collect::<Vec<_>>(),
-            orders.iter().position(|p| *p == prefs.order).unwrap_or(0),
-            move |s, i| s.order = orders[i],
-        );
-        for k in KINDS {
-            let i = k as usize;
-            let current = if prefs.enabled[i] {
-                1 + HOURS.iter().position(|h| *h == prefs.hours[i]).unwrap_or(0)
-            } else {
-                0
-            };
-            self.choice(
-                body,
-                key,
-                k.label(),
-                &["Desligado", "1 h", "3 h", "5 h", "10 h"],
-                current,
-                move |s, n| {
-                    s.enabled[i] = n > 0;
-                    if n > 0 {
-                        s.hours[i] = HOURS[n - 1];
-                    }
-                },
-            );
-        }
     }
 }

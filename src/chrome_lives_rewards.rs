@@ -663,6 +663,10 @@ mod tests {
         assert!(state.next_auto(at, t).is_none());
         state.saved.prefs.automatic = true;
         state.saved.prefs.hours[0] = 3;
+        state.game_sample[0] = Some(t);
+        state.game_until[0] = Some(t + 301);
+        assert!(state.next_auto(at, t).is_none());
+        state.game_until[0] = Some(t + 300);
         assert_eq!(state.next_auto(at, t).unwrap().offer.package.hours, 1);
         make(
             &mut state,

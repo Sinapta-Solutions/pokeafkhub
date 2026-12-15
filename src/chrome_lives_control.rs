@@ -139,7 +139,7 @@ impl Request {
                             && proof.href == s.document_href
                             && proof.token == s.document_token
                     })
-                    && chrome_restock::live_playback_preference(dir, s.account, &s.character)
+                    && page.twitch_auto_enabled(s.account)
                     && a.next_auto(at, time).as_ref() == Some(&self.order)
             }
     }
