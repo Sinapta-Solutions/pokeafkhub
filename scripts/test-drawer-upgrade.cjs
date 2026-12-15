@@ -210,6 +210,12 @@ test("drawer saves Buying and Selling in an existing profile after an update", {
     async function verifyDrawer(ui, quantity, loot, previousQuantity, previousLoot = true) {
         await until(async () => (await readJson(statusFile)).connected,
             "The native host did not receive the trainer identity");
+        // The bridge may report connected before the drawer has applied its first layout.
+        await until(() => ui.read("button.handle", `
+            const r = this.getBoundingClientRect();
+            return !this.disabled && r.width > 0 && r.height > 0 &&
+                this.contains(this.getRootNode().elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+        `), "Drawer handle did not become clickable");
         await ui.click("button.handle");
         await until(() => ui.read("button.handle", "return this.getAttribute('aria-expanded') === 'true'"), "Drawer failed to open");
         await until(() => ui.read("section.drawer", "return this.classList.contains('open') && !this.classList.contains('building')"), "Drawer transition did not finish");
@@ -627,6 +633,8 @@ test("drawer saves Buying and Selling in an existing profile after an update", {
                 assert.ok(autoWake.status.session, "The automatic wake must publish a fresh native session");
                 console.log("Offline account disconnected, manual wake stayed online, and an expired purchase woke the synthetic game.");
             } finally {
+                // Stop the synthetic wake before restoring the settings used by the mixed-version test.
+                await closeBrowser();
                 serveOfflineGameFixture = false;
                 await fs.writeFile(controls, savedControls, {mode:0o600});
                 if (savedOfflineAuto) await fs.writeFile(offlineAuto, savedOfflineAuto, {mode:0o600});
