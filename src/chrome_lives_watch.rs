@@ -1135,9 +1135,19 @@ impl LivesPage {
                 {
                     return;
                 }
-                if !page.program.borrow_mut()[index].claim_follow(&owner, &slug)
-                    || status.as_str() != "#ready"
-                {
+                if !page.program.borrow_mut()[index].claim_follow(&owner, &slug) {
+                    return;
+                }
+                if status.as_str() == "#following" {
+                    if let Some(dir) = page.auto_dir.as_deref() {
+                        crate::chrome_activity::emit(
+                            dir,
+                            None,
+                            "info",
+                            "lives.follow.already_following",
+                            "A conta já seguia o canal.",
+                        );
+                    }
                     return;
                 }
                 view.evaluate_javascript(
@@ -1145,10 +1155,17 @@ impl LivesPage {
                     world,
                     None,
                     gtk::gio::Cancellable::NONE,
-                    |result| {
-                        if !result.is_ok_and(|v| v.is_string() && v.to_str().as_str() == "#clicked")
-                        {
-                            eprintln!("LIVES_FOLLOW action=click status=not_dispatched");
+                    move |result| {
+                        let dispatched = result
+                            .is_ok_and(|v| v.is_string() && v.to_str().as_str() == "#clicked");
+                        if let Some(dir) = page.auto_dir.as_deref() {
+                            crate::chrome_activity::emit(
+                                dir,
+                                None,
+                                if dispatched { "info" } else { "warn" },
+                                "lives.follow.click",
+                                if dispatched { "Clique em Seguir enviado." } else { "Clique em Seguir sem confirmação." },
+                            );
                         }
                     },
                 );

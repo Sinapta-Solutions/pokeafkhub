@@ -518,7 +518,7 @@ test("drawer saves Buying and Selling in an existing profile after an update", {
                     && document.querySelectorAll(".modal.open,[aria-modal='true'],dialog[open]").length === 0`), true,
                     "The fixture must expose one visible active Hunt without blocking UI");
                 const trainer = "Treinador de Teste";
-                const firstStatus = await until(async () => {
+                let firstStatus = await until(async () => {
                     const current = await readJson(statusFile);
                     return current.connected && current.character === trainer && current.document_token ? current : null;
                 }, "The native host did not identify the fresh Hunt fixture");
@@ -526,7 +526,7 @@ test("drawer saves Buying and Selling in an existing profile after an update", {
                 assert.equal(gameTarget?.url, origin + "/#play");
 
                 // A closed panel needs a real visit. A user's dialog must never be reused or closed.
-                await evaluatePage(`(() => {
+                const installMechanicsFixture = async ({playerDialog = false} = {}) => evaluatePage(`(() => {
                     const launcher = document.createElement("button");
                     launcher.className = "ha-launch mc-launch";
                     launcher.innerText = "MECÂNICAS";
@@ -535,10 +535,10 @@ test("drawer saves Buying and Selling in an existing profile after an update", {
                     launcher.onclick = () => {
                         visits.push("open");
                         const modal = document.createElement("div");
-                        modal.className = "modal open";
-                        modal.innerHTML = '<div class="sheet win" data-win="mechanics" role="dialog">' +
+                        modal.className = "modal";
+                        modal.innerHTML = '<div class="mechanics-frame"><div class="sheet win" data-win="mechanics" role="dialog">' +
                             '<div class="band"><button class="close" aria-label="Fechar">X</button></div>' +
-                            '<div class="body"><button class="mc-rail-i" data-mc-go="boosts">Boosts</button></div></div>';
+                            '<div class="body"><button class="mc-rail-i" data-mc-go="boosts">Boosts</button></div></div></div>';
                         modal.querySelector(".close").onclick = () => { visits.push("close"); modal.remove(); };
                         modal.querySelector("[data-mc-go]").onclick = () => {
                             visits.push("boosts");
@@ -547,10 +547,21 @@ test("drawer saves Buying and Selling in an existing profile after an update", {
                                     '<div class="mc-mult"><small>' + label + '</small><b>×1.' + (i+1) +
                                     '</b><span class="mc-mult-sum">Teste</span></div>').join("") + '</div>';
                         };
-                        document.body.append(modal);
+                        queueMicrotask(() => requestAnimationFrame(() => {
+                            document.body.append(modal);
+                            if (window.blockMechanicsDuringOpen) {
+                                const blocker = document.createElement("section");
+                                blocker.className = "hud-auto-panel open";
+                                blocker.dataset.fixture = "mechanics-blocker";
+                                blocker.textContent = "Auto";
+                                document.body.append(blocker);
+                            }
+                            requestAnimationFrame(() => modal.classList.add("open"));
+                        }));
                     };
-                    document.body.insertAdjacentHTML("beforeend", '<dialog open>Janela do jogador</dialog>');
+                    ${playerDialog ? 'document.body.insertAdjacentHTML("beforeend", \'<dialog open>Janela do jogador</dialog>\');' : ""}
                 })()`);
+                await installMechanicsFixture({playerDialog:true});
                 await wait(5200);
                 assert.deepEqual(await evaluatePage("[visits.length, !!document.querySelector('dialog[open]')]"), [0, true]);
                 await evaluatePage(`document.querySelector('dialog').outerHTML = '<section class="hud-auto-panel open">Auto</section>'`);
@@ -562,7 +573,34 @@ test("drawer saves Buying and Selling in an existing profile after an update", {
                     assert.match(log, /"event":"summary_effects_panel"/);
                     assert.match(log, /"event":"summary_effects_settings"/);
                 }
-                await evaluatePage("document.querySelector('.hud-auto-panel').remove()");
+                await evaluatePage("window.blockMechanicsDuringOpen = true; document.querySelector('.hud-auto-panel').remove()");
+                await until(() => evaluatePage(`visits.length === 1 && document.querySelector('.modal.open')
+                    && document.querySelector('.hud-auto-panel[data-fixture="mechanics-blocker"]')`),
+                    "A delayed Mechanics mount did not retain the new Auto blocker");
+                await wait(350);
+                assert.deepEqual(await evaluatePage(`[visits, !!document.querySelector('.modal.open [data-win="mechanics"]'),
+                    !!document.querySelector('.hud-auto-panel[data-fixture="mechanics-blocker"]')]`), [["open"], true, true],
+                    "A blocker appearing during the delayed mount must prevent both tab clicks and closing");
+                if (process.env.POKEHUB_TEST_DEV_DIAGNOSTICS === "1") {
+                    const log = await fs.readFile(path.join(state, "atividade", "eventos.jsonl"), "utf8");
+                    assert.doesNotMatch(log, /"event":"summary_effects_mechanics_unavailable"/);
+                }
+                const blockedStatus = await readJson(statusFile);
+                await evaluatePage("document.querySelector('.modal').remove(); document.querySelector('.hud-auto-panel[data-fixture=mechanics-blocker]').remove()");
+                await ui.page.send("Page.navigate", {url:"about:blank"});
+                await until(async () => await evaluatePage("location.href === 'about:blank'"),
+                    "The disposable game tab did not reset after the delayed blocker check");
+                await ui.page.send("Page.navigate", {url:origin + "/#play"});
+                await until(async () => await evaluatePage("location.href === " + JSON.stringify(origin + "/#play")
+                    + " && document.readyState === 'complete'"), "The fresh game fixture did not reload");
+                await evaluatePage("document.body.insertAdjacentHTML('beforeend', " + JSON.stringify(offlineGameMarkup) + ")");
+                firstStatus = await until(async () => {
+                    const current = await readJson(statusFile);
+                    return current.connected && current.character === trainer && current.document_token
+                        && current.document_token !== blockedStatus.document_token ? current : null;
+                }, "The native host did not identify the reloaded Hunt fixture");
+                assert.equal((await pageTarget())?.id, gameTarget.id, "The mechanics retry must keep the same game tab");
+                await installMechanicsFixture();
                 const refreshed = await until(async () => {
                     const sample = await readJson(path.join(state, "resumo-1-jogo.json"));
                     return sample.effects?.length === 5 && sample;

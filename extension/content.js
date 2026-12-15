@@ -349,13 +349,49 @@
         lastSummaryDiagnostic = code;
         if (code) reportDrawerLocalError(code);
     };
+    const mechanicsBlocker = panel => {
+        if (document.querySelector('.hud-auto-panel.open, [data-panel="auto"], [data-panel="settings"]')) {
+            return "summary_effects_settings";
+        }
+        if (textElements(".zone-fade.on, .zone-loading, .reconnect:not(.ok):not(.out)").length
+            || document.querySelector(".hud-quick button.back")) return "summary_effects_activity";
+        const wrapper = panel?.closest(".modal");
+        const unrelated = element => element !== panel && element !== wrapper;
+        if (screenPanels().some(unrelated)
+            || [...document.querySelectorAll('.modal.open, [data-win="mechanics"]')].some(unrelated)) {
+            return "summary_effects_panel";
+        }
+        if (textElements(awayBlockers).some(unrelated)) return "summary_effects_overlay";
+        return null;
+    };
+    const waitForMechanics = read => new Promise(resolve => {
+        let settled = false;
+        const observer = new MutationObserver(() => {
+            const value = read();
+            if (value) finish(value);
+        });
+        const finish = value => {
+            if (settled) return;
+            settled = true;
+            observer.disconnect();
+            clearTimeout(timeout);
+            resolve(value);
+        };
+        // shortcut: 250 ms mount wait, increase only if the public UI defers beyond this window.
+        const timeout = setTimeout(() => finish(read()), 250);
+        observer.observe(document.documentElement, {
+            childList: true, subtree: true, attributes: true, attributeFilter: ["class"],
+        });
+        const value = read();
+        if (value) finish(value);
+    });
     let quietUntil = 0;
     for (const event of ["pointerdown", "keydown", "wheel"]) {
         document.addEventListener(event, input => {
             if (input.isTrusted) quietUntil = Date.now() + 5000;
         }, { capture: true, passive: true });
     }
-    const summaryEffects = (character, tick) => {
+    const summaryEffects = async (character, tick) => {
         const visible = readEffects(document);
         if (visible.effects.length === 5) {
             summaryDiagnostic(null);
@@ -381,21 +417,9 @@
         }
         if (lastVisit?.character === character && lastVisit.token === documentToken
             && Date.now() - lastVisit.at < 45000) return visible;
-        if (document.querySelector('.hud-auto-panel.open, [data-panel="auto"], [data-panel="settings"]')) {
-            summaryDiagnostic("summary_effects_settings");
-            return visible;
-        }
-        if (textElements(".zone-fade.on, .zone-loading, .reconnect:not(.ok):not(.out)").length
-            || document.querySelector(".hud-quick button.back")) {
-            summaryDiagnostic("summary_effects_activity");
-            return visible;
-        }
-        if (screenPanels().length || document.querySelector('.modal.open, [data-win="mechanics"]')) {
-            summaryDiagnostic("summary_effects_panel");
-            return visible;
-        }
-        if (textElements(awayBlockers).length) {
-            summaryDiagnostic("summary_effects_overlay");
+        const blocker = mechanicsBlocker();
+        if (blocker) {
+            summaryDiagnostic(blocker);
             return visible;
         }
         if (readCharacter() !== character) {
@@ -408,39 +432,71 @@
             return visible;
         }
 
-        // The game renders Boosts synchronously. Read and dismiss our own sheet before the next paint.
+        // The game can mount the mechanics sheet on the next microtask or paint.
         lastVisit = { character, token: documentToken, at: Date.now() };
         launchers[0].click();
-        const windows = document.querySelectorAll('.modal.open > .sheet[data-win="mechanics"]');
-        if (windows.length !== 1) {
+        const mechanicsPanel = () => {
+            const windows = document.querySelectorAll('.modal.open [data-win="mechanics"]');
+            return windows.length === 1 ? windows[0] : null;
+        };
+        const safeVisit = panel => {
+            if (!isCurrentDocument() || lastVisit.token !== documentToken || readCharacter() !== character) {
+                summaryDiagnostic("summary_effects_identity_changed");
+                return false;
+            }
+            if (document.visibilityState !== "visible" || handlingRequest || reloading || drawer?.isOpen?.()
+                || marketHasPending() || Date.now() < quietUntil
+                || document.querySelector(':is(input, textarea, [contenteditable]):focus')) {
+                summaryDiagnostic("summary_effects_game_busy");
+                return false;
+            }
+            const blocker = mechanicsBlocker(panel);
+            if (blocker) {
+                summaryDiagnostic(blocker);
+                return false;
+            }
+            if (panel && (mechanicsPanel() !== panel || !panel.isConnected)) {
+                summaryDiagnostic("summary_effects_panel");
+                return false;
+            }
+            return true;
+        };
+        const panel = await waitForMechanics(mechanicsPanel);
+        if (!safeVisit(panel)) return visible;
+        if (!panel) {
             summaryDiagnostic("summary_effects_mechanics_unavailable");
             return visible;
         }
-        const panel = windows[0];
         const close = panel.querySelector(':scope > .band > button.close[aria-label="Fechar"]');
         if (!close || !enabled(close)) {
-            summaryDiagnostic("summary_effects_mechanics_unavailable");
+            summaryDiagnostic("summary_effects_panel");
             return visible;
         }
         try {
-            if (readCharacter() !== character || lastVisit.token !== documentToken) {
-                summaryDiagnostic("summary_effects_identity_changed");
-                return visible;
-            }
+            if (!safeVisit(panel)) return visible;
             if (!panel.querySelector(".mc-mults")) {
-                const tabs = panel.querySelectorAll('button.mc-rail-i[data-mc-go="boosts"]');
-                if (tabs.length !== 1 || !enabled(tabs[0])) {
-                    summaryDiagnostic("summary_effects_boosts_unavailable");
-                    return visible;
+                let tabs = panel.querySelectorAll('button.mc-rail-i[data-mc-go="boosts"]');
+                if (!tabs.length) {
+                    await waitForMechanics(() => panel.isConnected
+                        && (panel.querySelector(".mc-mults")
+                            || panel.querySelector('button.mc-rail-i[data-mc-go="boosts"]')));
+                    if (!safeVisit(panel)) return visible;
+                    tabs = panel.querySelectorAll('button.mc-rail-i[data-mc-go="boosts"]');
                 }
-                tabs[0].click();
+                if (!panel.querySelector(".mc-mults")) {
+                    if (tabs.length !== 1 || !enabled(tabs[0])) {
+                        summaryDiagnostic("summary_effects_boosts_unavailable");
+                        return visible;
+                    }
+                    tabs[0].click();
+                }
             }
             const effects = panel.isConnected ? readEffects(panel) : visible;
             if (effects.effects.length === 5) summaryDiagnostic(null);
             else summaryDiagnostic("summary_effects_values_unavailable");
             return effects;
         } finally {
-            if (panel.isConnected && panel.contains(close) && enabled(close)) close.click();
+            if (safeVisit(panel) && panel.contains(close) && enabled(close)) close.click();
         }
     };
     let sendingSummary = null;
@@ -463,44 +519,44 @@
             return panels.length === 1 ? panels[0] : null;
         };
         const token = documentToken;
-        const { effects, boosts } = summaryEffects(character, tick);
-        if (token !== documentToken || readCharacter() !== character) return;
-        const text = summaryText;
-        const analyzer = visiblePanel(".ha-widget:not(.aw-widget) .ha-body");
-        const shiny = analyzer?.querySelector(".ha-tiles .ha-shiny");
-        const details = shiny ? [...analyzer.querySelectorAll(
-            ".ha-profit-t, .ha-profit-rate, .ha-metric-pair .ha-metric, .ha-tiles .ha-kills, .ha-tiles .ha-catches",
-        )].slice(0, 6).map(item => {
-            const label = text(item.querySelector(".ha-label"));
-            const value = text(item.querySelector("strong, b"));
-            const rate = item.matches(".ha-metric") ? item.title.split(" · ")
-                .map(part => part.match(/^(.+?)\s*\/h(?:\s|$)/u)?.[1])
-                .find(part => part && uiAmount(part) !== null) : null;
-            const displayed = item.matches(".ha-profit-rate") && value !== "—" ? `${value}/h` : value;
-            return label && value ? [label, displayed, rate && `${rate}/h`].filter(Boolean).join(" · ") : "";
-        }).filter(Boolean) : [];
-        // The live analyzer's tooltip lists seen and caught in order, without the tile's abbreviations.
-        const counts = normalize(shiny?.title).split("·");
-        const hunt = shiny && counts.length === 2 ? {
-            shiny_seen: onlyUiInteger(counts[0]),
-            shiny_caught: onlyUiInteger(counts[1]),
-            details,
-        } : null;
-        const opponent = visiblePanel(".target.opponent:not([data-gw-totem=true])");
-        const name = normalize(opponent?.querySelector(".name")?.title).slice(0, 80);
-        const level = onlyUiInteger(opponent?.querySelector(".lv")?.textContent);
-        const target = name && Number.isInteger(level) && level > 0 && level <= 0xffffffff
-            ? { name, level, sprite: null } : null;
-        const missing = missingCalculator();
-        if (effects.length !== 5 && !hunt && !target && !missing && !reportedMissingCalculator) return;
-        const latest = {
-            effects: effects.length === 5 ? effects : [], boosts, hunt, hunt_target: target, missing_calculator: missing,
-        };
-        const serialized = JSON.stringify([character, latest]);
-        if (serialized === lastSummary && Date.now() - publishedSummaryAt < 60_000) return;
         const pending = { token, again: false };
         sendingSummary = pending;
         try {
+            const { effects, boosts } = await summaryEffects(character, tick);
+            if (token !== documentToken || readCharacter() !== character) return;
+            const text = summaryText;
+            const analyzer = visiblePanel(".ha-widget:not(.aw-widget) .ha-body");
+            const shiny = analyzer?.querySelector(".ha-tiles .ha-shiny");
+            const details = shiny ? [...analyzer.querySelectorAll(
+                ".ha-profit-t, .ha-profit-rate, .ha-metric-pair .ha-metric, .ha-tiles .ha-kills, .ha-tiles .ha-catches",
+            )].slice(0, 6).map(item => {
+                const label = text(item.querySelector(".ha-label"));
+                const value = text(item.querySelector("strong, b"));
+                const rate = item.matches(".ha-metric") ? item.title.split(" · ")
+                    .map(part => part.match(/^(.+?)\s*\/h(?:\s|$)/u)?.[1])
+                    .find(part => part && uiAmount(part) !== null) : null;
+                const displayed = item.matches(".ha-profit-rate") && value !== "—" ? `${value}/h` : value;
+                return label && value ? [label, displayed, rate && `${rate}/h`].filter(Boolean).join(" · ") : "";
+            }).filter(Boolean) : [];
+            // The live analyzer's tooltip lists seen and caught in order, without the tile's abbreviations.
+            const counts = normalize(shiny?.title).split("·");
+            const hunt = shiny && counts.length === 2 ? {
+                shiny_seen: onlyUiInteger(counts[0]),
+                shiny_caught: onlyUiInteger(counts[1]),
+                details,
+            } : null;
+            const opponent = visiblePanel(".target.opponent:not([data-gw-totem=true])");
+            const name = normalize(opponent?.querySelector(".name")?.title).slice(0, 80);
+            const level = onlyUiInteger(opponent?.querySelector(".lv")?.textContent);
+            const target = name && Number.isInteger(level) && level > 0 && level <= 0xffffffff
+                ? { name, level, sprite: null } : null;
+            const missing = missingCalculator();
+            if (effects.length !== 5 && !hunt && !target && !missing && !reportedMissingCalculator) return;
+            const latest = {
+                effects: effects.length === 5 ? effects : [], boosts, hunt, hunt_target: target, missing_calculator: missing,
+            };
+            const serialized = JSON.stringify([character, latest]);
+            if (serialized === lastSummary && Date.now() - publishedSummaryAt < 60_000) return;
             const reply = await chrome.runtime.sendMessage({
                 type: SUMMARY_TYPE, token, href: documentHref, character, summary: latest,
             });

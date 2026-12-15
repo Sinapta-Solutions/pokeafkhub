@@ -224,7 +224,10 @@ const dismissedAway = new WeakSet();
 async function observeScreen(check, failure, milliseconds = 1800, watchMotion = false, interruptedError = screenChanged) {
     const listener = new AbortController();
     let interrupted = false;
-    const interrupt = event => { interrupted ||= event.isTrusted; };
+    const interrupt = event => {
+        if (!event.isTrusted) return;
+        interrupted ||= event.type !== "pointermove" || event.movementX !== 0 || event.movementY !== 0;
+    };
     const options = { capture: true, signal: listener.signal };
     window.addEventListener("pointerdown", interrupt, options);
     window.addEventListener("keydown", interrupt, options);

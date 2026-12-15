@@ -802,6 +802,33 @@ async function verifyAwayRecovery() {
                 root.append(report);
                 return () => report.remove();
             }, "shop_return_report_open", "an open report blocks the normal return");
+            const returnWithTrustedInput = async (type, input) => {
+                await ok("leave", { ...leave, desktop: "locate" });
+                const addEventListener = window.addEventListener;
+                let handler;
+                window.addEventListener = function (name, listener, options) {
+                    if (name === type && options?.signal) handler = listener;
+                    return addEventListener.call(this, name, listener, options);
+                };
+                try {
+                    const pending = ask("leave", afterClose);
+                    await new Promise(resolve => setTimeout(resolve, 0));
+                    expect(typeof handler === "function", `the ${type} return guard was installed`);
+                    handler({ ...input, type, isTrusted: true });
+                    return await pending;
+                } finally {
+                    window.addEventListener = addEventListener;
+                }
+            };
+            const stationaryReturn = await returnWithTrustedInput("pointermove", { movementX: 0, movementY: 0 });
+            expect(stationaryReturn.ok?.pointer,
+                `a stationary trusted pointer event does not interrupt the normal return (${stationaryReturn.error ?? JSON.stringify(stationaryReturn)})`);
+            equal((await returnWithTrustedInput("pointermove", { movementX: 1, movementY: 0 })).error,
+                "shop_return_interrupted", "trusted pointer movement still interrupts the normal return");
+            equal((await returnWithTrustedInput("pointerdown", {})).error,
+                "shop_return_interrupted", "trusted pointer press still interrupts the normal return");
+            equal((await returnWithTrustedInput("keydown", {})).error,
+                "shop_return_interrupted", "trusted key press still interrupts the normal return");
             equal([boughtCount, soldCount, restoreCount], beforeBlockedReturn,
                 "return diagnostics did not buy, sell, or click the Hunt control");
             await ok("leave", { ...leave, desktop: "locate" });
