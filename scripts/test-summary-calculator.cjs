@@ -165,6 +165,56 @@ test("summary follows the visible HUD and keeps calculator warnings scoped to th
     assert.equal(partners.length, 2, "a navigation cannot replay the previous observation");
 });
 
+test("collection fields accept only fresh, scoped, exact observations for one summary frame", () => {
+    const source = fs.readFileSync(path.join(__dirname, "../extension/content.js"), "utf8");
+    const start = source.indexOf("const collectionFields =");
+    const end = source.indexOf("\n    const collectionBlocker", start);
+    assert.ok(start >= 0 && end > start);
+    const collectionFields = vm.runInNewContext(source.slice(start, end) + "\ncollectionFields", {
+        hasExactKeys: (value, keys) => value && typeof value === "object" && !Array.isArray(value)
+            && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key)),
+    });
+    const sample = { character:"Atlas", token:"doc-1", href:"game#one", at:1000,
+        species_history:{ name:"Wartortle", seen:7, caught:3 }, pc_counts:[12, 8],
+        collection_missing_calculator:true };
+    assert.deepEqual(JSON.parse(JSON.stringify(collectionFields(sample, "Atlas", "doc-1", "game#one",
+        "Wartortle", 1500))), {
+        species_history:{ name:"Wartortle", seen:7, caught:3 }, pc_counts:[12, 8],
+        collection_missing_calculator:true,
+    });
+    assert.deepEqual(JSON.parse(JSON.stringify(collectionFields(sample, "Atlas", "doc-1", "game#one",
+        "Squirtle", 1500))), {
+        species_history:null, pc_counts:[12, 8], collection_missing_calculator:true,
+    }, "history is bound to the same hunt target");
+    assert.deepEqual(JSON.parse(JSON.stringify(collectionFields(sample, "Atlas", "doc-1", "game#one",
+        "Wartortle", 91_000))), { species_history:null, pc_counts:null }, "stale readings fail closed");
+    assert.equal(collectionFields(sample, "Luna", "doc-1", "game#one", "Wartortle", 1500), null,
+        "a different character cannot reuse the observation");
+    assert.deepEqual(JSON.parse(JSON.stringify(collectionFields({ ...sample, collection_missing_calculator:1 },
+        "Atlas", "doc-1", "game#one", "Wartortle", 1500))), { species_history:null, pc_counts:null },
+    "malformed collection warning state fails closed");
+});
+
+test("native open runs the collection visit before legacy Mechanics eligibility and never repeats it on verify", async () => {
+    const source = fs.readFileSync(path.join(__dirname, "../extension/content.js"), "utf8");
+    const steps = source.slice(source.indexOf("let quietUntil ="), source.indexOf("const summaryEffects ="));
+    let calls = 0;
+    const context = vm.createContext({
+        document:{ visibilityState:"visible", querySelector:()=>null, querySelectorAll:()=>[], addEventListener(){} },
+        collectionVisit:null, runCollectionSample:async()=>{ calls++; return true; },
+        failedDirectMechanics:null, nativeMechanicsVisit:null, lastNativeMechanicsVisit:null,
+        documentToken:"session", documentHref:"game", isCurrentDocument:()=>true,
+        readCharacter:()=>"Atlas", lastIdentity:true, handlingRequest:true,
+    });
+    const step = vm.runInContext(steps
+        + '\nstep => nativeMechanicsStep({step, document_token:"session", document_href:"game"}, "Atlas")', context);
+    assert.deepEqual(JSON.parse(JSON.stringify(await step("open"))), { done:true },
+        "a started read-only collection visit consumes this native open receipt");
+    assert.equal(calls, 1);
+    assert.deepEqual(JSON.parse(JSON.stringify(await step("verify"))), { done:true });
+    assert.equal(calls, 1, "verify does not start a second visit");
+});
+
 test("native Mechanics returns its close pointer before publication and verifies five delivered effects", async () => {
     const source = fs.readFileSync(path.join(__dirname, "../extension/content.js"), "utf8");
     const steps = source.slice(source.indexOf("let quietUntil ="), source.indexOf("const summaryEffects ="));
@@ -179,6 +229,7 @@ test("native Mechanics returns its close pointer before publication and verifies
                 querySelectorAll: () => shown ? [shown] : [],
                 addEventListener: (key, fn) => { if (key === "pointerdown") down = fn; } },
             failedDirectMechanics: { character:"A", token:"session", href:"game" },
+            collectionVisit:null, runCollectionSample:async()=>false,
             nativeMechanicsVisit:null, lastNativeMechanicsVisit:null, documentToken:"session", documentHref:"game",
             isCurrentDocument:()=>true, readCharacter:()=>"A", lastIdentity:true, handlingRequest:true,
             reloading:false, drawer:null, marketHasPending:()=>false,
@@ -240,6 +291,7 @@ test("native Mechanics follows its owned modal when the game replaces the sheet 
             querySelectorAll: () => shown ? [shown] : [],
             addEventListener: (key, fn) => { if (key === "pointerdown") down = fn; } },
         failedDirectMechanics: { character:"A", token:"session", href:"game" },
+        collectionVisit:null, runCollectionSample:async()=>false,
         nativeMechanicsVisit:null, lastNativeMechanicsVisit:null, documentToken:"session", documentHref:"game",
         isCurrentDocument:()=>true, readCharacter:()=>"A", lastIdentity:true, handlingRequest:true,
         reloading:false, drawer:null, marketHasPending:()=>false, mechanicsBlocker:()=>null, sendingSummary:null,
@@ -278,6 +330,7 @@ test("native Mechanics aborts after a user window appears without returning its 
             document: { visibilityState:"visible", querySelector: () => null, querySelectorAll: () => [],
                 addEventListener: (key, fn) => { if (key === "pointerdown") down = fn; } },
             failedDirectMechanics: { character:"A", token:"session", href:"game" },
+            collectionVisit:null, runCollectionSample:async()=>false,
             nativeMechanicsVisit:null, lastNativeMechanicsVisit:null, documentToken:"session", documentHref:"game",
             isCurrentDocument:()=>true, readCharacter:()=>"A", lastIdentity:true, handlingRequest:true,
             reloading:false, drawer:null, marketHasPending:()=>false, mechanicsBlocker:()=>null, sendingSummary:null,
@@ -308,6 +361,7 @@ test("native Mechanics never offers a click when a competing user panel appears"
             querySelectorAll: () => shown ? [shown] : [],
             addEventListener: (key, fn) => { if (key === "pointerdown") down = fn; } },
         failedDirectMechanics: { character:"A", token:"session", href:"game" },
+        collectionVisit:null, runCollectionSample:async()=>false,
         nativeMechanicsVisit:null, lastNativeMechanicsVisit:null, documentToken:"session", documentHref:"game",
         isCurrentDocument:()=>true, readCharacter:()=>"A", lastIdentity:true, handlingRequest:true,
         reloading:false, drawer:null, marketHasPending:()=>false,

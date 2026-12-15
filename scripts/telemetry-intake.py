@@ -4,6 +4,7 @@
 import argparse
 import fcntl
 import hashlib
+import http.client
 import http.server
 import json
 import os
@@ -233,7 +234,7 @@ def record_event(connection: sqlite3.Connection, event: dict) -> str:
     return fingerprint
 
 
-def accept_raw(path: Path, raw: bytes) -> int:
+def accept_raw(path: Path, raw: bytes, builds=None, notify=None) -> int:
     """Store a request and return only its generic HTTP status."""
     try:
         event = parse_event(raw)
@@ -241,9 +242,13 @@ def accept_raw(path: Path, raw: bytes) -> int:
         return 413
     except InvalidEvent:
         return 400
+    if builds is not None and event["build"] not in builds:
+        return 400
     try:
         with closing(open_database(path)) as connection:
             record_event(connection, event)
+        if notify is not None:
+            notify()
         return 202
     except IntakeFull:
         return 503
@@ -299,7 +304,7 @@ class GitHubAPI:
             if method == "POST":
                 raise APIAmbiguous from None
             raise APIUnavailable from None
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError, http.client.HTTPException):
             if method == "POST":
                 raise APIAmbiguous from None
             raise APIUnavailable from None
@@ -518,6 +523,8 @@ class IntakeHandler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
         self.end_headers()
 
+    accept_event = staticmethod(accept_raw)
+
     def do_POST(self):
         if self.path != "/v1/errors":
             self._reply(404, close=True)
@@ -526,7 +533,7 @@ class IntakeHandler(http.server.BaseHTTPRequestHandler):
         lengths = self.headers.get_all("Content-Length", [])
         if (len(content_types) != 1 or content_types[0].split(";", 1)[0].strip().lower() != "application/json"
                 or self.headers.get("Transfer-Encoding") is not None or len(lengths) != 1
-                or not lengths[0].isdigit()):
+                or len(lengths[0]) > 10 or not lengths[0].isascii() or not lengths[0].isdigit()):
             self._reply(400, close=True)
             return
         length = int(lengths[0])
@@ -541,7 +548,7 @@ class IntakeHandler(http.server.BaseHTTPRequestHandler):
             self._reply(400, close=True)
             return
         try:
-            status = accept_raw(database_path_from_env(), raw)
+            status = self.accept_event(database_path_from_env(), raw)
         except StoreUnavailable:
             status = 503
         self._reply(status)

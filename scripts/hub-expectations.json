@@ -390,6 +390,22 @@
     ]
   },
   {
+    "id": "consulta-do-pc-e-da-especie",
+    "expect": "A consulta da coleção usa somente a janela reservada e a espécie atual, sem repetir a leitura ao fechar Mecânicas.",
+    "node": [
+      "collection fields accept only fresh, scoped, exact observations for one summary frame",
+      "native open runs the collection visit before legacy Mechanics eligibility and never repeats it on verify"
+    ]
+  },
+  {
+    "id": "historico-por-especie",
+    "expect": "O histórico Shiny corresponde à espécie atual. As contagens do PC e da espécie expiram separadamente e são isoladas por conta e documento.",
+    "rust": [
+      "chrome_dashboard::tests::summary_current_count_samples_keep_independent_scope_and_age",
+      "chrome_dashboard::tests::summary_legacy_pc_fallback_requires_matching_character_and_no_current_probe"
+    ]
+  },
+  {
     "id": "shiny",
     "expect": "O Resumo não usa contagens de sessão como Shiny histórico verificado.",
     "tela": [
@@ -464,6 +480,7 @@
     "expect": "O Chromium exercita sete idiomas, navegação, retorno com avisos sobrepostos e adiamento seguro do mercado após recarga.",
     "jogo": [
       "seven game languages in a disposable Chromium document",
+      "collection visit and species history PASS",
       "a new game document preserves safe market deferral",
       "reload, identity, persistent panels, notice and Hunt PASS"
     ]
@@ -504,7 +521,9 @@
     "expect": "Recepção e encaminhamento da telemetria passam nos testes locais com dados simulados.",
     "python": [
       "test_accepts_only_sanitized_purchase_and_sale_diagnostics",
-      "test_only_the_canonical_report_is_forwarded"
+      "test_only_the_canonical_report_is_forwarded",
+      "test_private_issue_groups_reports_and_reconciles_truncated_response",
+      "test_truncated_relay_response_does_not_stop_delivery"
     ]
   },
   {
@@ -537,7 +556,7 @@
   },
   {
     "id": "fontes",
-    "expect": "Comparar coleção, Shiny por espécie e períodos com as fontes reais. PC depende da última leitura e Shiny exige a calculadora.",
+    "expect": "Conferir o histórico Shiny da espécie e T1/T2 do PC sem abrir o Analisador. A equipe fica fora da contagem. Comparar os períodos com o histórico real.",
     "manual": []
   }
 ]

@@ -3818,6 +3818,9 @@ impl<W: Write> Bridge<'_, W> {
     fn read_reply(&self, request: &Value) -> Result<Value, String> {
         let timeout = if request["action"] == "sale" {
             Duration::from_secs(90)
+        } else if request["action"] == "summary_effects" && request["step"] == "open" {
+            // The read-only PC and species visit may take 6 s plus 1 s for cleanup.
+            Duration::from_secs(8)
         } else if request["action"] == "live_discovery" || request["action"] == "recover_game"
             || request["action"] == "summary_effects" {
             Duration::from_secs(2)
@@ -7326,9 +7329,22 @@ pub fn native_main(origin: &str) -> Result<(), String> {
                     }
                     continue;
                 }
+                let (Some(character), Some(document_token)) =
+                    (frame["character"].as_str(), frame["token"].as_str())
+                else {
+                    continue;
+                };
                 match serde_json::from_value::<Telemetry>(frame["summary"].clone()) {
                     Ok(data) if data.valid() => {
-                        if chrome_dashboard::telemetry(&reader_dir, account, data).is_err() {
+                        if chrome_dashboard::telemetry_from_observation(
+                            &reader_dir,
+                            account,
+                            data,
+                            character,
+                            document_token,
+                        )
+                        .is_err()
+                        {
                             activity(
                                 &reader_dir,
                                 account,
@@ -7338,13 +7354,28 @@ pub fn native_main(origin: &str) -> Result<(), String> {
                             );
                         }
                     }
-                    _ => activity(
-                        &reader_dir,
-                        account,
-                        "aviso",
-                        "Resumo",
-                        "Leitura do jogo fora do formato esperado.",
-                    ),
+                    _ => {
+                        if (frame["summary"].get("species_history").is_some()
+                            || frame["summary"].get("pc_counts").is_some())
+                            && chrome_dashboard::invalidate_summary_counts(&reader_dir, account)
+                                .is_err()
+                        {
+                            activity(
+                                &reader_dir,
+                                account,
+                                "erro",
+                                "Resumo",
+                                "Falha ao invalidar contadores fora do formato esperado.",
+                            );
+                        }
+                        activity(
+                            &reader_dir,
+                            account,
+                            "aviso",
+                            "Resumo",
+                            "Leitura do jogo fora do formato esperado.",
+                        );
+                    }
                 }
                 continue;
             }

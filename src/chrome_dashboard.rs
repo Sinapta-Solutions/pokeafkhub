@@ -113,6 +113,68 @@ pub(crate) struct HuntTarget {
     pub sprite: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SpeciesHistory {
+    pub name: String,
+    pub seen: u64,
+    pub caught: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SummaryObservation {
+    pub(crate) character: String,
+    pub(crate) document_token: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SummaryReading<T> {
+    Missing,
+    Unavailable,
+    Value(T),
+}
+
+impl<T> Default for SummaryReading<T> {
+    fn default() -> Self {
+        Self::Missing
+    }
+}
+
+impl<T> SummaryReading<T> {
+    fn is_missing(&self) -> bool {
+        matches!(self, Self::Missing)
+    }
+
+    fn value(&self) -> Option<&T> {
+        match self {
+            Self::Value(value) => Some(value),
+            Self::Missing | Self::Unavailable => None,
+        }
+    }
+}
+
+impl<T: Serialize> Serialize for SummaryReading<T> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::Missing | Self::Unavailable => serializer.serialize_none(),
+            Self::Value(value) => value.serialize(serializer),
+        }
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for SummaryReading<T> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(Option::<T>::deserialize(deserializer)?.map_or(Self::Unavailable, Self::Value))
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MissingCalculator {
@@ -129,8 +191,20 @@ pub(crate) struct Telemetry {
     pub boosts: Vec<Boost>,
     pub hunt: Option<Hunt>,
     pub hunt_target: Option<HuntTarget>,
+    #[serde(default, skip_serializing_if = "SummaryReading::is_missing")]
+    pub(crate) species_history: SummaryReading<SpeciesHistory>,
+    #[serde(default, skip_serializing_if = "SummaryReading::is_missing")]
+    pub(crate) pc_counts: SummaryReading<[u64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) species_history_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pc_counts_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) observation: Option<SummaryObservation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub missing_calculator: Option<MissingCalculator>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) collection_missing_calculator: Option<bool>,
     pub effects_at: Option<u64>,
     pub hunt_at: Option<u64>,
     pub hunt_target_at: Option<u64>,
@@ -138,6 +212,7 @@ pub(crate) struct Telemetry {
 
 impl Telemetry {
     pub(crate) fn valid(&self) -> bool {
+        const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
         let valid_text = |text: &str, limit: usize| {
             text.chars().count() <= limit && !text.chars().any(char::is_control)
         };
@@ -157,6 +232,19 @@ impl Telemetry {
             && self.hunt.as_ref().is_none_or(|h| {
                 h.details.len() <= 6 && h.details.iter().all(|s| valid_text(s, 300))
             })
+            && self.species_history.value().is_none_or(|history| {
+                !history.name.trim().is_empty()
+                    && valid_text(&history.name, 80)
+                    && history.seen <= MAX_SAFE_INTEGER
+                    && history.caught <= MAX_SAFE_INTEGER
+                    && self
+                        .hunt_target
+                        .as_ref()
+                        .is_some_and(|target| target.name == history.name)
+            })
+            && self.pc_counts.value().is_none_or(|counts| {
+                counts.iter().all(|count| *count <= MAX_SAFE_INTEGER)
+            })
             && self.missing_calculator.as_ref().is_none_or(|reading| {
                 !reading.character.trim().is_empty()
                     && valid_text(&reading.character, 80)
@@ -175,6 +263,15 @@ impl Telemetry {
 pub(crate) struct DashboardData {
     pub elapsed: u64,
     pub in_pc: Option<[u64; 2]>,
+    pub species_history: Option<SpeciesHistory>,
+    pub(crate) species_history_at: Option<u64>,
+    pub(crate) pc_counts: Option<[u64; 2]>,
+    pub(crate) pc_counts_at: Option<u64>,
+    pub(crate) pc_counts_read: bool,
+    pub(crate) observation: Option<SummaryObservation>,
+    pub(crate) legacy_pc_character: Option<String>,
+    pub(crate) hunt_target: Option<HuntTarget>,
+    pub(crate) hunt_target_at: Option<u64>,
     pub orders: Vec<OrderEntry>,
     pub effects: Vec<Effect>,
     pub boosts: Vec<Boost>,
@@ -214,6 +311,74 @@ impl DashboardData {
             document_token: reading.document_token.clone(),
         };
         crate::chrome_restock::with_live_document(dir, &scope, || ()).is_some()
+    }
+}
+
+impl DashboardData {
+    fn validate_current_counts(&mut self, dir: &Path, account: u8, now: u64) {
+        let legacy = self.in_pc;
+        let status = crate::chrome_restock::load_status(dir, account);
+        let legacy_matches_character = match status.character.as_ref() {
+            Some(character) => self.legacy_pc_character.as_ref() == Some(character),
+            None => self.legacy_pc_character.is_none(),
+        };
+        #[cfg(all(feature = "toolbar", feature = "lives-media"))]
+        let observation = self.observation.as_ref();
+        #[cfg(all(feature = "toolbar", feature = "lives-media"))]
+        let identity_matches = observation.is_some_and(|observation| {
+            status.connected
+                && status.character.as_ref() == Some(&observation.character)
+                && status.document_token.as_ref() == Some(&observation.document_token)
+        });
+        #[cfg(all(feature = "toolbar", feature = "lives-media"))]
+        let live_document = identity_matches
+            && observation.zip(status.session.as_ref()).is_some_and(|(observation, session)| {
+                let (Some(href), Some(token)) =
+                    (status.document_href.as_ref(), status.document_token.as_ref())
+                else {
+                    return false;
+                };
+                let scope = crate::chrome_lives_auto::Scope {
+                    account,
+                    character: observation.character.clone(),
+                    session: session.clone(),
+                    document_href: href.clone(),
+                    document_token: token.clone(),
+                };
+                crate::chrome_restock::with_live_document(dir, &scope, || ()).is_some()
+            });
+        #[cfg(not(all(feature = "toolbar", feature = "lives-media")))]
+        let live_document = false;
+
+        let history_target_matches = self.species_history.as_ref().is_some_and(|history| {
+            self.hunt_target
+                .as_ref()
+                .is_some_and(|target| target.name == history.name)
+                && self
+                    .species_history_at
+                    .and_then(|at| now.checked_sub(at))
+                    .is_some_and(|age| age < 90)
+                && self
+                    .hunt_target_at
+                    .and_then(|at| now.checked_sub(at))
+                    .is_some_and(|age| age < 90)
+        });
+        if !live_document || !history_target_matches {
+            self.species_history = None;
+        }
+        let fresh_pc_counts = self
+            .pc_counts_at
+            .and_then(|at| now.checked_sub(at))
+            .is_some_and(|age| age < 90);
+        if !live_document || !fresh_pc_counts {
+            self.pc_counts = None;
+        }
+        let legacy_fallback = !self.pc_counts_read && legacy_matches_character;
+        self.in_pc = if live_document && fresh_pc_counts {
+            self.pc_counts.or_else(|| legacy_fallback.then_some(legacy).flatten())
+        } else {
+            legacy_fallback.then_some(legacy).flatten()
+        };
     }
 }
 
@@ -349,7 +514,11 @@ pub(crate) fn read_telemetry(dir: &Path, account: u8) -> io::Result<Option<Telem
 }
 
 pub(crate) fn record_collection(dir: &Path, account: u8, counts: [u64; 2]) -> io::Result<()> {
-    write(&path(dir, account, "colecao.json"), &counts)
+    let status = crate::chrome_restock::load_status(dir, account);
+    let character = status.connected.then_some(status.character).flatten();
+    write(&path(dir, account, "colecao-personagem.json"), &Option::<String>::None)?;
+    write(&path(dir, account, "colecao.json"), &counts)?;
+    write(&path(dir, account, "colecao-personagem.json"), &character)
 }
 
 pub(crate) fn record_market(
@@ -365,31 +534,165 @@ pub(crate) fn record_market(
 }
 
 pub(crate) fn telemetry(dir: &Path, account: u8, latest: Telemetry) -> io::Result<()> {
+    telemetry_from_observation_inner(dir, account, latest, None)
+}
+
+pub(crate) fn telemetry_from_observation(
+    dir: &Path,
+    account: u8,
+    latest: Telemetry,
+    character: &str,
+    document_token: &str,
+) -> io::Result<()> {
+    telemetry_from_observation_inner(
+        dir,
+        account,
+        latest,
+        Some((character, document_token)),
+    )
+}
+
+fn telemetry_from_observation_inner(
+    dir: &Path,
+    account: u8,
+    latest: Telemetry,
+    identity: Option<(&str, &str)>,
+) -> io::Result<()> {
     let destination = path(dir, account, "jogo.json");
     let mut current: Telemetry = match fs::read(&destination) {
         Ok(bytes) => serde_json::from_slice(&bytes)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => Telemetry::default(),
         Err(error) => return Err(error),
     };
-    // Unlike the cached counters, an absent panel invalidates the warning.
-    current.missing_calculator = latest.missing_calculator.map(|mut reading| {
-        reading.observed_at = now();
-        reading
+    let observed_at = now();
+    let identity_changed = identity.is_none_or(|(character, token)| {
+        current.observation.as_ref().is_none_or(|previous| {
+            previous.character != character || previous.document_token != token
+        })
     });
+    let target_changed = identity.is_some()
+        && current.hunt_target.as_ref().map(|target| &target.name)
+            != latest.hunt_target.as_ref().map(|target| &target.name);
+    if identity_changed {
+        current.species_history = SummaryReading::Unavailable;
+        current.species_history_at = None;
+        current.pc_counts = SummaryReading::Missing;
+        current.pc_counts_at = None;
+        current.observation = None;
+        if identity.is_some() {
+            current.hunt_target = None;
+            current.hunt_target_at = None;
+        }
+    }
+    if target_changed {
+        current.species_history = SummaryReading::Unavailable;
+        current.species_history_at = None;
+    }
+    // A locked species sheet is closed before publication. Ordinary HUD ticks
+    // must neither clear its warning nor refresh the timestamp of that visit.
+    if latest.collection_missing_calculator == Some(true) && identity.is_some() {
+        current.collection_missing_calculator = Some(true);
+        current.missing_calculator = identity.map(|(character, token)| MissingCalculator {
+            character: character.into(),
+            document_token: token.into(),
+            observed_at,
+        });
+    } else if identity_changed || latest.collection_missing_calculator == Some(false)
+        || !latest.species_history.is_missing() || current.collection_missing_calculator != Some(true)
+        || current.missing_calculator.as_ref().is_none_or(|reading| {
+            observed_at.checked_sub(reading.observed_at).is_none_or(|age| age >= 90)
+        })
+    {
+        current.collection_missing_calculator = None;
+        current.missing_calculator = latest.missing_calculator.map(|mut reading| {
+            reading.observed_at = observed_at;
+            reading
+        });
+    }
     if !latest.effects.is_empty() {
         current.effects = latest.effects;
         current.boosts = latest.boosts;
-        current.effects_at = Some(now());
+        current.effects_at = Some(observed_at);
     }
     if latest.hunt.is_some() {
         current.hunt = latest.hunt;
-        current.hunt_at = Some(now());
+        current.hunt_at = Some(observed_at);
     }
-    if latest.hunt_target.is_some() {
+    if let Some((character, document_token)) = identity {
+        current.observation = Some(SummaryObservation {
+            character: character.into(),
+            document_token: document_token.into(),
+        });
+    }
+    if identity.is_some() {
         current.hunt_target = latest.hunt_target;
-        current.hunt_target_at = Some(now());
+        current.hunt_target_at = current.hunt_target.as_ref().map(|_| observed_at);
+    } else if latest.hunt_target.is_some() {
+        current.hunt_target = latest.hunt_target;
+        current.hunt_target_at = Some(observed_at);
+    }
+    if current.hunt_target_at.is_some_and(|at| {
+        observed_at.checked_sub(at).is_none_or(|age| age >= 90)
+    })
+    {
+        current.hunt_target = None;
+        current.hunt_target_at = None;
+        current.species_history = SummaryReading::Unavailable;
+        current.species_history_at = None;
+    }
+    match latest.species_history {
+        SummaryReading::Missing => {}
+        SummaryReading::Unavailable => {
+            current.species_history = SummaryReading::Unavailable;
+            current.species_history_at = None;
+        }
+        SummaryReading::Value(history) => {
+            current.species_history = SummaryReading::Value(history);
+            current.species_history_at = Some(observed_at);
+        }
+    }
+    match latest.pc_counts {
+        SummaryReading::Missing => {}
+        SummaryReading::Unavailable => {
+            current.pc_counts = SummaryReading::Unavailable;
+            current.pc_counts_at = None;
+        }
+        SummaryReading::Value(counts) => {
+            current.pc_counts = SummaryReading::Value(counts);
+            current.pc_counts_at = Some(observed_at);
+        }
+    }
+    if current.species_history.value().is_some()
+        && current
+            .species_history_at
+            .and_then(|at| observed_at.checked_sub(at))
+            .is_none_or(|age| age >= 90)
+    {
+        current.species_history = SummaryReading::Unavailable;
+        current.species_history_at = None;
+    }
+    if current.pc_counts.value().is_some()
+        && current
+            .pc_counts_at
+            .and_then(|at| observed_at.checked_sub(at))
+            .is_none_or(|age| age >= 90)
+    {
+        current.pc_counts = SummaryReading::Unavailable;
+        current.pc_counts_at = None;
     }
     write(&destination, &current)
+}
+
+pub(crate) fn invalidate_summary_counts(dir: &Path, account: u8) -> io::Result<()> {
+    let Some(mut current) = read_telemetry(dir, account)? else {
+        return Ok(());
+    };
+    current.species_history = SummaryReading::Unavailable;
+    current.species_history_at = None;
+    current.pc_counts = SummaryReading::Unavailable;
+    current.pc_counts_at = None;
+    current.observation = None;
+    write(&path(dir, account, "jogo.json"), &current)
 }
 
 pub(crate) fn reset(dir: &Path, account: u8) -> io::Result<()> {
@@ -419,14 +722,25 @@ fn read_with_period(
     data.elapsed = history.elapsed;
     data.orders = history.orders;
     data.in_pc = read_optional(path(dir, account, "colecao.json"))?;
+    data.legacy_pc_character =
+        read_optional::<Option<String>>(path(dir, account, "colecao-personagem.json"))?.flatten();
     if let Some(telemetry) = read_telemetry(dir, account)? {
         data.effects = telemetry.effects;
         data.boosts = telemetry.boosts;
         data.missing_calculator = telemetry.missing_calculator;
+        data.species_history = telemetry.species_history.value().cloned();
+        data.species_history_at = telemetry.species_history_at;
+        data.pc_counts = telemetry.pc_counts.value().copied();
+        data.pc_counts_at = telemetry.pc_counts_at;
+        data.pc_counts_read = !matches!(telemetry.pc_counts, SummaryReading::Missing);
+        data.observation = telemetry.observation;
+        data.hunt_target = telemetry.hunt_target;
+        data.hunt_target_at = telemetry.hunt_target_at;
         // shortcut: session counts are not species history, restore when the historical source is verified.
         data.effects_at = telemetry.effects_at;
         data.hunt_at = telemetry.hunt_at;
     }
+    data.validate_current_counts(dir, account, now());
     Ok(data)
 }
 
@@ -477,6 +791,19 @@ mod tests {
         let mut next = status.clone();
         next.character = Some("Luna".into());
         assert!(!saved.calculator_missing_for(&dir, 1, &next, now()));
+        let observe = |locked| {
+            telemetry_from_observation(&dir, 1, Telemetry {
+                collection_missing_calculator: locked,
+                ..Default::default()
+            }, "Atlas", "doc-1").unwrap();
+            read_period(&dir, 1, 0).unwrap()
+        };
+        let locked = observe(Some(true));
+        let at = locked.missing_calculator.as_ref().unwrap().observed_at;
+        let tick = observe(None);
+        assert!(tick.calculator_missing_for(&dir, 1, &status, at + 89));
+        assert!(!tick.calculator_missing_for(&dir, 1, &status, at + 90));
+        assert!(observe(Some(false)).missing_calculator.is_none());
         handoff_before_status_update(&dir, &status);
         assert!(!current(now()));
         crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
@@ -522,6 +849,156 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn summary_current_count_samples_keep_independent_scope_and_age() {
+        let dir = std::env::temp_dir().join(format!("pokehub-39-samples-{}-{}", std::process::id(), now()));
+        fs::create_dir(&dir).unwrap();
+        let target = |name: &str| HuntTarget { name: name.into(), level: Some(35), sprite: None };
+        let source = |name: &str, seen, caught, pc_counts| Telemetry {
+            hunt_target: Some(target(name)),
+            species_history: SummaryReading::Value(SpeciesHistory { name: name.into(), seen, caught }),
+            pc_counts: SummaryReading::Value(pc_counts),
+            ..Default::default()
+        };
+
+        let zeroes: Telemetry = serde_json::from_value(serde_json::json!({
+            "hunt_target": {"name":"Pikachu"},
+            "species_history": {"name":"Pikachu", "seen":0, "caught":0},
+            "pc_counts": [0, 0]
+        })).unwrap();
+        assert!(zeroes.valid(), "explicit zeroes are valid readings");
+        assert!(serde_json::from_value::<Telemetry>(serde_json::json!({
+            "hunt_target": {"name":"Pikachu"},
+            "species_history": {"name":"Pikachu", "seen":-1, "caught":0}
+        })).is_err(), "negative source counters must fail deserialization");
+        assert!(!serde_json::from_value::<Telemetry>(serde_json::json!({
+            "hunt_target": {"name":"Pikachu"},
+            "species_history": {"name":"Eevee", "seen":1, "caught":0}
+        })).unwrap().valid());
+        assert!(!serde_json::from_value::<Telemetry>(serde_json::json!({
+            "pc_counts": [0, 9007199254740992_u64]
+        })).unwrap().valid());
+
+        telemetry_from_observation(&dir, 1, source("Pikachu", 0, 0, [0, 0]), "Atlas", "doc-1").unwrap();
+        let first = read_telemetry(&dir, 1).unwrap().unwrap();
+        assert_eq!(first.species_history.value().unwrap().seen, 0);
+        assert_eq!(first.pc_counts.value(), Some(&[0, 0]));
+        let first_history_at = first.species_history_at;
+        let first_pc_at = first.pc_counts_at;
+
+        // An effects-only or HUD sample omits both optional values; it cannot refresh their age.
+        telemetry_from_observation(&dir, 1, Telemetry {
+            effects: vec![Effect { label: "XP".into(), value: "×1".into(), source: "base".into() }],
+            hunt_target: Some(target("Pikachu")),
+            ..Default::default()
+        }, "Atlas", "doc-1").unwrap();
+        let retained = read_telemetry(&dir, 1).unwrap().unwrap();
+        assert_eq!(retained.species_history.value().unwrap().seen, 0);
+        assert_eq!(retained.pc_counts.value(), Some(&[0, 0]));
+        assert_eq!(retained.species_history_at, first_history_at);
+        assert_eq!(retained.pc_counts_at, first_pc_at);
+
+        // A confirmed target change invalidates only species-specific history.
+        telemetry_from_observation(&dir, 1, Telemetry {
+            hunt_target: Some(target("Eevee")),
+            ..Default::default()
+        }, "Atlas", "doc-1").unwrap();
+        let switched_target = read_telemetry(&dir, 1).unwrap().unwrap();
+        assert!(matches!(switched_target.species_history, SummaryReading::Unavailable));
+        assert_eq!(switched_target.pc_counts.value(), Some(&[0, 0]));
+        assert_eq!(switched_target.pc_counts_at, first_pc_at);
+
+        // A new character/document scope cannot inherit either old reading.
+        telemetry_from_observation(&dir, 1, Telemetry {
+            hunt_target: Some(target("Eevee")),
+            ..Default::default()
+        }, "Luna", "doc-2").unwrap();
+        let switched_identity = read_telemetry(&dir, 1).unwrap().unwrap();
+        assert!(matches!(switched_identity.species_history, SummaryReading::Unavailable));
+        assert!(switched_identity.pc_counts.value().is_none());
+        assert!(switched_identity.pc_counts_at.is_none());
+        assert_eq!(switched_identity.observation.unwrap().character, "Luna");
+
+        // Stale values expire independently, even if another same-scope sample arrives.
+        let mut aged = source("Eevee", 1, 0, [5, 2]);
+        aged.observation = Some(SummaryObservation { character: "Luna".into(), document_token: "doc-2".into() });
+        aged.hunt_target_at = Some(now().saturating_sub(10));
+        aged.species_history_at = Some(now().saturating_sub(90));
+        aged.pc_counts_at = Some(now().saturating_sub(10));
+        write(&path(&dir, 1, "jogo.json"), &aged).unwrap();
+        telemetry_from_observation(&dir, 1, Telemetry {
+            hunt_target: Some(target("Eevee")),
+            ..Default::default()
+        }, "Luna", "doc-2").unwrap();
+        let aged_history = read_telemetry(&dir, 1).unwrap().unwrap();
+        assert!(matches!(aged_history.species_history, SummaryReading::Unavailable));
+        assert_eq!(aged_history.pc_counts.value(), Some(&[5, 2]));
+
+        let mut aged = source("Eevee", 1, 0, [5, 2]);
+        aged.observation = Some(SummaryObservation { character: "Luna".into(), document_token: "doc-2".into() });
+        aged.hunt_target_at = Some(now().saturating_sub(10));
+        aged.species_history_at = Some(now().saturating_sub(10));
+        aged.pc_counts_at = Some(now().saturating_sub(90));
+        write(&path(&dir, 1, "jogo.json"), &aged).unwrap();
+        telemetry_from_observation(&dir, 1, Telemetry {
+            hunt_target: Some(target("Eevee")),
+            ..Default::default()
+        }, "Luna", "doc-2").unwrap();
+        let aged_pc = read_telemetry(&dir, 1).unwrap().unwrap();
+        assert_eq!(aged_pc.species_history.value().unwrap().seen, 1);
+        assert!(matches!(aged_pc.pc_counts, SummaryReading::Unavailable));
+
+        let unavailable: Telemetry = serde_json::from_value(serde_json::json!({
+            "hunt_target": null,
+            "species_history": null,
+            "pc_counts": null
+        })).unwrap();
+        telemetry_from_observation(&dir, 1, unavailable, "Luna", "doc-2").unwrap();
+        let cleared = read_telemetry(&dir, 1).unwrap().unwrap();
+        assert!(matches!(cleared.species_history, SummaryReading::Unavailable));
+        assert!(matches!(cleared.pc_counts, SummaryReading::Unavailable));
+        assert!(cleared.hunt_target.is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn summary_legacy_pc_fallback_requires_matching_character_and_no_current_probe() {
+        let dir = std::env::temp_dir().join(format!("pokehub-39-legacy-{}-{}", std::process::id(), now()));
+        fs::create_dir(&dir).unwrap();
+        let mut status = crate::chrome_restock::Status::default();
+        status.connected = true;
+        status.character = Some("Atlas".into());
+        write(&dir.join("conta-1-status.json"), &status).unwrap();
+        record_collection(&dir, 1, [12, 4]).unwrap();
+        assert_eq!(read_period(&dir, 1, 0).unwrap().in_pc, Some([12, 4]));
+
+        // New identity without a PC sample can still use a character-bound legacy receipt.
+        telemetry_from_observation(&dir, 1, Telemetry::default(), "Atlas", "doc-1").unwrap();
+        assert_eq!(read_period(&dir, 1, 0).unwrap().in_pc, Some([12, 4]));
+
+        // A current probe reporting unavailable suppresses the old file immediately.
+        telemetry_from_observation(&dir, 1, Telemetry {
+            pc_counts: SummaryReading::Unavailable,
+            ..Default::default()
+        }, "Atlas", "doc-1").unwrap();
+        assert_eq!(read_period(&dir, 1, 0).unwrap().in_pc, None);
+
+        // An expired current probe also suppresses legacy counts for the same character.
+        let mut saved = read_telemetry(&dir, 1).unwrap().unwrap();
+        saved.pc_counts = SummaryReading::Value([3, 1]);
+        saved.pc_counts_at = Some(now().saturating_sub(90));
+        write(&path(&dir, 1, "jogo.json"), &saved).unwrap();
+        telemetry_from_observation(&dir, 1, Telemetry::default(), "Atlas", "doc-1").unwrap();
+        assert_eq!(read_period(&dir, 1, 0).unwrap().in_pc, None);
+
+        // A character switch cannot reuse the previous character's legacy file.
+        status.character = Some("Luna".into());
+        write(&dir.join("conta-1-status.json"), &status).unwrap();
+        telemetry_from_observation(&dir, 1, Telemetry::default(), "Luna", "doc-2").unwrap();
+        assert_eq!(read_period(&dir, 1, 0).unwrap().in_pc, None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[cfg(feature = "toolbar")]
     #[test]
     #[ignore = "requires an isolated GTK display"]
@@ -558,6 +1035,22 @@ mod tests {
             hunt: Some(Hunt { shiny_seen: Some(7), shiny_caught: Some(3), details: vec![] }),
             ..Default::default()
         }).unwrap();
+        #[cfg(feature = "lives-media")]
+        {
+            write(&dir.join("conta-1-status.json"), &status).unwrap();
+            telemetry_from_observation(&dir, 1, Telemetry {
+                missing_calculator: Some(MissingCalculator {
+                    character: "Atlas".into(), document_token: "doc-1".into(), observed_at: 0,
+                }),
+                hunt: Some(Hunt { shiny_seen: Some(7), shiny_caught: Some(3), details: vec![] }),
+                hunt_target: Some(HuntTarget { name: "Wartortle".into(), level: Some(35), sprite: None }),
+                species_history: SummaryReading::Value(SpeciesHistory {
+                    name: "Wartortle".into(), seen: 8, caught: 3,
+                }),
+                pc_counts: SummaryReading::Value([8, 2]),
+                ..Default::default()
+            }, "Atlas", "doc-1").unwrap();
+        }
         record_collection(&dir, 2, [6, 2]).unwrap();
         telemetry(&dir, 2, Telemetry {
             hunt: Some(Hunt { shiny_seen: Some(0), shiny_caught: Some(0), details: vec![] }),
@@ -566,9 +1059,9 @@ mod tests {
         }).unwrap();
         let current = Rc::new(Cell::new(1));
         let page = crate::chrome_summary::build(&dir, current.clone(), Rc::new(|_| {}), Rc::new(|| {}), None);
-        let check = |widget: &gtk::Widget, stocks: [&str; 2]| {
+        let check = |widget: &gtk::Widget, shiny: [&str; 2], stocks: [&str; 2]| {
             for (class, expected) in [
-                ("resumo-stat-shiny", ["—", "—"]),
+                ("resumo-stat-shiny", shiny),
                 ("resumo-stat-t1", [stocks[0], "0"]),
                 ("resumo-stat-t2", [stocks[1], "0"]),
             ] {
@@ -578,7 +1071,10 @@ mod tests {
                 assert_eq!(actual, expected, "{class}");
             }
         };
-        check(page.upcast_ref(), ["12", "4"]);
+        #[cfg(feature = "lives-media")]
+        check(page.upcast_ref(), ["8", "3"], ["8", "2"]);
+        #[cfg(not(feature = "lives-media"))]
+        check(page.upcast_ref(), ["—", "—"], ["12", "4"]);
         let warning = find(page.upcast_ref(), "resumo-calculator")
             .unwrap().downcast::<gtk::MenuButton>().unwrap();
         assert_eq!(warning.is_visible(), cfg!(feature = "lives-media"));
@@ -598,24 +1094,37 @@ mod tests {
         assert_eq!(buttons.len(), 4);
         buttons[1].emit_clicked();
         assert_eq!(current.get(), 2);
-        check(page.upcast_ref(), ["6", "2"]);
+        check(page.upcast_ref(), ["—", "—"], ["6", "2"]);
         assert!(!warning.is_visible());
         #[cfg(feature = "lives-media")]
         {
             buttons[0].emit_clicked();
             assert!(warning.is_visible());
+            check(page.upcast_ref(), ["8", "3"], ["8", "2"]);
+            telemetry_from_observation(&dir, 1, Telemetry {
+                missing_calculator: Some(MissingCalculator {
+                    character: "Atlas".into(), document_token: "doc-1".into(), observed_at: 0,
+                }),
+                hunt_target: Some(HuntTarget { name: "Eevee".into(), level: Some(35), sprite: None }),
+                ..Default::default()
+            }, "Atlas", "doc-1").unwrap();
+            buttons[0].emit_clicked();
+            check(page.upcast_ref(), ["—", "—"], ["8", "2"]);
             handoff_before_status_update(&dir, &status);
             buttons[0].emit_clicked();
             assert!(!warning.is_visible(), "stale status after document handoff");
+            check(page.upcast_ref(), ["—", "—"], ["—", "—"]);
             crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
             buttons[0].emit_clicked();
             assert!(warning.is_visible());
+            check(page.upcast_ref(), ["—", "—"], ["8", "2"]);
             drop(host);
             buttons[0].emit_clicked();
             assert!(!warning.is_visible(), "host exited with connected status on disk");
+            check(page.upcast_ref(), ["—", "—"], ["—", "—"]);
         }
         let restarted = crate::chrome_summary::build(&dir, Rc::new(Cell::new(2)), Rc::new(|_| {}), Rc::new(|| {}), None);
-        check(restarted.upcast_ref(), ["6", "2"]);
+        check(restarted.upcast_ref(), ["—", "—"], ["6", "2"]);
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -1,3 +1,5 @@
+from http.client import IncompleteRead
+from unittest.mock import Mock
 import hashlib
 import hmac
 import io
@@ -75,9 +77,24 @@ class ForwardTelemetryTests(unittest.TestCase):
         self.assertEqual(json.loads(body), event)
         self.assertEqual(signature, "sha256=" + hmac.new(b"fixture", body, hashlib.sha256).hexdigest())
 
+    def test_truncated_relay_response_does_not_stop_delivery(self):
+        post = Mock(side_effect=[IncompleteRead(b""), Reply()])
+        deliver(URL, "fixture", {}, post, lambda _: None)
+        self.assertEqual(post.call_count, 2)
+
     def test_filtered_is_not_a_successful_delivery(self):
         with self.assertRaisesRegex(ValueError, "não aceitou"):
             deliver(URL, "fixture", {}, lambda *a, **kw: Reply("filtered"), self.fail)
+
+    def test_private_local_build_exception_is_exact_and_dev_only(self):
+        check = forward["verify_build"]
+        tag = EVENT["build"]
+        get = Mock(side_effect=URLError("not published"))
+        check(tag, get, local_build=tag)
+        get.assert_not_called()
+        for build in [tag, "v1.2.3"]:
+            with self.assertRaises(URLError):
+                check(build, get, local_build="v1.2.3")
 
     def test_only_a_published_application_build_reaches_the_receiver(self):
         release = {"tag_name": EVENT["build"], "draft": False, "prerelease": True,

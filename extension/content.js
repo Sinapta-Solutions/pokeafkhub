@@ -44,6 +44,14 @@
     let lastPartnersAt = 0;
     let reportedMissingCalculator = false;
     let publishedSummaryAt = 0;
+    const COLLECTION_SAMPLE_INTERVAL = 60_000;
+    const COLLECTION_SAMPLE_BUDGET = 6000;
+    const COLLECTION_CLEANUP_BUDGET = 1000;
+    const COLLECTION_PC_BUDGET = 2800;
+    const COLLECTION_MAX_PAGES = 256;
+    let lastCollectionAttemptAt = 0;
+    let collectionVisit = null;
+    let collectionPublication = null;
     const liveDiscovery = globalThis.PokeafkLiveDiscovery?.create() ?? null;
     const LIVE_DISCOVERY_ERROR_CODES = new Set([
         "live_discovery.request.invalid_envelope", "live_discovery.request.invalid",
@@ -404,6 +412,10 @@
             if (!input.isTrusted) return;
             const now = Date.now();
             quietUntil = now + 5000;
+            if (collectionVisit) {
+                collectionVisit.interrupted = true;
+                collectionVisit.interruptedCode = "summary_collection_user_input";
+            }
             const visit = nativeMechanicsVisit;
             if (!visit) return;
             const path = typeof input.composedPath === "function" ? input.composedPath() : [];
@@ -478,6 +490,10 @@
         throw new Error(code);
     };
     const nativeMechanicsStep = async (request, character) => {
+        if (request.step === "open" && !collectionVisit) {
+            const collected = await runCollectionSample(character, request);
+            if (collected) return { done: true };
+        }
         if (!failedDirectMechanics || !sameMechanicsIdentity(failedDirectMechanics, character, request)) {
             return { done: true };
         }
@@ -700,6 +716,557 @@
             if (safeVisit(panel) && panel.contains(close) && enabled(close)) close.click();
         }
     };
+    const collectionPcWindow = () => {
+        const windows = [...document.querySelectorAll('.modal.open [data-win="pc"]')].filter(isVisible);
+        return windows.length === 1 ? windows[0] : null;
+    };
+    const collectionHistoryWindow = () => {
+        const windows = [...document.querySelectorAll('.modal.open [data-win="capman"]')].filter(isVisible);
+        return windows.length === 1 ? windows[0] : null;
+    };
+    const collectionTargetName = () => {
+        const targets = [...document.querySelectorAll(".target.opponent:not([data-gw-totem=true])")].filter(isVisible);
+        if (targets.length !== 1) return null;
+        const name = normalize(targets[0].querySelector(".name")?.title).slice(0, 80);
+        return name || null;
+    };
+    const collectionFoldName = value => normalize(value).normalize("NFD")
+        .replace(/\p{M}/gu, "").toLocaleLowerCase("pt-BR");
+    const collectionFields = (sample, character, token, href, targetName, now) => {
+        if (!sample || sample.character !== character || sample.token !== token || sample.href !== href) return null;
+        const age = now - sample.at;
+        const fresh = Number.isSafeInteger(sample.at) && age >= 0 && age < 90_000;
+        const history = sample.species_history;
+        const validHistory = history === null || (hasExactKeys(history, ["name", "seen", "caught"])
+            && typeof history.name === "string" && history.name.length > 0 && history.name.length <= 80
+            && Number.isSafeInteger(history.seen) && history.seen >= 0
+            && Number.isSafeInteger(history.caught) && history.caught >= 0);
+        const counts = sample.pc_counts;
+        const validCounts = counts === null || (Array.isArray(counts) && counts.length === 2
+            && counts.every(value => Number.isSafeInteger(value) && value >= 0));
+        const validMissingCalculator = sample.collection_missing_calculator === undefined
+            || typeof sample.collection_missing_calculator === "boolean";
+        if (!validHistory || !validCounts || !validMissingCalculator || !fresh) {
+            return { species_history: null, pc_counts: null };
+        }
+        return {
+            species_history: history && targetName === history.name ? history : null,
+            pc_counts: counts,
+            ...(typeof sample.collection_missing_calculator === "boolean"
+                ? { collection_missing_calculator: sample.collection_missing_calculator } : {}),
+        };
+    };
+    const collectionBlocker = panel => {
+        if (document.querySelector('.hud-auto-panel.open, [data-panel="auto"], [data-panel="settings"]')) {
+            return "summary_effects_settings";
+        }
+        if (textElements(".zone-fade.on, .zone-loading, .reconnect:not(.ok):not(.out), .hud-quick button.back").length) {
+            return "summary_effects_activity";
+        }
+        const wrapper = panel?.closest(".modal");
+        const belongsToVisit = element => element === panel || element === wrapper
+            || (wrapper && wrapper.contains(element) && element.matches("#pc-filters"));
+        if (screenPanels().some(element => !belongsToVisit(element))) return "summary_effects_panel";
+        if (textElements(awayBlockers).some(element => !belongsToVisit(element))) {
+            return "summary_effects_overlay";
+        }
+        if (textElements(transactionPanels).some(element => {
+            if (element.matches(".mk-ask, .mart-buy-confirm, .mart-batch-confirm, .mart-special, .mart-confirm, "
+                + ".pcx-sale-note, .mart-run, .mart-result, [role=alertdialog]")) return true;
+            return !belongsToVisit(element);
+        })) return "summary_effects_panel";
+        return null;
+    };
+    const collectionSafe = (visit, panel = null) => {
+        const now = Date.now();
+        const deadline = visit?.cleanupMode
+            ? visit.cleanupPhaseDeadlineAt ?? visit.cleanupDeadlineAt
+            : visit?.phaseDeadline ?? visit?.deadlineAt;
+        if (!visit || visit.interrupted || !visit.nativeReserved || !handlingRequest
+            || !isCurrentDocument() || visit.token !== documentToken || visit.href !== documentHref
+            || visit.character !== readCharacter() || !lastIdentity || document.readyState !== "complete"
+            || document.visibilityState !== "visible" || reloading || drawer?.isOpen?.()
+            || marketHasPending() || now < quietUntil || !Number.isFinite(deadline) || now >= deadline
+            || document.querySelector(':is(input, textarea, [contenteditable]):focus')
+            ) return false;
+        if (collectionBlocker(panel)) return false;
+        const wrapper = panel?.closest(".modal");
+        return !panel || (isVisible(panel) && wrapper && (!visit.wrapper || visit.wrapper === wrapper));
+    };
+    const waitForCollection = async (visit, read, panelForSafety = null, milliseconds = 1400) => {
+        const overallDeadline = visit?.cleanupMode
+            ? visit.cleanupPhaseDeadlineAt ?? visit.cleanupDeadlineAt
+            : visit?.phaseDeadline ?? visit?.deadlineAt;
+        const deadline = Math.min(Date.now() + milliseconds, overallDeadline ?? 0);
+        do {
+            const panel = panelForSafety?.() ?? null;
+            if (!collectionSafe(visit, panel)) return null;
+            const value = read();
+            if (value !== null && value !== undefined && value !== false) return value;
+            await new Promise(resolve => setTimeout(resolve, 35));
+        } while (Date.now() < deadline);
+        if (!collectionSafe(visit, panelForSafety?.() ?? null)) return null;
+        return read();
+    };
+    const collectionCount = text => {
+        const count = onlyUiInteger(text);
+        return Number.isSafeInteger(count) && count >= 0 ? count : null;
+    };
+    const collectionPageInfo = (panel, total) => {
+        const pages = Math.max(1, Math.ceil(total / 40));
+        if (pages > COLLECTION_MAX_PAGES) return null;
+        const statuses = [...panel.querySelectorAll(".t5-pc-pages > b")].filter(isVisible).map(status => {
+            const parts = normalize(status.textContent).split(/\s*\/\s*/u);
+            if (parts.length !== 2) return null;
+            const page = collectionCount(parts[0]);
+            const count = collectionCount(parts[1]);
+            return page && count ? { page, pages: count } : null;
+        });
+        if (pages === 1 && !statuses.length) return { page: 1, pages };
+        if (!statuses.length || statuses.length > 2 || statuses.some(status => !status
+            || status.pages !== pages || status.page < 1 || status.page > pages
+            || status.page !== statuses[0]?.page)) return null;
+        return statuses[0];
+    };
+    const collectionPage = (panel, expectedPage, total) => {
+        const box = panel.querySelector('[data-pc-zone="box"]');
+        const count = collectionCount(box?.querySelector(".t5-count")?.textContent);
+        const info = box && count === total ? collectionPageInfo(panel, total) : null;
+        if (!info || info.page !== expectedPage) return null;
+        const cards = [...box.querySelectorAll(".t5-mon[data-pc]")].filter(isVisible);
+        const expectedCards = total ? Math.min(40, total - (expectedPage - 1) * 40) : 0;
+        if (cards.length !== expectedCards) return null;
+        const parsed = [];
+        for (const card of cards) {
+            const id = card.dataset.pc;
+            const tiers = [...card.classList].filter(value => /^t[1-5]$/u.test(value));
+            const tier = tiers.length === 1 ? Number(tiers[0].slice(1)) : 0;
+            if (!id || id.length > 128 || /\p{Cc}/u.test(id) || !tier) return null;
+            parsed.push({ id, tier });
+        }
+        return { panel, info, parsed };
+    };
+    const collectionCloseButton = panel => {
+        const buttons = [...panel.querySelectorAll(':scope > .band > button.close[aria-label="Fechar"]')]
+            .filter(button => isVisible(button) && enabled(button));
+        return buttons.length === 1 ? buttons[0] : null;
+    };
+    const closeCollectionWindow = async (visit, panel, wrapper) => {
+        if (!panel || !wrapper || !wrapper.isConnected || !wrapper.classList.contains("open")
+            || !collectionSafe(visit, panel) || panel.closest(".modal") !== wrapper) return false;
+        const close = collectionCloseButton(panel);
+        if (!close) return false;
+        close.click();
+        const overallDeadline = visit.cleanupMode ? visit.cleanupPhaseDeadlineAt ?? visit.cleanupDeadlineAt
+            : visit.phaseDeadline ?? visit.deadlineAt;
+        const deadline = Math.min(Date.now() + 500, overallDeadline);
+        while (Date.now() < deadline) {
+            if (visit.interrupted || !isCurrentDocument() || visit.token !== documentToken
+                || visit.href !== documentHref || visit.character !== readCharacter()) return false;
+            if (!wrapper.isConnected || !wrapper.classList.contains("open")) return true;
+            await new Promise(resolve => setTimeout(resolve, 35));
+        }
+        return !wrapper.isConnected || !wrapper.classList.contains("open");
+    };
+    const samplePcCounts = async visit => {
+        if (!collectionSafe(visit)) return null;
+        const launchers = textElements('.hud-topbar button[data-act="pc"]', enabled);
+        if (launchers.length !== 1) return null;
+        visit.phaseDeadline = Math.min(visit.deadlineAt, Date.now() + COLLECTION_PC_BUDGET);
+        let wrapper = null;
+        let firstPage = null;
+        let complete = false;
+        const counts = [0, 0];
+        const ids = new Set();
+        try {
+            launchers[0].click();
+            let panel = await waitForCollection(visit, collectionPcWindow, collectionPcWindow, 1800);
+            if (!panel) return null;
+            wrapper = panel.closest(".modal");
+            visit.wrapper = wrapper;
+            if (!wrapper || !collectionSafe(visit, panel)) return null;
+            const box = panel.querySelector('[data-pc-zone="box"]');
+            const total = collectionCount(box?.querySelector(".t5-count")?.textContent);
+            if (total === null || Math.ceil(total / 40) > COLLECTION_MAX_PAGES) return null;
+            const filter = panel.querySelector("button[data-pc-filters]");
+            const selected = panel.querySelector("button[data-pc-select]");
+            if ((total > 0 && (!filter || filter.getAttribute("aria-expanded") !== "false"
+                || filter.classList.contains("on") || filter.querySelector(".t5-pc-fn")))
+                || (selected && selected.getAttribute("aria-pressed") === "true")
+                || panel.querySelector("#pc-filters, .pcx-sale, .pcx-sale-note, .mart-batch-confirm, .mart-confirm")) return null;
+            const first = collectionPage(panel, 1, total);
+            if (!first) return null;
+            firstPage = first.info.page;
+            for (let page = 1; page <= first.info.pages; page++) {
+                if (!collectionSafe(visit, panel)) return null;
+                panel = collectionPcWindow();
+                const view = panel && collectionPage(panel, page, total);
+                if (!view) return null;
+                for (const card of view.parsed) {
+                    if (ids.has(card.id)) return null;
+                    ids.add(card.id);
+                    if (card.tier === 1) counts[0]++;
+                    else if (card.tier === 2) counts[1]++;
+                }
+                if (page < view.info.pages) {
+                    const next = [...panel.querySelectorAll('[data-pc-page="1"]')]
+                        .filter(button => enabled(button) && isVisible(button))
+                        .find(button => !button.closest(".is-bottom"))
+                        ?? [...panel.querySelectorAll('[data-pc-page="1"]')]
+                            .find(button => enabled(button) && isVisible(button));
+                    if (!next) return null;
+                    next.click();
+                    const nextPage = page + 1;
+                    const moved = await waitForCollection(visit, () => {
+                        const current = collectionPcWindow();
+                        const read = current && collectionPage(current, nextPage, total);
+                        return read ? read : null;
+                    }, collectionPcWindow, 1200);
+                    if (!moved) return null;
+                    panel = moved.panel;
+                }
+            }
+            complete = ids.size === total && counts.every(Number.isSafeInteger);
+            if (!complete) return null;
+            return counts;
+        } finally {
+            visit.cleanupMode = true;
+            const phaseDeadline = Math.min(visit.cleanupDeadlineAt, Date.now() + 350);
+            visit.cleanupPhaseDeadlineAt = phaseDeadline;
+            let panel = collectionPcWindow();
+            if (firstPage && panel && wrapper && panel.closest(".modal") === wrapper
+                && !visit.interrupted && collectionSafe(visit, panel)) {
+                let info = collectionPageInfo(panel, collectionCount(
+                    panel.querySelector('[data-pc-zone="box"] .t5-count')?.textContent,
+                ));
+                let steps = 0;
+                while (info && info.page > firstPage && steps++ < COLLECTION_MAX_PAGES
+                    && Date.now() < phaseDeadline) {
+                    const previous = [...panel.querySelectorAll('[data-pc-page="-1"]')]
+                        .filter(button => enabled(button) && isVisible(button))
+                        .find(button => !button.closest(".is-bottom"))
+                        ?? [...panel.querySelectorAll('[data-pc-page="-1"]')]
+                            .find(button => enabled(button) && isVisible(button));
+                    if (!previous) break;
+                    const expected = info.page - 1;
+                    previous.click();
+                    const moved = await waitForCollection(visit, () => {
+                        const current = collectionPcWindow();
+                        const count = collectionCount(current?.querySelector('[data-pc-zone="box"] .t5-count')?.textContent);
+                        const currentInfo = current && count !== null ? collectionPageInfo(current, count) : null;
+                        return currentInfo?.page === expected ? { panel: current, info: currentInfo } : null;
+                    }, collectionPcWindow, 1200);
+                    if (!moved) break;
+                    panel = moved.panel;
+                    info = moved.info;
+                }
+            }
+            visit.cleanupPhaseDeadlineAt = null;
+            panel = collectionPcWindow();
+            if (panel && wrapper && panel.closest(".modal") === wrapper
+                && await closeCollectionWindow(visit, panel, wrapper)) {
+                visit.wrapper = null;
+            }
+            visit.cleanupMode = false;
+            visit.phaseDeadline = visit.deadlineAt;
+        }
+    };
+    const historyPanelSnapshot = panel => {
+        const tabs = [...panel.querySelectorAll("button[data-cmg-tab]")];
+        const activeTab = tabs.filter(tab => tab.getAttribute("aria-selected") === "true");
+        const query = panel.querySelectorAll("input[data-cmg-q]");
+        const order = panel.querySelectorAll("select[data-cmg-order]");
+        const missing = panel.querySelectorAll("input[data-cmg-missing]");
+        const all = panel.querySelectorAll("input[data-cmg-all]");
+        const pageText = panel.querySelector(".cmg-pg-t")?.textContent;
+        const pageMatch = /^\s*(\d+)\s*\/\s*(\d+)\s*$/u.exec(normalize(pageText));
+        if (tabs.length !== 2 || activeTab.length !== 1 || query.length !== 1 || order.length !== 1
+            || missing.length !== 1 || all.length !== 1) return null;
+        return {
+            tab: activeTab[0].dataset.cmgTab,
+            query: query[0].value,
+            order: order[0].value,
+            missing: missing[0].checked,
+            all: all[0].checked,
+            page: pageMatch ? Number(pageMatch[1]) - 1 : 0,
+        };
+    };
+    const setCollectionInput = (panel, selector, value, eventName) => {
+        const controls = panel?.querySelectorAll(selector) ?? [];
+        if (controls.length !== 1) return false;
+        const control = controls[0];
+        if (eventName === "checked") {
+            if (control.checked === value) return true;
+            control.checked = value;
+            control.dispatchEvent(new Event("change", { bubbles: true }));
+        } else {
+            if (control.value === value) return true;
+            control.value = value;
+            control.dispatchEvent(new Event(eventName, { bubbles: true }));
+        }
+        return true;
+    };
+    const restoreHistoryPanel = async (visit, snapshot, wrapper) => {
+        if (!snapshot || !wrapper?.isConnected || visit.interrupted) return false;
+        let panel = collectionHistoryWindow();
+        if (!panel || panel.closest(".modal") !== wrapper || !collectionSafe(visit, panel)) return false;
+        if (panel.querySelector("[data-cmg-back]")) {
+            const back = panel.querySelectorAll("[data-cmg-back]");
+            if (back.length !== 1) return false;
+            back[0].click();
+            panel = await waitForCollection(visit, () => collectionHistoryWindow()?.querySelector("input[data-cmg-q]")
+                ? collectionHistoryWindow() : null, collectionHistoryWindow);
+            if (!panel) return false;
+        }
+        let tab = panel.querySelector(`button[data-cmg-tab="${snapshot.tab}"]`);
+        if (!tab) return false;
+        if (tab.getAttribute("aria-selected") !== "true") {
+            tab.click();
+            panel = await waitForCollection(visit, () => {
+                const current = collectionHistoryWindow();
+                return current?.querySelector(`button[data-cmg-tab="${snapshot.tab}"][aria-selected="true"]`)
+                    ? current : null;
+            }, collectionHistoryWindow);
+            if (!panel) return false;
+        }
+        if (!setCollectionInput(panel, "input[data-cmg-q]", snapshot.query, "input")) return false;
+        panel = await waitForCollection(visit, () => {
+            const current = collectionHistoryWindow();
+            return current?.querySelector("input[data-cmg-q]")?.value === snapshot.query ? current : null;
+        }, collectionHistoryWindow);
+        if (!panel) return false;
+        if (!setCollectionInput(panel, "select[data-cmg-order]", snapshot.order, "change")
+            || !setCollectionInput(panel, "input[data-cmg-missing]", snapshot.missing, "checked")
+            || !setCollectionInput(panel, "input[data-cmg-all]", snapshot.all, "checked")) return false;
+        panel = await waitForCollection(visit, () => {
+            const current = collectionHistoryWindow();
+            const order = current?.querySelector("select[data-cmg-order]");
+            const missing = current?.querySelector("input[data-cmg-missing]");
+            const all = current?.querySelector("input[data-cmg-all]");
+            return order?.value === snapshot.order && missing?.checked === snapshot.missing
+                && all?.checked === snapshot.all ? current : null;
+        }, collectionHistoryWindow);
+        if (!panel) return false;
+        let page = panel.querySelector(".cmg-pg-t")?.textContent;
+        let currentPage = /^\s*(\d+)\s*\/\s*(\d+)\s*$/u.exec(normalize(page));
+        let steps = 0;
+        while (currentPage && Number(currentPage[1]) - 1 !== snapshot.page
+            && steps++ < COLLECTION_MAX_PAGES && collectionSafe(visit, panel)) {
+            const direction = Number(currentPage[1]) - 1 < snapshot.page ? 1 : -1;
+            const button = [...panel.querySelectorAll(`[data-cmg-pg="${Number(currentPage[1]) - 1 + direction}"]`)]
+                .find(candidate => enabled(candidate) && isVisible(candidate));
+            if (!button) return false;
+            const expected = Number(currentPage[1]) + direction;
+            button.click();
+            panel = await waitForCollection(visit, () => {
+                const current = collectionHistoryWindow();
+                const value = /^\s*(\d+)\s*\/\s*(\d+)\s*$/u.exec(normalize(
+                    current?.querySelector(".cmg-pg-t")?.textContent,
+                ));
+                return value && Number(value[1]) === expected ? current : null;
+            }, collectionHistoryWindow);
+            if (!panel) return false;
+            page = panel.querySelector(".cmg-pg-t")?.textContent;
+            currentPage = /^\s*(\d+)\s*\/\s*(\d+)\s*$/u.exec(normalize(page));
+        }
+        return Boolean(!currentPage || Number(currentPage[1]) - 1 === snapshot.page);
+    };
+    const sampleSpeciesHistory = async (visit, targetName) => {
+        if (!collectionSafe(visit)) return null;
+        visit.phaseDeadline = visit.deadlineAt;
+        const menuButtons = textElements("button.hud-pmenu-btn", enabled);
+        if (menuButtons.length !== 1 || document.querySelector("#hud-pmenu.open")) return null;
+        let menu = null;
+        let panel = null;
+        let wrapper = null;
+        let snapshot = null;
+        let historyWasOpen = null;
+        let result = null;
+        try {
+            menuButtons[0].click();
+            menu = await waitForCollection(visit, () => {
+                const menus = [...document.querySelectorAll("#hud-pmenu.open")].filter(isVisible);
+                return menus.length === 1 ? menus[0] : null;
+            });
+            if (!menu) return null;
+            const entries = [...menu.querySelectorAll('button[data-act="catchManage"]')]
+                .filter(button => isVisible(button) && enabled(button));
+            if (entries.length !== 1 || !collectionSafe(visit)) return null;
+            entries[0].click();
+            panel = collectionHistoryWindow()
+                ?? await waitForCollection(visit, collectionHistoryWindow, collectionHistoryWindow, 1200);
+            if (!panel) return null;
+            wrapper = panel.closest(".modal");
+            visit.wrapper = wrapper;
+            if (!wrapper || !collectionSafe(visit, panel)) return null;
+            snapshot = historyPanelSnapshot(panel);
+            if (!snapshot) return null;
+
+            // The public manager requests dexLog on open; wait for that reply to replace the rendered view.
+            const initial = panel.querySelector(".cmg");
+            if (!initial) return null;
+            panel = await waitForCollection(visit, () => {
+                const current = collectionHistoryWindow();
+                const view = current?.querySelector(".cmg");
+                return view && view !== initial ? current : null;
+            }, collectionHistoryWindow, 2500);
+            if (!panel) return null;
+            let current = panel;
+            if (snapshot.missing) {
+                if (!setCollectionInput(current, "input[data-cmg-missing]", false, "checked")) return null;
+                current = await waitForCollection(visit, () => collectionHistoryWindow(), collectionHistoryWindow);
+                if (!current) return null;
+            }
+            if (snapshot.query !== targetName
+                && !setCollectionInput(current, "input[data-cmg-q]", targetName, "input")) return null;
+            current = await waitForCollection(visit, () => {
+                const view = collectionHistoryWindow();
+                return view?.querySelector("input[data-cmg-q]")?.value === targetName ? view : null;
+            }, collectionHistoryWindow);
+            if (!current) return null;
+            let shinyTab = current.querySelectorAll('button[data-cmg-tab="s"]');
+            if (shinyTab.length !== 1 || !enabled(shinyTab[0])) return null;
+            if (shinyTab[0].getAttribute("aria-selected") !== "true") {
+                shinyTab[0].click();
+                current = await waitForCollection(visit, () => {
+                    const view = collectionHistoryWindow();
+                    return view?.querySelector('button[data-cmg-tab="s"][aria-selected="true"]') ? view : null;
+                }, collectionHistoryWindow);
+                if (!current) return null;
+            }
+            const rows = [...current.querySelectorAll("button.cmg-tr[data-cmg-dex]")].filter(isVisible);
+            const matches = rows.filter(row => collectionFoldName(
+                row.querySelector(".cmg-mon-x > strong")?.textContent,
+            ) === collectionFoldName(targetName));
+            if (matches.length !== 1 || !enabled(matches[0])) return null;
+            const dex = matches[0].dataset.cmgDex;
+            if (!/^\d{1,4}$/u.test(dex)) return null;
+            matches[0].click();
+            current = await waitForCollection(visit, () => {
+                const view = collectionHistoryWindow();
+                return view?.querySelector(".cmg-calc-panel") ? view : null;
+            }, collectionHistoryWindow);
+            if (!current) return null;
+            const calculator = current.querySelectorAll(".cmg-calc-panel");
+            if (calculator.length !== 1) return null;
+            const calc = calculator[0];
+            const heading = calc.querySelector(".cmg-calc-identity > strong");
+            const number = calc.querySelector(".cmg-calc-number");
+            const variant = calc.querySelector(".cmg-calc-hero.shiny");
+            if (!heading || !number || !variant
+                || collectionFoldName(heading.textContent) !== collectionFoldName(targetName)
+                || collectionCount(number.textContent) !== collectionCount(dex)) return null;
+            if (calc.classList.contains("cmg-calc-locked")) {
+                visit.collectionMissingCalculator = true;
+                return null;
+            }
+            visit.collectionMissingCalculator = false;
+            const histories = calc.querySelectorAll('details[data-cmg-section="history"]');
+            if (histories.length !== 1) return null;
+            const history = histories[0];
+            historyWasOpen = history.open;
+            if (!history.open) {
+                const summaries = history.querySelectorAll(":scope > summary");
+                if (summaries.length !== 1) return null;
+                summaries[0].click();
+            }
+            const metrics = [...history.querySelectorAll(".cmg-calc-history .cmg-calc-metric")]
+                .filter(isVisible);
+            const metric = label => metrics.filter(item => normalize(
+                item.querySelector(".cmg-metric-label")?.textContent,
+            ) === label);
+            const seenMetrics = metric("Vistos");
+            const caughtMetrics = metric("Capturados");
+            const seen = collectionCount(seenMetrics[0]?.querySelector("strong")?.textContent);
+            const caught = collectionCount(caughtMetrics[0]?.querySelector("strong")?.textContent);
+            if (seenMetrics.length !== 1 || caughtMetrics.length !== 1 || seen === null || caught === null) return null;
+            result = { name: targetName, seen, caught };
+            return result;
+        } finally {
+            visit.cleanupMode = true;
+            visit.cleanupPhaseDeadlineAt = Math.min(visit.cleanupDeadlineAt, Date.now() + 350);
+            panel = collectionHistoryWindow();
+            const details = panel?.querySelectorAll('details[data-cmg-section="history"]') ?? [];
+            if (details.length === 1 && historyWasOpen !== null && details[0].open !== historyWasOpen
+                && !visit.interrupted && collectionSafe(visit, panel)) {
+                details[0].querySelector(":scope > summary")?.click();
+            }
+            if (!visit.interrupted && snapshot && wrapper?.isConnected) {
+                await restoreHistoryPanel(visit, snapshot, wrapper);
+            }
+            visit.cleanupPhaseDeadlineAt = null;
+            panel = collectionHistoryWindow();
+            if (panel && wrapper && panel.closest(".modal") === wrapper) {
+                await closeCollectionWindow(visit, panel, wrapper);
+            } else if (menu?.isConnected && menu.classList.contains("open")
+                && !visit.interrupted && collectionSafe(visit)) {
+                const toggle = textElements("button.hud-pmenu-btn", enabled);
+                if (toggle.length === 1) toggle[0].click();
+            }
+            visit.wrapper = null;
+            visit.cleanupMode = false;
+        }
+    };
+    const runCollectionSample = async (character, request, nativeVisit = null) => {
+        const now = Date.now();
+        if (collectionVisit || now - lastCollectionAttemptAt < COLLECTION_SAMPLE_INTERVAL
+            || nativeMechanicsVisit
+            || sendingSummary?.token === documentToken || !lastIdentity || !character
+            || !isCurrentDocument() || readCharacter() !== character || document.visibilityState !== "visible"
+            || document.readyState !== "complete" || !handlingRequest || reloading || drawer?.isOpen?.()
+            || marketHasPending() || now < quietUntil
+            || document.querySelector(':is(input, textarea, [contenteditable]):focus')
+            || collectionBlocker(null)) return false;
+        const visit = {
+            character, token: documentToken, href: documentHref,
+            nativeReserved: true, request, nativeVisit, interrupted: false,
+            deadlineAt: now + COLLECTION_SAMPLE_BUDGET,
+            cleanupDeadlineAt: now + COLLECTION_SAMPLE_BUDGET + COLLECTION_CLEANUP_BUDGET,
+        };
+        lastCollectionAttemptAt = now;
+        collectionVisit = visit;
+        const targetName = collectionTargetName();
+        let pcCounts = null;
+        let speciesHistory = null;
+        try {
+            pcCounts = await samplePcCounts(visit);
+            if (!visit.interrupted && collectionSafe(visit)) {
+                const currentName = collectionTargetName();
+                speciesHistory = currentName && currentName === targetName
+                    ? await sampleSpeciesHistory(visit, currentName) : null;
+            }
+        } catch {
+            // A failed public UI read is represented as an unavailable sample below.
+        } finally {
+            const validScope = !visit.interrupted && isCurrentDocument() && visit.token === documentToken
+                && visit.href === documentHref && visit.character === readCharacter();
+            if (validScope) {
+                visit.cleanupMode = true;
+                const lingeringPc = collectionPcWindow();
+                const lingeringHistory = collectionHistoryWindow();
+                if (lingeringPc && visit.wrapper === lingeringPc.closest(".modal")) {
+                    await closeCollectionWindow(visit, lingeringPc, visit.wrapper);
+                } else if (lingeringHistory && visit.wrapper === lingeringHistory.closest(".modal")) {
+                    await closeCollectionWindow(visit, lingeringHistory, visit.wrapper);
+                }
+                visit.wrapper = null;
+                visit.cleanupMode = false;
+                const currentTarget = collectionTargetName();
+                collectionPublication = {
+                    character, token: visit.token, href: visit.href, at: Date.now(),
+                    species_history: speciesHistory && currentTarget === speciesHistory.name
+                        ? speciesHistory : null,
+                    pc_counts: pcCounts,
+                    ...(typeof visit.collectionMissingCalculator === "boolean"
+                        ? { collection_missing_calculator: visit.collectionMissingCalculator } : {}),
+                };
+                if (sendingSummary?.token === documentToken) sendingSummary.again = true;
+                else void publishSummary();
+            }
+            if (collectionVisit === visit) collectionVisit = null;
+        }
+        return true;
+    };
     let sendingSummary = null;
     const publishSummary = async (tick = false, effectsOverride = null) => {
         if (!isCurrentDocument()) return false;
@@ -710,6 +1277,10 @@
                 ? "summary_effects_hidden"
                 : "summary_effects_not_ready");
             return false;
+        }
+        if (collectionPublication && (collectionPublication.character !== character
+            || collectionPublication.token !== documentToken || collectionPublication.href !== documentHref)) {
+            collectionPublication = null;
         }
         if (sendingSummary?.token === documentToken) {
             if (tick) {
@@ -759,10 +1330,14 @@
             const target = name && Number.isInteger(level) && level > 0 && level <= 0xffffffff
                 ? { name, level, sprite: null } : null;
             const missing = missingCalculator();
-            if (effects.length !== 5 && !hunt && !target && !missing && !reportedMissingCalculator) return false;
+            if (effects.length !== 5 && !hunt && !target && !missing && !reportedMissingCalculator
+                && !collectionPublication) return false;
             const latest = {
                 effects: effects.length === 5 ? effects : [], boosts, hunt, hunt_target: target, missing_calculator: missing,
             };
+            const collection = collectionFields(collectionPublication, character, token, documentHref,
+                target?.name ?? null, Date.now());
+            if (collection) Object.assign(latest, collection);
             const serialized = JSON.stringify([character, latest]);
             if (serialized === lastSummary && Date.now() - publishedSummaryAt < 60_000) return true;
             const reply = await chrome.runtime.sendMessage({
@@ -772,6 +1347,10 @@
                 lastSummary = serialized;
                 reportedMissingCalculator = !!missing;
                 publishedSummaryAt = Date.now();
+                if (collectionPublication && collectionPublication.token === token
+                    && collectionPublication.character === character && collectionPublication.href === documentHref) {
+                    collectionPublication = null;
+                }
                 return true;
             }
             return false;

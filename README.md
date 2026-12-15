@@ -33,7 +33,7 @@ A publicação estável usa uma tag `vMAJOR.MINOR.PATCH` sobre um commit present
 
 ## Envio opcional de erros
 
-Em uma instalação configurada para receber relatos, rode `./run --telemetria ativar` para autorizar o envio de falhas de consulta do atualizador. Use `./run --telemetria status` para consultar e `./run --telemetria desativar` para revogar. O envio começa desativado. O relato contém código, componente, etapa, versão do Hub e plataforma. [Configuração da fila e do receptor](automation/README.md).
+Em uma instalação configurada para receber relatos, rode `./run --telemetria ativar` para autorizar o envio de falhas do atualizador, de compras, de vendas e da confirmação de recibos. Use `./run --telemetria status` para consultar e `./run --telemetria desativar` para revogar. O envio começa desativado. O relato contém código, componente, etapa, versão do Hub e plataforma. [Configuração da fila e do receptor](automation/README.md).
 
 ## Testes
 

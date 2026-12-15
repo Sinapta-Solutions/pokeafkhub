@@ -431,6 +431,93 @@ const confirmInDocument = (documentToken, character,
     response => setTimeout(() => resolve(response), 0));
 });
 
+async function verifyCollectionVisit(token) {
+    const frame = () => messages.findLast(m => m.summary?.pc_counts !== undefined)?.summary;
+    const sheet = (name, html) => {
+        modal.hidden = false;
+        modal.classList.add("open");
+        modal.innerHTML = `<section class="sheet" data-win="${name}"><header class="band">
+            <button class="close" aria-label="Fechar">×</button></header>${html}</section>`;
+        $(".close").onclick = close;
+    };
+    const pc = $(".hud-topbar [data-act=pc]");
+    pc.onclick = () => sheet("pc", `<button data-pc-filters aria-expanded="false">Filtros</button>
+        <section data-pc-zone="party"><button class="t5-mon t1" data-pc="team">Equipe</button></section>
+        <section data-pc-zone="box"><span class="t5-count">3</span>
+        <button class="t5-mon t1" data-pc="a">A</button><button class="t5-mon t1" data-pc="b">B</button>
+        <button class="t5-mon t2" data-pc="c">C</button></section>`);
+    hud.insertAdjacentHTML("beforeend", '<button class="hud-pmenu-btn">Menu</button><div id="hud-pmenu" hidden><button data-act="catchManage">Gerenciar captura</button></div>');
+    const menu = $("#hud-pmenu");
+    $(".hud-pmenu-btn").onclick = () => { menu.hidden = !menu.classList.toggle("open"); };
+    const name = $(".target .name").title;
+    let shiny = false, query = "", locked = false;
+    const list = () => {
+        sheet("capman", `<div class="cmg">
+            <button data-cmg-tab="n" aria-selected="${!shiny}">Comum</button>
+            <button data-cmg-tab="s" aria-selected="${shiny}">Shiny</button>
+            <input data-cmg-q><select data-cmg-order><option>Ordem</option></select>
+            <input type="checkbox" data-cmg-missing><input type="checkbox" data-cmg-all>
+            <button class="cmg-tr" data-cmg-dex="3"><span class="cmg-mon-x"><strong>${name}</strong></span></button>
+            </div>`);
+        $("[data-cmg-q]").value = query;
+        $("[data-cmg-q]").oninput = e => { query = e.target.value; };
+        for (const tab of modal.querySelectorAll("[data-cmg-tab]")) {
+            tab.onclick = () => { shiny = tab.dataset.cmgTab === "s"; list(); };
+        }
+        $(".cmg-tr").onclick = () => {
+            const metric = (label, count) => `<div class="cmg-calc-metric"><span class="cmg-metric-label">${label}</span><strong>${count}</strong></div>`;
+            sheet("capman", `<div class="cmg"><button data-cmg-back>Voltar</button>
+                <div class="cmg-calc-panel${locked ? " cmg-calc-locked" : ""}"><div class="cmg-calc-hero ${shiny ? "shiny" : ""}">
+                <span class="cmg-calc-number">#003</span><div class="cmg-calc-identity"><strong>${name}</strong></div></div>
+                <details data-cmg-section="history"><summary>Histórico</summary>
+                <div class="cmg-calc-history">${metric("Vistos", "1.245")}${metric("Capturados", "0")}</div>
+                </details></div></div>`);
+            $("[data-cmg-back]").onclick = list;
+        };
+    };
+    $("[data-act=catchManage]").onclick = () => {
+        $(".hud-pmenu-btn").click();
+        list();
+        setTimeout(list, 40);
+    };
+    const probe = () => confirmInDocument(token, "Évoli训练", {
+        action: "summary_effects", step: "open", origin: location.origin,
+        document_token: token, document_href: location.href,
+    });
+    equal(await probe(), { id: 21, ok: { done: true } }, "collection visit");
+    const sample = frame();
+    equal(sample?.collection_missing_calculator, false, "unlocked species history");
+    equal(sample?.pc_counts, [2, 1], "PC excludes the team");
+    equal(sample?.species_history, { name, seen: 1245, caught: 0 }, "current species Shiny history");
+    expect(!shiny && !query && modal.hidden && menu.hidden, "collection visit restored the game");
+    await new Promise(resolve => setTimeout(resolve, 61000));
+    locked = true;
+    await probe();
+    equal(frame()?.collection_missing_calculator, true, "locked species history");
+    equal(frame()?.species_history, null, "no counters published for locked history");
+    expect(modal.hidden && menu.hidden, "locked sheet closed");
+
+    await new Promise(resolve => setTimeout(resolve, 61000));
+    let pages = 0;
+    const slowPage = page => {
+        pages++;
+        sheet("pc", `<button data-pc-filters aria-expanded="false">Filtros</button>
+            <div class="t5-pc-pages"><b>${page}/4</b><button data-pc-page="1">Next</button></div>
+            <section data-pc-zone="box"><span class="t5-count">160</span>
+            ${Array.from({length:40}, (_, i) => `<button class="t5-mon t1" data-pc="${page}-${i}">A</button>`).join("")}</section>`);
+        $("[data-pc-page]").onclick = () => {
+            if (page < 3) setTimeout(() => slowPage(page + 1), 1000);
+        };
+    };
+    pc.onclick = () => slowPage(1);
+    await probe();
+    equal(pages, 3, "PC budget elapsed during pagination");
+    expect(modal.hidden, "PC closed after read deadline");
+    equal(frame()?.pc_counts, null, "incomplete PC is unavailable");
+    equal([boughtCount, soldCount, restoreCount], [0, 0, 0], "collection query left Hunt intact");
+    renderHud();
+}
+
 async function verifyAwayRecovery() {
     const counters = [boughtCount, soldCount, restoreCount];
     const clicks = [];
@@ -560,6 +647,8 @@ async function verifyAwayRecovery() {
 
         if (locale === "pt-BR") {
             equal(summary.missing_calculator, null, "closed Capture panel");
+            await verifyCollectionVisit(liveDocumentToken);
+            output.textContent += "collection visit and species history PASS\n";
             await verifyAwayRecovery();
             openModal(`<div class="mc"><div class="mc-main"><div class="mc-hero" data-section="capture"></div>
                 <div class="mc-page"><div class="mc-stats"><div class="mc-stat is-text has-art">

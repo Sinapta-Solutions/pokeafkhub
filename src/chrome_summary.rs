@@ -1500,9 +1500,9 @@ impl Collection {
     fn render(&self, data: &DashboardData, orders: &[OrderEntry], calculator_missing: bool) {
         self.calculator.set_visible(calculator_missing);
         let counts = data
-            .hunt
+            .species_history
             .as_ref()
-            .map(|hunt| [hunt.shiny_seen, hunt.shiny_caught])
+            .map(|history| [Some(history.seen), Some(history.caught)])
             .unwrap_or_default();
         for (label, count) in self.shiny.iter().zip(counts) {
             label.set_text(&count.map_or_else(|| "—".into(), |count| count.to_string()));

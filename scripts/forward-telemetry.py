@@ -2,6 +2,7 @@
 """Forward only canonical intake events from the authorized private queue."""
 import hashlib
 import hmac
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -43,7 +44,10 @@ class NoRedirect(request.HTTPRedirectHandler):
         return None
 
 
-def verify_build(build, open_url=None):
+def verify_build(build, open_url=None, *, local_build=None):
+    # The private queue may also track one explicitly approved local dev build.
+    if build.startswith("dev-") and build == local_build:
+        return
     if open_url is None:
         open_url = request.build_opener(NoRedirect()).open
     url = "https://api.github.com/repos/Sinapta-Solutions/pokeafkhub/releases/tags/" + parse.quote(build, safe="")
@@ -78,7 +82,8 @@ def deliver(url, secret, event, open_url=None, wait=time.sleep):
                     if outcome in {"accepted", "duplicate"}:
                         return
                     if outcome is None:
-                        delivery = json.loads(response.read(1024)).get("deliveryId")
+                        reply = json.loads(response.read(1024))
+                        delivery = reply.get("deliveryId") if isinstance(reply, dict) else None
                         if isinstance(delivery, str) and delivery.startswith("delivery:relay:"):
                             return
                 raise ValueError("O receptor não aceitou o relato.")
@@ -86,7 +91,7 @@ def deliver(url, secret, event, open_url=None, wait=time.sleep):
             exc.close()
             if exc.code not in {429, 500, 502, 503, 504}:
                 raise ValueError(f"O receptor recusou o relato (HTTP {exc.code}).") from None
-        except (error.URLError, TimeoutError):
+        except (error.URLError, TimeoutError, HTTPException):
             pass
         if attempt < 2:
             wait(2 ** attempt)
@@ -101,7 +106,7 @@ def main():
         with Path(os.environ["GITHUB_EVENT_PATH"]).open() as stream:
             payload = json.load(stream)
         event = envelope(payload, queue, os.environ["POKEHUB_INTAKE_ACTOR"], datetime.now(timezone.utc))
-        verify_build(event["build"])
+        verify_build(event["build"], local_build=os.environ.get("POKEHUB_LOCAL_BUILD"))
         deliver(os.environ["SINABOT_WEBHOOK_URL"], os.environ["SINABOT_WEBHOOK_SECRET"], event)
     except (ValueError, OSError, KeyError, TypeError, AttributeError):
         print("Relato não encaminhado. Confira origem, contrato e disponibilidade do receptor.", file=sys.stderr)

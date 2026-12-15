@@ -19,3 +19,11 @@
 3. Quando a configuração estiver validada, `POKEAFK_DEV_RELEASE_ENABLED=true` permite ao workflow promover um push protegido em `dev`. O cliente dev já verifica o digest e o manifesto antes de oferecer **Atualizar e reiniciar**. Combine a primeira publicação com o responsável pela oferta ativa.
 
 A pasta `automation` contém o modelo da fila privada. A rotina de merge depende de provisionamento na identidade e nas regras da organização.
+
+## Fila de issues com entrega automática
+
+O serviço de usuário `scripts/pokehub-telemetry.service` executa a entrada local e a reconciliação na mesma fila. Instale `serve-telemetry.py` e `telemetry-intake.py` em `~/.local/lib/pokehub-telemetry/`. Use um diretório privado `~/.config/pokeafk-hub/telemetry/` com arquivos de permissão 0600. Em `issues`, guarde uma credencial dedicada com escrita de Issues somente na fila. Em `builds`, liste as versões permitidas, uma por linha. Reinicie o serviço ao atualizar a lista. Essa modalidade dispensa um agendamento separado de drain.
+
+A fila valida o repositório privado e o autor antes de criar a issue. O workflow valida novamente o evento e assina o aviso. Para testar uma edição de desenvolvimento local antes da publicação, defina a variável privada `POKEHUB_LOCAL_BUILD` com a mesma identificação exata autorizada em `builds`. As demais versões precisam de release publicada. O contador de ocorrências fica no SQLite local. Se a credencial estiver ausente ou o GitHub estiver indisponível, a entrada guarda os relatos e tenta publicar a cada 60 segundos. Uma criação sem resposta definitiva passa apenas por consulta até o GitHub confirmar a issue. A entrega HTTP 202 confirma a gravação na fila. Confira separadamente a issue, o resultado da ação e o recebimento pelo SinaBot. Uma falha no webhook pode ser reprocessada pela execução original do GitHub em até 24 horas.
+
+A triagem em uso é somente leitura. O jogador mantém o controle do envio opcional. A fila aceita falhas previstas de atualização, compra, venda e confirmação de recibos.
