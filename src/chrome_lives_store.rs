@@ -4,6 +4,7 @@ use super::{
     program::{HOURS, Kind, Offer},
     *,
 };
+use crate::chrome_lives_auto::TwitchOwner;
 use std::{collections::BTreeSet, time::Duration};
 use webkit6::{WebView, prelude::*};
 
@@ -95,6 +96,26 @@ pub(super) async fn list(view: &WebView, href: &str) -> Option<Vec<Offer>> {
 mod tests {
     use super::*;
     #[test]
+    fn idle_partner_prices_do_not_reopen_chats_every_minute() {
+        let at = Instant::now();
+        let mut a = program::Account::default();
+        let due = |a: &program::Account, minute: u64| a.quote_needed("alpha", at + Duration::from_secs(60 * minute), 1000);
+        assert!(due(&a, 0));
+        a.channels.entry("alpha".into()).or_default().shop_checked = Some(at);
+        assert_eq!((1..=60).filter(|&m| due(&a, m)).count(), 0);
+        a.saved.prefs.automatic = true;
+        a.saved.prefs.enabled = [true, false, false];
+        a.game_sample[0] = Some(990);
+        a.game_until[0] = Some(1400);
+        assert!(!due(&a, 16));
+        a.game_until[0] = Some(1300);
+        assert!(!due(&a, 1));
+        assert!(due(&a, 16));
+        a.channels.get_mut("alpha").unwrap().shop_checked = None;
+        assert!(due(&a, 1));
+    }
+
+    #[test]
     fn official_shop_catalog_rejects_wrong_product_and_duplicate_prices_for_one_package() {
         let offer =
             r#"{"kind":"xp","hours":3,"title":"pokeAFK +10% XP · 3h","cost":800,"available":true}"#;
@@ -175,13 +196,164 @@ impl Target {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct TwitchTarget {
+    account: u8,
+    owner: Rc<()>,
+    account_file: PathBuf,
+    session: NetworkSession,
+    channel: Channel,
+    identity: TwitchOwner,
+    game_key: String,
+}
+
+impl TwitchTarget {
+    fn current(&self, page: &LivesPage) -> bool {
+        let slot = self.account;
+        let Some(i) = slot.checked_sub(1).map(usize::from).filter(|i| *i < 4) else {
+            return false;
+        };
+        let Some(identity) = page.twitch_owner(slot) else {
+            return false;
+        };
+        let states = page.program.borrow();
+        let a = &states[i];
+        identity == self.identity
+            && a.matches_owner(&identity)
+            && Rc::ptr_eq(&a.owner, &self.owner)
+            && a.file.as_ref() == Some(&self.account_file)
+            && a.saved.game_key.as_deref() == Some(self.game_key.as_str())
+            && a.partners.contains(&self.channel.name)
+            && !a.saved.prefs.removed.contains(&self.channel.name)
+            && self.channel.platform == Platform::Twitch
+            && page.media_sessions.borrow()[i].as_ref() == Some(&self.session)
+            && !page
+                .login_owner
+                .get()
+                .is_some_and(|(id, platform)| id == slot && platform == Platform::Twitch)
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum RequestTarget {
+    Game(Target),
+    Twitch(TwitchTarget),
+}
+
+impl RequestTarget {
+    pub(super) fn account(&self) -> u8 {
+        match self {
+            Self::Game(target) => target.scope.account,
+            Self::Twitch(target) => target.account,
+        }
+    }
+
+    pub(super) fn channel(&self) -> &Channel {
+        match self {
+            Self::Game(target) => &target.channel,
+            Self::Twitch(target) => &target.channel,
+        }
+    }
+
+    pub(super) fn session(&self) -> &NetworkSession {
+        match self {
+            Self::Game(target) => &target.session,
+            Self::Twitch(target) => &target.session,
+        }
+    }
+
+    pub(super) fn game_scope(&self) -> Option<&Scope> {
+        match self {
+            Self::Game(target) => Some(&target.scope),
+            Self::Twitch(_) => None,
+        }
+    }
+
+    pub(super) fn is_twitch_only(&self) -> bool {
+        matches!(self, Self::Twitch(_))
+    }
+
+    pub(super) fn current(&self, page: &LivesPage) -> bool {
+        match self {
+            Self::Game(target) => target.current(page),
+            Self::Twitch(target) => target.current(page),
+        }
+    }
+
+    pub(super) fn checked<T>(&self, page: &LivesPage, action: impl FnOnce() -> T) -> Option<T> {
+        match self {
+            Self::Game(target) => target.checked(page, action),
+            Self::Twitch(target) => target.current(page).then(action),
+        }
+    }
+}
+
 impl program::Account {
+    // Initial quotes and explicit refreshes run once. While idle the last quotes
+    // are display-only. Renewals still require current prices and current funds.
+    // Each selected package can take its first verified quote per partner.
+    // A changed price never replaces a previously recorded quote.
+    pub(super) fn accept_first_quotes(&mut self, now: Instant) {
+        let prefs = &self.saved.prefs;
+        if !prefs.automatic || self.write_failed || self.saved.ledger.pending.is_some() {
+            return;
+        }
+        let quotes: Vec<_> = self
+            .all_offers(now)
+            .into_iter()
+            .filter(|p| {
+                let i = p.offer.package.kind as usize;
+                prefs.enabled[i]
+                    && prefs.hours[i] == p.offer.package.hours
+                    && !prefs.excluded.contains(&p.slug)
+                    && !prefs.removed.contains(&p.slug)
+                    && !prefs.authorized.iter().any(|q| {
+                        q.slug == p.slug && q.offer.package == p.offer.package
+                    })
+            })
+            .collect();
+        if quotes.is_empty() { return; }
+        let saved = prefs.clone();
+        for quote in quotes {
+            self.saved.prefs.awaiting_price[quote.offer.package.kind as usize] = false;
+            self.saved.prefs.authorized.push(quote);
+        }
+        if self.saved.prefs.valid() && self.save() {
+            self.revision = self.revision.wrapping_add(1);
+        } else {
+            self.saved.prefs = saved;
+        }
+    }
+
+    fn quote_needed(&self, slug: &str, now: Instant, t: u64) -> bool {
+        let Some(live) = self.channels.get(slug) else { return true };
+        let Some(last) = live.shop_checked else { return true };
+        let age = now.saturating_duration_since(last);
+        let prefs = &self.saved.prefs;
+        if age < Duration::from_secs(120) || !prefs.automatic || self.write_failed
+            || self.saved.ledger.pending.is_some() || prefs.excluded.contains(slug)
+            || self.failed_shops.get(slug).is_some_and(|until| *until > now)
+        {
+            return false;
+        }
+        program::KINDS.into_iter().any(|kind| {
+            prefs.enabled[kind as usize] && self.ends(kind,t).is_none_or(|end| end <= t.saturating_add(300))
+                && (age >= Duration::from_secs(900) || live.offers.iter().any(|o| {
+                    o.package.kind == kind && o.available && live.balance.is_some_and(|n| n >= o.cost)
+                }))
+        })
+    }
+
     pub(super) fn reset_game_scope(&mut self, scope: Option<Scope>) {
+        let keep_clock = scope.is_none() && self.generation != 0 && !self.character.is_empty()
+            && self.scope.as_ref().is_some_and(|prior| prior.character == self.character);
         self.scope = scope;
         self.owner = Rc::new(());
         self.scoped_since = rewards::now();
-        self.game_until = [None; 3];
-        self.game_sample = [None; 3];
+        if !keep_clock {
+            self.game_until = [None; 3];
+            self.game_sample = [None; 3];
+        }
         self.outside.clear();
         self.warned = [None; 3];
         for live in self.channels.values_mut() {
@@ -323,6 +495,27 @@ impl LivesPage {
         target.current(self).then_some(target)
     }
 
+    pub(super) fn store_twitch_reward_target(
+        &self,
+        account: u8,
+        slug: &str,
+    ) -> Option<TwitchTarget> {
+        let i = usize::from(account.checked_sub(1)?);
+        let identity = self.twitch_owner(account)?;
+        let states = self.program.borrow();
+        let a = states.get(i)?;
+        let target = TwitchTarget {
+            account,
+            owner: a.owner.clone(),
+            account_file: a.file.clone()?,
+            session: self.media_sessions.borrow().get(i)?.clone()?,
+            channel: Channel::named(Platform::Twitch, slug)?,
+            identity,
+            game_key: a.saved.game_key.as_deref()?.to_owned(),
+        };
+        (!target.game_key.is_empty() && target.current(self)).then_some(target)
+    }
+
     pub(super) fn shop_running(&self) -> bool {
         self.store_task
             .borrow()
@@ -330,7 +523,7 @@ impl LivesPage {
             .is_some_and(|t| !t.source().is_destroyed())
     }
 
-    // A quote uses its own chat reader. Only Target::checked can authorize a purchase.
+    // Quotes use their own reader; a current request target is required to purchase.
     fn quote_current(
         &self,
         owner: &crate::chrome_lives_auto::TwitchOwner,
@@ -359,13 +552,12 @@ impl LivesPage {
             return;
         }
         let now = Instant::now();
+        let t = rewards::now();
         let mut work = Vec::new();
         for (i, a) in self.program.borrow().iter().enumerate() {
             for slug in &a.partners {
                 let last = a.channels.get(slug).and_then(|c| c.shop_checked);
-                if last.is_some_and(|seen| {
-                    now.saturating_duration_since(seen) < Duration::from_secs(60)
-                }) {
+                if !a.quote_needed(slug, now, t) {
                     continue;
                 }
                 work.push((last, i as u8 + 1, slug.clone()));
@@ -397,8 +589,21 @@ impl LivesPage {
                 let Some(offers) = list(&reader.view, &uri).await else {
                     return;
                 };
-                let Some(page) = weak.upgrade() else { return };
                 let slug = &channel.name;
+                let Some(page) = weak.upgrade() else { return };
+                // Reuse this chat only when a pending renewal needs a fresh amount.
+                let read = {
+                    let states = page.program.borrow();
+                    let a = &states[slot];
+                    let t = rewards::now();
+                    a.saved.prefs.automatic && !a.saved.prefs.excluded.contains(slug)
+                        && a.channels.get(slug).is_some_and(|c| c.recent_balance(Instant::now()).is_none())
+                        && offers.iter().any(|o| o.available && a.saved.prefs.enabled[o.package.kind as usize]
+                            && a.ends(o.package.kind, t).is_none_or(|end| end <= t.saturating_add(300)))
+                };
+                let amount = if read && page.quote_current(&owner, &session, &epoch, slug) {
+                    points::read(&reader.view, &uri).await
+                } else { None };
                 if reader.view.network_session().as_ref() != Some(&session)
                     || reader.view.is_loading()
                     || reader.view.uri().as_deref() != Some(&uri)
@@ -406,11 +611,22 @@ impl LivesPage {
                 {
                     return;
                 }
+                if let Some(points::Reading::Amount(value, _)) = amount
+                    && page.current_points_read(owner.account, slug, now)
+                {
+                    page.track_points(owner.account, slug, value);
+                    if page.shown_account.get() == owner.account && page.account.get() == owner.account {
+                        page.paint_saved_balance(&channel);
+                    }
+                }
                 let change = page.program.borrow_mut()[slot]
                     .channels
                     .entry(slug.clone())
                     .or_default()
                     .replace_offers(offers, Instant::now());
+                if !page.rewards_on_hold() && !page.rewards.busy.get() && page.rewards.waiting.borrow().is_empty() {
+                    page.program.borrow_mut()[slot].accept_first_quotes(Instant::now());
+                }
                 if let Some(text) = change {
                     page.twitch_alert(
                         owner.account,

@@ -417,3 +417,90 @@ impl<P: Player<TwitchOwner>> Auto<P, TwitchOwner> {
 #[cfg(test)]
 #[path = "chrome_lives_auto_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod offline_rotation_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct Recorder {
+        starts: Vec<(u8, String)>,
+        closes: Vec<(u8, String)>,
+        manual_slots: RefCell<Vec<bool>>,
+    }
+
+    impl Player<TwitchOwner> for Recorder {
+        type Handle = (u8, String);
+        type Error = ();
+
+        fn start(&mut self, owner: &TwitchOwner, channel: &Channel) -> Result<Self::Handle, StartError<()>> {
+            let handle = (owner.account, channel.url.clone());
+            self.starts.push(handle.clone());
+            Ok(handle)
+        }
+
+        fn twitch_plan(
+            &self,
+            _: &TwitchOwner,
+            _: &BTreeSet<&Channel>,
+            _: &BTreeSet<&Channel>,
+            manual: bool,
+        ) -> Option<BTreeSet<Channel>> {
+            self.manual_slots.borrow_mut().push(manual);
+            None
+        }
+
+        fn close(&mut self, handle: &mut Self::Handle) -> Result<(), ()> {
+            self.closes.push(handle.clone());
+            Ok(())
+        }
+    }
+
+    fn owner(account: u8) -> TwitchOwner {
+        TwitchOwner { account, viewer: format!("viewer_{account}"), generation: 1 }
+    }
+
+    fn stream(name: &str) -> Channel {
+        Channel { platform: Platform::Twitch, url: format!("https://www.twitch.tv/{name}") }
+    }
+
+    #[test]
+    fn offline_manual_releases_its_slot_and_fills_vacancy_without_touching_other_account() {
+        let mut auto = Auto::<_, TwitchOwner>::new(Recorder::default());
+        let (owner_a, owner_b) = (owner(1), owner(2));
+        let (alpha, beta, gamma, delta, epsilon) =
+            (stream("alpha"), stream("beta"), stream("gamma"), stream("delta"), stream("epsilon"));
+
+        auto.reconcile_twitch(1, Some(&owner_a), &[alpha.clone(), beta.clone(), gamma.clone()], Some(&alpha)).unwrap();
+        auto.reconcile_twitch(2, Some(&owner_b), &[delta.clone(), epsilon.clone()], None).unwrap();
+        assert_eq!(auto.player.starts.len(), 3);
+
+        auto.reconcile_twitch(1, Some(&owner_a), &[beta.clone(), gamma.clone()], Some(&alpha)).unwrap();
+
+        // A manual stream may be outside the directory and still be playing.
+        assert_eq!(auto.player.starts.len(), 3);
+        assert_eq!(auto.player.manual_slots.borrow().last(), Some(&true));
+        // Only a confirmed end clears the manual selection in LivesPage.
+        auto.reconcile_twitch(1, Some(&owner_a), &[beta.clone(), gamma.clone()], None).unwrap();
+        assert_eq!(auto.player.starts.last().cloned(), Some((1, gamma.url.clone())));
+        assert!(auto.player.closes.is_empty());
+        assert_eq!(auto.running.get(&2).unwrap().len(), 2);
+        assert_eq!(auto.player.manual_slots.borrow().last(), Some(&false));
+    }
+
+    #[test]
+    fn offline_manual_without_an_alternative_keeps_the_other_player_running() {
+        let mut auto = Auto::<_, TwitchOwner>::new(Recorder::default());
+        let owner = owner(1);
+        let (alpha, beta) = (stream("alpha"), stream("beta"));
+
+        auto.reconcile_twitch(1, Some(&owner), &[alpha.clone(), beta.clone()], Some(&alpha)).unwrap();
+        assert_eq!(auto.player.starts, vec![(1, beta.url.clone())]);
+        auto.reconcile_twitch(1, Some(&owner), &[beta.clone()], None).unwrap();
+
+        assert_eq!(auto.player.starts, vec![(1, beta.url.clone())]);
+        assert!(auto.player.closes.is_empty());
+        assert_eq!(auto.running.get(&1).unwrap().len(), 1);
+    }
+}

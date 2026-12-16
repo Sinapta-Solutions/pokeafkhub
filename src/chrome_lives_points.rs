@@ -4,26 +4,57 @@
 use super::*;
 use crate::chrome_lives_auto::{Scope, TwitchOwner};
 use crate::chrome_restock::with_live_document;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use webkit6::{NetworkSession, WebView, prelude::*};
 
 pub(super) const INTERVAL: Duration = Duration::from_secs(60);
+const BONUS_CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
+const MAX_MISSES: u8 = 3;
 
 #[derive(Default)]
 pub(super) struct Refresh {
     next: Cell<Option<Instant>>,
+    manual: Cell<bool>,
+    requested: RefCell<HashSet<(u8, String)>>,
+    misses: RefCell<HashMap<(u8, String), u8>>,
+    bonus_checks: RefCell<HashMap<(u8, String), Instant>>,
     pub(super) list_changed: Cell<bool>,
     pub(super) task: RefCell<Option<gtk::glib::JoinHandle<()>>>,
     pub(super) viewer: RefCell<Option<String>>,
     #[cfg(test)]
     pub(super) fixture_chat: Cell<Option<&'static str>>,
+    #[cfg(test)]
+    pub(super) reader_creations: Cell<usize>,
+    #[cfg(test)]
+    pub(super) read_channels: RefCell<Vec<String>>,
 }
 
 impl Refresh {
     pub(super) fn request_refresh(&self) {
-        // A manual refresh during a sweep queues exactly one new pass.
+        self.manual.set(true);
+        self.misses.borrow_mut().clear();
+        self.bonus_checks.borrow_mut().clear();
         self.next.set(None);
     }
+
+    pub(super) fn request_channel(&self, account: u8, channel: &Channel) {
+        if channel.platform != Platform::Twitch {
+            return;
+        }
+        let key = (account, channel.name.clone());
+        self.requested.borrow_mut().insert(key.clone());
+        self.misses.borrow_mut().remove(&key);
+        self.next.set(None);
+    }
+
+    pub(super) fn reset_owner(&self, account: u8) {
+        self.requested.borrow_mut().retain(|(slot, _)| *slot != account);
+        self.misses.borrow_mut().retain(|(slot, _), _| *slot != account);
+        self.bonus_checks.borrow_mut().retain(|(slot, _), _| *slot != account);
+        self.next.set(None);
+    }
+
     pub(super) fn cancel(&self) {
         if let Some(task) = self.task.take() {
             task.abort();
@@ -55,7 +86,7 @@ impl LivesPage {
         let previous = self.points.viewer.replace(Some(viewer.clone()));
         if previous.as_ref() != Some(&viewer) {
             self.clear_default_chat();
-            self.points.request_refresh();
+            self.points.next.set(None);
             self.points.list_changed.set(true);
         }
         if previous.is_some_and(|previous| previous != viewer) {
@@ -158,11 +189,28 @@ impl LivesPage {
     ) {
         if !idleterino::enabled()
             || urls.is_empty()
-            || self.points.next.get().is_some_and(|at| now < at)
             || self.points.running()
             || self.rewards.busy.get()
             || !self.rewards.waiting.borrow().is_empty()
         {
+            return;
+        }
+        let manual = self.points.manual.get();
+        let requested: HashSet<_> = self
+            .points
+            .requested
+            .borrow()
+            .iter()
+            .filter(|(slot, _)| *slot == account)
+            .map(|(_, channel)| channel.clone())
+            .collect();
+        let targeted = !manual
+            && requested.iter().any(|name| {
+                urls.iter().any(|url| {
+                    Channel::link(url).is_some_and(|channel| channel.name == *name)
+                })
+            });
+        if self.points.next.get().is_some_and(|at| now < at) && !manual && !targeted {
             return;
         }
         let Some(owner) = self.twitch_owner(account) else {
@@ -185,23 +233,67 @@ impl LivesPage {
             None
         };
         let online = game.is_none().then(|| self.twitch_candidates(account));
+        let auto_chest = self.twitch_auto_enabled(account);
         let mut channels = Vec::new();
         let accounts = self.program.borrow();
         let state = &accounts[self.account_index()];
         let hidden = &state.saved.prefs.removed;
+        let retries = self.points.misses.borrow();
+        let bonus_checks = self.points.bonus_checks.borrow();
         for url in urls {
             if let Some(channel) = points_channel(url, online.as_deref())
                 && !hidden.contains(&channel.name)
                 && !channels.contains(&channel)
             {
-                channels.push(channel);
+                let key = (account, channel.name.clone());
+                let known = state
+                    .channels
+                    .get(&channel.name)
+                    .is_some_and(|live| live.balance.is_some() || live.points_disabled);
+                let misses = retries.get(&key).copied().unwrap_or_default();
+                let balance_due = (!known || misses > 0) && misses < MAX_MISSES;
+                // Mounted chats have a dedicated free-chest watcher.
+                let watched_chat = self.open_points_chat(account, &channel).is_some()
+                    || game.is_none() && self.default_points_chat(account, &channel).is_some();
+                let bonus_due = auto_chest
+                    && state.saved.prefs.auto_chest
+                    && misses < MAX_MISSES
+                    && !watched_chat
+                    && bonus_checks.get(&key).is_none_or(|at| {
+                        now.saturating_duration_since(*at) >= BONUS_CHECK_INTERVAL
+                    });
+                if manual
+                    || requested.contains(&channel.name)
+                    || !targeted && (balance_due || bonus_due)
+                {
+                    channels.push(channel);
+                }
             }
         }
+        drop(bonus_checks);
+        drop(retries);
         drop(accounts);
+        self.points.next.set(Some(now + INTERVAL));
+        if manual {
+            self.points.manual.set(false);
+            self.points
+                .requested
+                .borrow_mut()
+                .retain(|(slot, _)| *slot != account);
+        } else if targeted {
+            self.points
+                .requested
+                .borrow_mut()
+                .retain(|(slot, name)| {
+                    *slot != account
+                        || !urls.iter().any(|url| {
+                            Channel::link(url).is_some_and(|channel| channel.name == *name)
+                        })
+                });
+        }
         if channels.is_empty() {
             return;
         }
-        self.points.next.set(Some(now + INTERVAL));
         let weak = Rc::downgrade(self);
         let task = gtk::glib::spawn_future_local(async move {
             let current = |p: &LivesPage| {
@@ -248,7 +340,13 @@ impl LivesPage {
                     let view = if let Some(view) = &existing {
                         view.clone()
                     } else {
-                        let reader = spare.get_or_insert_with(|| Reader::new(&session));
+                        let reader = spare.get_or_insert_with(|| {
+                            #[cfg(test)]
+                            page.points
+                                .reader_creations
+                                .set(page.points.reader_creations.get() + 1);
+                            Reader::new(&session)
+                        });
                         let load = || {
                             #[cfg(test)]
                             if let Some(markup) = page.points.fixture_chat.get() {
@@ -269,7 +367,23 @@ impl LivesPage {
                         continue;
                     }
                     drop(page);
+                    #[cfg(test)]
+                    if let Some(page) = weak.upgrade().filter(|p| current(p)) {
+                        page.points.read_channels.borrow_mut().push(channel.name.clone());
+                    }
                     let Some(reading) = read(&view, &uri).await else {
+                        if let Some(page) = weak.upgrade().filter(|p| current(p))
+                            && eligible(&page, channel)
+                            && chat(&page, channel) == existing
+                            && (existing.is_none()
+                                || page.chat_balance_revision.get() == revision)
+                            && view.network_session().as_ref() == Some(&session)
+                        {
+                            let mut misses = page.points.misses.borrow_mut();
+                            let count = misses.entry((account, channel.name.clone()))
+                                .or_default();
+                            *count = count.saturating_add(1);
+                        }
                         continue;
                     };
                     let Some(page) = weak.upgrade().filter(|p| current(p)) else {
@@ -303,6 +417,10 @@ impl LivesPage {
                                     }
                                 }
                             }
+                            page.points
+                                .misses
+                                .borrow_mut()
+                                .remove(&(account, channel.name.clone()));
                             if let Reading::Amount(amount, _) = reading {
                                 page.save_points(channel, amount, started)
                             }
@@ -323,6 +441,31 @@ impl LivesPage {
                     }
                     if existing.is_none() && matches!(reading, Reading::Amount(..)) {
                         page.check_list_bonus(&view, &owner, game.as_ref().map(|(_, s)| s), channel).await;
+                        // Read a claimed chest on the same chat before releasing the reader.
+                        if page.points.requested.borrow_mut().remove(&(account,channel.name.clone())) {
+                            let started = Instant::now();
+                            if let Some(Reading::Amount(amount, _)) = read(&view, &uri).await
+                                && current(&page) && eligible(&page, channel)
+                                && chat(&page, channel).is_none()
+                                && view.network_session().as_ref() == Some(&session)
+                            {
+                                page.save_points(channel, amount, started);
+                            }
+                        }
+                    }
+                    if auto_chest
+                        && current(&page)
+                        && eligible(&page, channel)
+                        && chat(&page, channel) == existing
+                        && (existing.is_none()
+                            || page.chat_balance_revision.get() == revision)
+                        && view.network_session().as_ref() == Some(&session)
+                        && matches!(reading, Reading::Amount(..))
+                    {
+                        page.points
+                            .bonus_checks
+                            .borrow_mut()
+                            .insert((account, channel.name.clone()), now);
                     }
                     if matches!(reading, Reading::SignIn) {
                         page.recheck_twitch_profile();

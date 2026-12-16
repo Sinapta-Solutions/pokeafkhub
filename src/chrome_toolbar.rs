@@ -5486,6 +5486,20 @@ mod fixture_background_lives {
         let pump = |ms:u64| { let until=Instant::now()+Duration::from_millis(ms); while Instant::now()<until { while gtk::glib::MainContext::default().pending() { gtk::glib::MainContext::default().iteration(false); } thread::sleep(Duration::from_millis(10)); } };
         let a=sample(); pump(4000); let b=sample(); eprintln!("AUTO_RESUMO before={a:?} after={b:?}");
         for (old,new) in a.iter().zip(&b) { assert_eq!(old["origin"],new["origin"]); assert_eq!(new["paused"],false); assert!(new["time"].as_f64().unwrap()>old["time"].as_f64().unwrap()+2.0 && new["frames"].as_u64().unwrap()>old["frames"].as_u64().unwrap(), "video did not advance in Resumo"); }
+        let owner_before_outage = h.lives.twitch_owner(1).unwrap();
+        let starts_before_outage = TEST_RUNTIME_MEDIA.with(|events| events.borrow().iter().filter(|event| event.0).count());
+        status.connected = false; crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
+        let offline_before = sample(); pump(4000); let offline_after = sample();
+        for (old,new) in offline_before.iter().zip(&offline_after) {
+            assert_eq!(old["origin"],new["origin"], "game outage replaced a Twitch document");
+            assert_eq!(new["paused"],false, "game outage paused Twitch playback");
+            assert!(new["time"].as_f64().unwrap()>old["time"].as_f64().unwrap()+2.0
+                && new["frames"].as_u64().unwrap()>old["frames"].as_u64().unwrap(), "Twitch stopped advancing after the game went offline");
+        }
+        assert_eq!(h.lives.twitch_owner(1), Some(owner_before_outage), "game outage must keep the same Twitch owner");
+        assert_eq!(TEST_RUNTIME_MEDIA.with(|events| events.borrow().iter().filter(|event| event.0).count()), starts_before_outage,
+            "game outage must not start duplicate Twitch players");
+        eprintln!("AUTO_RESUMO_GAME_OFFLINE before={offline_before:?} after={offline_after:?} starts={starts_before_outage}");
         h.nav.iter().find(|(route,_)| *route=="jogo").unwrap().1.emit_clicked(); wait("game focus", &|| !h.page.is_mapped() && game.is_active());
         let game_start=Instant::now(); let mut prior=sample(); let origins=prior.iter().map(|v|v["origin"].clone()).collect::<Vec<_>>();
         for interval in 1..=3 {

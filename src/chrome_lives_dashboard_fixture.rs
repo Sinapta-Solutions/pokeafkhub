@@ -654,28 +654,26 @@ fn idleterino_direct_dashboard_five_rows() {
     fixture_quiet(100);
     let find = |root: &gtk::Widget, class: &str| widgets(root).find(|w| w.has_css_class(class)).unwrap();
     let click = |widget: gtk::Widget| widget.downcast::<gtk::Button>().unwrap().emit_clicked();
-    let all = find(dashboard, "tw-all");
+    assert!(!widgets(dashboard).any(|w| w.has_css_class("tw-all")));
     let master = find(dashboard, "tw-master");
     let xp = widgets(dashboard).find(|w| w.has_css_class("tw-card") && shows(w, "XP +10%")).unwrap();
     let drop_card = widgets(dashboard).find(|w| w.has_css_class("tw-card") && shows(w, "Drop +10%")).unwrap();
     let prefs = || page.program.borrow()[0].saved.prefs.clone();
     let has_pointer = |w: &gtk::Widget| w.cursor().is_some_and(|c| c.name().as_deref() == Some("pointer"));
-    let checkbox = widgets(&all).find(|w| w.is::<gtk::Image>()).unwrap();
-    assert!(checkbox.allocated_width() >= 18 && checkbox.allocated_width() == checkbox.allocated_height(),
-        "Todos checkbox is not a square of at least 18 px: {}x{}",
-        checkbox.allocated_width(), checkbox.allocated_height());
-    assert_eq!(checkbox.valign(), gtk::Align::Center);
     for control in widgets(dashboard).filter(|w| w.is::<gtk::Button>() && w.is_sensitive()) {
         assert!(has_pointer(&control), "sensitive dashboard control has no pointer cursor: {control:?}");
     }
     let price = find(&xp, "tw-price").downcast::<gtk::Label>().unwrap();
     assert_eq!(price.text(), "Sem cotação");
     assert!(price.tooltip_text().unwrap().contains("Sem cotação confirmada"));
-    click(all.clone());
+    let capture_card = widgets(dashboard).find(|w| w.has_css_class("tw-card") && shows(w, "Captura +10%")).unwrap();
+    for card in [&capture_card, &drop_card] {
+        click(find(card, "tw-select"));
+    }
     assert_eq!(prefs().enabled, [true; 3]);
     click(find(&xp, "tw-select"));
     assert_eq!(prefs().enabled, [false, true, true]);
-    click(all.clone());
+    click(find(&xp, "tw-select"));
     click(widgets(&xp).find(|w| w.has_css_class("tw-hour") && shows(w, "3 h")).unwrap());
     assert_eq!(prefs().hours[Xp as usize], 3);
     assert_eq!(price.text(), "750 pts");
@@ -714,42 +712,43 @@ fn idleterino_direct_dashboard_five_rows() {
     assert!(bounds(&xp).x() < bounds(&drop_card).x());
     assert!(shows(&xp, "750 pts") && shows(&drop_card, "700 pts"));
     let week = bounds(&find(dashboard, "tw-week"));
-    let edge = bounds(&all);
+    let edge = bounds(&master);
     let inset = week.x()+week.width()-edge.x()-edge.width();
-    assert!((inset-12.).abs() < 1., "Todos inset {inset}");
-    assert!(master.tooltip_text().unwrap().contains("5 minutos"));
+    assert!((inset-12.).abs() < 1., "master inset {inset}");
+    let info = find(dashboard, "tw-info");
+    assert!(!info.is::<gtk::Button>() && !info.is_ancestor(&master));
+    assert!(master.tooltip_text().is_none());
     capture("renewal-01d");
-    let choose = |title: &str| {
-        click(master.clone());
-        fixture_quiet(160);
-        assert!(!prefs().automatic && prefs().authorized.is_empty());
-        let panel = widgets(&master).find(|w| w.is::<gtk::Popover>() && w.is_mapped()).unwrap();
-        for control in widgets(&panel).filter(|w| w.is::<gtk::Button>() && w.is_sensitive()) {
-            assert!(has_pointer(&control), "sensitive renewal confirmation lacks a pointer cursor: {control:?}");
-        }
-        if title == "Cancelar" { capture("renewal-approval"); }
-        click(widgets(&panel).find(|w| w.downcast_ref::<gtk::Button>()
-            .is_some_and(|b| b.label().as_deref() == Some(title))).unwrap());
-        fixture_quiet(160);
-    };
-    choose("Cancelar");
-    assert!(!prefs().automatic);
+    let motion = info.observe_controllers().iter::<gtk::glib::Object>()
+        .filter_map(Result::ok).find_map(|c| c.downcast::<gtk::EventControllerMotion>().ok()).unwrap();
+    motion.emit_by_name::<()>("enter", &[&1.0f64, &1.0f64]);
+    fixture_quiet(240);
+    let hint = widgets(&info).find_map(|w| w.downcast::<gtk::Popover>().ok()).unwrap();
+    assert!(hint.is_mapped() && hint.position() == gtk::PositionType::Top);
+    assert!(widgets(hint.upcast_ref()).any(|w| w.downcast_ref::<gtk::Label>().is_some_and(|l| l.text().contains("5 minutos"))));
+    capture("renewal-help");
+    motion.emit_by_name::<()>("leave", &[]);
+    fixture_quiet(220);
+    assert!(!hint.is_mapped() && !prefs().automatic);
     click(master.clone());
-    fixture_quiet(130);
-    let ok = widgets(&master).find(|w| w.downcast_ref::<gtk::Button>()
-        .is_some_and(|b| b.label().as_deref() == Some("Ativar com estes preços"))).unwrap();
-    page.program.borrow_mut()[0].channels.get_mut("alpha").unwrap().offers[0].cost += 1;
-    click(ok);
-    fixture_quiet(150);
-    assert!(!prefs().automatic && prefs().authorized.is_empty());
-    page.program.borrow_mut()[0].channels.get_mut("alpha").unwrap().offers[0].cost -= 1;
-    choose("Ativar com estes preços");
+    fixture_quiet(140);
     assert!(load().saved.prefs.automatic && prefs().authorized.len() == 4);
+    assert!(!widgets(dashboard).any(|w| w.is::<gtk::Popover>() && w.is_mapped()));
+    assert!(shows(&master, "Ligada"));
+    let original = prefs().authorized;
+    page.program.borrow_mut()[0].channels.get_mut("alpha").unwrap().offers[0].cost += 1;
+    click(find(&drop_card, "tw-select"));
+    assert!(load().saved.prefs.automatic && !prefs().enabled[Drop as usize]);
+    assert_eq!(prefs().authorized.iter().find(|p| p.slug == "alpha" && p.offer.package.kind == Xp),
+        original.iter().find(|p| p.slug == "alpha" && p.offer.package.kind == Xp));
+    page.program.borrow_mut()[0].channels.get_mut("alpha").unwrap().offers[0].cost -= 1;
+    click(find(&drop_card, "tw-select"));
+    assert!(prefs().automatic && prefs().authorized.len() == 4);
     click(priority.last_child().unwrap());
-    assert!(!prefs().automatic && prefs().authorized.is_empty());
+    assert!(prefs().automatic);
     assert_eq!(prefs().order, [Xp, Capture, Drop]);
-    click(all.clone());
-    assert_eq!(prefs().enabled, [false; 3]);
+    click(widgets(&xp).find(|w| w.has_css_class("tw-hour") && shows(w, "1 h")).unwrap());
+    assert!(prefs().automatic && prefs().hours[Xp as usize] == 1);
     let capture = widgets(dashboard).find(|w| w.has_css_class("tw-card") && shows(w, "Captura +10%")).unwrap();
     for mask in 0..8 {
         let expected = std::array::from_fn(|i| mask & (1 << i) != 0);
@@ -759,10 +758,76 @@ fn idleterino_direct_dashboard_five_rows() {
             }
         }
         assert_eq!(load().saved.prefs.enabled, expected);
-        assert_eq!(all.downcast_ref::<gtk::ToggleButton>().unwrap().is_active(), mask == 7);
-        assert!(!prefs().automatic && prefs().authorized.is_empty());
+        assert!(load().saved.prefs.automatic);
+        assert!(prefs().authorized.iter().all(|o| expected[o.offer.package.kind as usize]));
+        if mask == 1 {
+            assert!(prefs().authorized.iter().all(|o| o.offer.package.kind != Xp));
+            let at = std::time::Instant::now();
+            let quote = program::Offer {
+                package: program::Package { kind: Xp, hours: 1 },
+                title: "pokeAFK +10% XP · 1h".into(),
+                cost: 300,
+                available: true,
+            };
+            {
+                let mut accounts = page.program.borrow_mut();
+                let account = &mut accounts[0];
+                for live in account.channels.values_mut() {
+                    live.offers.clear();
+                }
+                account.saved.ledger.entries.retain(|entry| entry.package.kind != Xp);
+                account.game_until[Xp as usize] = None;
+                for (slug, balance) in [("alpha", 50), ("beta", 1000)] {
+                    let live = account.channels.get_mut(slug).unwrap();
+                    live.balance = Some(balance);
+                    live.balance_at = Some(at);
+                }
+                account
+                    .channels
+                    .get_mut("alpha")
+                    .unwrap()
+                    .replace_offers(vec![quote.clone()], at);
+            }
+            assert!(load().saved.prefs.awaiting_price[Xp as usize]);
+            page.program.borrow_mut()[0].accept_first_quotes(at);
+            page.refresh_dashboard();
+            assert!(!load().saved.prefs.awaiting_price[Xp as usize]);
+            assert_eq!(prefs().authorized.len(), 1);
+            assert!(prefs()
+                .authorized
+                .iter()
+                .any(|o| o.slug == "alpha" && o.offer.cost == 300));
+            assert!(page.program.borrow()[0].next_auto(at, rewards::now()).is_none());
+            page.program.borrow_mut()[0]
+                .channels
+                .get_mut("beta")
+                .unwrap()
+                .replace_offers(vec![quote], at);
+            page.program.borrow_mut()[0].accept_first_quotes(at);
+            let first = prefs().authorized;
+            assert_eq!(first.len(), 2);
+            assert!(first.iter().any(|o| o.slug == "beta" && o.offer.cost == 300));
+            assert_eq!(
+                page.program.borrow()[0]
+                    .next_auto(at, rewards::now())
+                    .unwrap()
+                    .slug,
+                "beta"
+            );
+            page.program.borrow_mut()[0].channels.get_mut("beta").unwrap().offers[0].cost += 1;
+            page.program.borrow_mut()[0].accept_first_quotes(at);
+            assert_eq!(prefs().authorized, first);
+            assert!(page.program.borrow()[0].next_auto(at, rewards::now()).is_none());
+        }
+        if mask == 0 {
+            assert!(prefs().authorized.is_empty());
+            assert!(page.program.borrow()[0].next_auto(std::time::Instant::now(), rewards::now()).is_none());
+        }
     }
-    eprintln!("RENEWAL combinations=8, all, individual, duration, arrows, cancel, authorize, revoke, inset={inset}, sends=0");
+    click(master.clone());
+    assert!(!load().saved.prefs.automatic && prefs().authorized.is_empty());
+    assert!(shows(&master, "Desligada"));
+    eprintln!("RENEWAL combinations=8, independent, duration, arrows, hover-top, one-click, off, inset={inset}, sends=0");
 
     page.select_account(2);
     page.refresh_dashboard();

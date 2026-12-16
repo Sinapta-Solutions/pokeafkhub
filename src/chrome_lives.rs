@@ -655,7 +655,7 @@ impl BalanceStrip {
             self.value.set_label(&format!("{} pts", grouped_digits(points)));
         } else {
             self.value.set_css_classes(&["lives-balance-caption"]);
-            self.value.set_label("0 pts");
+            self.value.set_label("—");
         }
     }
 }
@@ -3179,7 +3179,10 @@ impl LivesPage {
             self.auto_twitch_proofs.borrow_mut()[i] = None;
             self.clear_twitch_owner_balances(account);
             #[cfg(feature = "dev-logs")]
-            self.sync_twitch_owner(account);
+            {
+                self.points.reset_owner(account);
+                self.sync_twitch_owner(account);
+            }
             if self.shown_account.get() == account { self.sync_selected_hint(); }
         }
     }
@@ -3192,7 +3195,10 @@ impl LivesPage {
             self.confirmed_twitch_sessions.borrow_mut()[i] = None;
             self.clear_twitch_owner_balances(account);
             #[cfg(feature = "dev-logs")]
-            self.sync_twitch_owner(account);
+            {
+                self.points.reset_owner(account);
+                self.sync_twitch_owner(account);
+            }
             if self.shown_account.get() == account { self.sync_selected_hint(); }
         }
     }
@@ -3821,7 +3827,7 @@ impl LivesPage {
         let Some(index) = buttons.iter().position(|(row, _)| row == channel) else { return };
         let rows = self.balance_rows.borrow();
         let Some((inline, compact)) = rows.get(index) else { return };
-        let text = grouped_digits(points.unwrap_or_default());
+        let text = points.map(grouped_digits).unwrap_or_else(|| "—".into());
         let description = points.map(|p| if historical { format!("Último saldo observado: {} pontos; pode ter mudado", grouped_digits(p)) } else { format!("Saldo: {} pontos", grouped_digits(p)) })
             .unwrap_or_else(|| "Saldo indisponível".to_owned());
         inline.set_text(&text);
@@ -3876,6 +3882,16 @@ impl LivesPage {
         if self.shown_account.get() != account || (self.auto_scope.borrow().is_none() && self.twitch_owner(account).is_none())
             || (self.selected.borrow().as_ref() == Some(channel) && !direct) { return None }
         let auto_scope = self.twitch_owner(account);
+        // The restored profile value is for display only. It never renews balance_at.
+        #[cfg(feature = "dev-logs")]
+        if direct && self.direct_points_session().is_some()
+            && let Some(owner) = auto_scope.as_ref()
+            && let Ok(accounts) = self.program.try_borrow()
+            && let Some(a) = accounts.get(usize::from(account - 1)).filter(|a| a.matches_owner(owner))
+            && let Some(points) = a.channels.get(&channel.name).and_then(|live| live.balance)
+        {
+            return Some(points);
+        }
         let auto = self.auto_balance_history.borrow().iter()
             .filter(|entry| entry.scope.account == account && entry.channel == *channel
                 && entry.at.elapsed() < std::time::Duration::from_secs(60)
@@ -5305,7 +5321,7 @@ impl LivesPage {
         let historical = false;
         #[cfg(feature = "lives-media")]
         let points = points.or_else(|| self.historical_balance(channel));
-        let inline_balance = label(&grouped_digits(points.unwrap_or_default()), "lives-balance-inline");
+        let inline_balance = label(&points.map(grouped_digits).unwrap_or_else(|| "—".into()), "lives-balance-inline");
         let reading = gtk::Box::new(gtk::Orientation::Horizontal, 3);
         let coin = balance_coin();
         coin.set_visible(points.is_some());
@@ -6440,7 +6456,7 @@ mod tests {
     use super::*;
 
     fn unavailable_balance(label: &gtk::Label) -> bool {
-        label.text() == "0" && label.tooltip_text().as_deref() == Some("Saldo indisponível")
+        label.text() == "—" && label.tooltip_text().as_deref() == Some("Saldo indisponível")
     }
 
     #[cfg(feature = "lives-media")]
@@ -10200,7 +10216,7 @@ mod tests {
         let quit = quiet.clone();
         gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(1300), move || quit.quit()); quiet.run();
         assert!(unavailable_balance(&page.balance_rows.borrow()[0].0), "abbreviated value is unknown");
-        assert_eq!(compact_text(&original_strip), "0 pts");
+        assert_eq!(compact_text(&original_strip), "—");
         #[cfg(feature = "dev-logs")]
         wait(&|| crate::chrome_activity::recent(&dir.join("automacao")).unwrap_or_default()
             .iter().any(|entry| entry.message == "A Twitch abreviou o saldo neste canal."));
@@ -12144,7 +12160,7 @@ mod tests {
             strip.last_child().unwrap().last_child().unwrap().last_child().unwrap()
                 .downcast::<gtk::Label>().unwrap().text()
         };
-        assert_eq!(reading(strip.clone()), "0 pts");
+        assert_eq!(reading(strip.clone()), "—");
         assert_eq!(reading(balance_strip(Some(0)).upcast()), "0 pts");
         assert_eq!(reading(balance_strip(Some(1240)).upcast()), "1.240 pts");
         let row = item.first_child().unwrap();

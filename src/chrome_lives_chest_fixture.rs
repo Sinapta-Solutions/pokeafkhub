@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 #[test]
 #[ignore = "isolated GTK/WebKit, synthetic chat only"]
 fn twitch_free_bonus_follows_the_per_channel_cooldown() {
@@ -362,10 +364,12 @@ fn twitch_free_bonus_follows_the_per_channel_cooldown() {
     cold.set_auto_scope(1, None);
     cold.twitch_partners(1, None);
     cold.points.viewer.replace(Some("previous_viewer".into()));
-    cold.refresh_slot_points(1, &channels[1..], start + points::INTERVAL);
+    cold.refresh_slot_points(1, &channels, start + points::INTERVAL);
     fixture_wait("closed channel without the game", &|| {
         !cold.points.running()
     });
+    assert_eq!(cold.points.read_channels.borrow().as_slice(), ["epsilon", "zeta"]);
+    assert_eq!(cold.points.reader_creations.get(), 2);
     assert_eq!(cold.program.borrow()[0].channels["zeta"].balance, Some(460));
     assert_eq!(
         cold.bonus.clicks.borrow().last(),
@@ -373,18 +377,92 @@ fn twitch_free_bonus_follows_the_per_channel_cooldown() {
     );
     assert_eq!(cold.bonus.clicks.borrow().len(), 2);
     assert!(!cold.root.is_mapped() && cold.store_target(1, "zeta").is_none());
+
+    let absent = Channel::link("https://www.twitch.tv/absent").unwrap();
+    cold.points.request_channel(1, &absent);
+    let readers = cold.points.reader_creations.get();
+    cold.refresh_slot_points(1, &channels, start + points::INTERVAL + Duration::from_secs(1));
+    assert_eq!(cold.points.reader_creations.get(), readers);
+    assert_eq!(cold.points.read_channels.borrow().as_slice(), ["epsilon", "zeta"]);
+
+    let epsilon = Channel::link(&channels[0]).unwrap();
+    cold.points.request_channel(1, &epsilon);
+    cold.refresh_slot_points(1, &channels, start + points::INTERVAL + Duration::from_secs(2));
+    fixture_wait("targeted channel refresh", &|| !cold.points.running());
+    assert_eq!(cold.points.read_channels.borrow().as_slice(), ["epsilon", "zeta", "epsilon"]);
+
+    cold.points.request_refresh();
+    cold.refresh_slot_points(1, &channels, start + points::INTERVAL + Duration::from_secs(3));
+    fixture_wait("manual refresh includes known channels", &|| !cold.points.running());
+    assert_eq!(
+        cold.points.read_channels.borrow().as_slice(),
+        ["epsilon", "zeta", "epsilon", "epsilon", "zeta"]
+    );
+    {
+        let accounts = cold.program.borrow();
+        let epsilon_live = &accounts[0].channels["epsilon"];
+        let balance_seen = epsilon_live.balance_at.unwrap();
+        assert_eq!(
+            epsilon_live.recent_balance(balance_seen + Duration::from_secs(89)),
+            Some(460)
+        );
+        assert_eq!(
+            epsilon_live.recent_balance(balance_seen + Duration::from_secs(90)),
+            None
+        );
+    }
+    let readers = cold.points.reader_creations.get();
+    cold.refresh_slot_points(
+        1,
+        &channels,
+        start + 2 * points::INTERVAL + Duration::from_secs(3),
+    );
+    assert!(!cold.points.running());
+    assert_eq!(
+        cold.points.reader_creations.get(),
+        readers,
+        "known passive channels do not reopen a chat on the 60-second tick"
+    );
+    assert_eq!(
+        cold.points.read_channels.borrow().as_slice(),
+        ["epsilon", "zeta", "epsilon", "epsilon", "zeta"]
+    );
+
+    cold.refresh_slot_points(
+        1,
+        &channels,
+        start + 16 * points::INTERVAL + Duration::from_secs(3),
+    );
+    fixture_wait("due passive chest check", &|| !cold.points.running());
+    assert_eq!(
+        cold.points.read_channels.borrow().as_slice(),
+        ["epsilon", "zeta", "epsilon", "epsilon", "zeta", "epsilon", "zeta"]
+    );
+    assert_eq!(cold.points.reader_creations.get(), readers + 1);
+    assert_eq!(cold.bonus.clicks.borrow().len(), 2);
+
+    cold.program.borrow_mut()[0].saved.prefs.auto_chest = false;
+    let readers = cold.points.reader_creations.get();
+    cold.refresh_slot_points(
+        1,
+        &channels,
+        start + 32 * points::INTERVAL + Duration::from_secs(3),
+    );
+    assert!(!cold.points.running());
+    assert_eq!(cold.points.reader_creations.get(), readers);
+
     cold.twitch_profiles.borrow_mut()[0]
         .as_mut()
         .unwrap()
         .auto_until = None;
-    cold.refresh_slot_points(1, &channels, start + 2 * points::INTERVAL);
+    cold.refresh_slot_points(1, &channels, start + 34 * points::INTERVAL);
     assert!(
         !cold.points.running(),
         "the stale label cannot replace expired Auto proof"
     );
     cold.points.viewer.replace(Some("cold_viewer".into()));
     cold.twitch_logged_out.set([true, false, false, false]);
-    cold.refresh_slot_points(1, &channels, start + 2 * points::INTERVAL);
+    cold.refresh_slot_points(1, &channels, start + 34 * points::INTERVAL);
     assert!(!cold.points.running() && cold.twitch_owner(1).is_none());
     eprintln!("CHEST_COLD mapped=false game=1 slot=1 stale_label_ignored=true logout_blocked=true");
 }

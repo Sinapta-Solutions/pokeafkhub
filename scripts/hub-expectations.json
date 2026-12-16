@@ -258,7 +258,12 @@
     "rust": [
       "chrome_lives::rewards::tests::nearest_unambiguous_package_and_reserve_for_higher_priority",
       "chrome_lives::rewards::tests::next_bonuses_use_the_selected_offer_once_per_current_partner",
-      "chrome_lives::program::tests::package_goal_uses_current_channel_price_then_its_hourly_rate"
+      "chrome_lives::program::tests::package_goal_uses_current_channel_price_then_its_hourly_rate",
+      "chrome_lives::rewards::tests::parked_renewal_waits_for_the_observed_bonus_without_a_receipt",
+      "chrome_lives::rewards::tests::automatic_renews_each_selected_kind_at_the_five_minute_boundary",
+      "chrome_lives::rewards::tests::automatic_renews_xp_capture_and_drop_serially_with_channel_reserves",
+      "chrome_lives::rewards::tests::changed_offer_cost_requires_a_matching_authorized_quote",
+      "chrome_lives::rewards::tests::pending_receipt_blocks_all_kinds_and_prevents_an_immediate_repeat"
     ]
   },
   {
@@ -267,6 +272,26 @@
     "rust": [
       "chrome_lives::program::tests::paid_consent_does_not_cross_characters_even_after_reopen",
       "chrome_lives::rewards::tests::pending_spend_is_exclusive_after_reload_and_kept_on_uncertain_result"
+    ]
+  },
+  {
+    "id": "saldo-twitch-sqlite",
+    "expect": "A última leitura é preservada por conta, perfil e canal. Zero confirmado é válido. Só mudanças vão ao SQLite e uma leitura restaurada não autoriza resgate.",
+    "rust": [
+      "chrome_lives::program::balances::tests::invalid_key_or_balance_fails_without_creating_a_database",
+      "chrome_lives::program::balances::tests::persists_zero_by_slot_viewer_and_channel_across_reopen",
+      "chrome_lives::program::balances::tests::receipt_and_repeated_reads_only_write_changed_balances",
+      "chrome_lives::program::balances::tests::rehydrated_balance_is_display_only_until_a_confirmed_read",
+      "chrome_lives::program::balances::tests::same_value_skips_write_and_stale_value_cannot_replace_it",
+      "chrome_lives::program::balances::tests::unavailable_database_does_not_drop_a_confirmed_live_balance"
+    ]
+  },
+  {
+    "id": "venda-detalhada",
+    "expect": "Uma venda de loot com recibo completo mostra data, hora, itens e quantidades agrupadas. O total aparece uma vez. Recibos antigos ou incompletos continuam agregados.",
+    "rust": [
+      "chrome_restock::tests::saves_loot_breakdowns_inside_one_sqlite_sale_and_discards_incomplete_lines",
+      "chrome_summary::tests::ledger_expands_only_complete_loot_and_keeps_the_batch_total_once"
     ]
   },
   {
@@ -336,7 +361,7 @@
   },
   {
     "id": "bau-gratis",
-    "expect": "O baú atua no chat correto e respeita o intervalo de cada canal.",
+    "expect": "Baús usam o chat existente ou um leitor temporário por vez. Um saldo conhecido não reabre o chat por minuto. A consulta dirigida evita outros canais e a atualização manual continua disponível.",
     "lives": [
       "chrome_lives::tests::twitch_chest_stays_inside_the_current_official_chat",
       "chrome_lives::tests::twitch_free_bonus_follows_the_per_channel_cooldown"
@@ -344,7 +369,7 @@
   },
   {
     "id": "loja",
-    "expect": "O resgate exige recibo e não se repete quando a cobrança é incerta.",
+    "expect": "A renovação funciona com o jogo offline pelo perfil confirmado. Pausa, troca de perfil e recibo incerto impedem novos gastos.",
     "lives": [
       "chrome_lives::tests::twitch_store_checks_receipts_and_never_retries_an_uncertain_charge"
     ]
@@ -366,7 +391,7 @@
   },
   {
     "id": "painel-01d",
-    "expect": "XP, Drop e Captura mostram preços por canal, duração, prioridade 1–3, Todos quadrado, relógios até 48 h, ganhos e cinco linhas de histórico.",
+    "expect": "A renovação alterna com um clique e mantém o estado nas oito combinações de XP, Captura e Drop. A ajuda abre acima. A primeira oferta válida completa a seleção, sem aceitar aumento posterior.",
     "lives": [
       "chrome_lives::tests::idleterino_direct_dashboard_five_rows"
     ]
@@ -382,7 +407,7 @@
   },
   {
     "id": "rodizio",
-    "expect": "Trocar de canal e liberar a repetição preserva a seleção e o rodízio.",
+    "expect": "O aviso de fim libera a vaga, mantém o outro vídeo e respeita exclusões. Em 221 px o estado vem antes do nome. O Resumo acompanha 0, 1 e 2 vídeos sem consulta de saldo e limpa na troca de conta.",
     "lives": [
       "chrome_lives::tests::idleterino_direct_repeat_releases_rotation",
       "chrome_lives::tests::idleterino_direct_switches_channels"
@@ -404,7 +429,7 @@
   },
   {
     "id": "resumo-reaberto",
-    "expect": "Ao voltar ao Resumo, a tela reflete os recibos, filtros, PC e alvo da caça.",
+    "expect": "Ao voltar ao Resumo, a tela reflete os recibos, filtros, PC e alvo da caça. Vendas identifica itens de loot com quantidade e exibe uma vez o total de cada lote.",
     "tela": [
       "chrome_restock::summary_automation::summary_shows_immediate_receipts_and_filters_after_reopen"
     ]
@@ -414,7 +439,8 @@
     "expect": "A consulta da coleção usa somente a janela reservada e a espécie atual, inclusive após o jogo redesenhar o menu, sem repetir a leitura ao fechar Mecânicas.",
     "node": [
       "collection fields accept only fresh, scoped, exact observations for one summary frame",
-      "native open runs the collection visit before legacy Mechanics eligibility and never repeats it on verify"
+      "native open runs the collection visit before legacy Mechanics eligibility and never repeats it on verify",
+      "a resumed game identity re-enables summary probes in the same extension session"
     ]
   },
   {
@@ -516,7 +542,7 @@
   },
   {
     "id": "gaveta",
-    "expect": "O Chrome de teste inicia com sandbox no Ubuntu. Após atualizar a extensão, a gaveta mantém as metas e a revisão. Sem venda concluída, bloqueia edição e ativação de Compras.",
+    "expect": "O Chrome de teste inicia com sandbox no Ubuntu. Após atualizar a extensão, a gaveta mantém as metas e a revisão. O Auto de compras e o de vendas permanecem ligados após reiniciar enquanto aguardam a vez. Sem venda concluída, bloqueia edição e ativação de Compras.",
     "gaveta": [
       "drawer saves Buying and Selling in an existing profile after an update",
       "native review remains blocked until a successful read-only verification",
@@ -593,5 +619,30 @@
     "id": "fontes",
     "expect": "Conferir o histórico Shiny da espécie e T1/T2 do PC sem abrir o Analisador. A equipe fica fora da contagem. Comparar os períodos com o histórico real.",
     "manual": []
+  },
+  {
+    "id": "lojas-ociosas",
+    "expect": "Lojas ociosas não reabrem os chats a cada minuto para consultar preços.",
+    "rust": [
+      "chrome_lives::store::tests::idle_partner_prices_do_not_reopen_chats_every_minute"
+    ]
+  },
+  {
+    "id": "resumo-offline",
+    "expect": "Com a conta offline, manter a última caça, os cinco bônus, a coleção, o histórico Shiny e os dois horários, sem compartilhar dados entre personagens.",
+    "rust": [
+      "chrome_restock::summary_automation::parked_summary_survives_reopen_and_refreshes_only_for_the_verified_character"
+    ]
+  },
+  {
+    "id": "twitch-fim-de-transmissao",
+    "expect": "O fim confirmado libera só a vaga afetada. Preservar o outro vídeo e substituir mesmo antes da próxima rotação, respeitando o prazo real exibido.",
+    "rust": [
+      "chrome_lives::partners::tests::player_offline_releases_only_the_confirmed_channel_and_rejects_stale_lookup",
+      "chrome_lives::program::tests::offline_vacancy_fills_before_rotation_deadline_and_stays_empty_without_an_alternative",
+      "chrome_lives::watch::rotation_countdown_requires_a_deadline_and_never_promises_a_switch",
+      "chrome_lives_auto::offline_rotation_tests::offline_manual_releases_its_slot_and_fills_vacancy_without_touching_other_account",
+      "chrome_lives_auto::offline_rotation_tests::offline_manual_without_an_alternative_keeps_the_other_player_running"
+    ]
   }
 ]
