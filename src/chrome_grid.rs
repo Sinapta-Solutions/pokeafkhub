@@ -1267,6 +1267,11 @@ fn serve(
         (None, None)
     };
     let verified_bundle = bundled.is_some();
+    #[cfg(feature = "toolbar")]
+    let bundled_webkit = bundled_webkit.or_else(|| {
+        let path = env::current_exe().ok()?.parent()?.join(chrome_update::WEBKIT_RUNTIME);
+        (installation.is_none() && path.join("COPYRIGHT").is_file()).then_some(path)
+    });
     #[cfg(not(feature = "toolbar"))]
     let _ = bundled_webkit;
     let runtime = Runtime::installed(data, bundled)?;
@@ -1395,7 +1400,13 @@ fn serve(
                 wrapped.stdin(Stdio::null());
                 if bundled_webkit.is_some() || plugins.is_dir() {
                     #[cfg(hub_vulkan)]
-                    let decoder = bundled_webkit.as_ref().and_then(|_| {
+                    let decoder = bundled_webkit.as_ref().and_then(|runtime| {
+                        // The GPU adapter needs avdec_h264 for its software fallback.
+                        if runtime.join("COPYRIGHT").is_file()
+                            && !chrome_update::webkit_loadable(runtime, "lib/gstreamer-1.0/libgstlibav.so")
+                        {
+                            return None;
+                        }
                         embedded_decoder(&session).map_err(|error| {
                             eprintln!("Decodificador por GPU indisponível: {error}");
                         }).ok()
@@ -1409,11 +1420,18 @@ fn serve(
                                 "--setenv", "GST_PLUGIN_FEATURE_RANK", "nvh264dec:NONE,vulkanh264dec:NONE,hubvkdec:MAX,avdec_h264:PRIMARY"]);
                     } else {
                         wrapped.arg("--setenv").arg("GST_PLUGIN_PATH").arg(plugins)
-                            .args(["--setenv", "GST_PLUGIN_FEATURE_RANK", "nvh264dec:NONE,vulkanh264dec:NONE,avdec_h264:MAX"]);
+                            .args(["--setenv", "GST_PLUGIN_FEATURE_RANK", "nvh264dec:NONE,vulkanh264dec:NONE,avdec_h264:MAX,openh264dec:PRIMARY"]);
                     }
                 }
                 if bundled_webkit.is_some() {
                     wrapped.args(["--unsetenv", "WEBKIT_EXEC_PATH", "--unsetenv", "WEBKIT_INJECTED_BUNDLE_PATH"]);
+                    // Release builds of WebKit use the distro's compiled helper path.
+                    if source.join("COPYRIGHT").is_file() {
+                        wrapped.arg("--ro-bind").arg(source.join("libexec/webkitgtk-6.0"))
+                            .arg("/usr/lib/x86_64-linux-gnu/webkitgtk-6.0")
+                            .args(["--setenv", "WEBKIT_INJECTED_BUNDLE_PATH",
+                                "/usr/lib/pokehub-webkit/lib/webkitgtk-6.0/injected-bundle"]);
+                    }
                 }
                 wrapped.arg("--").arg(&executable);
                 wrapped
@@ -1849,9 +1867,13 @@ fn migrate_closed_installation(
     if installation.candidate().as_deref() != Some(candidate) {
         return Err("O pacote candidato não é a oferta local disponível.".into());
     }
-    let runtime = installation.runtime_for(candidate).map_err(|error| error.to_string())?
-        .ok_or("O pacote candidato precisa incluir o Sway protegido.")?;
-    Runtime::installed(data, Some(runtime))?.supports_background_title()?;
+    let runtime = installation.runtime_for(candidate).map_err(|error| error.to_string())?;
+    if runtime.is_none() && !installation.root.join("packages").join(candidate)
+        .join(chrome_update::WEBKIT_RUNTIME).is_dir()
+    {
+        return Err("O pacote candidato precisa incluir o Sway protegido ou o WebKit.".into());
+    }
+    Runtime::installed(data, runtime)?.supports_background_title()?;
     let workspace = Workspace { id: 3, name: "3".into() };
     let activated = installation.activate(candidate).map_err(|error| error.to_string());
     drop(opening);
@@ -1884,6 +1906,14 @@ fn run() -> Result<(), String> {
         && origin.starts_with("chrome-extension://")
     {
         return chrome_restock::native_main(origin);
+    }
+    if let [mode, state, extension, webkit] = args.as_slice()
+        && mode == "--stage-linux"
+    {
+        return chrome_update::stage(
+            &std::path::absolute(state).map_err(|error| error.to_string())?,
+            Path::new(extension), None, Some(Path::new(webkit)),
+        );
     }
     if let [mode, state, extension, runtime @ ..] = args.as_slice()
         && mode == "--stage-local"

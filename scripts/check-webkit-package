@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ulimit -c 0
+
+fail() {
+    printf 'Verificação do WebKit bloqueada: %s.\n' "$1" >&2
+    exit 1
+}
+
+if (( $# != 1 )); then
+    printf 'Uso: %s DIRETORIO_DO_PACOTE_EXTRAIDO\n' "$0" >&2
+    exit 2
+fi
+
+for tool in bwrap ldd ldconfig realpath timeout; do
+    command -v "$tool" >/dev/null 2>&1 || fail "ferramenta ausente: $tool"
+done
+
+package=$(realpath -e -- "$1") || fail 'diretório do pacote inexistente'
+[[ -d "$package" ]] || fail 'o caminho do pacote não é um diretório'
+
+binary="$package/pokeafk-hub"
+runtime="$package/webkit-runtime"
+runtime_lib="$runtime/lib"
+[[ -f "$binary" && -x "$binary" && ! -L "$binary" ]] \
+    || fail 'pokeafk-hub não é um executável regular do pacote'
+[[ -d "$runtime_lib" ]] || fail 'webkit-runtime/lib ausente'
+
+required_libraries=(
+    libwebkitgtk-6.0.so.4
+    libjavascriptcoregtk-6.0.so.1
+    libjxl.so.0.11
+    libjxl_cms.so.0.11
+)
+for library in "${required_libraries[@]}"; do
+    path="$runtime_lib/$library"
+    [[ -f "$path" && ! -L "$path" ]] || fail "biblioteca do pacote ausente ou simbólica: $library"
+done
+
+process_dir="$runtime/libexec/webkitgtk-6.0"
+processes=(WebKitWebProcess WebKitGPUProcess WebKitNetworkProcess)
+for process in "${processes[@]}"; do
+    path="$process_dir/$process"
+    [[ -f "$path" && -x "$path" && ! -L "$path" ]] \
+        || fail "processo WebKit ausente ou inválido: $process"
+done
+
+bundle="$runtime_lib/webkitgtk-6.0/injected-bundle/libwebkitgtkinjectedbundle.so"
+[[ -f "$bundle" && ! -L "$bundle" ]] || fail 'bundle injetado do WebKit ausente ou inválido'
+
+ldconfig_output=$(ldconfig -p 2>/dev/null) || fail 'não foi possível listar as bibliotecas do sistema'
+mapfile -t system_webkit_libraries < <(
+    printf '%s\n' "$ldconfig_output" \
+        | awk '$1 ~ /^libwebkitgtk-6\.0\.so/ || $1 ~ /^libjavascriptcoregtk-6\.0\.so/ {print $NF}' \
+        | while IFS= read -r path; do realpath -e -- "$path"; done \
+        | sort -u
+)
+
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+mkdir -p -- "$scratch/home" "$scratch/data" "$scratch/config" "$scratch/cache" "$scratch/state"
+
+bwrap_bin=$(command -v bwrap)
+ldd_bin=$(command -v ldd)
+timeout_bin=$(command -v timeout)
+sandbox_args=(
+    --unshare-net --unshare-pid --die-with-parent --new-session --clearenv
+    --ro-bind / /
+    --tmpfs /home --tmpfs /root --tmpfs /run --tmpfs /tmp
+    --dev /dev --proc /proc
+)
+for library in "${system_webkit_libraries[@]}"; do
+    [[ -f "$library" ]] || continue
+    sandbox_args+=(--ro-bind /dev/null "$library")
+done
+sandbox_args+=(
+    --ro-bind "$package" /tmp/pkg
+    --bind "$scratch" /tmp/sandbox-data
+    --setenv HOME /tmp/sandbox-data/home
+    --setenv XDG_DATA_HOME /tmp/sandbox-data/data
+    --setenv XDG_CONFIG_HOME /tmp/sandbox-data/config
+    --setenv XDG_CACHE_HOME /tmp/sandbox-data/cache
+    --setenv POKEAFK_HUB_STATE /tmp/sandbox-data/state
+    --setenv PATH /usr/bin:/bin
+    --setenv LANG C.UTF-8
+    --setenv LD_LIBRARY_PATH /tmp/pkg/webkit-runtime/lib
+    --setenv WEBKIT_EXEC_PATH /tmp/pkg/webkit-runtime/libexec/webkitgtk-6.0
+    --setenv GST_PLUGIN_PATH /tmp/pkg/webkit-runtime/lib/gstreamer-1.0
+)
+
+run_sandbox() {
+    "$bwrap_bin" "${sandbox_args[@]}" -- "$@"
+}
+
+run_without_library_path() {
+    "$bwrap_bin" "${sandbox_args[@]}" --unsetenv LD_LIBRARY_PATH -- "$@"
+}
+
+check_elf() {
+    local description=$1 path=$2 output
+    if ! output=$(run_sandbox "$ldd_bin" "$path" 2>&1); then
+        fail "ldd falhou para $description: $output"
+    fi
+    if grep -Fq 'not found' <<<"$output"; then
+        fail "dependência ausente em $description: $output"
+    fi
+    ldd_result=$output
+}
+
+check_elf 'pokeafk-hub' /tmp/pkg/pokeafk-hub
+hub_ldd=$ldd_result
+for library in "${required_libraries[@]}"; do
+    expected="$library => /tmp/pkg/webkit-runtime/lib/$library"
+    grep -Fq -- "$expected" <<<"$hub_ldd" \
+        || fail "$library não foi resolvida da cópia do pacote"
+done
+
+for process in "${processes[@]}"; do
+    check_elf "$process" "/tmp/pkg/webkit-runtime/libexec/webkitgtk-6.0/$process"
+done
+check_elf 'libwebkitgtkinjectedbundle.so' /tmp/pkg/webkit-runtime/lib/webkitgtk-6.0/injected-bundle/libwebkitgtkinjectedbundle.so
+
+if ! status=$(run_without_library_path "$timeout_bin" --signal=TERM 20s /tmp/pkg/pokeafk-hub --telemetria status 2>&1); then
+    fail "pokeafk-hub --telemetria status falhou: $status"
+fi
+case "$status" in
+    'Envio opcional de erros: ativado.'|\
+    'Envio opcional de erros: indisponível nesta edição.') ;;
+    *) fail "saída inesperada de --telemetria status: $status" ;;
+esac
+
+printf 'Pacote WebKit compatível: dependências isoladas e status da telemetria confirmado.\n'

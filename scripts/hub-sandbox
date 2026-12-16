@@ -22,6 +22,10 @@ args+=(--ro-bind "$1" /tmp/pokeafk-hub --ro-bind "$pkg/sway-runtime" /tmp/sway
     --setenv LD_LIBRARY_PATH /usr/lib/pokehub-webkit/lib:/tmp/sway/lib-hub-dpi
     --setenv WEBKIT_EXEC_PATH /usr/lib/pokehub-webkit/libexec/webkitgtk-6.0
     --setenv GST_PLUGIN_PATH /usr/lib/pokehub-webkit/lib/gstreamer-1.0)
+if [[ -f "$pkg/webkit-runtime/COPYRIGHT" ]]; then
+    args+=(--ro-bind "$pkg/webkit-runtime/libexec/webkitgtk-6.0" /usr/lib/x86_64-linux-gnu/webkitgtk-6.0
+        --setenv WEBKIT_INJECTED_BUNDLE_PATH /usr/lib/pokehub-webkit/lib/webkitgtk-6.0/injected-bundle)
+fi
 shift
 case "$mode" in
     rust) exec bwrap "${args[@]}" -- /tmp/pokeafk-hub --test-threads=1 ;;

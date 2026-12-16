@@ -597,3 +597,33 @@ fn cached_package_remains_strict_when_a_notes_sidecar_cannot_be_written() -> io:
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the Linux release archive produced by package-release"]
+fn linux_archive_installs_and_rolls_back() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let tag = std::env::var("POKEAFK_HUB_RELEASE").unwrap();
+    let mut release = fixture.release(&tag, CHANNEL, &platform(), true)?;
+    let archive = fixture.root.join(ASSET);
+    let size = fs::copy(std::env::var("POKEHUB_ARCHIVE").unwrap(), &archive)?;
+    release["assets"][0]["size"] = json!(size);
+    release["assets"][0]["digest"] = json!(format!("sha256:{}", hash_file(&fixture.root, ASSET)?));
+    fixture.run(json!([release]), false)?;
+    let old = &fixture.installation;
+    let id = old.candidate().expect("pacote Linux pronto");
+    assert_eq!(link_id(&old.root, "active").as_ref(), Some(&old.id));
+    old.activate(&id)?;
+    let current = Installation { root: old.root.clone(), id };
+    let (sway, webkit) = current.verified_runtime(&fixture.root.join("chrome-app"))?;
+    assert!(sway.is_none() && webkit.is_some());
+    let status = Command::new(current.executable())
+        .env_clear()
+        .env("HOME", &fixture.root)
+        .args(["--telemetria", "status"])
+        .status()?;
+    assert!(status.success());
+    assert_eq!(current.recover()?.as_ref(), Some(&old.id));
+    assert_eq!(link_id(&old.root, "active").as_ref(), Some(&old.id));
+    assert!(old.candidate().is_none());
+    Ok(())
+}

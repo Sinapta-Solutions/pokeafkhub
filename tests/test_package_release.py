@@ -260,6 +260,16 @@ class PackageReleaseTests(unittest.TestCase):
         self.assertNotIn("--no-sandbox", workflow)
         self.assertNotIn("sysctl -w", workflow)
 
+    def test_published_archive_requires_the_checked_webkit_runtime(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn('scripts/collect-webkit "$RUNNER_TEMP/webkit-runtime"', workflow)
+        self.assertIn('"$RUNNER_TEMP/release" "" "$RUNNER_TEMP/webkit-runtime"', workflow)
+        packaging = PACKAGE.read_text(encoding="utf-8")
+        self.assertLess(packaging.index('tar -xzf'), packaging.index('scripts/check-webkit-package "$tmp/smoke"'))
+        self.assertIn('scripts/test-drawer "$tmp/smoke/pokeafk-hub"', packaging)
+        publish = (PROJECT / "scripts/publish-release").read_text(encoding="utf-8")
+        self.assertLess(publish.index(".format == 4"), publish.index("gh release create"))
+
     def test_workflow_passes_the_release_and_endpoint_into_the_compile_step(self):
         workflow = WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("POKEAFK_HUB_RELEASE: ${{ steps.version.outputs.tag }}", workflow)
