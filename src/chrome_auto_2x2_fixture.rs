@@ -387,7 +387,7 @@ fn runtime_auto_two_platforms_same_account() {
             let footers = h.lives.fixture_watch_info();
             for ((name, state, seconds, rect), (expected, video)) in footers.iter().zip([(slug, top), (other, bottom)]) {
                 assert_eq!(name, expected);
-                assert!(state.starts_with("Vídeo"), "{name} {state}");
+                assert!(matches!(state.as_str(), "Ativo" | "Lendo saldo" | "Sem ganho"), "{name} {state}");
                 assert!(*seconds > 0 && *seconds >= *elapsed.entry(expected).or_insert(0));
                 elapsed.insert(expected, *seconds);
                 assert!(rect.y() >= video.y() + video.height() - 1.);

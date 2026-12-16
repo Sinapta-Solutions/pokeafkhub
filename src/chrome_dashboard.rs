@@ -279,6 +279,7 @@ pub(crate) struct DashboardData {
     pub effects_at: Option<u64>,
     pub hunt_at: Option<u64>,
     pub missing_calculator: Option<MissingCalculator>,
+    pub(crate) parked_offline: bool,
 }
 
 #[cfg(feature = "lives-media")]
@@ -317,21 +318,47 @@ impl DashboardData {
 impl DashboardData {
     fn validate_current_counts(&mut self, dir: &Path, account: u8, now: u64) {
         let legacy = self.in_pc;
+        #[cfg(feature = "toolbar")]
+        let status = crate::chrome_restock::load_lives_status(dir, account);
+        #[cfg(not(feature = "toolbar"))]
         let status = crate::chrome_restock::load_status(dir, account);
-        let legacy_matches_character = match status.character.as_ref() {
-            Some(character) => self.legacy_pc_character.as_ref() == Some(character),
-            None => self.legacy_pc_character.is_none(),
-        };
+        let parked_character = (!status.connected)
+            .then(|| crate::chrome_restock::parked_summary_character(dir, account))
+            .flatten();
+        let character = status
+            .character
+            .as_ref()
+            .filter(|_| status.connected)
+            .or(parked_character.as_ref());
+        let legacy_matches_character = character
+            .is_some_and(|character| self.legacy_pc_character.as_ref() == Some(character));
+        let identity_matches = self.observation.as_ref().is_some_and(|observation| {
+            if status.connected {
+                status.character.as_ref() == Some(&observation.character)
+                    && status.document_token.as_ref() == Some(&observation.document_token)
+            } else {
+                parked_character.as_deref() == Some(observation.character.as_str())
+            }
+        });
+        self.parked_offline = !status.connected && identity_matches;
+        if !identity_matches {
+            self.effects.clear();
+            self.boosts.clear();
+            self.hunt = None;
+            self.hunt_target = None;
+            self.effects_at = None;
+            self.hunt_at = None;
+            self.hunt_target_at = None;
+            self.species_history = None;
+            self.species_history_at = None;
+            self.pc_counts = None;
+            self.pc_counts_at = None;
+        }
         #[cfg(all(feature = "toolbar", feature = "lives-media"))]
         let observation = self.observation.as_ref();
         #[cfg(all(feature = "toolbar", feature = "lives-media"))]
-        let identity_matches = observation.is_some_and(|observation| {
-            status.connected
-                && status.character.as_ref() == Some(&observation.character)
-                && status.document_token.as_ref() == Some(&observation.document_token)
-        });
-        #[cfg(all(feature = "toolbar", feature = "lives-media"))]
-        let live_document = identity_matches
+        let live_document = status.connected
+            && identity_matches
             && observation.zip(status.session.as_ref()).is_some_and(|(observation, session)| {
                 let (Some(href), Some(token)) =
                     (status.document_href.as_ref(), status.document_token.as_ref())
@@ -350,31 +377,28 @@ impl DashboardData {
         #[cfg(not(all(feature = "toolbar", feature = "lives-media")))]
         let live_document = false;
 
+        let current_read = live_document || self.parked_offline;
+        let recent = |timestamp: Option<u64>| {
+            timestamp
+                .and_then(|at| now.checked_sub(at))
+                .is_some_and(|age| self.parked_offline || age < 90)
+        };
         let history_target_matches = self.species_history.as_ref().is_some_and(|history| {
             self.hunt_target
                 .as_ref()
                 .is_some_and(|target| target.name == history.name)
-                && self
-                    .species_history_at
-                    .and_then(|at| now.checked_sub(at))
-                    .is_some_and(|age| age < 90)
-                && self
-                    .hunt_target_at
-                    .and_then(|at| now.checked_sub(at))
-                    .is_some_and(|age| age < 90)
+                && recent(self.species_history_at)
+                && recent(self.hunt_target_at)
         });
-        if !live_document || !history_target_matches {
+        if !current_read || !history_target_matches {
             self.species_history = None;
         }
-        let fresh_pc_counts = self
-            .pc_counts_at
-            .and_then(|at| now.checked_sub(at))
-            .is_some_and(|age| age < 90);
-        if !live_document || !fresh_pc_counts {
+        let fresh_pc_counts = recent(self.pc_counts_at);
+        if !current_read || !fresh_pc_counts {
             self.pc_counts = None;
         }
         let legacy_fallback = !self.pc_counts_read && legacy_matches_character;
-        self.in_pc = if live_document && fresh_pc_counts {
+        self.in_pc = if current_read && fresh_pc_counts {
             self.pc_counts.or_else(|| legacy_fallback.then_some(legacy).flatten())
         } else {
             legacy_fallback.then_some(legacy).flatten()
@@ -576,15 +600,20 @@ fn telemetry_from_observation_inner(
         current.species_history.value().is_some_and(|history| history.name != target.name)
     });
     if identity_changed {
+        current.effects.clear();
+        current.boosts.clear();
+        current.effects_at = None;
+        current.hunt = None;
+        current.hunt_at = None;
         current.species_history = SummaryReading::Unavailable;
         current.species_history_at = None;
         current.pc_counts = SummaryReading::Missing;
         current.pc_counts_at = None;
         current.observation = None;
-        if identity.is_some() {
-            current.hunt_target = None;
-            current.hunt_target_at = None;
-        }
+        current.hunt_target = None;
+        current.hunt_target_at = None;
+        current.collection_missing_calculator = None;
+        current.missing_calculator = None;
     }
     if target_changed {
         current.species_history = SummaryReading::Unavailable;
@@ -695,6 +724,32 @@ pub(crate) fn invalidate_summary_counts(dir: &Path, account: u8) -> io::Result<(
     current.pc_counts_at = None;
     current.observation = None;
     write(&path(dir, account, "jogo.json"), &current)
+}
+
+pub(crate) fn invalidate_summary_identity(dir: &Path, account: u8) -> io::Result<()> {
+    if let Some(mut current) = read_telemetry(dir, account)? {
+        current.effects.clear();
+        current.boosts.clear();
+        current.hunt = None;
+        current.hunt_target = None;
+        current.species_history = SummaryReading::Unavailable;
+        current.pc_counts = SummaryReading::Unavailable;
+        current.species_history_at = None;
+        current.pc_counts_at = None;
+        current.observation = None;
+        current.missing_calculator = None;
+        current.collection_missing_calculator = None;
+        current.effects_at = None;
+        current.hunt_at = None;
+        current.hunt_target_at = None;
+        write(&path(dir, account, "jogo.json"), &current)?;
+    }
+    write(&path(dir, account, "colecao-personagem.json"), &Option::<String>::None)?;
+    match fs::remove_file(path(dir, account, "colecao.json")) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 pub(crate) fn reset(dir: &Path, account: u8) -> io::Result<()> {
@@ -831,7 +886,7 @@ mod tests {
         }).unwrap();
         let data = read_period(&dir, 1, 0).unwrap();
         assert!(data.hunt.is_none(), "session counts must not be presented as species history");
-        assert_eq!(data.in_pc, Some([12, 4]));
+        assert_eq!(data.in_pc, None, "collection without a live identity is not current");
         assert_eq!(read_telemetry(&dir, 1).unwrap().unwrap().hunt.unwrap().shiny_seen, Some(7));
         telemetry(&dir, 1, Telemetry::default()).unwrap();
         assert!(read_period(&dir, 1, 0).unwrap().hunt.is_none());
@@ -849,7 +904,7 @@ mod tests {
         assert!(read_period(&dir, 3, 0).unwrap().hunt.is_none());
         begin(&dir, 1).unwrap();
         assert!(read_period(&dir, 1, 0).unwrap().hunt.is_none());
-        assert_eq!(read_period(&dir, 1, 0).unwrap().in_pc, Some([12, 4]));
+        assert_eq!(read_period(&dir, 1, 0).unwrap().in_pc, None);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -976,14 +1031,14 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(feature = "lives-media")]
     #[test]
     fn summary_legacy_pc_fallback_requires_matching_character_and_no_current_probe() {
         let dir = std::env::temp_dir().join(format!("pokehub-39-legacy-{}-{}", std::process::id(), now()));
         fs::create_dir(&dir).unwrap();
-        let mut status = crate::chrome_restock::Status::default();
-        status.connected = true;
-        status.character = Some("Atlas".into());
-        write(&dir.join("conta-1-status.json"), &status).unwrap();
+        let (host, mut status) = calculator_host(&dir);
+        status.document_token = Some("doc-1".into());
+        crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
         record_collection(&dir, 1, [12, 4]).unwrap();
         assert_eq!(read_period(&dir, 1, 0).unwrap().in_pc, Some([12, 4]));
 
@@ -1008,9 +1063,12 @@ mod tests {
 
         // A character switch cannot reuse the previous character's legacy file.
         status.character = Some("Luna".into());
+        status.document_token = Some("doc-2".into());
         write(&dir.join("conta-1-status.json"), &status).unwrap();
+        crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
         telemetry_from_observation(&dir, 1, Telemetry::default(), "Luna", "doc-2").unwrap();
         assert_eq!(read_period(&dir, 1, 0).unwrap().in_pc, None);
+        drop(host);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1089,7 +1147,7 @@ mod tests {
         #[cfg(feature = "lives-media")]
         check(page.upcast_ref(), ["8", "3"], ["8", "2"]);
         #[cfg(not(feature = "lives-media"))]
-        check(page.upcast_ref(), ["—", "—"], ["12", "4"]);
+        check(page.upcast_ref(), ["—", "—"], ["—", "—"]);
         let warning = find(page.upcast_ref(), "resumo-calculator")
             .unwrap().downcast::<gtk::MenuButton>().unwrap();
         assert_eq!(warning.is_visible(), cfg!(feature = "lives-media"));
@@ -1109,7 +1167,26 @@ mod tests {
         assert_eq!(buttons.len(), 4);
         buttons[1].emit_clicked();
         assert_eq!(current.get(), 2);
-        check(page.upcast_ref(), ["—", "—"], ["6", "2"]);
+        // An unbound legacy collection cannot identify its owner.
+        check(page.upcast_ref(), ["—", "—"], ["—", "—"]);
+        #[cfg(feature = "lives-media")]
+        {
+            let host2 = File::create(dir.join("conta-2.lock")).unwrap();
+            host2.try_lock().unwrap();
+            let mut second = status.clone();
+            second.character = Some("Luna".into());
+            second.document_token = Some("doc-2".into());
+            second.session = Some(format!("{}:2", std::process::id()));
+            crate::chrome_restock::fixture_write_live_document(&dir, 2, &second).unwrap();
+            write(&dir.join("conta-2-status.json"), &second).unwrap();
+            telemetry_from_observation(&dir, 2, Telemetry {
+                pc_counts: SummaryReading::Value([6, 2]),
+                ..Default::default()
+            }, "Luna", "doc-2").unwrap();
+            assert_eq!(read_period(&dir, 2, 0).unwrap().in_pc, Some([6, 2]));
+            buttons[1].emit_clicked();
+            check(page.upcast_ref(), ["—", "—"], ["6", "2"]);
+        }
         assert!(!warning.is_visible());
         #[cfg(feature = "lives-media")]
         {
@@ -1139,7 +1216,8 @@ mod tests {
             check(page.upcast_ref(), ["—", "—"], ["—", "—"]);
         }
         let restarted = crate::chrome_summary::build(&dir, Rc::new(Cell::new(2)), Rc::new(|_| {}), Rc::new(|| {}), None);
-        check(restarted.upcast_ref(), ["—", "—"], ["6", "2"]);
+        // With no writer after restart, an ordinary disconnect must not look parked.
+        check(restarted.upcast_ref(), ["—", "—"], ["—", "—"]);
         fs::remove_dir_all(dir).unwrap();
     }
 

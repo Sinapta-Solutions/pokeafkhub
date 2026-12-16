@@ -8,17 +8,6 @@ use super::{
 };
 use std::time::Instant;
 
-fn renewal_prices(a: &Account) -> Vec<Purchase> {
-    let p = &a.saved.prefs;
-    a.all_offers(Instant::now())
-        .into_iter()
-        .filter(|item| {
-            let kind = item.offer.package.kind as usize;
-            p.enabled[kind] && !p.excluded.contains(&item.slug)
-        })
-        .collect()
-}
-
 fn package_label(p: Package) -> String {
     format!("{} · {} h", p.kind.label(), p.hours)
 }
@@ -161,130 +150,17 @@ impl LivesPage {
         if prefs.automatic {
             caption(
                 body,
-                "Ativa com Auto de vídeo. Uma mudança nas opções pausa a renovação.",
+                "Ligada com Auto de vídeo. Se o preço ainda estiver carregando, o Hub aguarda a primeira oferta válida da duração escolhida.",
             );
             self.stop_renewals(body, profile);
         } else {
             caption(
                 body,
-                "Desligada. Com Auto ativo, renova quando faltam até 5 minutos. Prioridades maiores têm reserva de pontos.",
+                "Desligada. Com Auto de vídeo ativo, renova quando faltam até 5 minutos. Prioridades maiores reservam pontos.",
             );
         }
         caption(body, "Escolha os bônus, a duração e a prioridade no painel Bônus de live.");
         self.copy_package_options(body, profile, &states[..]);
-    }
-
-    pub(super) fn review_renewal(self: &Rc<Self>, button: &gtk::Button, profile: &Profile) {
-        let states = self.program.borrow();
-        let a = &states[self.account_index()];
-        if self.rewards_on_hold()
-            || a.write_failed
-            || a.saved.ledger.pending.is_some()
-            || self.rewards.busy.get()
-            || !self.rewards.waiting.borrow().is_empty()
-        {
-            self.error.show(
-                "Renovação indisponível.",
-                "Confira os resgates em Opções da Twitch.",
-            );
-            return;
-        }
-        let prices = renewal_prices(a);
-        if prices.is_empty() {
-            self.error.show(
-                "Nenhum preço disponível.",
-                "Selecione um bônus com oferta disponível.",
-            );
-            return;
-        }
-        let revision = a.revision;
-        let owner = a.owner.clone();
-        let key = profile.clone();
-        drop(states);
-        let pop = gtk::Popover::new();
-        pop.add_css_class("tw-panel");
-        pop.set_parent(button);
-        pop.connect_closed(|p| p.unparent());
-        let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        section(&body, "AUTORIZAR RENOVAÇÃO");
-        caption(
-            &body,
-            "Com o Auto de vídeo ligado, a Twitch poderá descontar estes valores em cada renovação. Se faltar o pacote escolhido, o Hub usa a duração autorizada mais próxima.",
-        );
-        let list = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        for item in &prices {
-            caption(&list, &item.label());
-        }
-        body.append(
-            &gtk::ScrolledWindow::builder()
-                .hscrollbar_policy(gtk::PolicyType::Never)
-                .vscrollbar_policy(gtk::PolicyType::External)
-                .propagate_natural_height(true)
-                .max_content_height(190)
-                .child(&list)
-                .build(),
-        );
-        let ok = gtk::Button::with_label("Ativar com estes preços");
-        ok.set_cursor_from_name(Some("pointer"));
-        ok.add_css_class("tw-emphasis");
-        let weak = Rc::downgrade(self);
-        let panel = pop.downgrade();
-        ok.connect_clicked(move |b| {
-            let (Some(p), Some(pop)) = (weak.upgrade(), panel.upgrade()) else {
-                return;
-            };
-            if !b.is_mapped() || !pop.is_visible() || !b.is_sensitive() {
-                return;
-            }
-            pop.popdown();
-            if p.shown_twitch_profile().as_ref() != Some(&key) {
-                return;
-            }
-            let valid = {
-                let states = p.program.borrow();
-                let a = &states[p.account_index()];
-                Rc::ptr_eq(&a.owner, &owner)
-                    && a.revision == revision
-                    && a.saved.ledger.pending.is_none()
-                    && !a.saved.prefs.automatic
-                    && !a.write_failed
-                    && prices == renewal_prices(a)
-            };
-            if !valid
-                || p.rewards_on_hold()
-                || p.rewards.busy.get()
-                || !p.rewards.waiting.borrow().is_empty()
-            {
-                p.error
-                    .show("As ofertas mudaram.", "Confira os preços novamente.");
-                return;
-            }
-            if p.set_twitch_option(&key, |s| {
-                s.authorized = prices.clone();
-                s.automatic = true;
-            }) {
-                p.refresh_dashboard();
-                p.twitch_notice(
-                    key.account,
-                    "Bônus",
-                    "Renovação automática permitida com Auto de vídeo",
-                );
-                p.rewards.checked.set(None);
-            }
-        });
-        body.append(&ok);
-        let cancel = gtk::Button::with_label("Cancelar");
-        cancel.set_cursor_from_name(Some("pointer"));
-        let panel = pop.downgrade();
-        cancel.connect_clicked(move |_| {
-            if let Some(pop) = panel.upgrade() {
-                pop.popdown()
-            }
-        });
-        body.append(&cancel);
-        pop.set_child(Some(&body));
-        pop.popup();
-        cancel.grab_focus();
     }
 
     // Idleterino 0.3.10 twitch.js:886–915,1286–1293. Advance through the
@@ -426,6 +302,8 @@ impl LivesPage {
         body.append(&actions);
         if let Some(n) = live.and_then(|l| l.recent_balance(at)) {
             caption(body, &format!("Saldo de {} pts", grouped_digits(n)));
+        } else if let Some(n) = live.and_then(|l| l.balance) {
+            caption(body, &format!("Último saldo observado · {} pts", grouped_digits(n)));
         }
         if let Some(change) = live.and_then(|l| l.changed_price(at)) {
             caption(body, &format!("Preço alterado · {change}"));

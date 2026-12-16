@@ -173,8 +173,7 @@
 .lives-watch-info button.lives-stream-control:focus-visible { color: #151920; background: #c9ff47; }
 .lives-watch-goal { color: #eff0f2; font: 700 11px 'IBM Plex Mono'; }
 .lives-watch-state { color: #c8cbd1; font: 500 11px 'IBM Plex Sans'; }
-.lives-watch-state.warming { color: #91d2ff; }
-.lives-watch-state.earned { color: #cbff55; }
+.lives-watch-state.active { color: #cbff55; }
 .lives-watch-state.late { color: #ffa6a6; }
 .lives-watching .lives-stream { color: #eff0f2; font: 700 14px 'IBM Plex Sans'; }
 .lives-watching .lives-stream.selected { color: #cbff55; }

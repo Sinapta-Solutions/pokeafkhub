@@ -14,6 +14,13 @@ use webkit6::{WebView, prelude::*};
 const ACTION: &str = include_str!("lives_twitch_redeem.js");
 const PROFILE: &str = "https://www.twitch.tv/settings/profile";
 
+// Preserve the saved pause and active-operation gates after the host stops.
+#[derive(serde::Deserialize)]
+struct OfflineSafetyStatus {
+    paused: bool,
+    busy: bool,
+}
+
 fn duration(clock: &str) -> Option<u64> {
     let mut parts = clock.split(':');
     let mut field = || {
@@ -87,18 +94,19 @@ use crate::chrome_dashboard;
 
 impl Request {
     fn i(&self) -> usize {
-        usize::from(self.target.scope.account - 1)
+        usize::from(self.target.account() - 1)
     }
 
     fn allowed(&self, page: &LivesPage) -> bool {
         let Some(dir) = page.auto_dir.as_deref() else {
             return false;
         };
-        let s = &self.target.scope;
+        let slot = self.target.account();
+        let scope = self.target.game_scope();
         if page.bonus.busy.get()
             || self.queued.elapsed() > Duration::from_secs(120)
             || !self.target.current(page)
-            || self.order.slug != self.target.channel.name
+            || self.order.slug != self.target.channel().name
             || !matches!(
                 dir.join("twitch-bonus/validation-only").try_exists(),
                 Ok(false)
@@ -106,18 +114,30 @@ impl Request {
         {
             return false;
         }
-        let status = chrome_restock::load_lives_status(dir, s.account);
-        if !status.connected
-            || status.paused
-            || status.busy
-            || status.failed
-            || status.live.twitch != LiveHudState::Eligible
-            || status.character.as_ref() != Some(&s.character)
-            || status.session.as_ref() != Some(&s.session)
-            || status.document_href.as_ref() != Some(&s.document_href)
-            || status.document_token.as_ref() != Some(&s.document_token)
-        {
-            return false;
+        let status = chrome_restock::load_lives_status(dir, slot);
+        if let Some(scope) = scope {
+            if !status.connected
+                || status.paused
+                || status.busy
+                || status.failed
+                || status.live.twitch != LiveHudState::Eligible
+                || status.character.as_ref() != Some(&scope.character)
+                || status.session.as_ref() != Some(&scope.session)
+                || status.document_href.as_ref() != Some(&scope.document_href)
+                || status.document_token.as_ref() != Some(&scope.document_token)
+            {
+                return false;
+            }
+        } else {
+            let saved_status = std::fs::read(dir.join(format!("conta-{slot}-status.json")))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<OfflineSafetyStatus>(&bytes).ok());
+            if !self.target.is_twitch_only()
+                || status.connected
+                || saved_status.as_ref().is_none_or(|saved| saved.paused || saved.busy)
+            {
+                return false;
+            }
         }
         let states = page.program.borrow();
         let a = &states[self.i()];
@@ -129,17 +149,19 @@ impl Request {
             && a.can_pay(&self.order, at)
             && a.room(self.order.offer.package, time)
             && if let Some(profile) = &self.manual {
-                page.shown_account.get() == s.account
+                scope.is_some()
+                    && page.shown_account.get() == slot
                     && page.shown_twitch_profile().as_ref() == Some(profile)
             } else {
-                page.current_auto_balance_scope(s.account)
-                    .is_some_and(|proof| {
-                        proof.character == s.character
-                            && proof.session == s.session
-                            && proof.href == s.document_href
-                            && proof.token == s.document_token
+                scope.is_none_or(|scope| {
+                    page.current_auto_balance_scope(slot).is_some_and(|proof| {
+                        proof.character == scope.character
+                            && proof.session == scope.session
+                            && proof.href == scope.document_href
+                            && proof.token == scope.document_token
                     })
-                    && page.twitch_auto_enabled(s.account)
+                })
+                    && page.twitch_auto_enabled(slot)
                     && a.next_auto(at, time).as_ref() == Some(&self.order)
             }
     }
@@ -147,7 +169,7 @@ impl Request {
     fn command(&self, phase: &str, nonce: &str) -> Option<String> {
         Some(format!(
             "globalThis.__hubRedeem({},{},'{}','{}')",
-            serde_json::to_string(&self.target.channel.direct_routes().chat).ok()?,
+            serde_json::to_string(&self.target.channel().direct_routes().chat).ok()?,
             serde_json::to_string(&self.order.offer).ok()?,
             phase,
             nonce
@@ -170,7 +192,7 @@ impl Request {
     }
 
     async fn profile_valid(&self, page: &LivesPage) -> Option<()> {
-        let reader = Reader::new(&self.target.session);
+        let reader = Reader::new(self.target.session());
         self.target.checked(page, || {
             #[cfg(test)]
             if let Some(html) = &page.profile_recheck_fixture.borrow()[self.i()] {
@@ -219,8 +241,8 @@ impl Request {
         if !self.allowed(page) {
             return None;
         }
-        let reader = Reader::new(&self.target.session);
-        let uri = self.target.channel.direct_routes().chat;
+        let reader = Reader::new(self.target.session());
+        let uri = self.target.channel().direct_routes().chat;
         let (armed, accepted) = chat_redemption::shop_receipt(&reader.view, &self.order);
         // Keep the isolated world tied to this document across WebKit evaluations.
         reader
@@ -305,13 +327,12 @@ impl Request {
         let script = self.command("send", &nonce)?;
         let response = Rc::new(RefCell::new(None));
         let result = response.clone();
-        // Issue the one allowed WebKit request synchronously while the current
-        // game document is locked. The journal is durable before any effect.
+        // Persist the pending receipt before scheduling the one allowed WebKit request.
         self.target.checked(page, || {
             if !self.allowed(page)
                 || view.uri().as_deref() != Some(&uri)
                 || view.is_loading()
-                || view.network_session().as_ref() != Some(&self.target.session)
+                || view.network_session().as_ref() != Some(self.target.session())
             {
                 return None;
             }
@@ -386,7 +407,7 @@ impl Request {
                 }
                 #[cfg(test)]
                 if page.rewards.repeat_chat_before_receipt.replace(false) {
-                    page.track_points(self.target.scope.account, &self.order.slug, before);
+                    page.track_points(self.target.account(), &self.order.slug, before);
                 }
                 self.target.checked(page, || {
                     let mut accounts = page.program.borrow_mut();
@@ -397,20 +418,26 @@ impl Request {
                     // Repeated samples of the same balance do not supersede an exact receipt.
                     // Book it while the order is still pending, in the same durable write.
                     let slug = &self.order.slug;
-                    if let Some(live) = a.channels.get_mut(slug) {
-                        let at = Instant::now();
-                        if live.balance == Some(before) || live.balance == Some(after) {
-                            a.record(slug, after, at);
-                        } else if live.balance_at.is_some() {
-                            // Preserve a newer combined balance and reject earlier async reads.
-                            live.balance_at = Some(at);
-                        }
+                    let at = Instant::now();
+                    if let Some(live) = a.channels.get_mut(slug)
+                        && live.balance_at.is_some()
+                        && live.balance.is_some_and(|n| n != before && n != after)
+                    {
+                        // Preserve a newer combined balance and reject earlier async reads.
+                        live.balance_at = Some(at);
+                    } else {
+                        a.record(slug, after, at);
                     }
                     a.resolve(&attempt, Resolution::Receipt).then_some(())
                 })??;
-                page.points.request_refresh();
+                if page.shown_account.get() == self.target.account()
+                    && page.account.get() == self.target.account()
+                {
+                    page.paint_saved_balance(self.target.channel());
+                    page.refresh_twitch_overview();
+                }
                 page.twitch_redemption_result(
-                    self.target.scope.account,
+                    self.target.account(),
                     &self.order.slug,
                     &format!(
                         "Resgate confirmado · {} h de {} · −{} pts",
@@ -458,7 +485,7 @@ impl LivesPage {
                 return false;
             }
             let request = Request {
-                target,
+                target: store::RequestTarget::Game(target),
                 revision: a.revision,
                 order,
                 manual: Some(key.clone()),
@@ -499,7 +526,7 @@ impl LivesPage {
         self.rewards.busy.set(true);
         let page = self.clone();
         gtk::glib::spawn_future_local(async move {
-            let slot = item.target.scope.account;
+            let slot = item.target.account();
             let stage = Cell::new("autorização inicial");
             let outcome = gtk::glib::future_with_timeout(
                 Duration::from_secs(52),
@@ -539,12 +566,12 @@ impl LivesPage {
                         .insert(item.order.slug.clone(), at + Duration::from_secs(1800));
                     let pending = a.saved.ledger.pending.is_some();
                     drop(states);
+                    page.points.request_channel(slot, item.target.channel());
                     page.twitch_redemption_result(slot,&item.order.slug,if pending {"Resgate sem confirmação. Confira o histórico antes de continuar."}
                         else {"Resgate interrompido antes da confirmação. Confira conta, saldo e preço."});
                 }
             }
             page.rewards.busy.set(false);
-            page.points.request_refresh();
         });
     }
 
@@ -584,15 +611,21 @@ impl LivesPage {
         let t = now();
         for slot in 1..=4 {
             let i = usize::from(slot - 1);
+            let game_connected = chrome_restock::load_lives_status(dir, slot).connected;
             let mut alerts = vec![];
             let (new_day, plan) = {
                 let mut states = self.program.borrow_mut();
                 let a = &mut states[i];
-                if a.file.is_none() || a.scope.is_none() {
+                if a.file.is_none()
+                    || (game_connected && a.scope.is_none())
+                    || (!game_connected && a.generation == 0)
+                {
                     continue;
                 }
                 let new_day = a.roll_day();
-                a.refresh_effects(dir, slot, t);
+                if game_connected {
+                    a.refresh_effects(dir, slot, t);
+                }
                 for kind in KINDS {
                     if let Some(end) = a.display_end(kind, t).filter(|end| end.saturating_sub(t) <= 300)
                         && a.saved.prefs.notify_bonus
@@ -622,21 +655,30 @@ impl LivesPage {
             for (channel, note, action) in alerts {
                 self.twitch_alert(slot, &channel, &note, action)
             }
-            if let Some((order, revision)) = plan
-                && let Some(target) = self.store_target(slot, &order.slug)
-            {
-                let request = Request {
-                    target,
-                    order,
-                    revision,
-                    manual: None,
-                    queued: Instant::now(),
-                };
-                if request.allowed(self) {
-                    self.rewards.waiting.borrow_mut().push_back(request);
-                    self.run_reward_queue();
-                    return;
-                }
+            let Some((order, revision)) = plan else {
+                continue;
+            };
+            let target = if game_connected {
+                self.store_target(slot, &order.slug)
+                    .map(store::RequestTarget::Game)
+            } else {
+                self.store_twitch_reward_target(slot, &order.slug)
+                    .map(store::RequestTarget::Twitch)
+            };
+            let Some(target) = target else {
+                continue;
+            };
+            let request = Request {
+                target,
+                order,
+                revision,
+                manual: None,
+                queued: Instant::now(),
+            };
+            if request.allowed(self) {
+                self.rewards.waiting.borrow_mut().push_back(request);
+                self.run_reward_queue();
+                return;
             }
         }
     }

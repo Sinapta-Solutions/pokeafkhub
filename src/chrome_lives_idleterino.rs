@@ -123,6 +123,8 @@ pub(crate) fn start(page: &Rc<LivesPage>, account: u8, url: &str, view: &WebView
                 if let Some(page) = page.upgrade() {
                     view.set_is_muted(true);
                     page.sample_video(view, "reset");
+                    #[cfg(feature = "dev-logs")]
+                    page.refresh_twitch_overview();
                 }
                 generation.set(generation.get().wrapping_add(1));
                 pending.set(false);
@@ -138,18 +140,41 @@ pub(crate) fn start(page: &Rc<LivesPage>, account: u8, url: &str, view: &WebView
     };
     gtk::glib::timeout_add_local(std::time::Duration::from_secs(1), move || {
         use gtk::glib::ControlFlow;
-        let Some(view) = player.upgrade().filter(|v| v.parent().is_some()) else {
-            return ControlFlow::Break;
-        };
         let Some(page) = page.upgrade() else {
             return ControlFlow::Break;
         };
+        let Some(view) = player.upgrade() else {
+            #[cfg(feature = "dev-logs")]
+            page.refresh_twitch_overview();
+            return ControlFlow::Break;
+        };
+        if view.parent().is_none() {
+            #[cfg(feature = "dev-logs")]
+            page.refresh_twitch_overview();
+            return ControlFlow::Break;
+        }
         if view.uri().as_deref() != Some(expected.as_str()) {
+            let previous = previous_state.get().0;
             page.sample_video(&view, "waiting");
+            if previous != "waiting" {
+                previous_state.set(("waiting", 0));
+                #[cfg(feature = "dev-logs")]
+                if previous == "advancing" {
+                    page.refresh_twitch_overview();
+                }
+            }
             return ControlFlow::Continue;
         }
         if pending.replace(true) {
+            let previous = previous_state.get().0;
             page.sample_video(&view, "pending");
+            if previous != "pending" {
+                previous_state.set(("pending", 0));
+                #[cfg(feature = "dev-logs")]
+                if previous == "advancing" {
+                    page.refresh_twitch_overview();
+                }
+            }
             return ControlFlow::Continue;
         }
         let page = Rc::downgrade(&page);
@@ -198,6 +223,7 @@ pub(crate) fn start(page: &Rc<LivesPage>, account: u8, url: &str, view: &WebView
                         started.set(true);
                         "starting"
                     }
+                    "offline" => "offline",
                     "paused" => "paused",
                     "notice" => "notice",
                     "action" => "action",
@@ -206,8 +232,18 @@ pub(crate) fn start(page: &Rc<LivesPage>, account: u8, url: &str, view: &WebView
                     "error" => "error",
                     _ => "unavailable",
                 };
+                #[cfg(feature = "dev-logs")]
+                let previous = previous_state.get().0;
+                #[cfg(feature = "dev-logs")]
+                let refresh_overview = state == "advancing"
+                    || (state == "paused" && previous != "paused")
+                    || (previous == "advancing" && state != "advancing");
                 if let Some(page) = page.upgrade() {
                     page.sample_video(&view, state);
+                    #[cfg(feature = "dev-logs")]
+                    if refresh_overview {
+                        page.refresh_twitch_overview();
+                    }
                 }
                 let (previous, n) = previous_state.get();
                 #[cfg(feature = "dev-logs")]
@@ -673,13 +709,14 @@ impl LivesPage {
     pub(crate) fn fixture_watch_info(&self) -> [(String, String, u64, gtk::graphene::Rect); 2] {
         self.previews.each_ref().map(|slot| {
             let footer = &slot.footer;
+            let name = footer.caption.text();
             assert!(
                 footer.root.is_mapped()
-                    && !footer.caption.layout().is_ellipsized()
                     && !footer.status.layout().is_ellipsized()
             );
+            assert_eq!(footer.caption.tooltip_text().as_deref(), Some(name.as_str()));
             (
-                footer.caption.text().to_string(),
+                name.to_string(),
                 footer.status.text().to_string(),
                 footer.elapsed(),
                 footer.root.compute_bounds(&self.root).unwrap(),

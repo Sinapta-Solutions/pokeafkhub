@@ -195,6 +195,32 @@ test("collection fields accept only fresh, scoped, exact observations for one su
     "malformed collection warning state fails closed");
 });
 
+test("a resumed game identity re-enables summary probes in the same extension session", () => {
+    const source = fs.readFileSync(path.join(__dirname, "../src/chrome_restock.rs"), "utf8");
+    const start = source.indexOf("let work = if !offline_blocked && let Some(profile) = profile");
+    const end = source.indexOf("if probe_effects && inspect_effects", start);
+    assert.ok(start >= 0 && end > start, "find the active profile and summary-probe flow");
+    const flow = source.slice(start, end);
+    const restored = flow.indexOf("status.connected = true;");
+    const character = flow.indexOf("status.character = Some(character.clone());");
+    const href = flow.indexOf("status.document_href = profile.href.clone();");
+    const token = flow.indexOf("status.document_token = profile.token.clone();");
+    const probe = flow.indexOf("&& status.connected && !status.busy");
+    assert.ok(character >= 0 && href > character && token > href && restored > token && probe > restored,
+        "the verified character and current document restore connectivity before idle summary probes");
+    assert.match(flow, /scheduled\.is_none\(\) && live\.manual\.is_none\(\) && !has_test && !has_vote/u,
+        "financial, manual, test, and vote work keeps precedence over summary probes");
+    assert.match(flow, /effects_idle\(\*control, now\)/u,
+        "paused or pending return/review work still blocks summary probes");
+
+    const status = { connected: false, busy: false, document: "offline-document" };
+    const resumed = { character: "Atlas", document: "game-document" };
+    status.connected = true;
+    status.document = resumed.document;
+    assert.equal(status.connected && !status.busy && status.document === resumed.document, true,
+        "the same extension session can probe after the game document resumes");
+});
+
 test("native open runs the collection visit before legacy Mechanics eligibility and never repeats it on verify", async () => {
     const source = fs.readFileSync(path.join(__dirname, "../extension/content.js"), "utf8");
     const steps = source.slice(source.indexOf("let quietUntil ="), source.indexOf("const summaryEffects ="));

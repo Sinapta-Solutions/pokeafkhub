@@ -1,5 +1,8 @@
 // Idleterino d98ba6bb platforms/twitch.js:248–358,524–598,981–1063.
 // The installed 0.3.90 adds package targets and the 50-point switching margin.
+#[path = "chrome_lives_balances.rs"]
+mod balances;
+
 use super::*;
 use crate::chrome_lives_auto::{Channel as Stream, Destination, Scope, TwitchOwner};
 use gtk::glib;
@@ -82,6 +85,7 @@ pub(super) struct Preferences {
     pub sleep_mode: bool,
     pub keep_awake: bool,
     pub automatic: bool,
+    pub awaiting_price: [bool; 3],
     pub order: [Kind; 3],
     pub enabled: [bool; 3],
     pub hours: [u8; 3],
@@ -109,6 +113,7 @@ impl Default for Preferences {
             sleep_mode: false,
             keep_awake: false,
             automatic: false,
+            awaiting_price: [false; 3],
             order: KINDS,
             enabled: [true, false, false],
             hours: [1; 3],
@@ -134,7 +139,6 @@ impl Preferences {
             && self.hours.iter().all(|h| HOURS.contains(h))
             && self.authorized.len() <= 1200
             && self.authorized.iter().all(super::rewards::Purchase::valid)
-            && (!self.automatic || self.enabled.contains(&true) && !self.authorized.is_empty())
             && self.target.is_none_or(|p| HOURS.contains(&p.hours))
             && self.added.len() <= 64
             && self.added.is_disjoint(&self.removed)
@@ -257,6 +261,9 @@ pub(super) struct Saved {
 #[derive(Default)]
 pub(super) struct Live {
     pub balance: Option<u64>,
+    // Rehydrated values are display-only until the next confirmed live reading.
+    pub(super) restored_balance: bool,
+    pub(super) balance_unsaved: bool,
     pub chat_receipt_at: Option<Instant>,
     pub chat_costs: Vec<rewards::Entry>,
     pub chat_during_shop: u64,
@@ -281,6 +288,7 @@ pub(super) struct Live {
 #[derive(Default)]
 pub(super) struct Account {
     pub file: Option<PathBuf>,
+    slot: u8,
     new_file: bool,
     pub viewer: String,
     pub generation: u64,
@@ -477,6 +485,7 @@ impl Account {
         let file = Self::profile_file(dir, account, viewer, None)?;
         let (character, session) = game.unwrap_or_default();
         let mut state = Self::read(file.clone(), character, session, viewer)?;
+        state.slot = account;
         let Some((character, session)) = game else {
             if state.new_file {
                 state.saved.legacy_origin = LegacyOrigin::ViewerOnly;
@@ -612,7 +621,9 @@ impl Account {
             return Self::load_owner(dir, account, viewer, Some((character, session)));
         }
         let file = Self::profile_file(dir, account, viewer, Some(character))?;
-        Self::read(file, character, session, viewer)
+        let mut state = Self::read(file, character, session, viewer)?;
+        state.slot = account;
+        Ok(state)
     }
 
     fn read(file: PathBuf, character: &str, session: &str, viewer: &str) -> io::Result<Self> {
@@ -1057,7 +1068,10 @@ impl Account {
             }
             self.outside
                 .retain(|d| d.slug != *slug || d.observed_at != observed);
-        } else if reassigned.is_none() && live.balance.is_some_and(|n| covers_cost(n, cost)) {
+        } else if reassigned.is_none()
+            && !live.restored_balance
+            && live.balance.is_some_and(|n| covers_cost(n, cost))
+        {
             // The offset is tied to the in-memory sample. Reload starts with no balance.
             live.chat_costs.push(entry);
         }
@@ -1070,6 +1084,28 @@ impl Account {
         }
         let live = self.channels.entry(slug.into()).or_default();
         if live.balance_at.is_some_and(|at| at > now) {
+            return false;
+        }
+        if self.generation != 0 && (1..=4).contains(&self.slot)
+            && (live.balance != Some(value) || live.balance_unsaved)
+            && let Some(dir) = self.file.as_deref().and_then(Path::parent)
+        {
+            match balances::record(dir, self.slot, &self.viewer, slug, value) {
+                Ok(balances::Observation::Stale) => return false,
+                Ok(_) => live.balance_unsaved = false,
+                Err(_) => {
+                    if !live.balance_unsaved && let Some(parent) = dir.parent().filter(|_| dir.is_dir()) {
+                        crate::chrome_activity::emit(parent, Some(self.slot), "erro",
+                            "lives.saldo.gravacao", "Falha ao salvar saldo da Twitch no SQLite.");
+                    }
+                    live.balance_unsaved = true;
+                }
+            }
+        }
+        if live.restored_balance {
+            live.balance = Some(value);
+            live.balance_at = Some(now);
+            live.restored_balance = false;
             return false;
         }
         let Some(old) = live.balance.filter(|&old| old != value) else {
@@ -1301,7 +1337,11 @@ impl Live {
             .max(1)
     }
     pub(super) fn goal(&self, target: Option<Package>, now: Instant) -> (u64, u64) {
-        let p = self.balance.unwrap_or_default();
+        let p = if self.restored_balance {
+            0
+        } else {
+            self.balance.unwrap_or_default()
+        };
         if let Some(package) = target {
             let unit = self
                 .current_offers(now)
@@ -1339,7 +1379,7 @@ impl Live {
         Rank {
             cooling,
             ordinary: cooling || self.tier == 0,
-            missing: self.balance.is_none(),
+            missing: self.balance.is_none() || self.restored_balance,
             no_bonus: !self.current_offers(now).iter().any(|o| o.available),
             tier,
             left,
@@ -1525,6 +1565,7 @@ impl LivesPage {
                 let (character, session) = game.unwrap_or_default();
                 *a = Account {
                     viewer: viewer.into(),
+                    slot: account,
                     generation,
                     character: character.into(),
                     session: session.into(),
@@ -1532,6 +1573,11 @@ impl LivesPage {
                     ..Default::default()
                 };
             }
+        }
+        if generation != 0 && !same && balances::restore(a, account, viewer).is_err() {
+            crate::chrome_activity::emit(dir, Some(account), "erro", "lives.saldo.leitura",
+                "Falha ao recuperar os saldos da Twitch no SQLite.");
+            self.error.show("Não foi possível ler os saldos salvos.", "Aguardando uma nova leitura da Twitch.");
         }
         drop(accounts);
         if changed_viewer {
@@ -1854,6 +1900,43 @@ mod tests {
         state.saved.prefs.excluded.insert("a".into());
         state.channels.get_mut("b").unwrap().points_disabled = true;
         assert_eq!(chosen(&state), BTreeSet::from([c.clone()]));
+    }
+
+    #[test]
+    fn offline_vacancy_fills_before_rotation_deadline_and_stays_empty_without_an_alternative() {
+        let now = Instant::now();
+        let (ended, remaining, next) = (stream("ended"), stream("remaining"), stream("next"));
+        let mut state = Account::default();
+        state.saved.prefs.limit = 2;
+        state.saved.prefs.rotation = true;
+        state.rotate_after = Some(now + points::INTERVAL);
+        state.channels = BTreeMap::from([
+            ("ended".into(), data(700)),
+            ("remaining".into(), data(500)),
+            ("next".into(), data(100)),
+        ]);
+
+        assert_eq!(
+            state.choose(
+                &BTreeSet::from([&remaining, &next]),
+                &BTreeSet::from([&ended, &remaining]),
+                false,
+                now,
+            ),
+            BTreeSet::from([remaining.clone(), next.clone()]),
+            "an unavailable active stream leaves an immediate vacancy even before rotate_after"
+        );
+        assert_eq!(
+            state.choose(
+                &BTreeSet::from([&remaining]),
+                &BTreeSet::from([&ended, &remaining]),
+                false,
+                now,
+            ),
+            BTreeSet::from([remaining]),
+            "without another eligible stream, retain the healthy player and leave the slot empty"
+        );
+        assert_eq!(state.rotate_after, Some(now + points::INTERVAL));
     }
     #[test]
     fn unknown_or_late_reader_cannot_evict_healthy_streams() {

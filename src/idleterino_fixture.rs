@@ -196,19 +196,21 @@ fn idleterino_direct_switches_channels() {
     let (player, chat) = previous.unwrap();
     let footer = &page.previews[0].footer;
     fixture_wait("advancing video and authenticated initial balance", &|| {
-        footer.root.is_mapped() && footer.status.text().starts_with("Vídeo") && footer.elapsed() > 0
+        footer.root.is_mapped() && footer.status.text() == "Ativo" && footer.elapsed() > 0
     });
     assert_eq!(footer.caption.text(), "alpha");
     page.watch_balance(2, &Channel::link("https://www.twitch.tv/alpha").unwrap(), 999);
     page.watch_balance(1, &Channel::link("https://www.twitch.tv/beta").unwrap(), 999);
     page.show_selection(false);
-    assert!(footer.status.text().starts_with("Vídeo"));
+    assert_eq!(footer.status.text(), "Ativo");
     chat.evaluate_javascript(
         r#"document.querySelector('[data-test-selector="copo-balance-string"]').textContent='741'"#,
         None, None, gtk::gio::Cancellable::NONE, |result| { result.unwrap(); },
     );
     fixture_wait("only an observed balance increase resets the ring", &|| {
-        page.fixture_balance() == Some(741) && footer.status.text() == "Ganho agora"
+        page.fixture_balance() == Some(741)
+            && footer.elapsed() <= 2
+            && footer.metrics.text().contains("+10 pts")
     });
     assert!(footer.elapsed() <= 2);
     assert!(footer.metrics.text().contains("+10 pts"));
@@ -272,7 +274,7 @@ fn idleterino_direct_switches_channels() {
         player.title().as_deref() == Some("moving")
     });
     fixture_wait("resume observed by tile before next click", &|| {
-        footer.status.text() == "Ganho agora"
+        footer.status.text() == "Ativo"
     });
     // In photo mode the tile owns the pointer, but the toolbar still controls the stream.
     switch.emit_clicked();
@@ -287,7 +289,7 @@ fn idleterino_direct_switches_channels() {
     fixture_quiet(1350);
     assert_eq!(footer.status.text(),"Pausado");
     footer.pause.emit_clicked();
-    fixture_wait("play the same video",&||footer.status.text()=="Ganho agora");
+    fixture_wait("play the same video",&||footer.status.text()=="Ativo");
     eprintln!("TWITCH_CONTROLS audio=on..off chat_muted=true photo=pause..play");
     recheck();
     for (target, status) in [
@@ -307,7 +309,7 @@ fn idleterino_direct_switches_channels() {
         "document.querySelector('button[data-a-target]').remove();true",
         None, None, gtk::gio::Cancellable::NONE, |r| {r.unwrap();},
     );
-    fixture_wait("video still advancing after notice", &|| footer.status.text().starts_with("Ganho"));
+    fixture_wait("video still advancing after notice", &|| footer.status.text() == "Ativo");
     eprintln!("TWITCH_NOTICES interval=true action=true unrequested_click=false resumed=true");
     let loads = Rc::new(Cell::new(0));
     let chat_loads = Rc::new(Cell::new(0));
@@ -341,7 +343,7 @@ fn idleterino_direct_switches_channels() {
         loads.get() == 1 && !player.is_loading()
     });
     fixture_wait("frames after recovery", &|| {
-        footer.elapsed() > 0 && footer.status.text().starts_with("Vídeo")
+        footer.elapsed() > 0 && footer.status.text() == "Ativo"
     });
     check_video("video restored behind photo", restored_video);
     assert_eq!(chat_loads.get(), 0);
@@ -379,6 +381,12 @@ fn idleterino_direct_switches_channels() {
         let mut history = page.balance_history.borrow_mut();
         history.retain(|(c, _, _)| c != &beta);
         history.push((beta.clone(), 430, at));
+        // Seed the same last observation in both the UI and the restored profile.
+        let mut accounts = page.program.borrow_mut();
+        let live = accounts[0].channels.get_mut("beta").unwrap();
+        live.balance = Some(430);
+        live.balance_at = Some(at);
+        drop(accounts);
         drop(history);
         page.paint_saved_balance(&beta);
     };
@@ -391,6 +399,9 @@ fn idleterino_direct_switches_channels() {
     );
     let start = std::time::Instant::now();
     page.refresh_twitch_points(&scope, &urls, start);
+    assert!(!page.points.running(), "saved points do not reopen the chat");
+    page.points.request_channel(1, &beta);
+    page.refresh_twitch_points(&scope, &urls, start);
     assert!(page.points.running());
     page.refresh_twitch_points(&scope, &urls, start + std::time::Duration::from_secs(60));
     fixture_wait("new amount from unopened popout", &|| row(1) == "521");
@@ -400,12 +411,17 @@ fn idleterino_direct_switches_channels() {
         Some((player.clone(), chat.clone()))
     );
     assert_eq!(page.fixture_current_channel().as_deref(), Some("alpha"));
-    set_old();
+    page.balance_history.borrow_mut().clear();
+    page.program.borrow_mut()[0].channels.get_mut("beta").unwrap().balance_at = None;
+    page.paint_saved_balance(&beta);
+    assert_eq!(row(1), "521", "display retains the last balance even when proof has expired");
+    assert!(page.program.borrow()[0].channels["beta"].recent_balance(start).is_none());
     page.refresh_twitch_points(&scope, &urls, start + std::time::Duration::from_secs(59));
     assert!(!page.points.running(), "too early");
-    assert_eq!(row(1), "430");
+    assert_eq!(row(1), "521");
+    page.points.request_refresh();
     page.refresh_twitch_points(&scope, &urls, start + std::time::Duration::from_secs(60));
-    assert!(page.points.running(), "refresh is due at 60 seconds");
+    assert!(page.points.running(), "manual refresh requested");
     fixture_wait("second refresh updates beta without a click", &|| {
         row(1) == "521"
     });
@@ -444,8 +460,9 @@ fn idleterino_direct_switches_channels() {
         assert_eq!((pin.y(), skip.y()), (trash.y(), trash.y()));
         assert_eq!(arrow.x() + arrow.width() / 2., trash.x() + 12.);
     }
-    eprintln!("ROWS first=521 t59=430 t60=521 current=731 same_media=true");
+    eprintln!("ROWS first=521 t59=521 manual=521 current=731 same_media=true");
     set_old();
+    page.points.request_refresh();
     page.refresh_twitch_points(&scope, &urls, start + std::time::Duration::from_secs(120));
     fixture_quiet(90);
     status.document_token = Some("doc-b".into());
@@ -457,6 +474,7 @@ fn idleterino_direct_switches_channels() {
     eprintln!("ROWS stale_document=ignored");
     status.document_token = Some(scope.document_token.clone());
     crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
+    page.points.request_refresh();
     page.refresh_twitch_points(&scope, &urls, start + std::time::Duration::from_secs(180));
     fixture_quiet(80);
     page.remember_points(&beta, 1540);
@@ -603,9 +621,12 @@ fn idleterino_direct_switches_channels() {
     let available = column.compute_bounds(&page.root).unwrap();
     eprintln!("TWITCH_CONTROLS column={} tile={} footer={}", available.width(), tile.width(), width);
     let name = footer.caption.compute_bounds(&page.root).unwrap();
-    let status = footer.status.compute_bounds(&page.root).unwrap();
+    let status_bounds = footer.status.compute_bounds(&page.root).unwrap();
     let detail = footer.metrics.compute_bounds(&page.root).unwrap();
-    assert!(status.y() >= name.y() + name.height() && detail.y() >= name.y() + name.height());
+    assert!(status_bounds.x() + status_bounds.width() <= name.x(), "status_bounds must precede channel name");
+    assert!(status_bounds.y() >= name.y() && status_bounds.y() + status_bounds.height() <= name.y() + name.height(),
+        "status_bounds must share the channel-name line: {status_bounds:?} vs {name:?}");
+    assert!(detail.y() >= name.y() + name.height());
     let mut end = name.x() + name.width();
     for button in [&footer.pause, &footer.sound] {
         let rect = button.compute_bounds(&page.root).unwrap();
@@ -617,6 +638,8 @@ fn idleterino_direct_switches_channels() {
         end = rect.x() + rect.width();
     }
     assert!(request <= width && tile.width() <= available.width());
+    assert!(status_bounds.x() >= bounds.x() && status_bounds.x() + status_bounds.width() <= bounds.x() + bounds.width());
+    assert!(name.x() >= bounds.x() && name.x() + name.width() <= bounds.x() + bounds.width());
     assert!(!footer.caption.layout().is_ellipsized() && !footer.status.layout().is_ellipsized(),
         "footer title: {} / {}", footer.caption.text(), footer.status.text());
     assert_eq!((requested_height, height), (54, 54));
@@ -638,6 +661,56 @@ fn idleterino_direct_switches_channels() {
         let file = std::path::PathBuf::from(dest).join("twitch-footer.png");
         assert!(std::process::Command::new("/usr/bin/grim").arg(file).status().unwrap().success());
     }
+    let narrow = watch::Footer::new();
+    narrow.root.set_visible(true);
+    narrow.root.set_size_request(231, -1); // 221 px of content plus the two 5 px insets
+    narrow.status.set_label("Ativo");
+    narrow.status.set_css_classes(&["lives-watch-state", "active"]);
+    let long_name = "channel_name_that_is_longer_than_a_221px_card";
+    narrow.caption.set_max_width_chars(5);
+    narrow.caption.set_label(long_name);
+    narrow.caption.set_tooltip_text(Some(long_name));
+    narrow.pause.set_icon_name("media-playback-pause-symbolic");
+    narrow.sound.set_icon_name("audio-volume-muted-symbolic");
+    let narrow_window = gtk::Window::builder()
+        .default_width(221)
+        .default_height(72)
+        .resizable(false)
+        .child(&narrow.root)
+        .build();
+    narrow_window.present();
+    fixture_wait("221px footer allocated", &|| {
+        narrow.root.width() == 221
+            && narrow.metrics.parent().is_some_and(|parent| parent.width() > 0)
+    });
+    narrow.set_metrics(full, "309 pts · ~155m\n+10 pts · 1 min");
+    fixture_wait("221px footer metrics allocated", &|| {
+        narrow.metrics.is_mapped() && narrow.metrics.width() > 0 && narrow.metrics.height() > 0
+    });
+    let compact_status = narrow.status.compute_bounds(&narrow.root).unwrap();
+    let compact_name = narrow.caption.compute_bounds(&narrow.root).unwrap();
+    let compact_dial = narrow.root.first_child().unwrap();
+    let compact_ring = compact_dial.compute_bounds(&narrow.root).unwrap();
+    let compact_metrics = narrow.metrics.compute_bounds(&narrow.root).unwrap();
+    assert_eq!(narrow.root.width(), 221);
+    assert!(narrow.root.measure(gtk::Orientation::Horizontal, -1).0 <= 231);
+    assert!(compact_ring.x() >= 0. && compact_ring.x() + compact_ring.width() <= 221.);
+    assert!(compact_status.x() + compact_status.width() <= compact_name.x());
+    assert!(compact_status.y() >= compact_name.y()
+        && compact_status.y() + compact_status.height() <= compact_name.y() + compact_name.height());
+    assert!(!narrow.status.layout().is_ellipsized() && narrow.caption.layout().is_ellipsized());
+    assert_eq!(narrow.caption.tooltip_text().as_deref(), Some(long_name));
+    let fits = narrow.metrics.create_pango_layout(Some(full)).pixel_size().0 <= narrow.metrics.width();
+    assert_eq!(narrow.metrics.text(), if fits { full } else { "309 pts · ~155m\n+10 pts · 1 min" });
+    assert!(!narrow.metrics.layout().is_ellipsized());
+    assert_eq!(narrow.metrics.layout().line_count(), 2);
+    assert!(compact_metrics.x() >= 0. && compact_metrics.x() + compact_metrics.width() <= 221.);
+    for button in [&narrow.pause, &narrow.sound] {
+        let rect = button.compute_bounds(&narrow.root).unwrap();
+        assert!(rect.x() >= compact_name.x() + compact_name.width());
+        assert!(rect.x() + rect.width() <= 221. && rect.width() >= 24. && rect.height() >= 24.);
+    }
+    narrow_window.close();
     {
         let mut states = page.program.borrow_mut();
         states[0].saved.prefs.target = None;
@@ -765,8 +838,86 @@ fn idleterino_direct_switches_channels() {
     fixture_wait("hold a sample from account 1", &|| {
         page.fixture_held_chat_balance() == Some(731)
     });
-    page.refresh_twitch_overview();
+    status.connected = false;
+    crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
+    assert_eq!(page.twitch_owner(1).as_ref(), Some(&owner));
     let overview = &page.twitch_overview;
+    player.evaluate_javascript(
+        "document.querySelector('video').pause(); document.title='paused-summary'",
+        None,
+        None,
+        gtk::gio::Cancellable::NONE,
+        |r| { r.unwrap(); },
+    );
+    fixture_wait("offline game slot drops a paused video without a points sweep", &|| {
+        player.title().as_deref() == Some("paused-summary") && overview.playing.text() == "0"
+    });
+    player.evaluate_javascript(
+        "document.querySelector('video').play(); true",
+        None,
+        None,
+        gtk::gio::Cancellable::NONE,
+        |r| { r.unwrap(); },
+    );
+    fixture_wait("summary counts the resumed video", &|| overview.playing.text() == "1");
+
+    let beta_url = beta.url();
+    let beta_target = beta.direct_routes().player;
+    let beta_player = Media::new_view(&session);
+    let parking = page.auto_video_parking.borrow().as_ref().unwrap().clone();
+    idleterino::park(&beta_player, &parking, 320, 180);
+    page.register_direct_auto(1, &beta_url, &beta_player, None);
+    idleterino::start(&page, 1, &beta_url, &beta_player, &beta_target);
+    fixture_wait("second parked Twitch player is loaded", &|| {
+        beta_player.uri().as_deref() == Some(beta_target.as_str()) && !beta_player.is_loading()
+    });
+    beta_player.evaluate_javascript(
+        "document.querySelector('video').pause(); document.title='paused-summary'",
+        None,
+        None,
+        gtk::gio::Cancellable::NONE,
+        |r| { r.unwrap(); },
+    );
+    fixture_wait("paused peer does not inflate the summary", &|| {
+        beta_player.title().as_deref() == Some("paused-summary") && overview.playing.text() == "1"
+    });
+    page.sample_video(&beta_player, "starting");
+    page.refresh_twitch_overview();
+    assert_eq!(overview.playing.text(), "1", "starting playback is not counted");
+    beta_player.evaluate_javascript(
+        r#"{
+            const v = document.querySelector('video');
+            const before = v.getVideoPlaybackQuality().totalVideoFrames;
+            v.addEventListener('timeupdate', () => {
+                if (!v.paused && v.currentTime > 0 && v.getVideoPlaybackQuality().totalVideoFrames > before)
+                    document.title = 'moving';
+            });
+            v.play(); true;
+        }"#,
+        None,
+        None,
+        gtk::gio::Cancellable::NONE,
+        |r| { r.unwrap(); },
+    );
+    fixture_wait("parked peer has advancing video frames", &|| {
+        beta_player.title().as_deref() == Some("moving")
+    });
+    fixture_wait("summary counts two advancing videos", &|| overview.playing.text() == "2");
+    beta_player.evaluate_javascript(
+        "document.querySelector('video').pause(); document.title='paused-summary'",
+        None,
+        None,
+        gtk::gio::Cancellable::NONE,
+        |r| { r.unwrap(); },
+    );
+    fixture_wait("summary removes a newly paused video", &|| {
+        beta_player.title().as_deref() == Some("paused-summary") && overview.playing.text() == "1"
+    });
+    page.unregister_direct_auto(1, &beta_url, &beta_player);
+    status.connected = true;
+    crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
+    parking.remove_overlay(&beta_player);
+    beta_player.load_uri("about:blank");
     assert!(overview.button.tooltip_text().is_some_and(|t| t.contains("Conta 1")));
     let overview_cleared = || {
         !overview.button.get_visible()
@@ -776,9 +927,11 @@ fn idleterino_direct_switches_channels() {
     };
     let second = webkit6::NetworkSession::new_ephemeral();
     page.fixture_account_session(2, second.clone());
+    page.points.request_refresh();
     page.refresh_twitch_points(&scope, &urls, start + std::time::Duration::from_secs(240));
     assert!(page.points.running());
     assert!(page.select_account(2));
+    assert!(overview_cleared(), "changing the account clears its playback summary immediately");
     assert!(page.program.borrow()[1].outside.is_empty());
     assert!(overview_cleared());
     assert!(!listed("extra"));
@@ -787,11 +940,9 @@ fn idleterino_direct_switches_channels() {
     assert!(!page.points.running());
     page.fixture_select_stream("twitch", "beta");
     page.fixture_deliver_chat_balance();
-    page.refresh_twitch_overview();
     assert!(overview_cleared());
     eprintln!("TWITCH_HOME selection_changed=true delayed_balance_rejected=true");
     assert_eq!(footer.caption.text(), "beta");
-    assert_ne!(footer.status.text(), "Ganho agora", "stale gain leaked to another account");
     assert!(footer.metrics.text().is_empty() && !footer.metrics.is_visible());
     let (player_two, chat_two) = page.fixture_default_views().unwrap();
     assert_eq!(player_two.network_session(), Some(second.clone()));
@@ -805,6 +956,9 @@ fn idleterino_direct_switches_channels() {
                 .is_some_and(|u| u.contains("/popout/beta/"))
     });
     fixture_quiet(1200);
+    fixture_wait("second account has no inherited gain", &|| {
+        page.fixture_watch_gain(&player_two) == Some(None)
+    });
     assert_eq!(
         page.fixture_balance(),
         None,
@@ -869,6 +1023,7 @@ fn idleterino_direct_switches_channels() {
     page.paint_saved_balance(&empty);
     assert_eq!(row(0), "521");
     let now = std::time::Instant::now();
+    page.points.request_refresh();
     page.refresh_twitch_points(&scope, &[empty.url()], now);
     assert!(page.points.running());
     fixture_wait("read zero on a closed channel", &|| !page.points.running());
@@ -899,7 +1054,7 @@ fn idleterino_direct_switches_channels() {
     assert_eq!(page.historical_balance(&empty), None, "signed-out rows must be cleared");
     assert!(unavailable_balance(&page.balance_rows.borrow()[0].0));
     let rows = page.balance_rows.borrow();
-    assert_eq!(rows[0].1.value.text(), "0 pts");
+    assert_eq!(rows[0].1.value.text(), "—");
     assert_eq!(rows[0].1.value.tooltip_text().as_deref(), Some("Saldo indisponível"));
     assert!(!rows[0].1.coin.get_visible());
     drop(rows);

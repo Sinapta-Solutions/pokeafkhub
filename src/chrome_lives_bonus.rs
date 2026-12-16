@@ -454,6 +454,9 @@ impl LivesPage {
                 {
                     return;
                 }
+                if target.reader_owner.is_some() {
+                    page.points.request_channel(account, &target.channel);
+                }
                 let name = &target.channel.name;
                 if !page.program.borrow_mut()[usize::from(account - 1)].record_chest_click(name) {
                     crate::chrome_activity::emit(dir,None,"error","lives.bau.historico","Falha ao salvar contagem do baú.");

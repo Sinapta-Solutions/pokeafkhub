@@ -253,6 +253,7 @@ fn twitch_store_checks_receipts_and_never_retries_an_uncertain_charge() {
         let a = &mut states[0];
         a.failed_attempt = [None; 3];
         a.failed_shops.clear();
+        a.saved.prefs.enabled = [true, false, false];
         a.saved.prefs.authorized = vec![item.clone()];
         a.saved.prefs.automatic = true;
         assert!(a.save());
@@ -264,22 +265,52 @@ fn twitch_store_checks_receipts_and_never_retries_an_uncertain_charge() {
         page.rewards.checked.set(None);
         page.update_twitch_rewards();
     };
+    // Online renewal still needs its game-document proof.
     auto();
     assert!(done());
-    let proof = auto_twitch_scope(1, &status).unwrap();
-    page.auto_twitch_scopes.borrow_mut()[0] = Some(proof.clone());
-    page.auto_twitch_proofs.borrow_mut()[0] = Some(AutoTwitchProof {
-        scope: proof,
-        session: page.media_session(1).unwrap(),
-        until: Instant::now() + std::time::Duration::from_secs(120),
-    });
+    assert_eq!(page.rewards.sends.get(), 0);
+    status.connected = false;
+    status.paused = true;
+    crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
+    page.twitch_partners(1, None);
+    assert!(page.program.borrow()[0].scope.is_none());
+    fill();
+    let status_path = dir.join("conta-1-status.json");
+    std::fs::remove_file(&status_path).unwrap();
+    auto();
+    assert!(done(), "missing pause state blocks redemption");
+    assert_eq!(page.rewards.sends.get(), 0);
+    crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
     page.rewards.repeat_chat_before_receipt.set(true);
     let earlier = Instant::now();
     let alpha = Channel::named(Platform::Twitch, "alpha").unwrap();
     page.root.set_visible(false);
     auto();
-    assert!(!done());
+    assert!(done(), "offline pause blocks redemption");
+    assert_eq!(page.rewards.sends.get(), 0);
+    assert!(page.set_twitch_auto_enabled(1, false));
+    status.paused = false;
+    crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
     auto();
+    assert!(done(), "the Auto video preference blocks redemption");
+    assert_eq!(page.rewards.sends.get(), 0);
+    assert!(page.set_twitch_auto_enabled(1, true));
+    {
+        let mut states = page.program.borrow_mut();
+        states[0].saved.prefs.enabled = [false, false, false];
+        assert!(states[0].save());
+    }
+    auto();
+    assert!(done(), "an unselected bonus type blocks redemption");
+    assert_eq!(page.rewards.sends.get(), 0);
+    {
+        let mut states = page.program.borrow_mut();
+        states[0].saved.prefs.enabled = [true, false, false];
+        assert!(states[0].save());
+    }
+    auto();
+    auto();
+    assert!(!done(), "Twitch-only renewal proceeds with the game offline");
     fixture_wait("exact price and fresh receipt", &done);
     auto();
     assert!(done(), "no repeat after the automatic renewal");
@@ -307,7 +338,7 @@ fn twitch_store_checks_receipts_and_never_retries_an_uncertain_charge() {
     check_history();
     page.root.set_visible(true);
     eprintln!(
-        "TWITCH_AUTO_REWARD synthetic=true no_proof=blocked hidden=true slot=1 no_repeat=true"
+        "TWITCH_AUTO_REWARD synthetic=true game_offline=true no_scope=true pause=true sends=1 slot=1 no_repeat=true"
     );
     assert_eq!(
         page.rewards.sends.get(),
@@ -327,6 +358,20 @@ fn twitch_store_checks_receipts_and_never_retries_an_uncertain_charge() {
     eprintln!(
         "TWITCH_STORE guard=hold price_change=blocked profile_change=blocked old_document=blocked sent=1 receipt=1 cost=300"
     );
+    let stale_offline_target = store::RequestTarget::Twitch(
+        page.store_twitch_reward_target(1, "alpha").unwrap(),
+    );
+    status.connected = true;
+    crate::chrome_restock::fixture_write_live_document(&dir, 1, &status).unwrap();
+    page.twitch_partners(1, Some((scope.clone(), &list)));
+    assert!(!stale_offline_target.current(&page), "a changed game binding revokes the Twitch target");
+    let proof = auto_twitch_scope(1, &status).unwrap();
+    page.auto_twitch_scopes.borrow_mut()[0] = Some(proof.clone());
+    page.auto_twitch_proofs.borrow_mut()[0] = Some(AutoTwitchProof {
+        scope: proof,
+        session: page.media_session(1).unwrap(),
+        until: Instant::now() + std::time::Duration::from_secs(120),
+    });
     fill();
     start(markup.replace("1h com sucesso", "1h"));
     fixture_wait("second request dispatched", &|| {
@@ -384,10 +429,14 @@ fn twitch_store_checks_receipts_and_never_retries_an_uncertain_charge() {
     );
     eprintln!("TWITCH_RECEIPTS cleared_display=true pending_preserved=true sends=2");
     assert!(page.current_auto_balance_scope(1).is_some());
+    let logout_target = store::RequestTarget::Twitch(
+        page.store_twitch_reward_target(1, "alpha").unwrap(),
+    );
     // The request started from the background. Waking off the Lives page
     // must not bring up an interactive login or retry the pending action.
     page.root.set_visible(false);
     page.twitch_after_sleep();
+    assert!(!logout_target.current(&page), "logout revokes Twitch-only targets");
     assert!(!page.fixture_foreground_recheck_running());
     assert!(page.current_auto_balance_scope(1).is_none());
     assert!(page.twitch_owner(1).is_none());

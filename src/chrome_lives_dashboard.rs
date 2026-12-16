@@ -25,7 +25,6 @@ pub(super) struct Dashboard {
     actions: gtk::Box,
     master: gtk::Button,
     status: gtk::Label,
-    all: gtk::ToggleButton,
     bars: [(gtk::Label, Meter); 3],
     totals: [gtk::Label; 4],
     today: gtk::Label,
@@ -204,7 +203,7 @@ impl Meter {
     }
 }
 
-const HELP: &str = "Com o Auto de vídeo ligado, o Hub renova o bônus quando ele acaba ou restam até 5 minutos. Reserva pontos para os bônus de maior prioridade. Alterar a seleção, duração ou ordem pausa a renovação.";
+const HELP: &str = "Com o Auto de vídeo ligado, o Hub renova o bônus quando ele acaba ou restam até 5 minutos. Reserva pontos para os bônus de maior prioridade. Ao ativar, você autoriza os preços atuais ou a primeira oferta válida da duração escolhida. Mudanças de preço exigem nova seleção.";
 
 struct BonusCard {
     root: gtk::Box,
@@ -361,7 +360,6 @@ impl Dashboard {
             .update_property(&[gtk::accessible::Property::Label(&format!(
                 "Renovação automática · {status}"
             ))]);
-        self.all.set_active(prefs.enabled == [true; 3]);
         let mut previous = None;
         for (position, kind) in prefs.order.iter().copied().enumerate() {
             let i = kind as usize;
@@ -402,15 +400,25 @@ impl Dashboard {
                 1 => "1 canal com saldo suficiente.".into(),
                 n => format!("{n} canais com saldo suficiente."),
             };
-            let (text, tooltip) = match minimum {
-                Some(cost) => (
+            let saved = || account.partners.iter().filter(|slug| !prefs.excluded.contains(*slug))
+                .filter_map(|slug| account.channels.get(slug))
+                .filter(|live| !live.points_disabled)
+                .flat_map(|live| &live.offers)
+                .filter(|o| o.available && o.package.kind == kind && o.package.hours == prefs.hours[i])
+                .map(|o| o.cost).min();
+            let (text, tooltip) = match (minimum, saved()) {
+                (None, Some(cost)) => (
+                    format!("{} pts", grouped_digits(cost)),
+                    "Último preço observado. O Hub confere o preço antes de renovar.".into(),
+                ),
+                (Some(cost), _) => (
                     format!("{} pts", grouped_digits(cost)),
                     format!(
                         "Menor preço de {} por {} h · {} pts\n{payer_text}\nO Auto prioriza o maior saldo e pode pagar mais.",
                         kind.label(), prefs.hours[i], grouped_digits(cost),
                     ),
                 ),
-                None => (
+                (None, None) => (
                     "Sem cotação".into(),
                     format!(
                         "Sem cotação confirmada para {} por {} h.",
@@ -443,21 +451,22 @@ impl LivesPage {
             let Some(key) = page.renewal_profile() else {
                 return;
             };
-            if page.program.borrow()[page.account_index()]
+            let enabling = !page.program.borrow()[page.account_index()]
                 .saved
                 .prefs
-                .automatic
-            {
-                page.set_twitch_option(&key, |p| {
-                    p.automatic = false;
-                    p.authorized.clear();
-                });
+                .automatic;
+            if page.set_twitch_option(&key, |p| p.automatic = !p.automatic) {
                 page.refresh_dashboard();
-            } else {
-                page.review_renewal(b, &key);
+                if enabling {
+                    page.twitch_notice(
+                        key.account,
+                        "Bônus",
+                        "Renovação automática permitida com Auto de vídeo",
+                    );
+                    page.rewards.checked.set(None);
+                }
             }
         });
-        self.renewal_click(&d.all, |p| p.enabled = [p.enabled != [true; 3]; 3]);
         for kind in program::KINDS {
             let i = kind as usize;
             let card = &d.timers[i];
@@ -612,33 +621,53 @@ impl Dashboard {
         let master = gtk::Button::new();
         master.add_css_class("tw-master");
         master.set_cursor_from_name(Some("pointer"));
-        master.set_tooltip_text(Some(HELP));
         let controls = gtk::Box::new(Horizontal, 9);
         let icon = Platform::Twitch.icon();
         icon.set_pixel_size(18);
         controls.append(&icon);
         controls.append(&label("Renovação automática", "tw-renew-title"));
-        controls.append(&label("ⓘ", "tw-info"));
         let track = switch_mark();
         track.set_margin_start(12);
         controls.append(&track);
         let status = label("Desligada", "tw-status");
         controls.append(&status);
         master.set_child(Some(&controls));
+        let info = gtk::Box::new(Horizontal, 0);
+        info.add_css_class("tw-info");
+        info.append(&gtk::Label::new(Some("ⓘ")));
+        info.set_focusable(true);
+        info.set_cursor_from_name(Some("help"));
+        info.update_property(&[
+            gtk::accessible::Property::Label("Ajuda sobre a renovação automática"),
+            gtk::accessible::Property::Description(HELP),
+        ]);
+        let help = gtk::Popover::new();
+        help.add_css_class("tw-panel");
+        help.add_css_class("tw-renewal-help");
+        help.set_has_arrow(false);
+        help.set_position(gtk::PositionType::Top);
+        help.set_autohide(false);
+        let explanation = label(HELP, "tw-caption");
+        explanation.set_wrap(true);
+        explanation.set_max_width_chars(52);
+        help.set_child(Some(&explanation));
+        info.append(&help);
+        let motion = gtk::EventControllerMotion::new();
+        let popover = help.downgrade();
+        motion.connect_enter(move |_, _, _| {
+            if let Some(popover) = popover.upgrade() {
+                popover.popup();
+            }
+        });
+        let popover = help.downgrade();
+        motion.connect_leave(move |_| {
+            if let Some(popover) = popover.upgrade() {
+                popover.popdown();
+            }
+        });
+        info.add_controller(motion);
+        actions.append(&info);
         actions.append(&master);
-        actions.append(&gtk::Separator::new(Vertical));
-        let all = gtk::ToggleButton::new();
-        all.add_css_class("tw-all");
-        all.set_cursor_from_name(Some("pointer"));
-        all.set_tooltip_text(Some("Selecionar ou desmarcar todos os bônus"));
-        let check = gtk::Box::new(Horizontal, 8);
-        let checkbox = gtk::Image::from_icon_name("object-select-symbolic");
-        checkbox.set_size_request(18, 18);
-        checkbox.set_valign(gtk::Align::Center);
-        check.append(&checkbox);
-        check.append(&label("Todos", "tw-all-label"));
-        all.set_child(Some(&check));
-        actions.append(&all);
         header.append(&actions);
         root.append(&header);
         let disconnected = label("Conecte a Twitch à conta atual para ver os bônus.", "tw-time-caption");
@@ -740,7 +769,7 @@ impl Dashboard {
         deck.set_visible(false);
         tables.set_visible(false);
         Self {
-            root, header, actions, master, status, all, disconnected, deck, cards, week, tables, timers, bars, totals, today,
+            root, header, actions, master, status, disconnected, deck, cards, week, tables, timers, bars, totals, today,
             channels, rows: RefCell::default(), records, empty_records, empty_channels,
             scrolls: [left, right], profile: RefCell::default(), updated: Cell::new(None), width: Cell::new(0),
         }

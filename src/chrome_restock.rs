@@ -1709,6 +1709,24 @@ pub(crate) fn load_control(dir: &Path, account: u8, status: &Status) -> io::Resu
     ))
 }
 
+pub(crate) fn parked_summary_character(dir: &Path, account: u8) -> Option<String> {
+    let settings = chrome_restock_offline::snapshot(dir).ok()?;
+    if !settings.away || !settings.enabled.get(usize::from(account.checked_sub(1)?)).copied()? {
+        return None;
+    }
+    let state = chrome_restock_offline::read_account_state(dir, account).ok()??;
+    use chrome_restock_offline::Phase::{Parking, Parked};
+    (matches!(state.phase, Parking | Parked) && state.visit == settings.visit)
+        .then_some(state.character)
+}
+
+fn retaining_summary_on_departure(
+    parked: Option<&str>, previous: Option<&str>, next: Option<&str>,
+) -> bool {
+    // The game document departs before the offline page can acknowledge the visit.
+    next.is_none() && parked.is_some_and(|owner| previous.is_none_or(|prior| prior == owner))
+}
+
 #[cfg(feature = "toolbar")]
 pub(crate) fn load_parked_schedule(
     dir: &Path,
@@ -6135,6 +6153,7 @@ fn serve_bridge(
             status.live = profile.lives;
             status.document_href = profile.href.clone();
             status.document_token = profile.token.clone();
+            status.connected = true;
             bridge.revision = revision;
             bridge.character.clone_from(&character);
             if changed {
@@ -7290,6 +7309,11 @@ pub fn native_main(origin: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     lock.try_lock()
         .map_err(|_| "A extensão desta conta já está conectada.")?;
+    let previous_status = load_status(&dir, account);
+    if parked_summary_character(&dir, account).is_none() {
+        chrome_dashboard::invalidate_summary_identity(&dir, account)
+            .map_err(|error| format!("Não foi possível invalidar a leitura do Resumo: {error}"))?;
+    }
     atomic_write(&status_file(&dir, account), &Status::default())
         .map_err(|e| e.to_string())?;
     let live_document = live_document_path(&dir, account);
@@ -7314,6 +7338,7 @@ pub fn native_main(origin: &str) -> Result<(), String> {
     let reader_identity = Arc::clone(&identity);
     let reader_dir = dir.clone();
     thread::spawn(move || {
+        let mut observed_identity = false;
         #[cfg(feature = "dev-logs")]
         let mut session = chrome_activity::CharacterSession::new(&reader_dir, account);
         #[cfg(all(feature = "dev-logs", feature = "toolbar"))]
@@ -7412,6 +7437,41 @@ pub fn native_main(origin: &str) -> Result<(), String> {
                 if let Some(update) = AccountIdentity::from_frame(frame)
                     && let Ok(mut current) = reader_identity.lock()
                 {
+                    let previous_identity = current
+                        .profile
+                        .as_ref()
+                        .map(|profile| (profile.character.clone(), profile.token.clone()))
+                        .or_else(|| {
+                            (!observed_identity && previous_status.connected).then(|| {
+                                (
+                                    previous_status.character.clone(),
+                                    previous_status.document_token.clone(),
+                                )
+                            })
+                        });
+                    let next_identity = (update.character.clone(), update.token.clone());
+                    let parked_character = parked_summary_character(&reader_dir, account);
+                    let retained_character = previous_identity
+                        .as_ref()
+                        .and_then(|(character, _)| character.as_deref());
+                    let leaving_for_parked_page = retaining_summary_on_departure(
+                        parked_character.as_deref(), retained_character, update.character.as_deref(),
+                    );
+                    let reconnecting_from_park = !observed_identity
+                        && update.character.is_some()
+                        && parked_character.is_some();
+                    if !leaving_for_parked_page
+                        && (previous_identity.as_ref().is_some_and(|previous| previous != &next_identity)
+                            || reconnecting_from_park)
+                        && let Err(error) = chrome_dashboard::invalidate_summary_identity(
+                            &reader_dir,
+                            account,
+                        )
+                    {
+                        eprintln!("Falha ao invalidar a leitura do Resumo após mudança de identidade: {error}");
+                        break;
+                    }
+                    observed_identity = true;
                     if let Err(error) = live_document_writer.lock() {
                         let _ = invalidate_live_document(&live_document);
                         eprintln!("Autoridade de Lives indisponível: {error}");
@@ -12434,6 +12494,66 @@ mod tests {
         assert_eq!(history.len(), 1);
         assert_eq!((history[0].quantity, history[0].amount), (1, Some(40)));
         assert!(history[0].receipt.as_ref().unwrap().partial);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn saves_loot_breakdowns_inside_one_sqlite_sale_and_discards_incomplete_lines() {
+        let dir = env::temp_dir().join(format!("pokehub-loot-history-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        save_sale(
+            &dir,
+            1,
+            "loot_result",
+            &json!({"quantity":20, "amount":6000,
+                "lines":[{"name":"Pedra do trovão", "quantity":20}]}),
+        )
+        .unwrap();
+        save_sale(
+            &dir,
+            1,
+            "loot_result",
+            &json!({"quantity":20, "amount":8800,
+                "lines":[{"name":"Pedra do trovão", "quantity":19},
+                    {"name":"Pepita", "quantity":1}]}),
+        )
+        .unwrap();
+        save_sale(
+            &dir,
+            1,
+            "loot_result",
+            &json!({"quantity":20, "amount":4200,
+                "lines":[{"name":"Pedra do trovão", "quantity":19}]}),
+        )
+        .unwrap();
+
+        let orders = chrome_dashboard::read(&dir, 1).unwrap().orders;
+        assert_eq!(orders.len(), 3);
+        assert_eq!(orders.iter().map(|row| row.quantity).sum::<u32>(), 60);
+        assert_eq!(
+            orders.iter().map(|row| row.amount.unwrap()).sum::<u64>(),
+            19_000
+        );
+        let individual = orders.iter().find(|row| row.amount == Some(6_000)).unwrap();
+        assert_eq!(individual.name, "Loot");
+        assert_eq!(
+            individual.receipt.as_ref().unwrap().lines[0].name,
+            "Pedra do trovão"
+        );
+        assert_eq!(individual.receipt.as_ref().unwrap().lines[0].price, None);
+        let mixed = orders.iter().find(|row| row.amount == Some(8_800)).unwrap();
+        assert_eq!(mixed.receipt.as_ref().unwrap().lines.len(), 2);
+        let incomplete = orders.iter().find(|row| row.amount == Some(4_200)).unwrap();
+        assert_eq!(incomplete.quantity, 20);
+        assert!(incomplete.receipt.is_none());
+
+        let reopened = chrome_dashboard::read(&dir, 1).unwrap().orders;
+        assert_eq!(reopened.len(), 3);
+        assert_eq!(reopened.iter().map(|row| row.quantity).sum::<u32>(), 60);
+        assert_eq!(
+            reopened.iter().map(|row| row.amount.unwrap()).sum::<u64>(),
+            19_000
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 }

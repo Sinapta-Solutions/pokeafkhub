@@ -35,7 +35,7 @@
 .tw-dashboard .tw-priority { background: #20252a; font: 700 17px 'Barlow Semi Condensed'; }
 .tw-dashboard .tw-priority label { margin: 0 4px; }
 .tw-dashboard button.tw-hour, .tw-dashboard button.tw-arrow, .tw-dashboard button.tw-select,
-.tw-dashboard button.tw-master, .tw-dashboard button.tw-all {
+.tw-dashboard button.tw-master {
     margin: 0; padding: 0; min-width: 0; min-height: 0; border: none; border-radius: 0;
     background: transparent; box-shadow: none; color: inherit; outline-offset: -1px;
 }
@@ -58,12 +58,13 @@
 .tw-dashboard .tw-select:checked .tw-track, .tw-dashboard .tw-master.on .tw-track { border-color: #a7c55c; background: #293421; }
 .tw-dashboard .tw-select:checked .tw-thumb, .tw-dashboard .tw-master.on .tw-thumb { background: #c9ff47; margin: 3px 3px 3px 17px; }
 .tw-dashboard .tw-select:hover .tw-track, .tw-dashboard .tw-master:hover .tw-track { border-color: #fff; }
-.tw-dashboard .tw-master, .tw-dashboard .tw-all { font: 600 15px 'IBM Plex Sans'; }
+.tw-dashboard .tw-master { font: 600 15px 'IBM Plex Sans'; }
+.tw-dashboard .tw-info { color: #c1c7ce; font: 700 15px 'IBM Plex Sans'; padding: 2px 4px; }
+.tw-dashboard .tw-info:focus-visible { outline: 1px solid #c9ff47; outline-offset: 1px; }
+.tw-panel.tw-renewal-help > contents { color: #eff0f2; background: #22262b; border-radius: 0; }
+.tw-panel.tw-renewal-help .tw-caption { color: #c0c6cf; }
 .tw-dashboard .tw-status { color: #c1c7ce; }
 .tw-dashboard .tw-master.on .tw-status { color: #c9ff47; }
-.tw-dashboard .tw-all image { border: 1px solid #798189; color: transparent; }
-.tw-dashboard .tw-all:checked image { border-color: #c9ff47; background: #c9ff47; color: #161a1e; }
-.tw-dashboard .tw-all:hover image { border-color: #fff; }
 .lives-panel-rule { color: #334042; }
 .tw-dashboard .tw-history-rule { color: #c6cece; }
 .tw-dashboard .tw-week .lives-panel-title {

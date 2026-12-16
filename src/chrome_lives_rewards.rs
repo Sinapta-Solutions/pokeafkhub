@@ -2,7 +2,7 @@
 // 685–830,924–1055. Only an offer actually seen for the account can authorize a cost.
 use super::{
     program::{Account, HOURS, Kind, Live, Offer, Package},
-    store::Target,
+    store::RequestTarget,
     *,
 };
 use serde::{Deserialize, Serialize};
@@ -238,8 +238,11 @@ impl Account {
     }
 
     fn game_end(&self, kind: Kind, t: u64) -> Option<u64> {
-        self.game_until[kind as usize]
-            .filter(|&end| end > t && self.game_sample[kind as usize].is_some_and(|s| s <= t && t - s < 600))
+        self.game_until[kind as usize].filter(|&end| {
+            end > t && self.game_sample[kind as usize].is_some_and(|s| {
+                s <= t && (t - s < 600 || (self.scope.is_none() && self.generation != 0 && !self.character.is_empty()))
+            })
+        })
     }
 
     fn purchase_end(&self, kind: Kind, t: u64) -> Option<u64> {
@@ -253,7 +256,8 @@ impl Account {
 
     // Idleterino activeBonuses: the game's current timer takes precedence.
     pub(super) fn display_end(&self, kind: Kind, t: u64) -> Option<u64> {
-        self.game_end(kind, t).or_else(|| self.purchase_end(kind, t))
+        self.game_end(kind, t)
+            .or_else(|| self.purchase_end(kind, t))
     }
 
     // A shorter timer must never make a paid renewal eligible earlier.
@@ -511,7 +515,7 @@ pub(super) struct Queue {
 }
 #[derive(Clone)]
 pub(super) struct Request {
-    pub(super) target: Target,
+    pub(super) target: RequestTarget,
     pub(super) order: Purchase,
     pub(super) revision: u64,
     pub(super) manual: Option<options::Profile>,
@@ -698,6 +702,218 @@ mod tests {
         state.saved.prefs.authorized.clear();
         assert!(state.next_auto(at, t + 4000).is_none());
     }
+
+    #[test]
+    fn parked_renewal_waits_for_the_observed_bonus_without_a_receipt() {
+        let at = Instant::now();
+        let t = 1700000000;
+        let mut a = Account::default();
+        a.generation = 1;
+        a.character = "trainer".into();
+        a.scope = Some(crate::chrome_lives_auto::Scope {
+            account: 1, character: a.character.clone(), session: "test".into(),
+            document_href: "https://pokeafk.io/".into(), document_token: "document".into(),
+        });
+        a.game_sample[0] = Some(t);
+        a.game_until[0] = Some(t + 7200);
+        a.reset_game_scope(None);
+        make(&mut a, "alpha", 1000, vec![offer(Kind::Xp, 3, 500)], at);
+        a.saved.prefs.enabled = [true, false, false];
+        a.saved.prefs.hours[0] = 3;
+        a.saved.prefs.automatic = true;
+        assert!(a.next_auto(at, t + 601).is_none());
+        assert!(a.next_auto(at, t + 6899).is_none());
+        assert!(a.next_auto(at, t + 6900).is_some());
+        a.character = "another".into();
+        a.reset_game_scope(None);
+        assert_eq!(a.ends(Kind::Xp, t + 601), None);
+    }
+
+    #[test]
+    fn automatic_renews_each_selected_kind_at_the_five_minute_boundary() {
+        let at = Instant::now();
+        let t = 1700000000;
+        for kind in program::KINDS {
+            let mut state = Account::default();
+            make(&mut state, "alpha", 1000, vec![offer(kind, 3, 500)], at);
+            state.saved.prefs.enabled = [true; 3];
+            assert!(
+                state.next_auto(at, t).is_none(),
+                "{} does not renew when master Auto is off",
+                kind.label()
+            );
+            state.saved.prefs.automatic = true;
+            state.saved.prefs.enabled = [false; 3];
+            assert!(
+                state.next_auto(at, t).is_none(),
+                "{} does not renew when no type is selected",
+                kind.label()
+            );
+            assert!(
+                state.saved.prefs.automatic,
+                "unselecting bonuses keeps Auto enabled"
+            );
+
+            state.saved.prefs.enabled[kind as usize] = true;
+            state.saved.prefs.hours[kind as usize] = 3;
+            state.game_sample[kind as usize] = Some(t);
+            state.game_until[kind as usize] = Some(t + 301);
+            assert!(
+                state.next_auto(at, t).is_none(),
+                "{} at 301 seconds",
+                kind.label()
+            );
+            state.game_until[kind as usize] = Some(t + 300);
+            let order = state
+                .next_auto(at, t)
+                .expect("selected quote is ready at 300 seconds");
+            assert_eq!(order.offer.package, Package { kind, hours: 3 });
+            assert_eq!(order.offer.cost, 500);
+        }
+    }
+
+    #[test]
+    fn automatic_renews_xp_capture_and_drop_serially_with_channel_reserves() {
+        let at = Instant::now();
+        let t = 1700000000;
+        let mut state = Account::default();
+        make(
+            &mut state,
+            "alpha",
+            700,
+            vec![
+                offer(Kind::Xp, 3, 600),
+                offer(Kind::Capture, 1, 400),
+                offer(Kind::Drop, 1, 200),
+            ],
+            at,
+        );
+        state.saved.prefs.automatic = true;
+        state.saved.prefs.enabled = [true; 3];
+        state.saved.prefs.hours = [3, 1, 3];
+
+        let xp = state.next_auto(at, t).expect("XP has first priority");
+        assert_eq!(
+            (xp.slug.as_str(), xp.offer.package.kind),
+            ("alpha", Kind::Xp)
+        );
+        state.saved.ledger.entries.push(Entry {
+            time: t,
+            package: xp.offer.package,
+            source: None,
+        });
+        assert!(
+            state.next_auto(at, t).is_none(),
+            "Capture cannot spend XP's reserved points"
+        );
+
+        make(
+            &mut state,
+            "beta",
+            500,
+            vec![
+                offer(Kind::Xp, 3, 800),
+                offer(Kind::Capture, 1, 300),
+                offer(Kind::Drop, 1, 150),
+            ],
+            at,
+        );
+        let capture = state
+            .next_auto(at, t)
+            .expect("Capture can use another channel");
+        assert_eq!(
+            (capture.slug.as_str(), capture.offer.package.kind),
+            ("beta", Kind::Capture)
+        );
+        state.saved.ledger.entries.push(Entry {
+            time: t + 1,
+            package: capture.offer.package,
+            source: None,
+        });
+
+        let drop = state
+            .next_auto(at + Duration::from_secs(1), t + 1)
+            .expect("Drop can use the nearest authorized duration");
+        assert_eq!(
+            (drop.slug.as_str(), drop.offer.package.kind),
+            ("beta", Kind::Drop)
+        );
+        assert_eq!(
+            drop.offer.package.hours, 1,
+            "the requested 3 h quote is unavailable"
+        );
+    }
+
+    #[test]
+    fn changed_offer_cost_requires_a_matching_authorized_quote() {
+        let at = Instant::now();
+        let t = 1700000000;
+        let mut state = Account::default();
+        make(&mut state, "alpha", 1000, vec![offer(Kind::Xp, 3, 800)], at);
+        state.saved.prefs.automatic = true;
+        state.saved.prefs.enabled = [true, false, false];
+        state.saved.prefs.hours[Kind::Xp as usize] = 3;
+
+        let live = state.channels.get_mut("alpha").unwrap();
+        live.offers = vec![offer(Kind::Xp, 3, 900)];
+        live.offers_at = Some(at);
+        assert!(
+            state.next_auto(at, t).is_none(),
+            "the changed price was not authorized"
+        );
+
+        state.saved.prefs.authorized = state.all_offers(at);
+        assert_eq!(state.next_auto(at, t).unwrap().offer.cost, 900);
+    }
+
+    #[test]
+    fn pending_receipt_blocks_all_kinds_and_prevents_an_immediate_repeat() {
+        let at = Instant::now();
+        let t = 1700000000;
+        let mut state = Account::default();
+        make(
+            &mut state,
+            "alpha",
+            5000,
+            vec![
+                offer(Kind::Xp, 1, 300),
+                offer(Kind::Capture, 1, 450),
+                offer(Kind::Drop, 1, 200),
+            ],
+            at,
+        );
+        state.saved.prefs.automatic = true;
+        state.saved.prefs.enabled = [true; 3];
+        state.saved.ledger.pending = Some(Attempt {
+            order: Purchase {
+                slug: "alpha".into(),
+                offer: offer(Kind::Capture, 1, 450),
+            },
+            time: t,
+            before: 5000,
+        });
+        assert!(
+            state.next_auto(at, t).is_none(),
+            "an ambiguous charge blocks every kind"
+        );
+
+        state.saved.ledger.pending = None;
+        state.saved.ledger.entries.push(Entry {
+            time: t,
+            package: Package {
+                kind: Kind::Capture,
+                hours: 1,
+            },
+            source: None,
+        });
+        state.saved.prefs.enabled = [false, true, false];
+        assert!(
+            state
+                .next_auto(at + Duration::from_secs(20), t + 20)
+                .is_none()
+        );
+    }
+
     #[test]
     fn pending_spend_is_exclusive_after_reload_and_kept_on_uncertain_result() {
         let root =
@@ -733,8 +949,14 @@ mod tests {
         assert_eq!(state.ends(Kind::Xp, a.time + 1), Some(a.time + 3600));
         assert_eq!(state.display_end(Kind::Xp, a.time + 1), Some(a.time + 15));
         state.game_until[0] = Some(a.time + 1800);
-        assert_eq!(state.display_end(Kind::Xp, a.time + 599), Some(a.time + 1800));
-        assert_eq!(state.display_end(Kind::Xp, a.time + 600), Some(a.time + 3600));
+        assert_eq!(
+            state.display_end(Kind::Xp, a.time + 599),
+            Some(a.time + 1800)
+        );
+        assert_eq!(
+            state.display_end(Kind::Xp, a.time + 600),
+            Some(a.time + 3600)
+        );
         let state = Account::load(&root, 1, "trainer", "second", "viewer").unwrap();
         assert!(state.saved.ledger.pending.is_none());
         assert_eq!(state.saved.ledger.entries.len(), 1);

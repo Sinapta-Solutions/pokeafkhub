@@ -36,7 +36,7 @@ fn current_effects(data: &DashboardData, now: u64) -> Option<&[chrome_dashboard:
     (data.effects.len() == GAME_BADGES.len()
         && now
             .checked_sub(at)
-            .is_some_and(|age| age < EFFECTS_FRESH_SECONDS))
+            .is_some_and(|age| data.parked_offline || age < EFFECTS_FRESH_SECONDS))
     .then(|| data.effects.as_slice())
 }
 
@@ -625,6 +625,7 @@ fn render_timer(label: &gtk::Label, enabled: bool, paused: bool, next: Option<u6
 struct AccountCard {
     button: gtk::Button,
     name: gtk::Label,
+    hunt_label: gtk::Label,
     hunt: gtk::Label,
     hunt_level: gtk::Label,
     sprite_holder: gtk::Box,
@@ -652,7 +653,8 @@ impl AccountCard {
         let target = column(1);
         target.set_hexpand(true);
         target.set_valign(gtk::Align::Start);
-        target.append(&label("HUNT", "resumo-hunt-label"));
+        let hunt_label = label("HUNT", "resumo-hunt-label");
+        target.append(&hunt_label);
         let hunt = label("—", "resumo-hunt-name");
         clipped(&hunt);
         target.append(&hunt);
@@ -747,6 +749,7 @@ impl AccountCard {
         Self {
             button,
             name,
+            hunt_label,
             hunt,
             hunt_level,
             sprite_holder,
@@ -765,6 +768,7 @@ impl AccountCard {
         status: &Status,
         timer_status: &Status,
         target: Option<HuntTarget>,
+        parked_offline: bool,
         selected: bool,
     ) {
         let fallback = format!("Conta {slot}");
@@ -777,6 +781,11 @@ impl AccountCard {
         );
         self.hunt
             .set_text(target.as_ref().map_or("—", |target| target.name.as_str()));
+        self.hunt_label.set_text(if parked_offline && target.is_some() {
+            "ÚLTIMA HUNT"
+        } else {
+            "HUNT"
+        });
         self.hunt_level.set_text(
             &target
                 .as_ref()
@@ -1425,6 +1434,7 @@ impl SoldPanel {
 struct Collection {
     root: gtk::Box,
     title: gtk::Box,
+    reading: gtk::Label,
     shiny: [gtk::Label; 2],
     calculator: gtk::MenuButton,
     stock: [[gtk::Label; 3]; 2],
@@ -1435,6 +1445,9 @@ impl Collection {
         let root = column(6);
         let title = heading("Caça e Coleção");
         root.append(&title);
+        let reading = label("", "resumo-minor");
+        reading.set_visible(false);
+        root.append(&reading);
         root.set_size_request(255, -1);
         root.set_hexpand(false);
         let cards = column(4);
@@ -1491,6 +1504,7 @@ impl Collection {
         Self {
             root,
             title,
+            reading,
             shiny: [seen, caught],
             calculator,
             stock: [t1, t2],
@@ -1499,6 +1513,19 @@ impl Collection {
 
     fn render(&self, data: &DashboardData, orders: &[OrderEntry], calculator_missing: bool) {
         self.calculator.set_visible(calculator_missing);
+        let has_game_reading = data.species_history.is_some() || data.in_pc.is_some();
+        let read_at = [
+            data.species_history.is_some().then_some(data.species_history_at).flatten(),
+            data.pc_counts.is_some().then_some(data.pc_counts_at).flatten(),
+        ]
+            .into_iter()
+            .flatten()
+            .max();
+        self.reading.set_visible(data.parked_offline && has_game_reading);
+        self.reading.set_text(&read_at.map_or_else(
+            || "Última leitura offline".into(),
+            |at| format!("Última leitura offline · {}", date(at, "%d/%m às %H:%M")),
+        ));
         let counts = data
             .species_history
             .as_ref()
@@ -1643,6 +1670,56 @@ impl Metrics {
     }
 }
 
+fn ledger_rows(entry: &OrderEntry) -> Vec<(String, Option<u64>)> {
+    let loot_lines = entry
+        .receipt
+        .as_ref()
+        .map(|receipt| &receipt.lines)
+        .filter(|lines| {
+            entry.kind == "venda"
+                && entry.name == "Loot"
+                && !lines.is_empty()
+                && lines.len() <= 512
+                && lines.iter().all(|line| {
+                    line.quantity > 0
+                        && !line.name.trim().is_empty()
+                        && line.name.len() <= 96
+                        && !line.name.chars().any(char::is_control)
+                })
+                && lines
+                    .iter()
+                    .map(|line| u64::from(line.quantity))
+                    .sum::<u64>()
+                    == u64::from(entry.quantity)
+        });
+    if let Some(lines) = loot_lines {
+        let mut grouped: Vec<(String, u64)> = Vec::new();
+        for line in lines {
+            if let Some((_, quantity)) = grouped
+                .iter_mut()
+                .find(|(name, _)| name.as_str() == line.name.as_str())
+            {
+                *quantity += u64::from(line.quantity);
+            } else {
+                grouped.push((line.name.clone(), u64::from(line.quantity)));
+            }
+        }
+        let mut rows = grouped
+            .into_iter()
+            .map(|(name, quantity)| (format!("{name} ×{quantity}"), None))
+            .collect::<Vec<_>>();
+        rows.push(("Total da venda".into(), entry.amount));
+        rows
+    } else {
+        let item_name = if entry.quantity > 1 {
+            format!("{} ×{}", entry.name, entry.quantity)
+        } else {
+            entry.name.clone()
+        };
+        vec![(item_name, entry.amount)]
+    }
+}
+
 struct Ledger {
     root: gtk::Box,
     entries: gtk::Box,
@@ -1671,67 +1748,86 @@ impl Ledger {
             }
         });
         for entry in entries {
-            let item = row(6);
-            item.add_css_class("resumo-ledger-row");
-            item.append(&label(&date(entry.ts, "%H:%M"), "resumo-ledger-time"));
-            let item_name = if entry.quantity > 1 {
-                format!("{} ×{}", entry.name, entry.quantity)
-            } else {
-                entry.name.clone()
-            };
-            let name = label(&item_name, "resumo-ledger-name");
-            name.set_hexpand(true);
-            clipped(&name);
-            if let Some(receipt) = &entry.receipt {
-                let mut details = Vec::new();
-                if receipt.partial {
-                    details.push("Venda parcial confirmada".to_owned());
-                }
-                if let Some(stock) = receipt.stock_after {
-                    details.push(format!("Estoque após a compra  {stock}"));
-                }
-                for line in receipt.lines.iter().take(10) {
-                    let mut text = format!("{} ×{}", line.name, line.quantity);
-                    if let Some(level) = line.level {
-                        text.push_str(&format!(" · Nv. {level}"));
+            let rows = ledger_rows(entry);
+            let verified_loot = entry.name == "Loot" && rows.len() > 1;
+            for (item_name, amount) in &rows {
+                let item = row(6);
+                item.add_css_class("resumo-ledger-row");
+                item.append(&label(
+                    &date(
+                        entry.ts,
+                        if purchase { "%H:%M" } else { "%d/%m %H:%M" },
+                    ),
+                    "resumo-ledger-time",
+                ));
+                let name = label(item_name, "resumo-ledger-name");
+                name.set_hexpand(true);
+                clipped(&name);
+                if let Some(receipt) = &entry.receipt {
+                    let mut details = Vec::new();
+                    if receipt.partial {
+                        details.push("Venda parcial confirmada".to_owned());
                     }
-                    if let Some(price) = line.price {
-                        text.push_str(&format!(" · {}", money(i128::from(price))));
+                    if entry.name == "Loot" {
+                        if verified_loot {
+                            let item_count = rows.len() - 1;
+                            details.extend(
+                                rows.iter()
+                                    .take(10)
+                                    .map(|(name, _)| name.as_str().to_owned()),
+                            );
+                            if item_count > 10 {
+                                details.push(format!("Mais {} tipos registrados", item_count - 10));
+                            }
+                        }
+                    } else {
+                        if let Some(stock) = receipt.stock_after {
+                            details.push(format!("Estoque após a compra  {stock}"));
+                        }
+                        for line in receipt.lines.iter().take(10) {
+                            let mut text = format!("{} ×{}", line.name, line.quantity);
+                            if let Some(level) = line.level {
+                                text.push_str(&format!(" · Nv. {level}"));
+                            }
+                            if let Some(price) = line.price {
+                                text.push_str(&format!(" · {}", money(i128::from(price))));
+                            }
+                            details.push(text);
+                        }
+                        if receipt.lines.len() > 10 {
+                            details.push(format!(
+                                "Mais {} tipos registrados",
+                                receipt.lines.len() - 10
+                            ));
+                        }
                     }
-                    details.push(text);
+                    if !details.is_empty() {
+                        item.set_tooltip_text(Some(&details.join("\n")));
+                    }
                 }
-                if receipt.lines.len() > 10 {
-                    details.push(format!(
-                        "Mais {} tipos registrados",
-                        receipt.lines.len() - 10
-                    ));
-                }
-                if !details.is_empty() {
-                    item.set_tooltip_text(Some(&details.join("\n")));
-                }
+                item.append(&name);
+                let amount = (*amount).map(|amount| {
+                    if amount == 0 {
+                        money(0)
+                    } else {
+                        format!(
+                            "{}{}",
+                            if purchase { "−" } else { "+" },
+                            money(i128::from(amount))
+                        )
+                    }
+                });
+                let class = match amount {
+                    Some(ref value) if value.starts_with('+') => "resumo-green",
+                    Some(ref value) if value.starts_with('−') => "resumo-red",
+                    _ => "resumo-minor",
+                };
+                let total = label(amount.as_deref().unwrap_or("—"), class);
+                total.add_css_class("resumo-ledger-amount");
+                total.set_margin_end(10);
+                item.append(&total);
+                self.entries.append(&item);
             }
-            item.append(&name);
-            let amount = entry.amount.map(|amount| {
-                if amount == 0 {
-                    money(0)
-                } else {
-                    format!(
-                        "{}{}",
-                        if purchase { "−" } else { "+" },
-                        money(i128::from(amount))
-                    )
-                }
-            });
-            let class = match amount {
-                Some(ref value) if value.starts_with('+') => "resumo-green",
-                Some(ref value) if value.starts_with('−') => "resumo-red",
-                _ => "resumo-minor",
-            };
-            let total = label(amount.as_deref().unwrap_or("—"), class);
-            total.add_css_class("resumo-ledger-amount");
-            total.set_margin_end(10);
-            item.append(&total);
-            self.entries.append(&item);
         }
         if self.entries.first_child().is_none() {
             self.entries
@@ -1890,10 +1986,11 @@ impl BonusStrip {
     fn render(&self, data: &DashboardData, now: u64) {
         let effects = current_effects(data, now);
         self.origins.set_visible(effects.is_some());
-        self.reading.set_text(&match (data.effects_at, effects.is_some()) {
-            (Some(at), true) => format!("Última leitura em {}", date(at, "%d/%m às %H:%M")),
-            (Some(_), false) => "Aguardando nova leitura do jogo.".into(),
-            (None, _) => "Aguardando leitura do jogo.".into(),
+        self.reading.set_text(&match (data.effects_at, effects.is_some(), data.parked_offline) {
+            (Some(at), true, true) => format!("Última leitura offline · {}", date(at, "%d/%m às %H:%M")),
+            (Some(at), true, false) => format!("Leitura atual · {}", date(at, "%d/%m às %H:%M")),
+            (Some(_), false, _) => "Aguardando nova leitura do jogo.".into(),
+            (None, _, _) => "Aguardando leitura do jogo.".into(),
         });
         for (index, ((_, key), value)) in GAME_BADGES.iter().zip(&self.values).enumerate() {
             // The game renders these five effects in GAME_BADGES order.
@@ -1990,7 +2087,7 @@ impl SummaryState {
             let mut selected_status = None;
             for (index, card) in self.cards.iter().enumerate() {
                 let slot = index as u8 + 1;
-                let status = chrome_restock::load_status(&self.dir, slot);
+                let status = chrome_restock::load_lives_status(&self.dir, slot);
                 let control = match chrome_restock::load_control(&self.dir, slot, &status) {
                     Ok(control) => control,
                     Err(error) => {
@@ -2004,19 +2101,40 @@ impl SummaryState {
                     &status,
                 )
                 .unwrap_or((control, status.clone()));
-                let hunt = if status.connected {
-                    chrome_dashboard::read_telemetry(&self.dir, slot)
-                        .ok()
-                        .flatten()
-                        .filter(|data| {
-                            data.hunt_target_at
-                                .is_some_and(|time| now.saturating_sub(time) < 90)
-                        })
-                        .and_then(|data| data.hunt_target)
-                } else {
-                    None
-                };
-                card.update(slot, control, &status, &timer_status, hunt, account == slot);
+                let parked_character = (!status.connected)
+                    .then(|| chrome_restock::parked_summary_character(&self.dir, slot))
+                    .flatten();
+                let hunt = chrome_dashboard::read_telemetry(&self.dir, slot)
+                    .ok()
+                    .flatten()
+                    .filter(|data| {
+                        let identity_matches = data.observation.as_ref().is_some_and(|observation| {
+                            if status.connected {
+                                status.character.as_ref() == Some(&observation.character)
+                                    && status.document_token.as_ref() == Some(&observation.document_token)
+                            } else {
+                                parked_character.as_deref() == Some(observation.character.as_str())
+                            }
+                        });
+                        identity_matches
+                            && data.hunt_target_at.and_then(|time| now.checked_sub(time)).is_some_and(
+                                |age| parked_character.is_some() || age < EFFECTS_FRESH_SECONDS,
+                            )
+                    })
+                    .and_then(|data| data.hunt_target);
+                let mut display_status = status.clone();
+                if let Some(character) = parked_character.as_ref() {
+                    display_status.character = Some(character.clone());
+                }
+                card.update(
+                    slot,
+                    control,
+                    &display_status,
+                    &timer_status,
+                    hunt,
+                    parked_character.is_some(),
+                    account == slot,
+                );
                 #[cfg(feature = "lives-media")]
                 if slot == account {
                     selected_status = Some(status);
@@ -2734,8 +2852,13 @@ mod tests {
         assert_eq!(current_effects(&data, 1_089).unwrap().len(), 5);
         assert!(current_effects(&data, 1_090).is_none());
         assert!(current_effects(&data, 999).is_none());
-        assert_eq!(data.effects.len(), 5);
-        assert_eq!(data.effects_at, Some(1_000));
+        let parked = DashboardData {
+            parked_offline: true,
+            ..data
+        };
+        assert_eq!(current_effects(&parked, 10_000).unwrap().len(), 5);
+        assert_eq!(parked.effects.len(), 5);
+        assert_eq!(parked.effects_at, Some(1_000));
     }
 
     #[test]
@@ -2761,6 +2884,85 @@ mod tests {
         modern.pokemon.as_mut().unwrap().shiny = true;
         assert!(!SoldPanel::accepts(&modern, 0));
         assert_eq!(money(15_041_025), "₽15.041.025");
+    }
+
+    #[test]
+    fn ledger_expands_only_complete_loot_and_keeps_the_batch_total_once() {
+        let loot = |quantity, amount, lines: Vec<chrome_dashboard::ReceiptLine>| OrderEntry {
+            ts: 1,
+            kind: "venda".into(),
+            name: "Loot".into(),
+            quantity,
+            amount: Some(amount),
+            iv: None,
+            minimum_iv: None,
+            pokemon: None,
+            receipt: Some(chrome_dashboard::ReceiptDetails {
+                lines,
+                ..Default::default()
+            }),
+        };
+        let line = |name: &str, quantity| chrome_dashboard::ReceiptLine {
+            name: name.into(),
+            quantity,
+            level: None,
+            price: None,
+        };
+
+        let mut individual = loot(20, 6_000, vec![line("Pedra do trovão", 20)]);
+        individual.receipt.as_mut().unwrap().lines[0].price = Some(999);
+        assert_eq!(
+            ledger_rows(&individual),
+            vec![
+                ("Pedra do trovão ×20".into(), None),
+                ("Total da venda".into(), Some(6_000)),
+            ]
+        );
+        let duplicate = loot(
+            20,
+            7_000,
+            vec![line("Pedra do trovão", 10), line("Pedra do trovão", 10)],
+        );
+        assert_eq!(
+            ledger_rows(&duplicate),
+            vec![
+                ("Pedra do trovão ×20".into(), None),
+                ("Total da venda".into(), Some(7_000)),
+            ]
+        );
+        let mixed = loot(
+            20,
+            8_800,
+            vec![line("Pedra do trovão", 19), line("Pepita", 1)],
+        );
+        assert_eq!(
+            ledger_rows(&mixed),
+            vec![
+                ("Pedra do trovão ×19".into(), None),
+                ("Pepita ×1".into(), None),
+                ("Total da venda".into(), Some(8_800)),
+            ]
+        );
+        let incomplete = loot(20, 8_800, vec![line("Pedra do trovão", 19)]);
+        assert_eq!(
+            ledger_rows(&incomplete),
+            vec![("Loot ×20".into(), Some(8_800))]
+        );
+        let legacy = OrderEntry {
+            ts: 1,
+            kind: "venda".into(),
+            name: "Loot".into(),
+            quantity: 165,
+            amount: Some(12_345),
+            iv: None,
+            minimum_iv: None,
+            pokemon: None,
+            receipt: None,
+        };
+        assert_eq!(
+            ledger_rows(&legacy),
+            vec![("Loot ×165".into(), Some(12_345))]
+        );
     }
 
     #[test]

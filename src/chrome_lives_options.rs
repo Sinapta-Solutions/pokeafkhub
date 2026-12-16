@@ -249,14 +249,86 @@ impl LivesPage {
                 .show("Aguarde a confirmação do bônus.", "A lista foi mantida.");
             return false;
         }
+        let package_changed = saved.hours != a.saved.prefs.hours
+            || saved.enabled != a.saved.prefs.enabled;
+        let stop_renewal = saved.removed != a.saved.prefs.removed
+            || saved.excluded != a.saved.prefs.excluded;
         let policy_changed = saved.order != a.saved.prefs.order
             || saved.hours != a.saved.prefs.hours
             || saved.enabled != a.saved.prefs.enabled
             || saved.removed != a.saved.prefs.removed
             || saved.excluded != a.saved.prefs.excluded;
-        if policy_changed {
+        let enabling = !saved.automatic && a.saved.prefs.automatic;
+        if enabling
+            && (self.rewards_on_hold()
+                || a.write_failed
+                || a.saved.ledger.pending.is_some()
+                || self.rewards.busy.get()
+                || !self.rewards.waiting.borrow().is_empty())
+        {
+            a.saved.prefs = saved;
+            drop(states);
+            self.twitch_menu.popdown();
+            self.error.show(
+                "Renovação indisponível.",
+                "Confira os resgates em Opções da Twitch.",
+            );
+            return false;
+        }
+        if stop_renewal {
             a.saved.prefs.automatic = false;
             a.saved.prefs.authorized.clear();
+        } else if saved.automatic && !a.saved.prefs.automatic {
+            a.saved.prefs.authorized.clear();
+        } else if enabling {
+            let selected = a.saved.prefs.enabled;
+            let hours = a.saved.prefs.hours;
+            let excluded = a.saved.prefs.excluded.clone();
+            a.saved.prefs.authorized = a
+                .all_offers(Instant::now())
+                .into_iter()
+                .filter(|quote| {
+                    let kind = quote.offer.package.kind as usize;
+                    selected[kind]
+                        && quote.offer.package.hours == hours[kind]
+                        && !excluded.contains(&quote.slug)
+                })
+                .collect();
+        } else if saved.automatic && package_changed {
+            let refresh: [bool; 3] = std::array::from_fn(|i| {
+                saved.enabled[i] != a.saved.prefs.enabled[i]
+                    || saved.hours[i] != a.saved.prefs.hours[i]
+            });
+            let selected = a.saved.prefs.enabled;
+            let hours = a.saved.prefs.hours;
+            let excluded = a.saved.prefs.excluded.clone();
+            let current = a
+                .all_offers(Instant::now())
+                .into_iter()
+                .filter(|quote| {
+                    let kind = quote.offer.package.kind as usize;
+                    refresh[kind]
+                        && selected[kind]
+                        && quote.offer.package.hours == hours[kind]
+                        && !excluded.contains(&quote.slug)
+                })
+                .collect::<Vec<_>>();
+            a.saved.prefs.authorized.retain(|quote| {
+                let kind = quote.offer.package.kind as usize;
+                selected[kind]
+                    && hours[kind] == quote.offer.package.hours
+                    && !excluded.contains(&quote.slug)
+                    && !refresh[kind]
+            });
+            a.saved.prefs.authorized.extend(current);
+        }
+        let prefs = &mut a.saved.prefs;
+        for i in 0..3 {
+            if !prefs.automatic || !prefs.enabled[i] {
+                prefs.awaiting_price[i] = false;
+            } else if enabling || !saved.enabled[i] || saved.hours[i] != prefs.hours[i] {
+                prefs.awaiting_price[i] = !prefs.authorized.iter().any(|p| p.offer.package.kind as usize == i);
+            }
         }
         if !a.saved.prefs.valid() || !a.save() {
             a.saved.prefs = saved;
@@ -293,7 +365,7 @@ impl LivesPage {
         let sort = saved.favorites != a.saved.prefs.favorites
             || saved.excluded != a.saved.prefs.excluded;
         drop(states);
-        if policy_changed && saved.automatic {
+        if stop_renewal && saved.automatic {
             self.twitch_menu.popdown();
             self.twitch_notice(
                 profile.account,
@@ -896,6 +968,9 @@ impl LivesPage {
                 && let Some(key) = page.shown_twitch_profile()
                 && page.channel_tools.profile.borrow().as_ref() == Some(&key)
             {
+                for live in page.program.borrow_mut()[page.account_index()].channels.values_mut() {
+                    live.shop_checked = None;
+                }
                 page.points.request_refresh();
             }
         });
@@ -1503,7 +1578,7 @@ impl LivesPage {
         let slot = self.account.get();
         let states = self.program.try_borrow().ok()?;
         let a = states.get(usize::from(slot.checked_sub(1)?))?;
-        if slot != self.shown_account.get() || a.partners.is_empty() {
+        if slot != self.shown_account.get() {
             return None;
         }
         if a.generation != 0 {
@@ -1525,13 +1600,24 @@ impl LivesPage {
         let mut playing = Vec::new();
         let mut total = 0u64;
         let mut known = 0usize;
-        for slug in &a.partners {
-            let balance = a.channels.get(slug).and_then(|ch| ch.recent_balance(at));
+        let mut saved = 0usize;
+        // Playback can precede the next catalog tick after a channel is restored.
+        let advancing = self.advancing_channels(slot, at);
+        let live = a.partners.union(&advancing).count();
+        if live == 0 {
+            return None;
+        }
+        for slug in a.partners.union(&advancing) {
+            let balance = a.channels.get(slug).and_then(|ch| {
+                let points = ch.balance?;
+                if ch.recent_balance(at).is_none() { saved += 1; }
+                Some(points)
+            });
             if let Some(n) = balance {
                 total = total.saturating_add(n);
                 known += 1;
             }
-            if self.twitch_playing(slot, slug, at, false) {
+            if advancing.contains(slug) {
                 playing.push(match balance {
                     Some(n) => format!("{slug}  ·  {} pts", grouped_digits(n)),
                     None => format!("{slug}  ·  Aguardando saldo"),
@@ -1539,7 +1625,6 @@ impl LivesPage {
             }
         }
         let n = playing.len();
-        let live = a.partners.len();
         let sum = if known == 0 {
             "Aguardando saldo".into()
         } else {
@@ -1551,7 +1636,11 @@ impl LivesPage {
             "Twitch · Conta {slot}\n{n} em reprodução · {live} ao vivo"
         )];
         details.extend(playing);
-        details.push(format!("Saldos atuais {known}/{live} · {gain}"));
+        if saved == 0 {
+            details.push(format!("Saldos atuais {known}/{live} · {gain}"));
+        } else {
+            details.push(format!("Saldos conhecidos {known}/{live} · {saved} em cache · {gain}"));
+        }
         let auto = if self.auto.is_active() {
             "ligado"
         } else {
@@ -1561,7 +1650,7 @@ impl LivesPage {
             "em revisão"
         } else if !a.saved.prefs.automatic {
             "desligada"
-        } else if a.scope.is_none() || self.rewards_on_hold() {
+        } else if (a.scope.is_none() && a.generation == 0) || self.rewards_on_hold() {
             "suspensa"
         } else {
             "ligada"
@@ -1588,6 +1677,7 @@ impl LivesPage {
         })
     }
 
+    // Render cached playback samples only; periodic point reads stay on the feed path.
     pub(crate) fn refresh_twitch_overview(&self) {
         let view = &self.twitch_overview;
         let Some(home) = self.twitch_home() else {

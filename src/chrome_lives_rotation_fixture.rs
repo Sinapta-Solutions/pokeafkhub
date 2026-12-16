@@ -48,6 +48,7 @@ fn idleterino_direct_repeat_releases_rotation() {
     let profile = page.shown_twitch_profile().unwrap();
     assert!(page.set_twitch_option(&profile, |prefs| {
         prefs.favorites.insert("beta".into());
+        prefs.favorites.insert("alpha".into());
         prefs.excluded.insert("gamma".into());
     }));
     page.auto.set_active(true);
@@ -87,9 +88,42 @@ fn idleterino_direct_repeat_releases_rotation() {
         "slot playback cannot grant a game authorization");
     assert_eq!(automatic(), BTreeSet::from([streams[0].clone(), streams[1].clone()]));
 
+    page.fixture_select_stream("twitch", "alpha");
+    let offline_deadline = page.program.borrow()[0].rotate_after;
+    assert_eq!(page.auto_manual_url(1).as_ref(), Some(&streams[0].url));
+    let mut stale_owner = owner.clone();
+    stale_owner.generation += 1;
+    assert!(!page.confirm_twitch_offline(&stale_owner, &streams[0].url));
+    assert!(page.twitch_candidates(1).contains(&streams[0].url));
+    let (ending, _) = page.fixture_default_views().unwrap();
+    fixture_wait("current direct Twitch player", &|| !ending.is_loading() && ending.uri().is_some());
+    ending.evaluate_javascript(
+        r#"document.querySelector('video')?.pause(); document.body.innerHTML='<h2>Canal offline</h2>'; true"#,
+        None, None, gtk::gio::Cancellable::NONE, |r| { r.unwrap(); },
+    );
+    fixture_wait("direct offline notice releases the manual slot", &|| page.selected.borrow().is_none());
+    assert!(page.selected.borrow().is_none() && page.loaded_channel.borrow().is_none());
+    assert!(page.auto.is_active() && page.twitch_auto_enabled(1));
+    assert_eq!(page.twitch_candidates(1), [streams[1].url.clone(), streams[2].url.clone()]);
+    let online: Vec<_> = page.twitch_candidates(1).into_iter().map(|url| Stream { platform: Provider::Twitch, url }).collect();
+    let eligible: BTreeSet<_> = online.iter().collect();
+    let replacement = page.choose_twitch_for_owner(
+        &owner,
+        &eligible,
+        &BTreeSet::from([&streams[0], &streams[1]]),
+        false,
+    ).unwrap();
+    assert_eq!(replacement, BTreeSet::from([streams[1].clone()]), "excluded partner cannot fill a vacancy");
+    assert!(page.set_twitch_option(&profile, |prefs| { prefs.excluded.remove("gamma"); }));
+    let replacement = page.choose_twitch_for_owner(&owner, &eligible, &BTreeSet::from([&streams[1]]), false).unwrap();
+    assert_eq!(replacement, BTreeSet::from([streams[1].clone(), streams[2].clone()]));
+    assert_eq!(page.program.borrow()[0].rotate_after, offline_deadline);
+    assert!(page.program.borrow()[0].saved.prefs.favorites.contains("alpha"));
+
     page.auto.set_active(false);
     assert!(!page.auto.is_active() && !page.twitch_auto_enabled(1));
     assert_eq!(page.twitch_owner(1), Some(owner.clone()));
+    let beta = page.fixture_existing_stream_button("twitch", "beta");
     beta.emit_clicked();
     let views = page.fixture_default_views().unwrap();
     views.0.set_visible(false);

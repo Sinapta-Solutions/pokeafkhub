@@ -4,6 +4,7 @@ use crate::chrome_dashboard as dashboard;
 struct Fixture {
     dir: PathBuf,
     now: u64,
+    _host: std::fs::File,
 }
 
 impl Drop for Fixture {
@@ -16,9 +17,12 @@ impl Fixture {
     fn new(case: &str) -> Self {
         let dir = env::temp_dir().join(format!("pokehub-summary-{case}-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
+        let host = std::fs::File::create(dir.join("conta-1.lock")).unwrap();
+        host.try_lock().unwrap();
         let fixture = Self {
             dir,
             now: epoch_seconds(),
+            _host: host,
         };
         fixture.connect("first");
         fixture
@@ -26,15 +30,21 @@ impl Fixture {
 
     fn connect(&self, session: &str) {
         prepare(&self.dir).unwrap();
+        let session = format!("{}:{session}", std::process::id());
         let mut status = Status {
             connected: true,
             character: Some("fixture".into()),
-            session: Some(session.into()),
+            session: Some(session.clone()),
+            document_href: Some("https://pokeafk.io/".into()),
+            document_token: Some(session),
             ..Status::default()
         };
         if let Some(control) = read_controls(&self.dir).unwrap().get("fixture") {
             control.publish(&mut status);
         }
+        #[cfg(feature = "lives-media")]
+        fixture_write_live_document(&self.dir, 1, &status).unwrap();
+        #[cfg(not(feature = "lives-media"))]
         atomic_write(&status_file(&self.dir, 1), &status).unwrap();
     }
 
@@ -104,8 +114,9 @@ impl Fixture {
             json!({"action":"set","field":"hours","value":1}),
             json!({"action":"auto","routine":"purchase","enabled":true}),
         ] {
+            let session = load_status(&self.dir, 1).session.unwrap();
             assert!(drawer_request(&self.dir, 1, serde_json::from_value(request).unwrap(),
-                Some("fixture"), Some("first"), "first", &mut None).unwrap_err().contains("venda"));
+                Some("fixture"), Some(&session), &session, &mut None).unwrap_err().contains("venda"));
         }
         self.drawer(json!({"action":"set","field":"sales_hours","value":3}));
         self.drawer(json!({"action":"sales","settings":{
@@ -201,6 +212,170 @@ impl Fixture {
         let (other, ()) = edit_control(&self.dir, 1, "other", |_| Ok(())).unwrap();
         assert!(!other.sale_completed);
     }
+}
+
+#[test]
+fn parked_summary_survives_reopen_and_refreshes_only_for_the_verified_character() {
+    let fixture = Fixture::new("offline-retention");
+    let dir = &fixture.dir;
+    dashboard::begin(dir, 1).unwrap();
+    edit_control(dir, 1, "fixture", |control| { control.sale_completed = true; Ok(()) }).unwrap();
+    fixture.connect("after-sale");
+    save_sale(dir, 1, "loot_result", &json!({"quantity":1,"amount":50})).unwrap();
+    fixture.drawer(json!({"action":"sales","settings":{"pokemon":false,"loot":true,"shiny":true,"minimum_iv":[95,90,null,null,null]}}));
+    fixture.drawer(json!({"action":"auto","routine":"purchase","enabled":true}));
+    fixture.drawer(json!({"action":"auto","routine":"sale","enabled":true}));
+    dashboard::record_collection(dir, 1, [5, 3]).unwrap();
+    let sample = |xp: &str, seen, caught, pc| Telemetry {
+        effects: ["XP treinador", "XP Pokémon", "Drop", "Captura", "Shiny"]
+            .into_iter()
+            .map(|label| dashboard::Effect {
+                label: label.into(),
+                value: xp.into(),
+                source: "Bônus ativo".into(),
+            })
+            .collect(),
+        boosts: vec![dashboard::Boost {
+            label: "Evento".into(),
+            time: "10 min".into(),
+            description: "Bônus ativo".into(),
+        }],
+        hunt: Some(dashboard::Hunt {
+            shiny_seen: Some(seen),
+            shiny_caught: Some(caught),
+            details: vec![],
+        }),
+        hunt_target: Some(dashboard::HuntTarget {
+            name: "Pikachu".into(),
+            level: Some(35),
+            sprite: None,
+        }),
+        species_history: dashboard::SummaryReading::Value(dashboard::SpeciesHistory {
+            name: "Pikachu".into(),
+            seen,
+            caught,
+        }),
+        pc_counts: dashboard::SummaryReading::Value(pc),
+        ..Default::default()
+    };
+    let old_token = load_status(dir, 1).document_token.unwrap();
+    dashboard::telemetry_from_observation(dir, 1, sample("×1,5", 7, 2, [5, 3]), "fixture", &old_token)
+        .unwrap();
+    let mut telemetry = dashboard::read_telemetry(dir, 1).unwrap().unwrap();
+    let old = fixture.now.saturating_sub(600);
+    telemetry.effects_at = Some(old);
+    telemetry.hunt_at = Some(old);
+    telemetry.hunt_target_at = Some(old);
+    telemetry.species_history_at = Some(old);
+    telemetry.pc_counts_at = Some(old);
+    atomic_write(&dir.join("resumo-1-jogo.json"), &telemetry).unwrap();
+
+    set_offline_enabled(dir, 1, true).unwrap();
+    offline_page(dir, true).unwrap();
+    let settings = chrome_restock_offline::snapshot(dir).unwrap();
+    chrome_restock_offline::write_account_state(
+        dir,
+        1,
+        &chrome_restock_offline::AccountState {
+            visit: settings.visit,
+            character: "fixture".into(),
+            ticket: "0123456789abcdef0123456789abcdef".into(),
+            phase: chrome_restock_offline::Phase::Parking,
+            purchase_due: None,
+            sale_due: None,
+            park_attempts: 0,
+            park_sent_at_ms: None,
+        },
+    )
+    .unwrap();
+    let owner = parked_summary_character(dir, 1);
+    assert!(!retaining_summary_on_departure(owner.as_deref(), Some("other"), None));
+    assert!(!retaining_summary_on_departure(owner.as_deref(), Some("fixture"), Some("other")));
+    assert!(!retaining_summary_on_departure(None, Some("fixture"), None));
+    if !retaining_summary_on_departure(owner.as_deref(), Some("fixture"), None) {
+        dashboard::invalidate_summary_identity(dir, 1).unwrap();
+    }
+    atomic_write(&status_file(dir, 1), &Status::default()).unwrap();
+    assert!(dashboard::read_period(dir, 1, 0).unwrap().parked_offline);
+    let mut state = chrome_restock_offline::read_account_state(dir, 1).unwrap().unwrap();
+    assert_eq!(state.phase, chrome_restock_offline::Phase::Parking);
+    state.phase = chrome_restock_offline::Phase::Parked;
+    chrome_restock_offline::write_account_state(dir, 1, &state).unwrap();
+
+
+    let retained = dashboard::read_period(dir, 1, 0).unwrap();
+    assert!(retained.parked_offline);
+    assert_eq!(retained.effects.len(), 5);
+    assert_eq!(retained.boosts[0].label, "Evento");
+    assert_eq!(retained.hunt_target.as_ref().unwrap().name, "Pikachu");
+    assert_eq!(retained.species_history.as_ref().unwrap().seen, 7);
+    assert_eq!(retained.in_pc, Some([5, 3]));
+    assert_eq!(dashboard::read_period(dir, 1, 0).unwrap().in_pc, Some([5, 3]));
+    let other_account = dashboard::read_period(dir, 2, 0).unwrap();
+    assert!(other_account.effects.is_empty() && other_account.hunt_target.is_none());
+    assert_eq!(other_account.in_pc, None);
+    #[cfg(feature = "toolbar")]
+    {
+        let (control, schedule) = load_parked_schedule(dir, 1, &Status::default()).unwrap();
+        assert!(control.enabled && control.runs_sales());
+        assert!(schedule.purchase_next.is_some() && schedule.sale_next.is_some());
+    }
+
+    let mut changed_identity = load_status(dir, 1);
+    changed_identity.connected = true;
+    changed_identity.character = Some("other-character".into());
+    changed_identity.session = Some(format!("{}:changed", std::process::id()));
+    changed_identity.document_href = Some("https://pokeafk.io/".into());
+    changed_identity.document_token = Some("other-document".into());
+    #[cfg(feature = "lives-media")]
+    fixture_write_live_document(dir, 1, &changed_identity).unwrap();
+    #[cfg(not(feature = "lives-media"))]
+    atomic_write(&status_file(dir, 1), &changed_identity).unwrap();
+    let switched = dashboard::read_period(dir, 1, 0).unwrap();
+    assert!(switched.effects.is_empty() && switched.hunt_target.is_none());
+    assert!(switched.species_history.is_none());
+    assert_eq!(switched.in_pc, None);
+
+    fixture.connect("reconnected");
+    let new_token = load_status(dir, 1).document_token.unwrap();
+    let before_refresh = dashboard::read_period(dir, 1, 0).unwrap();
+    assert!(!before_refresh.parked_offline);
+    assert!(before_refresh.effects.is_empty());
+    assert!(before_refresh.hunt_target.is_none());
+    dashboard::telemetry_from_observation(
+        dir,
+        1,
+        sample("×2", 8, 3, [6, 4]),
+        "fixture",
+        &new_token,
+    )
+    .unwrap();
+    let refreshed = dashboard::read_period(dir, 1, 0).unwrap();
+    assert!(!refreshed.parked_offline);
+    assert!(refreshed.effects_at.is_some_and(|at| at >= fixture.now && at <= epoch_seconds()));
+    #[cfg(feature = "lives-media")]
+    assert_eq!(refreshed.species_history.as_ref().unwrap().seen, 8);
+    #[cfg(not(feature = "lives-media"))]
+    assert!(refreshed.species_history.is_none());
+    #[cfg(feature = "lives-media")]
+    assert_eq!(refreshed.in_pc, Some([6, 4]));
+    #[cfg(not(feature = "lives-media"))]
+    assert_eq!(refreshed.in_pc, None);
+
+    offline_page(dir, false).unwrap();
+    atomic_write(&status_file(dir, 1), &Status::default()).unwrap();
+    let unknown = dashboard::read_period(dir, 1, 0).unwrap();
+    assert!(!unknown.parked_offline);
+    assert!(unknown.effects.is_empty());
+    assert!(unknown.hunt_target.is_none());
+    assert!(unknown.species_history.is_none());
+    assert_eq!(unknown.in_pc, None);
+    dashboard::invalidate_summary_identity(dir, 1).unwrap();
+    assert!(dashboard::read_telemetry(dir, 1).unwrap().unwrap().observation.is_none());
+    assert!(!dir.join("resumo-1-colecao.json").exists());
+    let orders = dashboard::read_period(dir, 1, 0).unwrap().orders;
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[0].amount, Some(50));
 }
 
 #[test]
@@ -342,9 +517,12 @@ fn summary_shows_immediate_receipts_and_filters_after_reopen() {
         .set_active(true);
     assert_eq!(
         texts("resumo-ledger-name"),
-        ["Loot ×4", "Pokémon ×2", "Poké Ball ×3"]
+        ["Pedra ×4", "Total da venda", "Pokémon ×2", "Poké Ball ×3"]
     );
-    assert_eq!(texts("resumo-ledger-amount"), ["+₽200", "+₽1.000", "−₽150"]);
+    assert_eq!(texts("resumo-ledger-amount"), ["—", "+₽200", "+₽1.000", "−₽150"]);
+    let times = texts("resumo-ledger-time");
+    assert_eq!(times[0], times[1]);
+    assert!(times[..3].iter().all(|time| time.len() == 11 && time.contains('/') && time.contains(':')));
     let tiers = find("resumo-tier");
     assert_eq!(tiers.len(), 5);
     let select = |index: usize, active| {
@@ -392,7 +570,8 @@ fn summary_shows_immediate_receipts_and_filters_after_reopen() {
     window.set_visible(false);
     assert!(!page.is_mapped());
     dashboard::record_collection(&fixture.dir, 1, [9, 6]).unwrap();
-    dashboard::telemetry(
+    let status = load_status(&fixture.dir, 1);
+    dashboard::telemetry_from_observation(
         &fixture.dir,
         1,
         dashboard::Telemetry {
@@ -403,6 +582,8 @@ fn summary_shows_immediate_receipts_and_filters_after_reopen() {
             }),
             ..Default::default()
         },
+        "fixture",
+        status.document_token.as_deref().unwrap(),
     )
     .unwrap();
     assert_eq!(texts("resumo-stat-value"), ["—", "—", "4", "1", "2", "1"]);

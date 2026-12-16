@@ -1592,6 +1592,15 @@ async function verifyAwayRecovery() {
                 } else expect(reply.error, "unsafe dialog accepted: " + mode);
                 equal(soldCount, before, "cancellation sold loot");
             }
+
+            const beforeBreakdown = soldCount;
+            renderLoot(3);
+            at(await sale("loot_prepare"), "[data-loot=loot]").click();
+            $(".mart-confirm > .mw-sub").textContent = "Pedra do trovão ×2";
+            await sale("loot_confirm");
+            equal(lootSale.lines, undefined, "incomplete loot breakdown accepted");
+            $("[data-loot-no]").click();
+            equal(soldCount, beforeBreakdown, "incomplete loot breakdown changed inventory");
         }
         renderLoot(12345);
         at(await sale("loot_prepare"), "[data-loot=loot]").click();

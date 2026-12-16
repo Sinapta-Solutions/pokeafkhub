@@ -67,35 +67,33 @@ impl Progress {
         }
     }
 
-    fn status(self, now: Instant) -> (String, &'static str) {
+    fn status(self) -> (&'static str, &'static str) {
         let seconds = self.played.as_secs();
         match self.state {
-            "paused" => ("Pausado".into(), "waiting"),
-            "notice" => ("Intervalo".into(), "waiting"),
-            "action" => ("Ver aviso".into(), "late"),
-            "error" => ("Falha no vídeo".into(), "late"),
-            "advancing" if self.amount.is_none() => ("Lendo saldo".into(), "waiting"),
-            "advancing" if seconds >= IDLE => ("Sem ganho".into(), "late"),
-            "advancing" => match self.gain {
-                Some(at) => {
-                    let minutes = now.saturating_duration_since(at).as_secs() / 60;
-                    (
-                        if minutes == 0 {
-                            "Ganho agora".into()
-                        } else {
-                            format!("Ganho há {minutes} min")
-                        },
-                        "earned",
-                    )
-                }
-                None => (
-                    format!("Vídeo · {}/5 min", seconds.min(CYCLE) / 60),
-                    "warming",
-                ),
-            },
-            _ => ("Iniciando".into(), "waiting"),
+            "paused" => ("Pausado", "waiting"),
+            "notice" => ("Intervalo", "waiting"),
+            "action" => ("Ver aviso", "late"),
+            "error" => ("Falha no vídeo", "late"),
+            "advancing" if self.amount.is_none() => ("Lendo saldo", "waiting"),
+            "advancing" if seconds >= IDLE => ("Sem ganho", "late"),
+            "advancing" => ("Ativo", "active"),
+            _ => ("Iniciando", "waiting"),
         }
     }
+}
+
+#[cfg(feature = "dev-logs")]
+fn rotation_countdown(deadline: Option<Instant>, now: Instant) -> Option<String> {
+    let seconds = deadline?.saturating_duration_since(now).as_secs();
+    Some(if seconds == 0 {
+        "Avaliação do rodízio prevista agora; pode manter este canal.".into()
+    } else {
+        format!(
+            "Próxima avaliação do rodízio em {}:{:02}; pode manter este canal.",
+            seconds / 60,
+            seconds % 60
+        )
+    })
 }
 
 // Idleterino renderer/app.js:299–307. The CDN request never uses the login session.
@@ -538,6 +536,13 @@ impl LivesPage {
         if state == "reset" || owner.is_none() || !self.current_player(watch, view) {
             watch.progress = Progress::default();
         } else {
+            if state == "offline" && let Some(owner) = &owner {
+                let url = watch.url.clone();
+                watch.progress = Progress::default();
+                drop(watches);
+                self.confirm_twitch_offline(owner, &url);
+                return;
+            }
             #[cfg(feature = "dev-logs")]
             let before = watch.progress.watched;
             watch.progress.sample(state, Instant::now());
@@ -619,6 +624,14 @@ impl LivesPage {
         {
             watch.progress.balance(value, Instant::now());
         }
+    }
+
+    #[cfg(feature = "dev-logs")]
+    pub(super) fn advancing_channels(&self, slot: u8, at: Instant) -> std::collections::BTreeSet<String> {
+        self.watches.borrow().iter().filter(|w| w.account == slot)
+            .filter_map(|w| Channel::link(&w.url))
+            .filter(|c| self.twitch_playing(slot, &c.name, at, false))
+            .map(|c| c.name).collect()
     }
 
     #[cfg(feature = "dev-logs")]
@@ -799,15 +812,11 @@ impl Footer {
         let hint = "Estimativa de 10 pontos a cada 5 minutos de vídeo. Só o aumento do saldo confirma o ganho.";
         dial.set_tooltip_text(Some(hint));
         goal.update_property(&[gtk::accessible::Property::Label(hint)]);
-        let cycle = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        cycle.set_valign(gtk::Align::Center);
         dial.set_halign(gtk::Align::Center);
-        cycle.append(&dial);
+        root.append(&dial);
         let status = label("", "lives-watch-state");
-        status.set_xalign(0.5);
+        status.set_xalign(0.);
         status.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        cycle.append(&status);
-        root.append(&cycle);
 
         let info = gtk::Box::new(gtk::Orientation::Vertical, 0);
         info.set_valign(gtk::Align::Start);
@@ -817,6 +826,7 @@ impl Footer {
         let caption = label("", "lives-stream");
         caption.set_hexpand(true);
         caption.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        heading.append(&status);
         heading.append(&caption);
         let pause = gtk::Button::new();
         let sound = gtk::Button::new();
@@ -880,7 +890,7 @@ impl Footer {
         if self.metrics.tooltip_text().as_deref() != hint {
             self.metrics.set_tooltip_text(hint);
         }
-        // The video column caps at 373 px. Measure the space left beside the cycle.
+        // The video column caps at 373 px. Measure the space left beside the ring.
         let width = self.metrics.parent().unwrap().width();
         let fits = |value: &str| {
             self.metrics.create_pango_layout(Some(value)).pixel_size().0 <= width
@@ -926,11 +936,32 @@ impl Footer {
         if self.seconds.replace(seconds) != seconds {
             self.ring.queue_draw();
         }
+        #[cfg(feature = "dev-logs")]
+        let now = Instant::now();
         let minutes = progress.watched.as_secs() / 60;
         let hint = if progress.state == "action" {
             "Abra o vídeo para conferir o aviso da Twitch.".to_owned()
         } else {
             format!("Nesta transmissão · {minutes} min de vídeo reproduzido")
+        };
+        #[cfg(feature = "dev-logs")]
+        let hint = {
+            let account = _page.shown_account.get();
+            let deadline = if _page.auto.is_active() {
+                _page.program
+                    .borrow()
+                    .get(usize::from(account.saturating_sub(1)))
+                    .filter(|program| program.saved.prefs.rotation && program.trial.is_none())
+                    .and_then(|program| program.rotate_after)
+            } else {
+                None
+            };
+            let mut hint = hint;
+            if let Some(rotation) = rotation_countdown(deadline, now) {
+                hint.push('\n');
+                hint.push_str(&rotation);
+            }
+            hint
         };
         if self.status.tooltip_text().as_deref() != Some(hint.as_str()) {
             self.status.set_tooltip_text(Some(&hint));
@@ -959,17 +990,25 @@ impl Footer {
                 button.update_property(&[gtk::accessible::Property::Label(&title)]);
             }
         }
-        let (text, class) = progress.status(Instant::now());
-        #[cfg(feature = "dev-logs")]
-        let text = if class == "warming" && self.root.width() < 206 {
-            format!("Vídeo {}/5", seconds / 60)
-        } else {
-            text
-        };
+        let (text, class) = progress.status();
         if self.status.text() != text {
-            self.status.set_label(&text);
+            self.status.set_label(text);
             self.status.set_css_classes(&["lives-watch-state", class]);
         }
+    }
+}
+
+impl LivesPage {
+    #[cfg(test)]
+    pub(super) fn fixture_watch_gain(&self, view: &WebView) -> Option<Option<Instant>> {
+        let account = self.shown_account.get();
+        self.watches
+            .borrow()
+            .iter()
+            .find(|watch| {
+                watch.account == account && watch.player.upgrade().as_ref() == Some(view)
+            })
+            .map(|watch| watch.progress.gain)
     }
 }
 
@@ -1009,12 +1048,12 @@ fn watch_progress_requires_frames_and_a_real_increase() {
     let start = Instant::now();
     let at = |s| start + Duration::from_secs(s);
     p.sample("advancing", start);
-    assert_eq!(p.status(start).0, "Lendo saldo");
+    assert_eq!(p.status().0, "Lendo saldo");
     p.balance(0, start);
     for s in 1..=300 {
         p.sample("advancing", at(s));
     }
-    assert_eq!(p.status(at(300)).0, "Vídeo · 5/5 min");
+    assert_eq!(p.status().0, "Ativo");
     assert_eq!(p.amount, Some(0));
     p.sample("paused", at(301));
     p.sample("advancing", at(500));
@@ -1024,16 +1063,52 @@ fn watch_progress_requires_frames_and_a_real_increase() {
     assert_eq!(p.gain, None);
     p.balance(50, at(700));
     assert_eq!(p.played, Duration::ZERO);
-    assert_eq!(p.status(at(700)).0, "Ganho agora");
+    assert_eq!(p.status().0, "Ativo");
     p.balance(20, at(700));
     for s in 701..=1480 {
         p.sample("advancing", at(s));
     }
     assert_eq!(p.watched.as_secs(), 1080);
     assert_eq!(p.gain, Some(at(700)));
-    assert_eq!(p.status(at(1480)).0, "Sem ganho");
+    assert_eq!(p.status().0, "Sem ganho");
     p.balance(30, at(1480));
-    assert_eq!(p.status(at(1480)).0, "Ganho agora");
+    assert_eq!(p.status().0, "Ativo");
+    assert_eq!(p.gain, Some(at(1480)));
+}
+
+#[test]
+fn watch_gain_survives_pause_but_does_not_leak_to_another_slot() {
+    let start = Instant::now();
+    let at = |seconds| start + Duration::from_secs(seconds);
+    let mut first = Progress::default();
+    first.sample("advancing", at(0));
+    first.balance(0, at(0));
+    first.balance(10, at(1));
+    first.sample("paused", at(2));
+    first.sample("advancing", at(30));
+    assert_eq!(first.gain, Some(at(1)), "pausing preserves this channel's observed gain");
+
+    let mut second = Progress::default();
+    second.sample("advancing", at(30));
+    second.balance(0, at(30));
+    assert_eq!(second.gain, None, "a new slot starts without another channel's gain");
+    second.balance(10, at(31));
+    assert_eq!(second.gain, Some(at(31)));
+}
+
+#[test]
+#[cfg(feature = "dev-logs")]
+fn rotation_countdown_requires_a_deadline_and_never_promises_a_switch() {
+    let now = Instant::now();
+    assert_eq!(rotation_countdown(None, now), None);
+    assert_eq!(
+        rotation_countdown(Some(now + Duration::from_secs(65)), now).as_deref(),
+        Some("Próxima avaliação do rodízio em 1:05; pode manter este canal.")
+    );
+    assert_eq!(
+        rotation_countdown(Some(now - Duration::from_secs(1)), now).as_deref(),
+        Some("Avaliação do rodízio prevista agora; pode manter este canal.")
+    );
 }
 
 #[cfg(all(test, feature = "dev-logs"))]
