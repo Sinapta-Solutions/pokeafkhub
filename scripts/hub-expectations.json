@@ -318,8 +318,15 @@
     ]
   },
   {
+    "id": "video-em-segundo-plano",
+    "expect": "A janela da barra mantém o vídeo em segundo plano sem alterar a rota do jogo.",
+    "rust": [
+      "tests::toolbar_gets_the_outer_wayland_display_without_changing_nested_route"
+    ]
+  },
+  {
     "id": "player-manual",
-    "expect": "Com a janela inteira na tela, o canal selecionado aguarda o carregamento do chat dentro do prazo do Hub, confirma vídeo e chat juntos e atualiza o saldo de 650 para 660 ao retomar o mesmo vídeo. Um canal removido não pode iniciar atrasado.",
+    "expect": "A tela virtual sem dimensões físicas mantém a página utilizável e o vídeo sem som avança durante o ajuste do canal. Com a janela inteira na tela, o Hub confirma vídeo e chat juntos dentro do prazo e atualiza o saldo de 650 para 660 ao retomar o mesmo vídeo. Um canal removido não pode iniciar atrasado.",
     "lives": [
       "chrome_lives::tests::manual_twitch_retired_channel_cannot_start_late",
       "chrome_lives::tests::manual_twitch_confirmed_channel_resumes_in_place",

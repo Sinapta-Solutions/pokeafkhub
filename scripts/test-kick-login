@@ -68,6 +68,8 @@ cd -- "$scratch"
 export HOME="$scratch/home" XDG_RUNTIME_DIR="$scratch/wayland" TMPDIR="$scratch" GDK_BACKEND=wayland GTK_A11Y=none
 export XDG_CACHE_HOME="$HOME/.cache" XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share"
 export NO_PROXY=kick.com,127.0.0.1 GSETTINGS_BACKEND=memory FIXTURE_TLS_CERT="$scratch/cert.pem"
+# Match the Hub compositor and toolbar so background playback is tested in the shipped scene.
+export WLR_SCENE_DISABLE_VISIBILITY=1 WEBKIT_GST_ALLOW_PLAYBACK_OF_INVISIBLE_VIDEOS=1
 export WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=pixman GSK_RENDERER=cairo
 export WEBKIT_DISABLE_DMABUF_RENDERER=1 LP_NUM_THREADS=2
 install -d -m 700 "$HOME" "$XDG_RUNTIME_DIR"

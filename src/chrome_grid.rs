@@ -1512,6 +1512,9 @@ fn route_toolbar_to_outer_display(
     runtime_dir: Option<std::ffi::OsString>,
     session: &Path,
 ) {
+    // WebKitGTK 2.52 can suspend muted video when the channel layout changes.
+    #[cfg(feature = "lives-media")]
+    command.env("WEBKIT_GST_ALLOW_PLAYBACK_OF_INVISIBLE_VIDEOS", "1");
     command
         .env("XDG_RUNTIME_DIR", session)
         .env(chrome_toolbar::OUTER_WAYLAND_DISPLAY_ENV, parent_display)
@@ -2167,6 +2170,11 @@ mod tests {
                 .find(|(key, _)| *key == std::ffi::OsStr::new(name))
                 .and_then(|(_, value)| value.map(std::ffi::OsStr::to_os_string))
         };
+        #[cfg(feature = "lives-media")]
+        assert_eq!(
+            value("WEBKIT_GST_ALLOW_PLAYBACK_OF_INVISIBLE_VIDEOS").as_deref(),
+            Some(std::ffi::OsStr::new("1"))
+        );
         assert_eq!(
             value("WAYLAND_DISPLAY").as_deref(),
             Some(std::ffi::OsStr::new("wayland-nested"))

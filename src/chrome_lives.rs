@@ -5493,6 +5493,17 @@ pub(crate) fn build(
     open_official: Rc<OpenOfficial>,
     automation_dir: Option<&Path>,
 ) -> Rc<LivesPage> {
+    // Without a physical diagonal or font DPI, WebKitGTK can calculate an infinite zoom.
+    #[cfg(feature = "lives-media")]
+    if let Some(settings) = gtk::Settings::default()
+        && settings.gtk_xft_dpi() == -1
+        && let Some(monitor) = gtk::gdk::Display::default()
+            .and_then(|display| display.monitors().item(0))
+            .and_downcast::<gtk::gdk::Monitor>()
+        && monitor.width_mm() <= 0 && monitor.height_mm() <= 0
+    {
+        settings.set_gtk_xft_dpi(96 * 1024);
+    }
     let root = gtk::Overlay::new();
     root.add_css_class("lives-page");
     skeleton::first_layout(&root);
