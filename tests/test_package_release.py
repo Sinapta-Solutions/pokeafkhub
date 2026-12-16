@@ -250,6 +250,16 @@ class PackageReleaseTests(unittest.TestCase):
         self.assertTrue((self.out / "pokeafk-hub-linux-x86_64.tar.gz").is_file())
         self.assertFalse(self.telemetry_log.exists())
 
+    def test_drawer_uses_the_sandboxed_browser_from_setup_chrome(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        profile = "profile pokehub-drawer /opt/hostedtoolcache/setup-chrome/chrome/stable/x64/chrome"
+        self.assertIn(profile + " flags=(unconfined) {\n            userns,", workflow)
+        self.assertIn('test "$(realpath "$CHROME")" = /opt/hostedtoolcache/setup-chrome/chrome/stable/x64/chrome', workflow)
+        self.assertLess(workflow.index("sudo apparmor_parser"), workflow.index("scripts/package-release"))
+        self.assertIn("POKEHUB_TEST_CHROMIUM: ${{ steps.drawer-chrome.outputs.chrome-path }}", workflow)
+        self.assertNotIn("--no-sandbox", workflow)
+        self.assertNotIn("sysctl -w", workflow)
+
     def test_workflow_passes_the_release_and_endpoint_into_the_compile_step(self):
         workflow = WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("POKEAFK_HUB_RELEASE: ${{ steps.version.outputs.tag }}", workflow)
