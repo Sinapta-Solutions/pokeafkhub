@@ -71,8 +71,9 @@ export NO_PROXY=kick.com,127.0.0.1 GSETTINGS_BACKEND=memory FIXTURE_TLS_CERT="$s
 export WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=pixman GSK_RENDERER=cairo
 export WEBKIT_DISABLE_DMABUF_RENDERER=1 LP_NUM_THREADS=2
 install -d -m 700 "$HOME" "$XDG_RUNTIME_DIR"
-printf 'xwayland disable\nswaybg_command -\noutput * resolution 1024x900\nfor_window [app_id=".*"] floating enable, border none\n' > sway.conf
-if (( $# > 5 )); then sed -i s/1024x900/2400x1350/ sway.conf; fi
+# The joint video/chat test requests 1250x820. Keep its nine hit targets on screen.
+printf 'xwayland disable\nswaybg_command -\noutput * resolution 1440x960\nfor_window [app_id=".*"] floating enable, border none\n' > sway.conf
+if (( $# > 5 )); then sed -i s/1440x960/2400x1350/ sway.conf; fi
 "$sway" -c sway.conf > sway.log 2>&1 &
 compositor=$!
 server=

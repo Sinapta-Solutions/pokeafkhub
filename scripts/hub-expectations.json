@@ -319,7 +319,7 @@
   },
   {
     "id": "player-manual",
-    "expect": "O canal selecionado aguarda o carregamento do chat dentro do prazo do Hub, confirma vídeo e chat juntos e atualiza o saldo de 650 para 660 ao retomar o mesmo vídeo. Um canal removido não pode iniciar atrasado.",
+    "expect": "Com a janela inteira na tela, o canal selecionado aguarda o carregamento do chat dentro do prazo do Hub, confirma vídeo e chat juntos e atualiza o saldo de 650 para 660 ao retomar o mesmo vídeo. Um canal removido não pode iniciar atrasado.",
     "lives": [
       "chrome_lives::tests::manual_twitch_retired_channel_cannot_start_late",
       "chrome_lives::tests::manual_twitch_confirmed_channel_resumes_in_place",

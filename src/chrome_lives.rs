@@ -1655,7 +1655,7 @@ impl LivesPage {
                         }
                         return;
                     }
-                    if !cfg!(test) {
+                    {
                         let sample = serde_json::from_str::<serde_json::Value>(&signal).ok();
                         let number_array = |name: &str, length| sample.as_ref()?.get(name)?.as_array()
                             .filter(|values| values.len() == length && values.iter().all(|v| v.as_i64().is_some_and(|n| (-9999..=9999).contains(&n))));
