@@ -1,6 +1,6 @@
 "use strict";
 const assert = require("node:assert/strict");
-const { spawn } = require("node:child_process");
+const { execFileSync, spawn } = require("node:child_process");
 const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
@@ -238,16 +238,26 @@ test("native review remains blocked until a successful read-only verification", 
             assert.equal(reloaded.ok.paused,false);
             assert.equal(reloaded.ok.enabled,false); assert.equal(reloaded.ok.sales_enabled,false);
             assert.equal(reloaded.ok.prefs.ball_target,7); assert.equal(reloaded.ok.sales.loot,true);
-            const enabled = await call(session,{action:"auto",routine,enabled:true});
-            assert.equal(enabled.ok[routine === "purchase" ? "enabled" : "sales_enabled"],true);
-            saved = JSON.parse(await fs.readFile(path.join(dir,"identidades.json"),"utf8")).fixture;
-            assert.equal(saved[routine === "purchase" ? "enabled" : "sales_enabled"],true);
-            await stop();
-            session = await start();
-            const enabledReloaded = await call(session,{action:"state"});
-            assert.equal(enabledReloaded.ok[routine === "purchase" ? "enabled" : "sales_enabled"],true);
-            const disabled = await call(session,{action:"auto",routine,enabled:false});
-            assert.equal(disabled.ok[routine === "purchase" ? "enabled" : "sales_enabled"],false);
+            // Enabling Auto schedules an immediate run. Keep the seat busy across
+            // restart so a failed synthetic transaction cannot disable Auto first.
+            const seat = await fs.open(path.join(dir, "seat-job.lock"), "a", 0o600);
+            try {
+                execFileSync("flock", ["-n", "3"], {stdio:["ignore","ignore","pipe",seat.fd]});
+                const beforeAuto = actions.length;
+                const enabled = await call(session,{action:"auto",routine,enabled:true});
+                assert.equal(enabled.ok[routine === "purchase" ? "enabled" : "sales_enabled"],true);
+                saved = JSON.parse(await fs.readFile(path.join(dir,"identidades.json"),"utf8")).fixture;
+                assert.equal(saved[routine === "purchase" ? "enabled" : "sales_enabled"],true);
+                await stop();
+                session = await start();
+                const enabledReloaded = await call(session,{action:"state"});
+                assert.equal(enabledReloaded.ok[routine === "purchase" ? "enabled" : "sales_enabled"],true);
+                const disabled = await call(session,{action:"auto",routine,enabled:false});
+                assert.equal(disabled.ok[routine === "purchase" ? "enabled" : "sales_enabled"],false);
+                assert.equal(actions.length,beforeAuto,"queued Auto must not start a game operation");
+            } finally {
+                await seat.close();
+            }
             await stop();
         }
         if (previousHost) {
