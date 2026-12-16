@@ -542,7 +542,7 @@
   },
   {
     "id": "gaveta",
-    "expect": "Após atualizar a extensão, a gaveta mantém as metas e a revisão. Sem venda concluída, bloqueia edição e ativação de Compras.",
+    "expect": "O Chrome de teste inicia com sandbox no Ubuntu. Após atualizar a extensão, a gaveta mantém as metas e a revisão. Sem venda concluída, bloqueia edição e ativação de Compras.",
     "gaveta": [
       "drawer saves Buying and Selling in an existing profile after an update",
       "native review remains blocked until a successful read-only verification",
