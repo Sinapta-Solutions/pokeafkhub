@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Ubuntu 26.04 amd64 runner. Copy real files, never distro symlinks.
+set -euo pipefail
+dest=${1:?Informe o diretório novo do WebKit}
+lib=/usr/lib/x86_64-linux-gnu
+mkdir "$dest"
+for file in libwebkitgtk-6.0.so.4 libjavascriptcoregtk-6.0.so.1 libjxl.so.0.11 libjxl_cms.so.0.11 \
+    gstreamer-1.0/libgstlibav.so gstreamer-1.0/libgstopenh264.so; do
+    install -Dm644 "$lib/$file" "$dest/lib/$file"
+done
+helpers=webkitgtk-6.0
+for process in WebKitWebProcess WebKitNetworkProcess WebKitGPUProcess; do
+    install -Dm755 "$lib/$helpers/$process" "$dest/libexec/$helpers/$process"
+done
+bundle=$helpers/injected-bundle/libwebkitgtkinjectedbundle.so
+install -Dm644 "$lib/$bundle" "$dest/lib/$bundle"
+for package in libwebkitgtk-6.0-4 libjavascriptcoregtk-6.0-1 libjxl0.11 gstreamer1.0-plugins-bad gstreamer1.0-libav; do
+    cat "/usr/share/doc/$package/copyright"
+    printf '\n'
+done > "$dest/COPYRIGHT"

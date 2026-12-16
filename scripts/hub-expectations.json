@@ -324,6 +324,7 @@
     "rust": [
       "chrome_update::tests::drains_existing_work_and_rejects_duplicate_requests",
       "chrome_update::tests::rejects_a_split_drawer_protocol_before_packaging",
+      "chrome_update::tests::verifies_webkit_with_its_own_package_and_recovers_the_older_runtime",
       "chrome_update::tests::restores_the_package_and_extension_at_each_activation_cut"
     ]
   },
@@ -581,6 +582,7 @@
       "test_only_forwarder_compatible_published_linux_builds_are_allowed",
       "test_rate_limit_headers_delay_the_next_request",
       "test_refresh_replaces_only_after_success_and_keeps_last_verified_data_on_outage",
+      "test_published_archive_requires_the_checked_webkit_runtime",
       "test_dev_release_checks_consent_controls_in_a_disposable_state",
       "test_every_allowed_error_reaches_the_private_queue_unchanged",
       "test_private_issue_groups_reports_and_reconciles_truncated_response",

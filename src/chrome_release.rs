@@ -627,7 +627,9 @@ fn prepare(
             fs::create_dir(&package)?;
             extract(File::open(scratch.join(&asset))?, &package)?;
             let id = bundle_id(&package)?;
-            if validate(&package, &id)?.version != release.tag_name {
+            let manifest = validate(&package, &id)?;
+            super::check_linux_runtime(&package, &manifest)?;
+            if manifest.version != release.tag_name {
                 return Err(io::Error::other("A versão do pacote difere da release."));
             }
             crate::chrome_activity::emit(

@@ -6,11 +6,6 @@ channel=${3:?Canal ausente}
 out=${4:?Diretório de saída ausente}
 runtime=${5:-}
 webkit=${6:-}
-if [[ -n "$webkit" && -z "$runtime" ]]; then
-    printf 'O pacote com WebKit exige o runtime Sway.\n' >&2
-    exit 2
-fi
-
 [[ "$(uname -sm)" == 'Linux x86_64' ]]
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
@@ -105,7 +100,6 @@ ldd "$exe" | tee "$tmp/ldd"
 if grep -q 'not found' "$tmp/ldd"; then
   exit 1
 fi
-scripts/test-drawer "$exe"
 stage_args=(--stage-local "$tmp/state" extension)
 entries=(pokeafk-hub bundle.json SHA256SUMS extension)
 format=1
@@ -117,7 +111,12 @@ fi
 if [[ -n "$webkit" ]]; then
     stage_args+=("$webkit")
     entries+=(webkit-runtime)
-    format=3
+    if [[ -n "$runtime" ]]; then
+        format=3
+    else
+        stage_args[0]=--stage-linux
+        format=4
+    fi
 fi
 "$exe" "${stage_args[@]}"
 bundle="$tmp/state/hub-update/active"
@@ -132,11 +131,11 @@ tar -xzf "$archive" -C "$tmp/smoke"
   cd "$tmp/smoke"
   sha256sum --strict -c SHA256SUMS
   test -x pokeafk-hub
-  if (( format >= 2 )); then
+  if (( format == 2 || format == 3 )); then
     test -x sway-runtime/sway
     test -x sway-runtime/swaymsg
   fi
-  if (( format == 3 )); then
+  if (( format >= 3 )); then
     for process in WebKitWebProcess WebKitNetworkProcess WebKitGPUProcess; do
       test -x "webkit-runtime/libexec/webkitgtk-6.0/$process"
     done
@@ -144,3 +143,7 @@ tar -xzf "$archive" -C "$tmp/smoke"
   jq -e --arg tag "$tag" --arg channel "$channel" --argjson format "$format" \
     '. == {format: $format, version: $tag, channel: $channel, platform: "linux-x86_64"}' bundle.json
 )
+if (( format == 4 )); then
+    scripts/check-webkit-package "$tmp/smoke"
+fi
+POKEHUB_DRAWER_EXTENSION="$tmp/smoke/extension" scripts/test-drawer "$tmp/smoke/pokeafk-hub"

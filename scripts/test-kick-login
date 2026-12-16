@@ -29,6 +29,14 @@ if [[ ${1:-} != --inside ]]; then
       --ro-bind "$PWD/src/twitch_channel_fit_fixture.html" /tmp/src/src/twitch_channel_fit_fixture.html
       --ro-bind "$test_bin" /tmp/test-hub --chdir /tmp/src
       --setenv WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS 1)
+    if [[ -n ${RUNNER_TEMP:-} && -d "$RUNNER_TEMP/webkit-runtime" ]]; then
+      runtime="$RUNNER_TEMP/webkit-runtime"
+      isolated+=(--ro-bind "$runtime" /tmp/webkit-runtime
+        --ro-bind "$runtime/libexec/webkitgtk-6.0" /usr/lib/x86_64-linux-gnu/webkitgtk-6.0
+        --setenv LD_LIBRARY_PATH /tmp/webkit-runtime/lib
+        --setenv WEBKIT_INJECTED_BUNDLE_PATH /tmp/webkit-runtime/lib/webkitgtk-6.0/injected-bundle
+        --setenv GST_PLUGIN_PATH /tmp/webkit-runtime/lib/gstreamer-1.0)
+    fi
     test_bin=/tmp/test-hub
   fi
   set +e

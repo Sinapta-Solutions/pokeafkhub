@@ -52,6 +52,13 @@ const WEBKIT_RUNTIME_FILES: &[&str] = &[
     "libexec/webkitgtk-6.0/WebKitNetworkProcess",
     "libexec/webkitgtk-6.0/WebKitGPUProcess",
 ];
+// Format 4 uses the host compositor and the Ubuntu WebKit runtime.
+const LINUX_WEBKIT_EXTRA: &[&str] = &[
+    "lib/libjxl.so.0.11",
+    "lib/libjxl_cms.so.0.11",
+    "lib/gstreamer-1.0/libgstopenh264.so",
+    "COPYRIGHT",
+];
 const SWAY_RUNTIME_FILES: &[&str] = &[
     "sway",
     "swaymsg",
@@ -153,7 +160,7 @@ pub(super) fn sway_runtime_path(path: &Path, directory: bool) -> bool {
 
 pub(super) fn webkit_runtime_path(path: &Path, directory: bool) -> bool {
     path.strip_prefix(WEBKIT_RUNTIME).is_ok_and(|relative| {
-        WEBKIT_RUNTIME_FILES.iter().any(|name| {
+        WEBKIT_RUNTIME_FILES.iter().chain(LINUX_WEBKIT_EXTRA).any(|name| {
             let file = Path::new(name);
             if directory {
                 relative != file && file.starts_with(relative)
@@ -171,7 +178,7 @@ pub(super) fn package_executable(path: &Path) -> bool {
         || (path.starts_with("webkit-runtime/libexec") && webkit_runtime_path(path, false))
 }
 
-fn webkit_runtime_files(root: &Path) -> io::Result<Vec<PathBuf>> {
+fn webkit_runtime_files(root: &Path, linux: bool) -> io::Result<Vec<PathBuf>> {
     fn collect(root: &Path, dir: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
         for entry in fs::read_dir(root.join(dir))? {
             let entry = entry?;
@@ -197,7 +204,10 @@ fn webkit_runtime_files(root: &Path) -> io::Result<Vec<PathBuf>> {
         return Err(io::Error::other("Diretório do WebKit inválido."));
     }
     collect(root, Path::new(""), &mut files)?;
-    if files.len() != WEBKIT_RUNTIME_FILES.len() {
+    let extra = if linux { LINUX_WEBKIT_EXTRA } else { &[] };
+    if files.len() != WEBKIT_RUNTIME_FILES.len() + extra.len()
+        || WEBKIT_RUNTIME_FILES.iter().chain(extra).any(|name| !files.iter().any(|file| file == Path::new(name)))
+    {
         return Err(io::Error::other("O pacote do WebKit está incompleto."));
     }
     Ok(files)
@@ -217,7 +227,7 @@ fn checksums(dir: &Path) -> io::Result<Vec<u8>> {
     let manifest: Manifest = serde_json::from_slice(&fs::read(dir.join(METADATA))?)?;
     let runtime = dir.join(SWAY_RUNTIME);
     match manifest.format {
-        1 if matches!(
+        1 | 4 if matches!(
             fs::symlink_metadata(&runtime),
             Err(error) if error.kind() == io::ErrorKind::NotFound
         ) => {}
@@ -229,12 +239,12 @@ fn checksums(dir: &Path) -> io::Result<Vec<u8>> {
         _ => return Err(io::Error::other("Formato do pacote incompatível com o compositor.")),
     }
     match fs::symlink_metadata(dir.join(WEBKIT_RUNTIME)) {
-        Ok(_) if manifest.format == 3 => files.extend(
-            webkit_runtime_files(&dir.join(WEBKIT_RUNTIME))?
+        Ok(_) if matches!(manifest.format, 3 | 4) => files.extend(
+            webkit_runtime_files(&dir.join(WEBKIT_RUNTIME), manifest.format == 4)?
                 .into_iter()
                 .map(|file| Path::new(WEBKIT_RUNTIME).join(file)),
         ),
-        Err(error) if manifest.format != 3 && error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) if manifest.format < 3 && error.kind() == io::ErrorKind::NotFound => {}
         _ => return Err(io::Error::other("A versão do pacote não corresponde ao WebKit.")),
     }
     let extension: serde_json::Value =
@@ -406,6 +416,42 @@ fn validate(dir: &Path, id: &str) -> io::Result<Manifest> {
     Ok(manifest)
 }
 
+pub(crate) fn webkit_loadable(runtime: &Path, relative: &str) -> bool {
+    Command::new("/lib64/ld-linux-x86-64.so.2")
+        .env_clear()
+        .env("LD_LIBRARY_PATH", runtime.join("lib"))
+        .arg("--list")
+        .arg(runtime.join(relative))
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+// Ask the host loader to resolve dependencies without running the candidate.
+fn check_linux_runtime(package: &Path, manifest: &Manifest) -> io::Result<()> {
+    if manifest.format != 4 {
+        return Ok(());
+    }
+    let runtime = package.join(WEBKIT_RUNTIME);
+    let lib = runtime.join("lib");
+    let list = Command::new("/lib64/ld-linux-x86-64.so.2")
+        .env_clear()
+        .arg("--list")
+        .arg(package.join(EXECUTABLE))
+        .output()?;
+    let resolved = String::from_utf8_lossy(&list.stdout);
+    if WEBKIT_RUNTIME_FILES.iter()
+        .filter(|name| name.starts_with("libexec/") || name.contains("/injected-bundle/"))
+        .any(|name| !webkit_loadable(&runtime, name))
+        || !(webkit_loadable(&runtime, "lib/gstreamer-1.0/libgstlibav.so")
+            || webkit_loadable(&runtime, "lib/gstreamer-1.0/libgstopenh264.so"))
+        || !list.status.success() || ["libwebkitgtk-6.0.so.4", "libjavascriptcoregtk-6.0.so.1"]
+        .iter().any(|name| !resolved.contains(&format!("{} => {} (", name, lib.join(name).display())))
+    {
+        return Err(io::Error::other("O WebKit da atualização não é compatível com este Linux."));
+    }
+    Ok(())
+}
+
 fn publication_lock(root: &Path) -> io::Result<File> {
     File::options()
         .write(true)
@@ -448,8 +494,8 @@ pub fn stage(
     if !cfg!(feature = "toolbar") {
         return Err("O pacote local precisa incluir a interface GTK.".into());
     }
-    if webkit.is_some() && (sway.is_none() || !cfg!(feature = "lives-media")) {
-        return Err("O WebKit empacotado exige o Sway e a interface de Lives.".into());
+    if webkit.is_some() && !cfg!(feature = "lives-media") {
+        return Err("O WebKit empacotado exige a interface de Lives.".into());
     }
     let result = (|| -> io::Result<String> {
         let root = state.join("hub-update");
@@ -471,14 +517,19 @@ pub fn stage(
                 }
             }
             if let Some(runtime) = webkit {
-                for file in webkit_runtime_files(runtime)? {
+                for file in webkit_runtime_files(runtime, sway.is_none())? {
                     let target = temp.join(WEBKIT_RUNTIME).join(&file);
                     fs::create_dir_all(target.parent().unwrap())?;
                     fs::copy(runtime.join(&file), target)?;
                 }
             }
             let manifest = Manifest {
-                format: 1 + u8::from(sway.is_some()) + u8::from(webkit.is_some()),
+                format: match (sway, webkit) {
+                    (None, None) => 1,
+                    (Some(_), None) => 2,
+                    (Some(_), Some(_)) => 3,
+                    (None, Some(_)) => 4,
+                },
                 version: crate::chrome_activity::HUB_VERSION.into(),
                 platform: platform(),
                 channel: CHANNEL.into(),
@@ -486,7 +537,7 @@ pub fn stage(
             fs::write(temp.join(METADATA), serde_json::to_vec(&manifest)?)?;
             fs::write(temp.join(CHECKSUMS), checksums(&temp)?)?;
             let id = bundle_id(&temp)?;
-            validate(&temp, &id)?;
+            check_linux_runtime(&temp, &validate(&temp, &id)?)?;
             store_package(&root, &temp, &id)?;
             // The first build creates the installation. Later builds only publish an offer.
             if !root.join("active").is_symlink() {
@@ -568,7 +619,8 @@ impl Installation {
         }
         let package = self.root.join("packages").join(id);
         let manifest = validate(&package, id)?;
-        Ok((manifest.format >= 2).then(|| package.join(SWAY_RUNTIME)))
+        check_linux_runtime(&package, &manifest)?;
+        Ok(matches!(manifest.format, 2 | 3).then(|| package.join(SWAY_RUNTIME)))
     }
 
     pub fn try_publication(&self) -> io::Result<Option<File>> {
@@ -601,15 +653,15 @@ impl Installation {
         }
         verify_profile_paths(profiles, &installed)?;
         Ok((
-            (manifest.format >= 2).then(|| package.join(SWAY_RUNTIME)),
-            (manifest.format == 3).then(|| package.join(WEBKIT_RUNTIME)),
+            matches!(manifest.format, 2 | 3).then(|| package.join(SWAY_RUNTIME)),
+            (manifest.format >= 3).then(|| package.join(WEBKIT_RUNTIME)),
         ))
     }
 
     pub fn activate(&self, id: &str) -> io::Result<()> {
         let lock = publication_lock(&self.root)?;
         lock.lock()?;
-        self.verify(id)?;
+        self.runtime_for(id)?;
         verify_profile_paths(
             &self.root.with_file_name("chrome-app"),
             &self.root.join("extension"),
@@ -745,10 +797,11 @@ mod tests {
                 fs::write(package.join("extension").join(file), script)?;
             }
             for (prefix, files) in [(SWAY_RUNTIME, SWAY_RUNTIME_FILES), (WEBKIT_RUNTIME, WEBKIT_RUNTIME_FILES)] {
-                if format == 2 && prefix == WEBKIT_RUNTIME {
+                if (format == 2 && prefix == WEBKIT_RUNTIME) || (format == 4 && prefix == SWAY_RUNTIME) {
                     continue;
                 }
-                for name in files {
+                let extra = if format == 4 { LINUX_WEBKIT_EXTRA } else { &[] };
+                for name in files.iter().chain(extra) {
                     let relative = Path::new(prefix).join(name);
                     let file = package.join(&relative);
                     fs::create_dir_all(file.parent().unwrap())?;
@@ -814,6 +867,14 @@ mod tests {
             }
             return fs::remove_dir_all(dir);
         }
+        let incompatible = make_package(4, b"broken")?;
+        old.verify(&incompatible)?;
+        assert!(old.activate(&incompatible).is_err());
+        assert_eq!(link_id(&dir, "active").as_deref(), Some(legacy.as_str()));
+        assert_eq!(link_id(&dir, "previous"), None);
+        assert_eq!(old.verified_runtime(&profiles)?.1, None);
+        fs::remove_file(packages.join(&incompatible).join(WEBKIT_RUNTIME).join(LINUX_WEBKIT_EXTRA[0]))?;
+        assert!(old.verify(&incompatible).is_err());
         old.activate(&candidate)?;
         let runtime = packages.join(&candidate).join(WEBKIT_RUNTIME);
         assert_eq!(new.verified_runtime(&profiles)?.1, Some(runtime.clone()));
