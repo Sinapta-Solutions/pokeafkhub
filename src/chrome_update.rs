@@ -12,9 +12,53 @@ pub const OFFER: &str = "update-offer";
 pub const REQUEST: &str = "update-request";
 pub const RESTARTING: &str = "update-restarting";
 pub const ERROR: &str = "update-error";
+pub(crate) const DOWNLOAD: &str = "update-download.json";
+pub(crate) const MAX_NOTES: usize = 16 * 1024;
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct DownloadProgress {
+    pub(crate) received_bytes: u64,
+    pub(crate) total_bytes: Option<u64>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ReleaseNotes {
+    pub(crate) version: String,
+    pub(crate) title: String,
+    pub(crate) items: Vec<ReleaseNote>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ReleaseNote {
+    pub(crate) title: String,
+    pub(crate) summary: String,
+}
+
+pub(crate) fn notes_filename(id: &str) -> String {
+    format!("update-notes-{id}.json")
+}
+
 const EXECUTABLE: &str = "pokeafk-hub";
 const METADATA: &str = "bundle.json";
 const CHECKSUMS: &str = "SHA256SUMS";
+pub(crate) const SWAY_RUNTIME: &str = "sway-runtime";
+pub(crate) const WEBKIT_RUNTIME: &str = "webkit-runtime";
+const WEBKIT_RUNTIME_FILES: &[&str] = &[
+    "lib/libwebkitgtk-6.0.so.4",
+    "lib/libjavascriptcoregtk-6.0.so.1",
+    "lib/webkitgtk-6.0/injected-bundle/libwebkitgtkinjectedbundle.so",
+    "lib/gstreamer-1.0/libgstlibav.so",
+    "libexec/webkitgtk-6.0/WebKitWebProcess",
+    "libexec/webkitgtk-6.0/WebKitNetworkProcess",
+    "libexec/webkitgtk-6.0/WebKitGPUProcess",
+];
+const SWAY_RUNTIME_FILES: &[&str] = &[
+    "sway",
+    "swaymsg",
+    "lib-hub-dpi/libwlroots-0.20.so",
+    "LICENSE.sway",
+    "LICENSE.wlroots",
+];
 const CHANNEL: &str = if cfg!(feature = "dev-logs") {
     "dev"
 } else {
@@ -33,7 +77,7 @@ fn platform() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     id.len() == 64
         && id
             .bytes()
@@ -54,13 +98,13 @@ fn sha256(dir: &Path, files: &[PathBuf]) -> io::Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-fn extension_files(root: &Path, dir: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
+fn regular_files(root: &Path, dir: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
     for entry in fs::read_dir(root.join(dir))? {
         let entry = entry?;
         let path = dir.join(entry.file_name());
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            extension_files(root, &path, files)?;
+            regular_files(root, &path, files)?;
         } else if kind.is_file() {
             files.push(path);
         } else {
@@ -72,16 +116,126 @@ fn extension_files(root: &Path, dir: &Path, files: &mut Vec<PathBuf>) -> io::Res
     Ok(())
 }
 
+fn sway_runtime_files(root: &Path) -> io::Result<Vec<PathBuf>> {
+    if !fs::symlink_metadata(root)?.is_dir()
+        || !fs::symlink_metadata(root.join("lib-hub-dpi"))?.is_dir()
+    {
+        return Err(io::Error::other("Diretório do compositor inválido."));
+    }
+    if fs::read_dir(root)?.count() != SWAY_RUNTIME_FILES.len()
+        || fs::read_dir(root.join("lib-hub-dpi"))?.count() != 1
+    {
+        return Err(io::Error::other("O pacote do compositor contém arquivos inesperados."));
+    }
+    SWAY_RUNTIME_FILES
+        .iter()
+        .map(|name| {
+            let metadata = fs::symlink_metadata(root.join(name))?;
+            if !metadata.is_file()
+                || (matches!(*name, "sway" | "swaymsg") && metadata.permissions().mode() & 0o100 == 0)
+            {
+                return Err(io::Error::other("Arquivo inválido no pacote do compositor."));
+            }
+            Ok(PathBuf::from(name))
+        })
+        .collect()
+}
+
+pub(super) fn sway_runtime_path(path: &Path, directory: bool) -> bool {
+    path.strip_prefix(SWAY_RUNTIME).is_ok_and(|relative| {
+        if directory {
+            relative.as_os_str().is_empty() || relative == Path::new("lib-hub-dpi")
+        } else {
+            SWAY_RUNTIME_FILES.iter().any(|name| relative == Path::new(name))
+        }
+    })
+}
+
+pub(super) fn webkit_runtime_path(path: &Path, directory: bool) -> bool {
+    path.strip_prefix(WEBKIT_RUNTIME).is_ok_and(|relative| {
+        WEBKIT_RUNTIME_FILES.iter().any(|name| {
+            let file = Path::new(name);
+            if directory {
+                relative != file && file.starts_with(relative)
+            } else {
+                file == relative
+            }
+        })
+    })
+}
+
+pub(super) fn package_executable(path: &Path) -> bool {
+    path == Path::new(EXECUTABLE)
+        || path == Path::new("sway-runtime/sway")
+        || path == Path::new("sway-runtime/swaymsg")
+        || (path.starts_with("webkit-runtime/libexec") && webkit_runtime_path(path, false))
+}
+
+fn webkit_runtime_files(root: &Path) -> io::Result<Vec<PathBuf>> {
+    fn collect(root: &Path, dir: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
+        for entry in fs::read_dir(root.join(dir))? {
+            let entry = entry?;
+            let path = dir.join(entry.file_name());
+            let packaged = Path::new(WEBKIT_RUNTIME).join(&path);
+            let kind = entry.file_type()?;
+            if kind.is_dir() && webkit_runtime_path(&packaged, true) {
+                collect(root, &path, files)?;
+            } else if kind.is_file() && webkit_runtime_path(&packaged, false)
+                && (!package_executable(&packaged)
+                    || entry.metadata()?.permissions().mode() & 0o100 != 0)
+            {
+                files.push(path);
+            } else {
+                return Err(io::Error::other("Arquivo inválido no pacote do WebKit."));
+            }
+        }
+        Ok(())
+    }
+
+    let mut files = Vec::new();
+    if !fs::symlink_metadata(root)?.is_dir() {
+        return Err(io::Error::other("Diretório do WebKit inválido."));
+    }
+    collect(root, Path::new(""), &mut files)?;
+    if files.len() != WEBKIT_RUNTIME_FILES.len() {
+        return Err(io::Error::other("O pacote do WebKit está incompleto."));
+    }
+    Ok(files)
+}
+
 fn checksums(dir: &Path) -> io::Result<Vec<u8>> {
     let mut files = vec![EXECUTABLE.into(), METADATA.into()];
     if !fs::symlink_metadata(dir.join("extension"))?.is_dir() {
         return Err(io::Error::other("Diretório da extensão inválido."));
     }
-    extension_files(dir, Path::new("extension"), &mut files)?;
+    regular_files(dir, Path::new("extension"), &mut files)?;
     for file in [EXECUTABLE, METADATA] {
         if !fs::symlink_metadata(dir.join(file))?.is_file() {
             return Err(io::Error::other("Arquivo de pacote inválido."));
         }
+    }
+    let manifest: Manifest = serde_json::from_slice(&fs::read(dir.join(METADATA))?)?;
+    let runtime = dir.join(SWAY_RUNTIME);
+    match manifest.format {
+        1 if matches!(
+            fs::symlink_metadata(&runtime),
+            Err(error) if error.kind() == io::ErrorKind::NotFound
+        ) => {}
+        2 | 3 => files.extend(
+            sway_runtime_files(&runtime)?
+                .into_iter()
+                .map(|file| Path::new(SWAY_RUNTIME).join(file)),
+        ),
+        _ => return Err(io::Error::other("Formato do pacote incompatível com o compositor.")),
+    }
+    match fs::symlink_metadata(dir.join(WEBKIT_RUNTIME)) {
+        Ok(_) if manifest.format == 3 => files.extend(
+            webkit_runtime_files(&dir.join(WEBKIT_RUNTIME))?
+                .into_iter()
+                .map(|file| Path::new(WEBKIT_RUNTIME).join(file)),
+        ),
+        Err(error) if manifest.format != 3 && error.kind() == io::ErrorKind::NotFound => {}
+        _ => return Err(io::Error::other("A versão do pacote não corresponde ao WebKit.")),
     }
     let extension: serde_json::Value =
         serde_json::from_slice(&fs::read(dir.join("extension/manifest.json"))?)?;
@@ -111,13 +265,77 @@ fn checksums(dir: &Path) -> io::Result<Vec<u8>> {
 
 fn copy_extension(source: &Path, dest: &Path) -> io::Result<()> {
     let mut files = Vec::new();
-    extension_files(source, Path::new(""), &mut files)?;
+    regular_files(source, Path::new(""), &mut files)?;
     for file in files {
         let path = dest.join(&file);
         fs::create_dir_all(path.parent().unwrap())?;
         fs::copy(source.join(file), path)?;
     }
     Ok(())
+}
+
+fn verify_drawer_protocol(extension: &Path) -> io::Result<()> {
+    const MARKER: &str = "// pokeafk-drawer-protocol: 2";
+    for script in ["content.js", "worker.js"] {
+        if !fs::read_to_string(extension.join(script))?
+            .lines()
+            .any(|line| line == MARKER)
+        {
+            return Err(io::Error::other(
+                "A extensão e o executável usam protocolos diferentes. Compile a partir da mesma cópia.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_profile_paths(profiles: &Path, extension: &Path) -> io::Result<()> {
+    let expected = match fs::symlink_metadata(extension) {
+        Ok(meta) if meta.is_dir() => extension.canonicalize()?,
+        Ok(_) => {
+            return Err(io::Error::other(
+                "O diretório instalado da extensão é inválido.",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => std::path::absolute(extension)?,
+        Err(error) => return Err(error),
+    };
+    let id = crate::chrome_restock::EXTENSION_ORIGIN
+        .trim_start_matches("chrome-extension://")
+        .trim_end_matches('/');
+    for slot in 1..=4 {
+        for name in ["Preferences", "Secure Preferences"] {
+            let file = profiles.join(format!("conta-{slot}/Default")).join(name);
+            let bytes = match fs::read(&file) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let prefs: serde_json::Value = serde_json::from_slice(&bytes)?;
+            if let Some(entry) = prefs["extensions"]["settings"].get(id)
+                && (entry["location"].as_u64() != Some(4)
+                    || entry["path"].as_str().map(Path::new) != Some(expected.as_path()))
+            {
+                return Err(io::Error::other(format!(
+                    "A extensão da Conta {slot} aponta para outro local. Com o Hub fechado, carregue a extensão de {} no Chrome.",
+                    expected.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn extension_digest(dir: &Path) -> io::Result<Vec<u8>> {
+    if !fs::symlink_metadata(dir)?.is_dir() {
+        return Err(io::Error::other(
+            "O diretório instalado da extensão é inválido.",
+        ));
+    }
+    let mut files = Vec::new();
+    regular_files(dir, Path::new(""), &mut files)?;
+    files.sort_unstable();
+    sha256(dir, &files)
 }
 
 fn install_extension(root: &Path, id: &str) -> io::Result<()> {
@@ -180,7 +398,7 @@ fn validate(dir: &Path, id: &str) -> io::Result<Manifest> {
         ));
     }
     let manifest: Manifest = serde_json::from_slice(&fs::read(dir.join(METADATA))?)?;
-    if manifest.format != 1 || manifest.platform != platform() || manifest.channel != CHANNEL {
+    if manifest.platform != platform() || manifest.channel != CHANNEL {
         return Err(io::Error::other(
             "O pacote não é compatível com esta edição do Hub.",
         ));
@@ -221,12 +439,22 @@ fn link_id(root: &Path, name: &str) -> Option<String> {
     valid_id(id).then(|| id.to_owned())
 }
 
-pub fn stage(state: &Path, extension: &Path) -> Result<(), String> {
+pub fn stage(
+    state: &Path,
+    extension: &Path,
+    sway: Option<&Path>,
+    webkit: Option<&Path>,
+) -> Result<(), String> {
     if !cfg!(feature = "toolbar") {
         return Err("O pacote local precisa incluir a interface GTK.".into());
     }
+    if webkit.is_some() && (sway.is_none() || !cfg!(feature = "lives-media")) {
+        return Err("O WebKit empacotado exige o Sway e a interface de Lives.".into());
+    }
     let result = (|| -> io::Result<String> {
         let root = state.join("hub-update");
+        verify_drawer_protocol(extension)?;
+        verify_profile_paths(&state.join("chrome-app"), &root.join("extension"))?;
         crate::private_dir(&root.join("packages"))?;
         let _publish = publication_lock(&root)?;
         _publish.lock()?;
@@ -235,11 +463,23 @@ pub fn stage(state: &Path, extension: &Path) -> Result<(), String> {
         let result = (|| {
             fs::copy(std::env::current_exe()?, temp.join(EXECUTABLE))?;
             copy_extension(extension, &temp.join("extension"))?;
+            if let Some(runtime) = sway {
+                for file in sway_runtime_files(runtime)? {
+                    let target = temp.join(SWAY_RUNTIME).join(&file);
+                    fs::create_dir_all(target.parent().unwrap())?;
+                    fs::copy(runtime.join(&file), target)?;
+                }
+            }
+            if let Some(runtime) = webkit {
+                for file in webkit_runtime_files(runtime)? {
+                    let target = temp.join(WEBKIT_RUNTIME).join(&file);
+                    fs::create_dir_all(target.parent().unwrap())?;
+                    fs::copy(runtime.join(&file), target)?;
+                }
+            }
             let manifest = Manifest {
-                format: 1,
-                version: option_env!("POKEAFK_HUB_RELEASE")
-                    .unwrap_or(env!("CARGO_PKG_VERSION"))
-                    .into(),
+                format: 1 + u8::from(sway.is_some()) + u8::from(webkit.is_some()),
+                version: crate::chrome_activity::HUB_VERSION.into(),
                 platform: platform(),
                 channel: CHANNEL.into(),
             };
@@ -287,6 +527,25 @@ impl Installation {
         })
     }
 
+    pub(super) fn cold_migration_pending(&self, candidate: &str) -> io::Result<bool> {
+        if !valid_id(candidate) {
+            return Err(io::Error::other("Identificador de pacote inválido."));
+        }
+        let active = link_id(&self.root, "active")
+            .ok_or_else(|| io::Error::other("Pacote ativo indisponível."))?;
+        let marker = self.root.join("previous");
+        match fs::symlink_metadata(&marker) {
+            Ok(_) if link_id(&self.root, "previous").as_deref() == Some(self.id.as_str())
+                && (active == self.id || active == candidate) =>
+            {
+                Ok(true)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound && active == self.id => Ok(false),
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Err(io::Error::other("A instalação não corresponde aos pacotes da migração.")),
+        }
+    }
+
     pub fn executable(&self) -> PathBuf {
         self.root.join("active").join(EXECUTABLE)
     }
@@ -303,6 +562,15 @@ impl Installation {
         validate(&self.root.join("packages").join(id), id).map(|_| ())
     }
 
+    pub fn runtime_for(&self, id: &str) -> io::Result<Option<PathBuf>> {
+        if !valid_id(id) {
+            return Err(io::Error::other("Identificador de pacote inválido."));
+        }
+        let package = self.root.join("packages").join(id);
+        let manifest = validate(&package, id)?;
+        Ok((manifest.format >= 2).then(|| package.join(SWAY_RUNTIME)))
+    }
+
     pub fn try_publication(&self) -> io::Result<Option<File>> {
         let lock = publication_lock(&self.root)?;
         match lock.try_lock() {
@@ -312,10 +580,40 @@ impl Installation {
         }
     }
 
+    pub fn verified_runtime(
+        &self,
+        profiles: &Path,
+    ) -> io::Result<(Option<PathBuf>, Option<PathBuf>)> {
+        let installed = self.root.join("extension");
+        let package = self.root.join("packages").join(&self.id);
+        let packaged = package.join("extension");
+        if link_id(&self.root, "active").as_deref() != Some(self.id.as_str()) {
+            return Err(io::Error::other(
+                "O executável em uso não pertence ao pacote ativo.",
+            ));
+        }
+        let manifest = validate(&package, &self.id)?;
+        verify_drawer_protocol(&packaged)?;
+        if extension_digest(&installed)? != extension_digest(&packaged)? {
+            return Err(io::Error::other(
+                "A extensão instalada não corresponde ao pacote ativo.",
+            ));
+        }
+        verify_profile_paths(profiles, &installed)?;
+        Ok((
+            (manifest.format >= 2).then(|| package.join(SWAY_RUNTIME)),
+            (manifest.format == 3).then(|| package.join(WEBKIT_RUNTIME)),
+        ))
+    }
+
     pub fn activate(&self, id: &str) -> io::Result<()> {
         let lock = publication_lock(&self.root)?;
         lock.lock()?;
         self.verify(id)?;
+        verify_profile_paths(
+            &self.root.with_file_name("chrome-app"),
+            &self.root.join("extension"),
+        )?;
         replace_link(&self.root, "previous", &self.id)?;
         install_extension(&self.root, id)?;
         replace_link(&self.root, "active", id)
@@ -353,8 +651,11 @@ pub fn clear(dir: &Path, name: &str) -> io::Result<()> {
 
 pub fn publish(dir: &Path, name: &str, value: &str) -> io::Result<()> {
     let temp = dir.join(format!(".{name}-{}", std::process::id()));
-    fs::write(&temp, value)?;
-    fs::rename(temp, dir.join(name))
+    let result = fs::write(&temp, value).and_then(|_| fs::rename(&temp, dir.join(name)));
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
 }
 
 pub fn request(dir: &Path, id: &str) -> io::Result<()> {
@@ -370,15 +671,6 @@ pub fn request(dir: &Path, id: &str) -> io::Result<()> {
 
 pub fn is_requested(dir: &Path) -> io::Result<bool> {
     dir.join(REQUEST).try_exists()
-}
-
-pub fn notice_access(dir: &Path) -> io::Result<File> {
-    File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join("update-notice.lock"))
 }
 
 fn work_lock(dir: &Path) -> io::Result<File> {
@@ -415,6 +707,178 @@ pub fn drained(dir: &Path) -> io::Result<Option<File>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restores_the_package_and_extension_at_each_activation_cut() -> io::Result<()> {
+        verify_webkit_recovery(true)
+    }
+
+    #[test]
+    fn verifies_webkit_with_its_own_package_and_recovers_the_older_runtime() -> io::Result<()> {
+        verify_webkit_recovery(false)
+    }
+
+    fn verify_webkit_recovery(interrupt: bool) -> io::Result<()> {
+        let case = if interrupt { "activation-cuts" } else { "webkit-runtime" };
+        let dir = std::env::temp_dir().join(format!("pokeafk-{case}-{}", std::process::id()));
+        let packages = dir.join("packages");
+        fs::create_dir_all(&packages)?;
+        let make_package = |format, marker| -> io::Result<String> {
+            let package = dir.join("new-package");
+            fs::create_dir_all(package.join("extension"))?;
+            fs::write(package.join(EXECUTABLE), marker)?;
+            fs::set_permissions(package.join(EXECUTABLE), fs::Permissions::from_mode(0o700))?;
+            fs::write(
+                package.join(METADATA),
+                serde_json::to_vec(&Manifest {
+                    format,
+                    version: "0.0.0".into(),
+                    platform: platform(),
+                    channel: CHANNEL.into(),
+                })?,
+            )?;
+            fs::write(package.join("extension/manifest.json"),
+                r#"{"manifest_version":3,"background":{"service_worker":"worker.js"},"content_scripts":[{"js":["content.js"]}]}"#)?;
+            for file in ["worker.js", "content.js"] {
+                let mut script = b"// pokeafk-drawer-protocol: 2\n// ".to_vec();
+                script.extend_from_slice(marker);
+                fs::write(package.join("extension").join(file), script)?;
+            }
+            for (prefix, files) in [(SWAY_RUNTIME, SWAY_RUNTIME_FILES), (WEBKIT_RUNTIME, WEBKIT_RUNTIME_FILES)] {
+                if format == 2 && prefix == WEBKIT_RUNTIME {
+                    continue;
+                }
+                for name in files {
+                    let relative = Path::new(prefix).join(name);
+                    let file = package.join(&relative);
+                    fs::create_dir_all(file.parent().unwrap())?;
+                    fs::write(&file, marker)?;
+                    if package_executable(&relative) {
+                        fs::set_permissions(file, fs::Permissions::from_mode(0o700))?;
+                    }
+                }
+            }
+            fs::write(package.join(CHECKSUMS), checksums(&package)?)?;
+            let id = bundle_id(&package)?;
+            fs::rename(&package, packages.join(&id))?;
+            Ok(id)
+        };
+        let legacy = make_package(2, b"legacy")?;
+        let candidate = make_package(3, b"bundle")?;
+        let installed = |id: &str| Installation { root: dir.clone(), id: id.into() };
+        let old = installed(&legacy);
+        let new = installed(&candidate);
+        replace_link(&dir, "active", &legacy)?;
+        install_extension(&dir, &legacy)?;
+        let profiles = dir.join("empty-profiles");
+        assert_eq!(old.verified_runtime(&profiles)?.1, None);
+        if interrupt {
+            let stable = dir.join("extension");
+            let profile = dir.join("chrome-app/conta-1/Default");
+            fs::create_dir_all(&profile)?;
+            let prefs = profile.join("Preferences");
+            let origin = crate::chrome_restock::EXTENSION_ORIGIN;
+            let extension_id = origin.trim_start_matches("chrome-extension://").trim_end_matches('/');
+            let original = serde_json::to_vec(&serde_json::json!({
+                "extensions": {"settings": { extension_id: {"location": 4, "path": &stable }}},
+                "fixture_preference": "preserved"
+            }))?;
+            fs::write(&prefs, &original)?;
+            replace_link(&dir, &format!("ready-{CHANNEL}"), &candidate)?;
+            let expected = extension_digest(&packages.join(&legacy).join("extension"))?;
+            for cut in 0..3 {
+                replace_link(&dir, "previous", &legacy)?;
+                match cut {
+                    0 => fs::rename(&stable, dir.join(".interrupted-old-extension"))?,
+                    1 => install_extension(&dir, &candidate)?,
+                    2 => {
+                        install_extension(&dir, &candidate)?;
+                        replace_link(&dir, "active", &candidate)?;
+                    }
+                    _ => unreachable!(),
+                }
+                let engine = if cut == 2 { &new } else { &old };
+                assert!(matches!(old.cold_migration_pending(&candidate), Ok(true)));
+                if cut < 2 {
+                    assert!(engine.verified_runtime(&dir.join("chrome-app")).is_err());
+                } else {
+                    assert!(engine.verified_runtime(&dir.join("chrome-app")).is_ok());
+                }
+                assert_eq!(engine.recover()?.as_deref(), Some(legacy.as_str()));
+                assert_eq!(link_id(&dir, "active").as_deref(), Some(legacy.as_str()));
+                assert_eq!(extension_digest(&stable)?, expected);
+                assert!(old.verified_runtime(&dir.join("chrome-app")).is_ok());
+                assert_eq!(fs::read(&prefs)?, original);
+                assert_eq!(old.recover()?, None);
+                assert_eq!(old.candidate().as_deref(), (cut < 2).then_some(candidate.as_str()));
+            }
+            return fs::remove_dir_all(dir);
+        }
+        old.activate(&candidate)?;
+        let runtime = packages.join(&candidate).join(WEBKIT_RUNTIME);
+        assert_eq!(new.verified_runtime(&profiles)?.1, Some(runtime.clone()));
+        assert!(old.verified_runtime(&profiles).is_err());
+        fs::create_dir(runtime.join("unexpected"))?;
+        assert!(new.verified_runtime(&profiles).is_err());
+        fs::remove_dir(runtime.join("unexpected"))?;
+        let library = runtime.join(WEBKIT_RUNTIME_FILES[0]);
+        fs::write(&library, b"modified")?;
+        assert!(new.verified_runtime(&profiles).is_err());
+        fs::remove_file(&library)?;
+        symlink("/dev/null", &library)?;
+        assert!(new.verified_runtime(&profiles).is_err());
+        assert_eq!(new.recover()?, Some(legacy));
+        assert_eq!(old.verified_runtime(&profiles)?.1, None);
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn keeps_unpacked_profiles_bound_to_the_installed_bundle() -> io::Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("pokeafk-extension-path-{}", std::process::id()));
+        let profiles = dir.join("chrome-app");
+        let default = profiles.join("conta-1/Default");
+        let target = dir.join("hub-update/extension");
+        fs::create_dir_all(&default)?;
+        fs::create_dir_all(&target)?;
+        assert!(verify_profile_paths(&profiles, &target).is_ok());
+        let prefs = default.join("Preferences");
+        let write_prefs = |file, location, path: &Path| {
+            let id = crate::chrome_restock::EXTENSION_ORIGIN
+                .trim_start_matches("chrome-extension://")
+                .trim_end_matches('/');
+            let data = serde_json::json!({"extensions":{"settings":{
+                id:{"location":location,"path":path}
+            }}});
+            fs::write(file, serde_json::to_vec(&data)?)
+        };
+        write_prefs(&prefs, 4, &dir.join("checkout/extension"))?;
+        assert!(verify_profile_paths(&profiles, &target).is_err());
+        write_prefs(&prefs, 4, &target)?;
+        assert!(verify_profile_paths(&profiles, &target).is_ok());
+        let secure = default.join("Secure Preferences");
+        write_prefs(&secure, 4, &dir.join("other/extension"))?;
+        assert!(verify_profile_paths(&profiles, &target).is_err());
+        fs::remove_file(&secure)?;
+        fs::remove_dir(&target)?;
+        symlink(&default, &target)?;
+        assert!(verify_profile_paths(&profiles, &target).is_err());
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn rejects_a_split_drawer_protocol_before_packaging() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("pokeafk-protocol-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("content.js"), "// pokeafk-drawer-protocol: 2\n")?;
+        fs::write(dir.join("worker.js"), "// old\n")?;
+        assert!(verify_drawer_protocol(&dir).is_err());
+        let before = extension_digest(&dir)?;
+        fs::write(dir.join("worker.js"), "// pokeafk-drawer-protocol: 2\n")?;
+        assert!(verify_drawer_protocol(&dir).is_ok());
+        assert_ne!(before, extension_digest(&dir)?);
+        fs::remove_dir_all(dir)
+    }
 
     #[test]
     fn drains_existing_work_and_rejects_duplicate_requests() -> io::Result<()> {

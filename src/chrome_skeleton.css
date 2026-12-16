@@ -1,0 +1,44 @@
+@keyframes hub-pulse {
+    from { color: rgba(255,255,255,0.08); }
+    to { color: rgba(255,255,255,0.08); }
+    50% { color: rgba(255,255,255,0.04); }
+}
+.hub-skeleton { color: rgba(255,255,255,0.08); }
+.hub-skeleton.hub-pulse { animation: hub-pulse 1s ease-in-out infinite; }
+@keyframes hub-fill {
+    from { background-color: rgba(255,255,255,0.08); }
+    to { background-color: rgba(255,255,255,0.08); }
+    50% { background-color: rgba(255,255,255,0.04); }
+}
+image.hub-avatar {
+    border-radius: 50%;
+    background-color: rgba(255,255,255,0.08);
+    animation: hub-fill 1s ease-in-out infinite;
+}
+image.hub-avatar-ready { transition: background-color 400ms ease-in-out; }
+.hub-summary .resumo-mult, .hub-summary .resumo-hunt-name,
+.hub-summary .resumo-account-name, .hub-summary .resumo-timer-value,
+.hub-summary .resumo-money, .hub-summary .resumo-rate,
+.hub-summary .resumo-ledger-name, .hub-summary .resumo-ledger-amount,
+.hub-summary .resumo-stat-value, .hub-summary .resumo-record label,
+.tw-dashboard .tw-time, .tw-dashboard .tw-hours, .tw-dashboard .tw-value,
+.tw-dashboard .tw-today, .tw-dashboard .tw-table scrolledwindow label,
+.lives-page .lives-channel label, .lives-page .lives-viewers, .lives-page .tw-points,
+.twitch-alerts label {
+    transition: color 400ms ease-in-out, background-color 400ms ease-in-out;
+}
+.hub-summary.hub-measuring .resumo-mult, .hub-summary.hub-measuring .resumo-hunt-name,
+.hub-summary.hub-measuring .resumo-account-name, .hub-summary.hub-measuring .resumo-timer-value,
+.hub-summary.hub-measuring .resumo-money, .hub-summary.hub-measuring .resumo-rate,
+.hub-summary.hub-measuring .resumo-ledger-name, .hub-summary.hub-measuring .resumo-ledger-amount,
+.hub-summary.hub-measuring .resumo-stat-value, .hub-summary.hub-measuring .resumo-record label,
+.tw-dashboard.hub-measuring .tw-time, .tw-dashboard.hub-measuring .tw-hours,
+.tw-dashboard.hub-measuring .tw-value, .tw-dashboard.hub-measuring .tw-today,
+.tw-dashboard.hub-measuring .tw-table scrolledwindow label, .hub-measuring .twitch-alerts label,
+.lives-page.hub-measuring .lives-channel label, .lives-page.hub-measuring .lives-viewers,
+.lives-page.hub-measuring .tw-points {
+    color: transparent;
+    background-color: rgba(255,255,255,0.08);
+    border-radius: 3px;
+    animation: hub-fill 1s ease-in-out infinite;
+}

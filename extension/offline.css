@@ -1,0 +1,31 @@
+@font-face { font-family:Plex; src:url(vendor/ibm-plex-sans.ttf); font-weight:100 900 }
+@font-face { font-family:Tek; src:url(vendor/tektur.ttf); font-weight:100 900 }
+* { box-sizing:border-box }
+body { margin:0; background:#191d22; color:#f0f1f4; font-family:Plex,system-ui }
+.frame { position:relative; isolation:isolate; container-type:size; height:100dvh }
+canvas { position:absolute; inset:0; width:100%; height:100%; z-index:-1; image-rendering:pixelated }
+article {
+  --accent:#dac7ff;
+  position:absolute; top:50%; left:6%; transform:translateY(-50%); width:46%;
+  display:flex; flex-direction:column; align-items:flex-start;
+}
+h1 { margin:0; font:730 min(5.45cqw,11cqh,90px)/1.12 Tek,system-ui; letter-spacing:-.035em }
+p { margin: min(1.8cqw,22px) 0 0; font-size:min(2.95cqw,6cqh,30px); font-weight:500 }
+p b { color:var(--accent); font-weight:650 }
+aside { margin-top:min(.55cqw,7px); font-size:min(2.58cqw,5.5cqh,23px); color:#d3d9e6 }
+button {
+  margin-top:min(2.5cqw,32px); padding:0 min(3cqw,36px); min-height:clamp(32px,7cqw,62px);
+  display:flex; align-items:center; justify-content:center; gap:min(2cqw,24px);
+  background:#c9ff47; color:#161d16; font:650 min(3cqw,23px) Plex,system-ui;
+  border:0; cursor:pointer; clip-path:polygon(0 0,calc(100% - 9px) 0,100% 9px,100% 100%,0 100%);
+}
+button svg { width:1.08em; fill:currentColor }
+button:hover, button:focus-visible { filter:brightness(1.13); outline:2px solid currentColor; outline-offset:-5px }
+button:disabled { cursor:progress; opacity:.72 }
+.v4 article,.v10 article { left:50%; transform:translate(-50%,-50%); align-items:center; text-align:center; width:60% }
+.v4 article { --accent:#87f2d5 }
+.v9 article { color:#391e29; --accent:#84291c }
+.v9 aside { color:#422830 }
+.v9 button { background:#301d2b; color:#ecffad }
+.v10 article { top:66%; --accent:#ffcd7c }
+[role=alert]:not(:empty) { position:absolute; left:12px; bottom:10px; background:#ff92bd; color:#311325; padding:8px 12px }

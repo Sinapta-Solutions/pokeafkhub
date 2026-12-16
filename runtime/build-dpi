@@ -10,6 +10,7 @@ curl --fail --silent --show-error --location   https://gitlab.freedesktop.org/wl
 printf '%s  %s\n' 972c7ac44b17828f4702bfae7cd8347346a3fb5b2c1076cfa2c3fcedac5ec343 "$archive" | sha256sum -c -
 tar -xzf "$archive" --strip-components=1 --no-same-owner -C "$stage"
 patch --fuzz=0 -d "$stage" -p1 < "$here/wlroots-0.20.2-dpi.patch"
+patch --fuzz=0 -d "$stage" -p1 < "$here/wlroots-0.20.2-background.patch"
 meson setup "$stage/build" "$stage" --buildtype=release --wrap-mode=nodownload   -Dexamples=false -Dbackends=drm,libinput,x11 -Dsession=enabled   -Dlibliftoff=disabled -Drenderers=gles2 -Dxwayland=enabled
 ninja -C "$stage/build"
 env LD_LIBRARY_PATH="$stage/build" ldd -r "$base/bin/sway" > "$stage/link.log"

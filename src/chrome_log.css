@@ -1,0 +1,30 @@
+.hub-log-by-account { background: #1c1e23; color: #eff0ec; font: 500 13px "IBM Plex Sans"; }
+.hub-log-rail { padding-bottom: 1px; }
+.hub-log-rail-short, .hub-log-rail-long { background: #c6a3fa; min-height: 3px; }
+.hub-log-rail-short { min-width: 46px; margin-right: 28px; }
+.hub-log-rail-long { min-width: 168px; }
+.hub-log-heading { padding: 10px 12px; border-bottom: 1px solid #424952; }
+.hub-log-title { font: 600 20px "Tektur"; }
+.hub-log-filters { padding: 8px 10px; border-bottom: 1px solid #424952; }
+.hub-log-origin { color: #b3bac6; font: 600 10px "IBM Plex Mono"; margin-right: 4px; }
+.hub-log-filter {
+    color: #eff0ec; background: #23262d; border: 1px solid #424952;
+    min-width: 18px; min-height: 23px; padding: 1px 6px;
+    font: 600 11px "IBM Plex Sans"; border-radius: 0; box-shadow: none;
+}
+.hub-log-filter:hover { background: #2a2e36; }
+.hub-log-filter:checked { background: #c9ff47; border-color: #c9ff47; color: #181e0d; }
+.hub-log-filter:focus-visible { outline: 1px solid #c6a3fa; outline-offset: -2px; }
+.hub-log-lane { border-bottom: 1px solid #424952; }
+.hub-log-account {
+    background: #282533; color: #c6a3fa; border-right: 1px solid #424952;
+    min-width: 42px; padding: 7px 10px;
+}
+.hub-log-account-label { font: 600 10px "IBM Plex Mono"; }
+.hub-log-account-number { font: 700 22px "Barlow Semi Condensed"; }
+.hub-log-entry { padding: 7px 10px; }
+.hub-log-entry + .hub-log-entry { border-top: 1px solid #353945; }
+.hub-log-event { font: 700 14px "IBM Plex Sans"; }
+.hub-log-time { color: #b3bac6; font: 500 10px "IBM Plex Mono"; }
+.hub-log-message { color: #c3c9d3; font: 500 12px "IBM Plex Sans"; }
+.hub-log-empty { color: #b3bac6; padding: 16px 12px; }

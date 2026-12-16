@@ -1,0 +1,24 @@
+[Unit]
+Description=PokéHUB error intake and private GitHub issue queue
+After=network-online.target
+
+[Service]
+Type=simple
+Environment=POKEHUB_TELEMETRY_DB=%h/.local/state/pokehub-telemetry/errors.sqlite3
+Environment=POKEHUB_TELEMETRY_GITHUB_REPOSITORY=Sinapta-Solutions/pokehub-erros
+Environment=POKEHUB_TELEMETRY_GITHUB_ACTOR=Sinapta-Solutions
+ExecStart=/usr/bin/python3 -IB %h/.local/lib/pokehub-telemetry/serve-telemetry.py
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/state/pokehub-telemetry
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryMax=96M
+TasksMax=8
+
+[Install]
+WantedBy=default.target

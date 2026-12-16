@@ -1,0 +1,136 @@
+diff --git i/sway/main.c w/sway/main.c
+index a943892..1c8b459 100644
+--- i/sway/main.c
++++ w/sway/main.c
+@@ -1,3 +1,8 @@
++#include <errno.h>
++#include <fcntl.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <unistd.h>
+ #include <getopt.h>
+ #include <pango/pangocairo.h>
+ #include <pthread.h>
+@@ -223,7 +228,90 @@ static const char usage[] =
+ 	"      --get-socketpath   Gets the IPC socket path and prints it, then exits.\n"
+ 	"\n";
+ 
++// Neutral status only; this descriptor never exposes compositor commands.
++static int hub_status_fd = -1;
++static struct wl_event_source *hub_status_source;
++
++static void hub_status_close(void) {
++	if (hub_status_source) {
++		wl_event_source_remove(hub_status_source);
++		hub_status_source = NULL;
++	}
++	if (hub_status_fd >= 0) {
++		close(hub_status_fd);
++		hub_status_fd = -1;
++	}
++}
++
++static int hub_status_event(int fd, uint32_t mask, void *data) {
++	char byte;
++	(void)data;
++	if (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR) ||
++			recv(fd, &byte, 1, MSG_DONTWAIT) != -1 || errno != EAGAIN) {
++		hub_status_close();
++	}
++	return 0;
++}
++
++static void hub_status_prepare(void) {
++	const char *value = getenv("POKEHUB_STATUS_FD_V1");
++	if (!value) {
++		return;
++	}
++	char *end = NULL;
++	errno = 0;
++	long fd = strtol(value, &end, 10);
++	bool valid = !errno && end && end != value && !*end && fd >= 3 && fd <= 65535;
++	unsetenv("POKEHUB_STATUS_FD_V1");
++	if (!valid) {
++		return;
++	}
++	int type = 0;
++	socklen_t len = sizeof(type);
++	struct sockaddr_un peer;
++	if (getsockopt((int)fd, SOL_SOCKET, SO_TYPE, &type, &len) || type != SOCK_SEQPACKET) {
++		return;
++	}
++	len = sizeof(peer);
++	if (getpeername((int)fd, (struct sockaddr *)&peer, &len) || peer.sun_family != AF_UNIX) {
++		return;
++	}
++	int flags = fcntl((int)fd, F_GETFD);
++	if (flags < 0 || fcntl((int)fd, F_SETFD, flags | FD_CLOEXEC) < 0) {
++		return;
++	}
++	hub_status_fd = (int)fd;
++}
++
++static void hub_status_register(void) {
++	if (hub_status_fd < 0) {
++		return;
++	}
++	hub_status_source = wl_event_loop_add_fd(server.wl_event_loop, hub_status_fd,
++			WL_EVENT_READABLE, hub_status_event, NULL);
++	if (!hub_status_source) {
++		hub_status_close();
++	}
++}
++
++static void hub_status_version_probe(void) {
++	static const char event[] = "POKEHUB_STATUS_PROBE_V1";
++	if (hub_status_fd >= 0) {
++		(void)send(hub_status_fd, event, sizeof(event) - 1, MSG_NOSIGNAL | MSG_DONTWAIT);
++		hub_status_close();
++	}
++}
++
++static void hub_status_announce(void) {
++	static const char event[] = "POKEHUB_STATUS_READY_V1";
++	if (hub_status_fd >= 0 && send(hub_status_fd, event, sizeof(event) - 1,
++			MSG_NOSIGNAL | MSG_DONTWAIT) != sizeof(event) - 1) {
++		hub_status_close();
++	}
++}
++
+ int main(int argc, char **argv) {
++	hub_status_prepare();
+ 	bool verbose = false, debug = false, validate = false, allow_unsupported_gpu = false;
+ 
+ 	char *config_path = NULL;
+@@ -257,6 +345,7 @@ int main(int argc, char **argv) {
+ 			allow_unsupported_gpu = true;
+ 			break;
+ 		case 'v': // version
++			hub_status_version_probe();
+ 			printf("sway version " SWAY_VERSION "\n");
+ 			exit(EXIT_SUCCESS);
+ 			break;
+@@ -341,6 +430,7 @@ int main(int argc, char **argv) {
+ 		return 1;
+ 	}
+ 
++	hub_status_register();
+ 	init_signals();
+ 
+ 	if (server.linux_dmabuf_v1) {
+@@ -368,6 +458,7 @@ int main(int argc, char **argv) {
+ 		goto shutdown;
+ 	}
+ 
++	hub_status_announce();
+ 	config->active = true;
+ 	force_modeset();
+ 	load_swaybars();
+@@ -398,6 +489,7 @@ int main(int argc, char **argv) {
+ shutdown:
+ 	sway_log(SWAY_INFO, "Shutting down sway");
+ 
++	hub_status_close();
+ 	server_fini(&server);
+ 	root_destroy(root);
+ 	root = NULL;

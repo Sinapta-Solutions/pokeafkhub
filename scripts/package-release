@@ -4,20 +4,126 @@ exe=${1:?Executável ausente}
 tag=${2:?Versão ausente}
 channel=${3:?Canal ausente}
 out=${4:?Diretório de saída ausente}
+runtime=${5:-}
+webkit=${6:-}
+if [[ -n "$webkit" && -z "$runtime" ]]; then
+    printf 'O pacote com WebKit exige o runtime Sway.\n' >&2
+    exit 2
+fi
+
 [[ "$(uname -sm)" == 'Linux x86_64' ]]
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
+
+distribution_error() {
+    printf 'Distribuição oficial bloqueada: %s.\n' "$1" >&2
+    exit 1
+}
+
+official_distribution=false
+if [[ ${GITHUB_REPOSITORY:-} == Sinapta-Solutions/pokeafkhub \
+    && ${GITHUB_EVENT_NAME:-} == push \
+    && ( ${GITHUB_REF:-} == refs/heads/dev || ${GITHUB_REF_TYPE:-} == tag ) ]]; then
+    official_distribution=true
+fi
+
+if [[ "$official_distribution" == true ]]; then
+    if [[ ${GITHUB_REF:-} == refs/heads/dev ]]; then
+        run_number=${GITHUB_RUN_NUMBER:-}
+        commit=${GITHUB_SHA:-}
+        [[ "$channel" == dev && "$run_number" =~ ^[1-9][0-9]*$ \
+            && "$commit" =~ ^[0-9a-f]{40}$ ]] \
+            || distribution_error 'a versão de desenvolvimento não corresponde à execução oficial'
+        expected_tag="dev-$run_number-${commit:0:12}"
+        [[ "$tag" == "$expected_tag" ]] \
+            || distribution_error 'a versão de desenvolvimento não corresponde ao commit'
+    else
+        ref_name=${GITHUB_REF_NAME:-}
+        [[ "$channel" == public && "$tag" == "$ref_name" \
+            && "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ \
+            && ${GITHUB_REF:-} == "refs/tags/$tag" ]] \
+            || distribution_error 'a tag estável oficial é inválida'
+    fi
+    [[ ${POKEAFK_HUB_RELEASE:-} == "$tag" ]] \
+        || distribution_error 'a versão compilada não corresponde à versão do pacote'
+
+    telemetry_url=${POKEAFK_TELEMETRY_URL:-}
+    if ! python3 - "$telemetry_url" <<'PY'
+import sys
+from urllib.parse import urlsplit
+
+value = sys.argv[1]
+try:
+    parsed = urlsplit(value)
+    parsed.port
+    valid = (
+        value.startswith("https://")
+        and "\\" not in value
+        and not any(char.isspace() or ord(char) < 0x21 or ord(char) == 0x7f for char in value)
+        and parsed.scheme == "https"
+        and bool(parsed.hostname)
+        and parsed.username is None
+        and parsed.password is None
+        and not parsed.query
+        and not parsed.fragment
+        and value.endswith("/v1/errors")
+    )
+except ValueError:
+    valid = False
+sys.exit(0 if valid else 1)
+PY
+    then
+        distribution_error 'configure uma URL HTTPS válida para o receptor de telemetria'
+    fi
+    grep -aFq -- "$telemetry_url" "$exe" \
+        || distribution_error 'a URL do receptor não foi incluída no executável'
+
+    telemetry_home="$tmp/telemetry"
+    install -d -- "$telemetry_home/home"
+    telemetry_env=(env "HOME=$telemetry_home/home" "XDG_DATA_HOME=$telemetry_home/data"
+        "POKEAFK_HUB_STATE=$telemetry_home/state")
+    telemetry_status() {
+        local expected=$1 output
+        if ! output=$("${telemetry_env[@]}" "$exe" --telemetria status); then
+            distribution_error 'o comando de status da telemetria falhou'
+        fi
+        [[ "$output" == "Envio opcional de erros: $expected." ]] \
+            || distribution_error 'o status da telemetria não corresponde ao consentimento'
+    }
+    telemetry_status ativado
+    "${telemetry_env[@]}" "$exe" --telemetria desativar >/dev/null \
+        || distribution_error 'não foi possível desligar a telemetria no estado descartável'
+    telemetry_status desativado
+    "${telemetry_env[@]}" "$exe" --telemetria ativar >/dev/null \
+        || distribution_error 'não foi possível reativar a telemetria no estado descartável'
+    telemetry_status ativado
+fi
+
 install -d -- "$out"
 
 ldd "$exe" | tee "$tmp/ldd"
 if grep -q 'not found' "$tmp/ldd"; then
   exit 1
 fi
-"$exe" --stage-local "$tmp/state" extension
+scripts/test-drawer "$exe"
+stage_args=(--stage-local "$tmp/state" extension)
+entries=(pokeafk-hub bundle.json SHA256SUMS extension)
+format=1
+if [[ -n "$runtime" ]]; then
+    stage_args+=("$runtime")
+    entries+=(sway-runtime)
+    format=2
+fi
+if [[ -n "$webkit" ]]; then
+    stage_args+=("$webkit")
+    entries+=(webkit-runtime)
+    format=3
+fi
+"$exe" "${stage_args[@]}"
 bundle="$tmp/state/hub-update/active"
 archive="$out/pokeafk-hub-linux-x86_64.tar.gz"
 tar --format=ustar --owner=0 --group=0 --numeric-owner -czf "$archive" -C "$bundle" \
-    pokeafk-hub bundle.json SHA256SUMS extension
+    "${entries[@]}"
 [[ $(wc -c < "$archive") -le $((64 * 1024 * 1024)) ]]
 
 mkdir "$tmp/smoke"
@@ -26,6 +132,15 @@ tar -xzf "$archive" -C "$tmp/smoke"
   cd "$tmp/smoke"
   sha256sum --strict -c SHA256SUMS
   test -x pokeafk-hub
-  jq -e --arg tag "$tag" --arg channel "$channel" \
-    '. == {format: 1, version: $tag, channel: $channel, platform: "linux-x86_64"}' bundle.json
+  if (( format >= 2 )); then
+    test -x sway-runtime/sway
+    test -x sway-runtime/swaymsg
+  fi
+  if (( format == 3 )); then
+    for process in WebKitWebProcess WebKitNetworkProcess WebKitGPUProcess; do
+      test -x "webkit-runtime/libexec/webkitgtk-6.0/$process"
+    done
+  fi
+  jq -e --arg tag "$tag" --arg channel "$channel" --argjson format "$format" \
+    '. == {format: $format, version: $tag, channel: $channel, platform: "linux-x86_64"}' bundle.json
 )

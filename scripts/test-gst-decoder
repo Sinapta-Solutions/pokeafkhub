@@ -1,0 +1,265 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+ulimit -c 0
+
+usage() {
+  printf 'Uso: %s BUNDLED_GSTREAMER_PLUGIN_DIR [--require-vulkan]\n' "$0" >&2
+}
+
+if (( $# < 1 || $# > 2 )); then
+  usage
+  exit 2
+fi
+
+require_vulkan=false
+if (( $# == 2 )); then
+  if [[ $2 != --require-vulkan ]]; then
+    usage
+    exit 2
+  fi
+  require_vulkan=true
+fi
+
+for command in cc ffmpeg gst-inspect-1.0 gst-launch-1.0 nice pkg-config timeout; do
+  if ! command -v "$command" >/dev/null 2>&1; then
+    printf 'Dependência local ausente: %s\n' "$command" >&2
+    exit 2
+  fi
+done
+
+script_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
+source_file="$script_root/runtime/gstreamer/pokehub.c"
+failure_fixture="$script_root/tests/fixtures/gst-decoder-failure.c"
+export LC_ALL=C
+if [[ ! -r $source_file || ! -r $failure_fixture ]]; then
+  printf 'Fonte isolada ou fixture ausente em %s.\n' "$script_root" >&2
+  exit 2
+fi
+
+if [[ ! -d $1 || ! -r $1/libgstlibav.so ]]; then
+  printf 'Informe a pasta que contém libgstlibav.so do runtime empacotado.\n' >&2
+  exit 2
+fi
+bundle_plugins=$(cd "$1" && pwd -P)
+system_plugins=$(pkg-config --variable=pluginsdir gstreamer-1.0)
+if [[ -z $system_plugins || ! -d $system_plugins ]]; then
+  printf 'O diretório de plugins do GStreamer não foi encontrado via pkg-config.\n' >&2
+  exit 2
+fi
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/pokehub-gst-decoder.XXXXXX")
+cleanup() {
+  if [[ -n ${tmp:-} && -d $tmp ]]; then
+    rm -rf -- "$tmp"
+  fi
+}
+trap cleanup EXIT
+
+mkdir -p "$tmp/plugins" "$tmp/failure" "$tmp/system" "$tmp/clips"
+for plugin in libgstcoreelements.so libgstvideoparsersbad.so libgstapp.so; do
+  if [[ ! -r $system_plugins/$plugin ]]; then
+    printf 'Plugin local necessário ausente: %s/%s\n' "$system_plugins" "$plugin" >&2
+    exit 2
+  fi
+  ln -s "$system_plugins/$plugin" "$tmp/system/$plugin"
+done
+if $require_vulkan; then
+  if [[ ! -r $system_plugins/libgstvulkan.so ]]; then
+    printf 'GPU selecionada, mas libgstvulkan.so não existe em %s.\n' "$system_plugins" >&2
+    exit 2
+  fi
+  mkdir "$tmp/vulkan"
+  ln -s "$system_plugins/libgstvulkan.so" "$tmp/vulkan/libgstvulkan.so"
+fi
+
+read -r -a gst_cflags <<< "$(pkg-config --cflags gstreamer-1.0)"
+read -r -a gst_libs <<< "$(pkg-config --libs gstreamer-1.0)"
+timeout --kill-after=2s 30s nice -n 12 cc -shared -O2 -fPIC -fvisibility=hidden \
+  -Wall -Wextra -Werror -Wl,-z,relro,-z,now,-z,defs \
+  "${gst_cflags[@]}" -o "$tmp/plugins/libgsthubvk.so" "$source_file" "${gst_libs[@]}"
+timeout --kill-after=2s 30s nice -n 12 cc -shared -O2 -fPIC -fvisibility=hidden \
+  -Wall -Wextra -Werror -Wl,-z,relro,-z,now,-z,defs \
+  "${gst_cflags[@]}" -o "$tmp/failure/libgstpokefail.so" "$failure_fixture" "${gst_libs[@]}"
+
+gst_env() {
+  local seconds=$1
+  local registry=$2
+  local plugin_path=$3
+  shift 3
+  timeout --kill-after=2s "${seconds}s" nice -n 12 env \
+    GST_REGISTRY="$registry" GST_REGISTRY_1_0="$registry" \
+    GST_PLUGIN_PATH="$plugin_path" GST_PLUGIN_PATH_1_0="$plugin_path" \
+    GST_PLUGIN_SYSTEM_PATH="$tmp/system" GST_PLUGIN_SYSTEM_PATH_1_0="$tmp/system" \
+    GST_DEBUG=hubvk:4 GST_DEBUG_NO_COLOR=1 \
+    "$@"
+}
+
+normal_registry="$tmp/normal.registry"
+normal_plugins="$tmp/plugins:$bundle_plugins"
+# Keep real Vulkan factories out of the injected-failure registry.
+if $require_vulkan; then
+  normal_plugins="$tmp/vulkan:$normal_plugins"
+fi
+if ! gst_env 20 "$normal_registry" "$normal_plugins" \
+    gst-inspect-1.0 avdec_h264 >"$tmp/inspect-avdec.log" 2>&1; then
+  sed -n '1,30p' "$tmp/inspect-avdec.log" >&2
+  printf 'avdec_h264 não carregou pelo libgstlibav empacotado.\n' >&2
+  exit 1
+fi
+if ! grep -Fq "$bundle_plugins/libgstlibav.so" "$tmp/inspect-avdec.log"; then
+  printf 'avdec_h264 não veio de libgstlibav.so do diretório informado.\n' >&2
+  exit 1
+fi
+if ! gst_env 20 "$normal_registry" "$normal_plugins" \
+    gst-inspect-1.0 h264parse >"$tmp/inspect-parser.log" 2>&1; then
+  sed -n '1,30p' "$tmp/inspect-parser.log" >&2
+  printf 'h264parse não carregou pelo conjunto isolado de plugins.\n' >&2
+  exit 1
+fi
+if ! gst_env 20 "$normal_registry" "$normal_plugins" \
+    gst-inspect-1.0 hubvkdec >"$tmp/inspect-hubvk.log" 2>&1; then
+  sed -n '1,30p' "$tmp/inspect-hubvk.log" >&2
+  printf 'O C do adapter não registrou o elemento hubvkdec.\n' >&2
+  exit 1
+fi
+if $require_vulkan && ! gst_env 20 "$normal_registry" "$normal_plugins" \
+    gst-inspect-1.0 vulkanh264dec >"$tmp/inspect-vulkan.log" 2>&1; then
+  sed -n '1,30p' "$tmp/inspect-vulkan.log" >&2
+  printf 'GPU selecionada, mas o decoder Vulkan não está disponível.\n' >&2
+  exit 1
+fi
+
+segment_number=0
+for resolution in 160x96 320x180 256x144 160x96; do
+  segment_number=$((segment_number + 1))
+  clip="$tmp/clips/segment-$segment_number.h264"
+  timeout --kill-after=2s 20s nice -n 12 ffmpeg -hide_banner -loglevel error -nostdin -y \
+    -threads 1 -f lavfi -i "testsrc2=size=$resolution:rate=8" -frames:v 8 \
+    -an -c:v libx264 -preset medium -profile:v high -threads 1 -bf 0 -g 8 \
+    -x264-params repeat-headers=1:scenecut=0 -f h264 "$clip"
+  printf '%s\n' "$clip" >> "$tmp/sequence.list"
+done
+while IFS= read -r clip; do
+  cat "$clip" >> "$tmp/sequence.h264"
+done < "$tmp/sequence.list"
+
+run_pipeline() {
+  local label=$1
+  local registry=$2
+  local plugin_path=$3
+  local log="$tmp/$label.log"
+  local status=0
+  if gst_env 25 "$registry" "$plugin_path" \
+      gst-launch-1.0 -m -v filesrc "location=$tmp/sequence.h264" '!' h264parse \
+      '!' hubvkdec '!' identity silent=false '!' fakesink sync=false >"$log" 2>&1; then
+    status=0
+  else
+    status=$?
+  fi
+  if (( status != 0 )); then
+    sed -n '1,35p' "$log" >&2
+    tail -n 12 "$log" >&2
+    printf '%s pipeline terminou com status %s.\n' "$label" "$status" >&2
+    return 1
+  fi
+  if grep -Eq 'Got message #[0-9]+ from element .*\(error\)|ERROR from element|GStreamer-ERROR' "$log"; then
+    sed -n '1,35p' "$log" >&2
+    tail -n 12 "$log" >&2
+    printf '%s pipeline publicou erro do GStreamer.\n' "$label" >&2
+    return 1
+  fi
+  if ! grep -Fq '(eos)' "$log"; then
+    tail -n 30 "$log" >&2
+    printf '%s pipeline terminou sem EOS.\n' "$label" >&2
+    return 1
+  fi
+  assert_frames_after_resizes "$label" "$log"
+  printf '%s_eos=confirmed\n' "$label"
+}
+
+assert_frames_after_resizes() {
+  local label=$1
+  local log=$2
+  local -a expected=(160x96 320x180 256x144 160x96)
+  local -a observed=()
+  local -a frames=(0 0 0 0)
+  local current=''
+  local segment=-1
+  local line width height resolution i
+
+  while IFS= read -r line; do
+    if [[ $line =~ GstIdentity:identity0.GstPad:sink:\ caps\ =\ video/x-raw.*width=\(int\)([0-9]+),\ height=\(int\)([0-9]+) ]]; then
+      width=${BASH_REMATCH[1]}
+      height=${BASH_REMATCH[2]}
+      resolution="${width}x${height}"
+      if [[ $resolution != "$current" ]]; then
+        current=$resolution
+        observed+=("$resolution")
+        segment=$((segment + 1))
+      fi
+    elif [[ $line == *'from element "identity0" (property-notify)'* &&
+            $line == *'property-name=(string)last-message'* &&
+            $line == *'property-value=(string)"chain'* && segment -ge 0 ]]; then
+      frames[$segment]=$((frames[$segment] + 1))
+    fi
+  done < "$log"
+
+  if (( ${#observed[@]} != ${#expected[@]} )); then
+    printf '%s caps transitions expected %s, observed %s.\n' "$label" \
+      "${expected[*]}" "${observed[*]}" >&2
+    return 1
+  fi
+  for i in "${!expected[@]}"; do
+    if [[ ${observed[$i]} != "${expected[$i]}" || ${frames[$i]} -lt 4 ]]; then
+      printf '%s segment %s: expected >=4 frames at %s; got %s frames at %s.\n' \
+        "$label" "$((i + 1))" "${expected[$i]}" "${frames[$i]}" "${observed[$i]}" >&2
+      return 1
+    fi
+    printf '%s_segment_%s=%s frames=%s\n' "$label" "$((i + 1))" "${observed[$i]}" "${frames[$i]}"
+  done
+}
+
+if $require_vulkan; then
+  expected_decoder='Using Vulkan H.264 decoder'
+else
+  expected_decoder='Using avdec_h264 software decoder'
+fi
+run_pipeline normal "$normal_registry" "$normal_plugins"
+if ! grep -Fq "$expected_decoder" "$tmp/normal.log"; then
+  tail -n 30 "$tmp/normal.log" >&2
+  printf 'Inicialização normal não selecionou o decoder esperado: %s.\n' "$expected_decoder" >&2
+  exit 1
+fi
+printf 'normal_decoder=%s\n' "$expected_decoder"
+
+# Changing only the advertised dimensions used to leave Vulkan without an output state.
+read -r -a app_flags <<< "$(pkg-config --cflags --libs gstreamer-app-1.0)"
+timeout --kill-after=2s 30s nice -n 12 cc -O2 -Wall -Wextra -Werror \
+  -o "$tmp/reuse" "$script_root/tests/fixtures/gst-avc-reuse.c" "${app_flags[@]}"
+timeout --kill-after=2s 20s nice -n 12 ffmpeg -hide_banner -loglevel error -nostdin \
+  -threads 1 -f lavfi -i testsrc2=size=640x360:rate=30 -frames:v 1 \
+  -an -c:v libx264 -profile:v high -threads 1 -bf 0 -f h264 "$tmp/unit.h264"
+if ! gst_env 25 "$normal_registry" "$normal_plugins" "$tmp/reuse" "$tmp/unit.h264" \
+    >"$tmp/reuse.log" 2>&1 || ! grep -Fq "$expected_decoder" "$tmp/reuse.log"; then
+  tail -25 "$tmp/reuse.log" >&2
+  exit 1
+fi
+grep '^avc_reused_sps=' "$tmp/reuse.log"
+
+failure_registry="$tmp/failure.registry"
+failure_plugins="$tmp/failure:$tmp/plugins:$bundle_plugins"
+if ! gst_env 20 "$failure_registry" "$failure_plugins" \
+    gst-inspect-1.0 vulkanh264dec >"$tmp/inspect-failure.log" 2>&1; then
+  sed -n '1,30p' "$tmp/inspect-failure.log" >&2
+  printf 'Fixture de recusa NULL->READY não registrou vulkanh264dec.\n' >&2
+  exit 1
+fi
+run_pipeline fallback "$failure_registry" "$failure_plugins"
+if ! grep -Fq 'Vulkan path refused READY; switching to avdec_h264' "$tmp/fallback.log" ||
+   ! grep -Fq 'Using avdec_h264 software decoder' "$tmp/fallback.log"; then
+  tail -n 35 "$tmp/fallback.log" >&2
+  printf 'A recusa injetada não comprovou a troca para avdec_h264.\n' >&2
+  exit 1
+fi
+printf 'fallback=injected-NULL-to-READY-refusal -> avdec_h264\n'
